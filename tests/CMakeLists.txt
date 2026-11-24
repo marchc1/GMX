@@ -8,10 +8,18 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(googletest)
 
+# Kept apart so SDK headers and their macros never meet GMX or gtest code
+add_library(sdk_reference STATIC math/sdk_reference.cpp)
+target_link_libraries(sdk_reference PUBLIC sdk_mathlib)
+target_include_directories(sdk_reference PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
 add_executable(gmx_tests
 	detour_tests.cpp
 	patch_registry_tests.cpp
 	signature_tests.cpp
+	math/agreement_tests.cpp
+	math/convention_tests.cpp
+	math/precision_tests.cpp
 )
 
 if(WIN32)
@@ -21,7 +29,7 @@ if(WIN32)
 	)
 endif()
 
-target_link_libraries(gmx_tests PRIVATE gmx GTest::gtest_main)
+target_link_libraries(gmx_tests PRIVATE gmx sdk_reference GTest::gtest_main)
 gmx_configure_target(gmx_tests)
 
 # Something for the module watcher to see get loaded

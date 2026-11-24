@@ -5,6 +5,7 @@ add_library(gmx STATIC
 	gmx/fatal.cpp
 	gmx/log.cpp
 	gmx/hooking/detour.cpp
+	gmx/math/transform.cpp
 	gmx/memory/signature.cpp
 	gmx/patching/patch_registry.cpp
 )
@@ -24,6 +25,10 @@ target_include_directories(gmx PUBLIC
 )
 target_link_libraries(gmx PRIVATE minhook)
 gmx_configure_target(gmx)
+if(GMX_AVX2)
+	gmx_enable_avx2(gmx)
+	target_compile_definitions(gmx PUBLIC GMX_REQUIRES_AVX2)
+endif()
 
 add_library(ghostinj SHARED)
 if(WIN32)

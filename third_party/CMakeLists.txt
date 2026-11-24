@@ -17,3 +17,7 @@ add_library(minhook STATIC
 )
 target_include_directories(minhook PUBLIC ${minhook_SOURCE_DIR}/include)
 target_include_directories(minhook PRIVATE ${minhook_SOURCE_DIR}/src ${minhook_SOURCE_DIR}/src/hde)
+
+if(GMX_BUILD_TESTS)
+	add_subdirectory(sourcesdk)
+endif()
