@@ -17,12 +17,16 @@ namespace gmx
 		std::uintptr_t base = 0;
 		/// Every executable section, start of the first to end of the last
 		std::span<const std::byte> code;
+		/// The whole mapped image, headers included
+		std::span<const std::byte> image;
 	};
 }
 
 namespace gmx::platform
 {
 	std::optional<ModuleImage> FindLoadedModule(std::string_view name);
+
+	std::optional<ModuleImage> ModuleContaining(const void* address);
 
 	void ForEachLoadedModule(const std::function<void(const ModuleImage&)>& visit);
 }

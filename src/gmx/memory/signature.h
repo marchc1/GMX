@@ -21,6 +21,9 @@ namespace gmx
 		/// Fails on zero matches and on more than one
 		std::expected<std::size_t, std::string> FindUnique(std::span<const std::byte> haystack) const;
 
+		/// Whether bytes starts with this pattern
+		bool MatchesStartOf(std::span<const std::byte> bytes) const;
+
 		std::size_t Size() const { return bytes_.size(); }
 
 	private:

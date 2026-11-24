@@ -20,13 +20,18 @@ add_executable(gmx_tests
 	math/agreement_tests.cpp
 	math/convention_tests.cpp
 	math/precision_tests.cpp
+	mirror/mirror_tests.cpp
 	vphysics/fast_impact_tests.cpp
 )
 
 if(WIN32)
 	target_sources(gmx_tests PRIVATE
+		mirror/divergence_monitor_tests.cpp
 		platform/windows/module_tests.cpp
 		platform/windows/module_watcher_tests.cpp
+		platform/windows/rtti_tests.cpp
+		platform/windows/watchpoint_tests.cpp
+		server/server_binary_tests.cpp
 		vphysics/vphysics_binary_tests.cpp
 	)
 endif()
@@ -35,6 +40,7 @@ endif()
 set(GMX_GAME_BIN_DIR "${GMX_DEDICATED_DIR}/bin/win64" CACHE PATH "Game bin folder the binary tests read")
 target_compile_definitions(gmx_tests PRIVATE GMX_GAME_BIN_DIR="${GMX_GAME_BIN_DIR}")
 
+target_include_directories(gmx_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(gmx_tests PRIVATE gmx sdk_reference GTest::gtest_main)
 gmx_configure_target(gmx_tests)
 

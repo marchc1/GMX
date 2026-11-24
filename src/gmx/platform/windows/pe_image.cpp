@@ -26,6 +26,7 @@ namespace gmx::platform::windows
 		}
 
 		ModuleImage image{.name = std::move(name), .base = base};
+		image.image = {reinterpret_cast<const std::byte*>(base), nt->OptionalHeader.SizeOfImage};
 		if (codeEnd > codeStart)
 			image.code = {reinterpret_cast<const std::byte*>(codeStart), codeEnd - codeStart};
 

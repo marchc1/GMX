@@ -1,0 +1,66 @@
+#include "gmx/platform/windows/pe_image.h"
+#include "gmx/server/datadesc.h"
+#include "gmx/server/server_binary.h"
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <windows.h>
+
+// Maps the game's own server.dll without running it, then finds everything the origin mirror needs
+
+namespace
+{
+	class ShippedServer : public testing::Test
+	{
+	protected:
+		void SetUp() override
+		{
+			auto path = std::filesystem::path(GMX_GAME_BIN_DIR) / "../../garrysmod/bin/win64/server.dll";
+			if (!std::filesystem::exists(path))
+				GTEST_SKIP() << path << " not found";
+
+			module_ = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+			ASSERT_NE(module_, nullptr);
+			image_ = gmx::platform::windows::ImageFromBase(module_, "server.dll");
+		}
+
+		void TearDown() override
+		{
+			if (module_)
+				FreeLibrary(module_);
+		}
+
+		std::uintptr_t Rva(std::uintptr_t address) const { return address - image_.base; }
+
+		HMODULE module_ = nullptr;
+		gmx::ModuleImage image_;
+	};
+}
+
+TEST_F(ShippedServer, FindsEverythingTheOriginMirrorNeeds)
+{
+	auto binary = gmx::server::ServerBinary::Find(image_);
+	ASSERT_TRUE(binary) << binary.error();
+
+	// what GMod 2026.09.17 has; a change here after an update is worth a look
+	EXPECT_EQ(Rva(binary->onAddEntity), 0x340DE0u);
+	EXPECT_EQ(Rva(binary->onRemoveEntity), 0x340E70u);
+	EXPECT_EQ(Rva(binary->gameFrame), 0x36F300u);
+	EXPECT_EQ(binary->getBaseEntitySlot, 0x28);
+	EXPECT_EQ(binary->absOriginOffset, 0x33C);
+}
+
+TEST_F(ShippedServer, ReadsDataDescFromStaticTablesToo)
+{
+	// m_iClassname's entry is plain data, unlike m_vecAbsOrigin's
+	auto classname = gmx::server::FindDataDescOffset(image_, "m_iClassname", gmx::server::FieldType::String);
+	ASSERT_TRUE(classname) << classname.error();
+	EXPECT_GT(*classname, 0);
+}
+
+TEST_F(ShippedServer, DataDescChecksTheFieldType)
+{
+	EXPECT_FALSE(gmx::server::FindDataDescOffset(image_, "m_vecAbsOrigin", gmx::server::FieldType::Vector));
+	EXPECT_FALSE(gmx::server::FindDataDescOffset(image_, "m_gmxNoSuchField", gmx::server::FieldType::Vector));
+}

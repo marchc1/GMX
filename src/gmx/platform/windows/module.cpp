@@ -30,6 +30,16 @@ namespace gmx::platform
 		return windows::ImageFromBase(module, NameOf(module));
 	}
 
+	std::optional<ModuleImage> ModuleContaining(const void* address)
+	{
+		HMODULE module = nullptr;
+		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				static_cast<LPCWSTR>(address), &module))
+			return std::nullopt;
+
+		return windows::ImageFromBase(module, NameOf(module));
+	}
+
 	void ForEachLoadedModule(const std::function<void(const ModuleImage&)>& visit)
 	{
 		auto process = GetCurrentProcess();

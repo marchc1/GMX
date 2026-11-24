@@ -7,8 +7,14 @@ add_library(gmx STATIC
 	gmx/hooking/detour.cpp
 	gmx/math/transform.cpp
 	gmx/memory/signature.cpp
+	gmx/mirror/divergence_monitor.cpp
+	gmx/mirror/divergence_report.cpp
+	gmx/mirror/shadow_table.cpp
 	gmx/patches.cpp
 	gmx/patching/patch_registry.cpp
+	gmx/server/datadesc.cpp
+	gmx/server/origin_mirror_patch.cpp
+	gmx/server/server_binary.cpp
 	gmx/vphysics/fast_impact.cpp
 	gmx/vphysics/hull_patch.cpp
 	gmx/vphysics/impact_patch.cpp
@@ -20,10 +26,13 @@ add_library(gmx STATIC
 
 if(WIN32)
 	target_sources(gmx PRIVATE
+		gmx/platform/windows/code_address.cpp
 		gmx/platform/windows/module.cpp
 		gmx/platform/windows/module_watcher.cpp
 		gmx/platform/windows/pe_image.cpp
 		gmx/platform/windows/process.cpp
+		gmx/platform/windows/rtti.cpp
+		gmx/platform/windows/watchpoints.cpp
 	)
 endif()
 

@@ -44,11 +44,23 @@ namespace gmx
 		return Signature(std::move(bytes));
 	}
 
+	namespace
+	{
+		bool Matches(std::byte actual, const std::optional<std::byte>& expected)
+		{
+			return !expected || *expected == actual;
+		}
+	}
+
+	bool Signature::MatchesStartOf(std::span<const std::byte> bytes) const
+	{
+		return bytes.size() >= bytes_.size() && std::equal(bytes_.begin(), bytes_.end(), bytes.begin(),
+			[](const std::optional<std::byte>& expected, std::byte actual) { return Matches(actual, expected); });
+	}
+
 	std::vector<std::size_t> Signature::FindAll(std::span<const std::byte> haystack) const
 	{
-		auto matches = [](std::byte actual, const std::optional<std::byte>& expected) {
-			return !expected || *expected == actual;
-		};
+		auto matches = [](std::byte actual, const std::optional<std::byte>& expected) { return Matches(actual, expected); };
 
 		std::vector<std::size_t> offsets;
 		auto from = haystack.begin();

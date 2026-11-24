@@ -11,4 +11,7 @@ namespace gmx::platform
 
 	/// Path of the binary GMX is linked into (ghostinj.dll, launcher.dll, or a test exe)
 	std::filesystem::path ThisModulePath();
+
+	/// Whether the process was started with this option, like "-gmx_trace_writes"
+	bool HasLaunchOption(std::string_view option);
 }

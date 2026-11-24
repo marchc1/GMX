@@ -1,5 +1,6 @@
 #include "gmx/patches.h"
 
+#include "gmx/server/origin_mirror_patch.h"
 #include "gmx/vphysics/hull_patch.h"
 #include "gmx/vphysics/impact_patch.h"
 #include "gmx/vphysics/sleep_patch.h"
@@ -15,5 +16,6 @@ namespace gmx
 		registry.Add(std::make_unique<vphysics::FastImpactPatch>());
 		registry.Add(std::make_unique<vphysics::HullPrecisionPatch>());
 		registry.Add(std::make_unique<vphysics::SleepPrecisionPatch>());
+		registry.Add(std::make_unique<server::OriginMirrorPatch>());
 	}
 }

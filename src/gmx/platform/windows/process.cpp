@@ -1,6 +1,7 @@
 #include "gmx/platform/process.h"
 
 #include <array>
+#include <cwctype>
 #include <string>
 #include <windows.h>
 
@@ -27,5 +28,22 @@ namespace gmx::platform
 		std::array<wchar_t, MAX_PATH> path{};
 		auto length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
 		return std::wstring_view(path.data(), length);
+	}
+
+	bool HasLaunchOption(std::string_view option)
+	{
+		std::wstring_view line(GetCommandLineW());
+		std::wstring wide(option.begin(), option.end());
+
+		// a whole token: options never need quoting
+		for (auto at = line.find(wide); at != std::wstring_view::npos; at = line.find(wide, at + 1))
+		{
+			auto end = at + wide.size();
+			bool startsToken = at == 0 || std::iswspace(line[at - 1]);
+			bool endsToken = end == line.size() || std::iswspace(line[end]);
+			if (startsToken && endsToken)
+				return true;
+		}
+		return false;
 	}
 }
