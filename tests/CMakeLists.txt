@@ -21,6 +21,7 @@ add_executable(gmx_tests
 	math/convention_tests.cpp
 	math/precision_tests.cpp
 	mirror/mirror_tests.cpp
+	partition/spatial_grid_tests.cpp
 	vphysics/fast_impact_tests.cpp
 )
 
@@ -31,6 +32,7 @@ if(WIN32)
 		platform/windows/module_watcher_tests.cpp
 		platform/windows/rtti_tests.cpp
 		platform/windows/watchpoint_tests.cpp
+		engine/partition_binary_tests.cpp
 		server/server_binary_tests.cpp
 		vphysics/vphysics_binary_tests.cpp
 	)

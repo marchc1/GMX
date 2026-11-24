@@ -1,0 +1,58 @@
+#include "gmx/engine/partition_binary.h"
+#include "gmx/platform/windows/pe_image.h"
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <windows.h>
+
+// Maps the game's own engine.dll without running it, then finds the spatial partition in it
+
+namespace
+{
+	class ShippedEngine : public testing::Test
+	{
+	protected:
+		void SetUp() override
+		{
+			auto path = std::filesystem::path(GMX_GAME_BIN_DIR) / "engine.dll";
+			if (!std::filesystem::exists(path))
+				GTEST_SKIP() << path << " not found";
+
+			module_ = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+			ASSERT_NE(module_, nullptr);
+			image_ = gmx::platform::windows::ImageFromBase(module_, "engine.dll");
+		}
+
+		void TearDown() override
+		{
+			if (module_)
+				FreeLibrary(module_);
+		}
+
+		std::uintptr_t Rva(std::uintptr_t address) const { return address - image_.base; }
+
+		HMODULE module_ = nullptr;
+		gmx::ModuleImage image_;
+	};
+}
+
+TEST_F(ShippedEngine, FindsTheSpatialPartition)
+{
+	auto binary = gmx::engine::PartitionBinary::Find(image_);
+	ASSERT_TRUE(binary) << binary.error();
+
+	// what GMod 2026.09.17 has; a change here after an update is worth a look
+	EXPECT_EQ(Rva(binary->createHandleInserted), 0x219590u);
+	EXPECT_EQ(Rva(binary->insert), 0x21BEA0u);
+	EXPECT_EQ(Rva(binary->enumerateInBox), 0x21AED0u);
+	EXPECT_EQ(Rva(binary->enumerateAlongRay), 0x219A40u);
+	EXPECT_EQ(Rva(binary->init), 0x21BBA0u);
+
+	EXPECT_EQ(binary->clientLists, 0x1ACu);
+	EXPECT_EQ(Rva(binary->mdlCacheGlobal), 0xDB92E8u);
+	EXPECT_EQ(binary->mdlBeginLockSlot, 0xD0);
+	EXPECT_EQ(binary->mdlEndLockSlot, 0xD8);
+	EXPECT_EQ(binary->rayExtentsOffset, 0x30);
+	EXPECT_EQ(binary->rayIsSweptOffset, 0x41);
+}

@@ -1,0 +1,365 @@
+#include "gmx/engine/partition_patch.h"
+
+#include "gmx/engine/partition_binary.h"
+#include "gmx/hooking/detour.h"
+#include "gmx/partition/spatial_grid.h"
+
+#include <optional>
+#include <vector>
+
+namespace gmx::engine
+{
+	namespace
+	{
+		using partition::Handle;
+		using partition::ListMask;
+
+		// IPartitionEnumerator::EnumElement
+		constexpr int IterationStop = 1;
+		using EnumElementFn = int (*)(void* enumerator, void* handleEntity);
+
+		// IPartitionQueryCallback: OnPreQuery_V1, OnPreQuery, OnPostQuery
+		constexpr std::ptrdiff_t OnPreQueryV1Slot = 0x0;
+		constexpr std::ptrdiff_t OnPreQuerySlot = 0x8;
+		constexpr std::ptrdiff_t OnPostQuerySlot = 0x10;
+
+		// Ray_t starts with m_Start then m_Delta, both VectorAligned
+		constexpr std::ptrdiff_t RayStart = 0x0;
+		constexpr std::ptrdiff_t RayDelta = 0x10;
+
+		using InitFn = void (*)(void* self, const float* worldMin, const float* worldMax);
+
+		struct QueryCallback
+		{
+			void* callback = nullptr;
+			bool old = false;
+		};
+
+		struct State
+		{
+			PartitionBinary binary;
+			std::optional<partition::SpatialGrid> grid;
+			// not locked, like the stock list: only changed while the game's threads are joined
+			std::vector<QueryCallback> callbacks;
+			std::vector<Detour> detours;
+			InitFn originalInit = nullptr;
+		};
+
+		State& Current()
+		{
+			static State state;
+			return state;
+		}
+
+		partition::SpatialGrid& Grid()
+		{
+			return *Current().grid;
+		}
+
+		template <class Fn>
+		Fn VirtualAt(void* object, std::ptrdiff_t offset)
+		{
+			auto vtable = *static_cast<const std::byte* const*>(object);
+			return *reinterpret_cast<const Fn*>(vtable + offset);
+		}
+
+		math::Vector3d VectorOf(const float* v)
+		{
+			return {v[0], v[1], v[2]};
+		}
+
+		math::Vector3d VectorAt(const std::byte* base, std::ptrdiff_t offset)
+		{
+			return VectorOf(reinterpret_cast<const float*>(base + offset));
+		}
+
+		partition::Bounds BoundsOf(const float* mins, const float* maxs)
+		{
+			return {VectorOf(mins), VectorOf(maxs)};
+		}
+
+		/// What the stock queries do around the search: the MDL cache lock, then the query callbacks
+		class QueryScope
+		{
+		public:
+			explicit QueryScope(ListMask lists)
+				: lists_(lists)
+			{
+				auto& state = Current();
+				cache_ = *reinterpret_cast<void* const*>(state.binary.mdlCacheGlobal);
+				if (cache_)
+					VirtualAt<void (*)(void*)>(cache_, state.binary.mdlBeginLockSlot)(cache_);
+
+				for (const auto& [callback, old] : state.callbacks)
+				{
+					if (old)
+						VirtualAt<void (*)(void*)>(callback, OnPreQueryV1Slot)(callback);
+					else
+						VirtualAt<void (*)(void*, int)>(callback, OnPreQuerySlot)(callback, static_cast<int>(lists));
+				}
+			}
+
+			~QueryScope()
+			{
+				auto& state = Current();
+				for (const auto& [callback, old] : state.callbacks)
+				{
+					if (!old)
+						VirtualAt<void (*)(void*, int)>(callback, OnPostQuerySlot)(callback, static_cast<int>(lists_));
+				}
+
+				if (cache_)
+					VirtualAt<void (*)(void*)>(cache_, state.binary.mdlEndLockSlot)(cache_);
+			}
+
+			QueryScope(const QueryScope&) = delete;
+			QueryScope& operator=(const QueryScope&) = delete;
+
+		private:
+			ListMask lists_;
+			void* cache_ = nullptr;
+		};
+
+		/// One match list per nesting level: enumerators run queries of their own
+		class Matches
+		{
+		public:
+			Matches()
+			{
+				if (depth_ >= pool_.size())
+					pool_.emplace_back();
+				list_ = &pool_[depth_++];
+				list_->clear();
+			}
+
+			~Matches() { --depth_; }
+
+			Matches(const Matches&) = delete;
+			Matches& operator=(const Matches&) = delete;
+
+			std::vector<partition::Match>& List() { return *list_; }
+
+		private:
+			static thread_local std::vector<std::vector<partition::Match>> pool_;
+			static thread_local std::size_t depth_;
+			std::vector<partition::Match>* list_ = nullptr;
+		};
+
+		thread_local std::vector<std::vector<partition::Match>> Matches::pool_;
+		thread_local std::size_t Matches::depth_ = 0;
+
+		/// Enumerators can remove or hide what they're given, so each match is checked before it's passed on
+		void Enumerate(const std::vector<partition::Match>& matches, void* enumerator)
+		{
+			auto enumElement = VirtualAt<EnumElementFn>(enumerator, 0);
+			for (const auto& match : matches)
+			{
+				if (!Grid().StillValid(match))
+					continue;
+				if (enumElement(enumerator, match.entity) == IterationStop)
+					return;
+			}
+		}
+
+		Handle CreateHandleInserted(void*, void* entity, int lists, const float* mins, const float* maxs)
+		{
+			auto handle = Grid().Create(entity);
+			if (handle == partition::InvalidHandle)
+				return handle;
+			Grid().AddLists(handle, static_cast<ListMask>(lists));
+			Grid().Place(handle, BoundsOf(mins, maxs));
+			return handle;
+		}
+
+		Handle CreateHandle(void*, void* entity)
+		{
+			return Grid().Create(entity);
+		}
+
+		void DestroyHandle(void*, Handle handle)
+		{
+			Grid().Destroy(handle);
+		}
+
+		void Insert(void*, int lists, Handle handle)
+		{
+			Grid().AddLists(handle, static_cast<ListMask>(lists));
+		}
+
+		void RemoveAll(void*, Handle handle)
+		{
+			Grid().SetLists(handle, 0);
+		}
+
+		void Remove(void*, int lists, Handle handle)
+		{
+			Grid().RemoveLists(handle, static_cast<ListMask>(lists));
+		}
+
+		void RemoveAndInsert(void*, int removeLists, int insertLists, Handle handle)
+		{
+			Grid().RemoveLists(handle, static_cast<ListMask>(removeLists));
+			Grid().AddLists(handle, static_cast<ListMask>(insertLists));
+		}
+
+		void ElementMoved(void*, Handle handle, const float* mins, const float* maxs)
+		{
+			Grid().Move(handle, BoundsOf(mins, maxs));
+		}
+
+		int HideElement(void*, Handle handle)
+		{
+			Grid().SetHidden(handle, true);
+			return 1;
+		}
+
+		void UnhideElement(void*, Handle handle, int)
+		{
+			Grid().SetHidden(handle, false);
+		}
+
+		void InstallQueryCallbackV1(void*, void* callback)
+		{
+			if (callback)
+				Current().callbacks.push_back({callback, true});
+		}
+
+		void InstallQueryCallback(void*, void* callback)
+		{
+			if (callback)
+				Current().callbacks.push_back({callback, false});
+		}
+
+		void RemoveQueryCallback(void*, void* callback)
+		{
+			// the stock one moves the last callback into the gap
+			auto& callbacks = Current().callbacks;
+			for (auto i = callbacks.size(); i-- > 0;)
+			{
+				if (callbacks[i].callback == callback)
+				{
+					callbacks[i] = callbacks.back();
+					callbacks.pop_back();
+					return;
+				}
+			}
+		}
+
+		void EnumerateInBox(void*, int lists, const float* mins, const float* maxs, bool, void* enumerator)
+		{
+			auto mask = static_cast<ListMask>(lists);
+			QueryScope scope(mask);
+			Matches matches;
+			Grid().QueryBox(mask, BoundsOf(mins, maxs), matches.List());
+			Enumerate(matches.List(), enumerator);
+		}
+
+		void EnumerateInSphere(void*, int lists, const float* origin, float radius, bool, void* enumerator)
+		{
+			// the stock sphere query is its bounding box too
+			auto mask = static_cast<ListMask>(lists);
+			QueryScope scope(mask);
+			Matches matches;
+			auto center = VectorOf(origin);
+			math::Vector3d reach{radius, radius, radius};
+			Grid().QueryBox(mask, {center - reach, center + reach}, matches.List());
+			Enumerate(matches.List(), enumerator);
+		}
+
+		void EnumerateAlongRay(void*, int lists, const std::byte* ray, bool, void* enumerator)
+		{
+			const auto& binary = Current().binary;
+			auto mask = static_cast<ListMask>(lists);
+			QueryScope scope(mask);
+			Matches matches;
+
+			auto start = VectorAt(ray, RayStart);
+			auto extents = VectorAt(ray, binary.rayExtentsOffset);
+			bool swept = *reinterpret_cast<const bool*>(ray + binary.rayIsSweptOffset);
+			if (swept)
+				Grid().QuerySweep(mask, {start, VectorAt(ray, RayDelta), extents}, matches.List());
+			else
+				Grid().QueryBox(mask, {start - extents, start + extents}, matches.List());
+
+			Enumerate(matches.List(), enumerator);
+		}
+
+		void EnumerateAtPoint(void*, int lists, const float* point, bool, void* enumerator)
+		{
+			auto mask = static_cast<ListMask>(lists);
+			QueryScope scope(mask);
+			Matches matches;
+			Grid().QueryPoint(mask, VectorOf(point), matches.List());
+			Enumerate(matches.List(), enumerator);
+		}
+
+		void Init(void* self, const float* worldMin, const float* worldMax)
+		{
+			// the stock Init drops every handle, so this does too
+			Current().originalInit(self, worldMin, worldMax);
+			Grid().Clear();
+		}
+
+		template <class Fn>
+		std::expected<void, std::string> Hook(State& state, std::uintptr_t target, Fn replacement, Fn* original = nullptr)
+		{
+			auto detour = Detour::Create(reinterpret_cast<void*>(target), reinterpret_cast<void*>(replacement));
+			if (!detour)
+				return std::unexpected(detour.error());
+			if (original)
+				*original = detour->Original<Fn>();
+			state.detours.push_back(std::move(*detour));
+			return {};
+		}
+	}
+
+	std::expected<void, std::string> PartitionPatch::Apply(const ModuleImage& image)
+	{
+		auto binary = PartitionBinary::Find(image);
+		if (!binary)
+			return std::unexpected(binary.error());
+
+		auto& state = Current();
+		state.binary = *binary;
+		state.grid.emplace(binary->clientLists);
+
+		const auto& b = *binary;
+		for (auto hooked : {
+				 Hook(state, b.createHandleInserted, &CreateHandleInserted),
+				 Hook(state, b.createHandle, &CreateHandle),
+				 Hook(state, b.destroyHandle, &DestroyHandle),
+				 Hook(state, b.insert, &Insert),
+				 Hook(state, b.removeAll, &RemoveAll),
+				 Hook(state, b.remove, &Remove),
+				 Hook(state, b.removeAndInsert, &RemoveAndInsert),
+				 Hook(state, b.elementMoved, &ElementMoved),
+				 Hook(state, b.hideElement, &HideElement),
+				 Hook(state, b.unhideElement, &UnhideElement),
+				 Hook(state, b.installQueryCallbackV1, &InstallQueryCallbackV1),
+				 Hook(state, b.removeQueryCallback, &RemoveQueryCallback),
+				 Hook(state, b.enumerateInBox, &EnumerateInBox),
+				 Hook(state, b.enumerateInSphere, &EnumerateInSphere),
+				 Hook(state, b.enumerateAlongRay, &EnumerateAlongRay),
+				 Hook(state, b.enumerateAtPoint, &EnumerateAtPoint),
+				 Hook(state, b.installQueryCallback, &InstallQueryCallback),
+				 Hook(state, b.init, &Init, &state.originalInit),
+			 })
+		{
+			if (!hooked)
+			{
+				state.detours.clear();
+				return hooked;
+			}
+		}
+
+		for (auto& detour : state.detours)
+		{
+			if (auto enabled = detour.Enable(); !enabled)
+			{
+				state.detours.clear();
+				return enabled;
+			}
+		}
+		return {};
+	}
+}

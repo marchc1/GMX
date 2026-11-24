@@ -2,6 +2,8 @@ configure_file(gmx/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/gmx/versio
 
 add_library(gmx STATIC
 	gmx/boot.cpp
+	gmx/engine/partition_binary.cpp
+	gmx/engine/partition_patch.cpp
 	gmx/fatal.cpp
 	gmx/log.cpp
 	gmx/hooking/detour.cpp
@@ -10,8 +12,10 @@ add_library(gmx STATIC
 	gmx/mirror/divergence_monitor.cpp
 	gmx/mirror/divergence_report.cpp
 	gmx/mirror/shadow_table.cpp
+	gmx/partition/spatial_grid.cpp
 	gmx/patches.cpp
 	gmx/patching/patch_registry.cpp
+	gmx/server/coord_limit_patch.cpp
 	gmx/server/datadesc.cpp
 	gmx/server/origin_mirror_patch.cpp
 	gmx/server/server_binary.cpp

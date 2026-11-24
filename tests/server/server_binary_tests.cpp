@@ -1,4 +1,5 @@
 #include "gmx/platform/windows/pe_image.h"
+#include "gmx/server/coord_limit_patch.h"
 #include "gmx/server/datadesc.h"
 #include "gmx/server/server_binary.h"
 
@@ -49,6 +50,14 @@ TEST_F(ShippedServer, FindsEverythingTheOriginMirrorNeeds)
 	EXPECT_EQ(Rva(binary->gameFrame), 0x36F300u);
 	EXPECT_EQ(binary->getBaseEntitySlot, 0x28);
 	EXPECT_EQ(binary->absOriginOffset, 0x33C);
+}
+
+TEST_F(ShippedServer, FindsTheEntityCoordLimit)
+{
+	auto sites = gmx::server::CoordLimitSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(Rva(reinterpret_cast<std::uintptr_t>(sites->maxEntityPosCoord)), 0xCA63E8u);
+	EXPECT_EQ(*sites->maxEntityPosCoord, gmx::server::StockMaxEntityPosCoord);
 }
 
 TEST_F(ShippedServer, ReadsDataDescFromStaticTablesToo)
