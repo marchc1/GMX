@@ -1,0 +1,8 @@
+function(gmx_configure_target target)
+	if(MSVC)
+		target_compile_options(${target} PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
+		target_compile_definitions(${target} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+	else()
+		target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+	endif()
+endfunction()

@@ -1,0 +1,36 @@
+{
+	"version": 6,
+	"cmakeMinimumRequired": { "major": 4, "minor": 0, "patch": 0 },
+	"configurePresets": [
+		{
+			"name": "windows",
+			"displayName": "Windows x64 (MSVC, Ninja)",
+			"generator": "Ninja Multi-Config",
+			"binaryDir": "${sourceDir}/build/windows",
+			"cacheVariables": {
+				"CMAKE_C_COMPILER": "cl",
+				"CMAKE_CXX_COMPILER": "cl",
+				"GMX_DEDICATED_DIR": "$env{GMX_DEDICATED_DIR}"
+			},
+			"condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+		}
+	],
+	"buildPresets": [
+		{ "name": "windows-debug", "configurePreset": "windows", "configuration": "Debug" },
+		{ "name": "windows-release", "configurePreset": "windows", "configuration": "RelWithDebInfo" }
+	],
+	"testPresets": [
+		{
+			"name": "windows-debug",
+			"configurePreset": "windows",
+			"configuration": "Debug",
+			"output": { "outputOnFailure": true }
+		},
+		{
+			"name": "windows-release",
+			"configurePreset": "windows",
+			"configuration": "RelWithDebInfo",
+			"output": { "outputOnFailure": true }
+		}
+	]
+}

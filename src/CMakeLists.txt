@@ -1,0 +1,42 @@
+configure_file(gmx/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/gmx/version.h @ONLY)
+
+add_library(gmx STATIC
+	gmx/boot.cpp
+	gmx/fatal.cpp
+	gmx/log.cpp
+	gmx/hooking/detour.cpp
+	gmx/memory/signature.cpp
+	gmx/patching/patch_registry.cpp
+)
+
+if(WIN32)
+	target_sources(gmx PRIVATE
+		gmx/platform/windows/module.cpp
+		gmx/platform/windows/module_watcher.cpp
+		gmx/platform/windows/pe_image.cpp
+		gmx/platform/windows/process.cpp
+	)
+endif()
+
+target_include_directories(gmx PUBLIC
+	${CMAKE_CURRENT_SOURCE_DIR}
+	${CMAKE_CURRENT_BINARY_DIR}/generated
+)
+target_link_libraries(gmx PRIVATE minhook)
+gmx_configure_target(gmx)
+
+add_library(ghostinj SHARED)
+if(WIN32)
+	target_sources(ghostinj PRIVATE ghostinj/windows/entry.cpp)
+endif()
+target_link_libraries(ghostinj PRIVATE gmx)
+set_target_properties(ghostinj PROPERTIES PREFIX "" OUTPUT_NAME ghostinj)
+gmx_configure_target(ghostinj)
+
+# dedicated.dll does LoadLibraryA("ghostinj.dll") with -usegh, so it goes next to srcds
+add_custom_target(deploy-dedicated
+	COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:ghostinj> ${GMX_DEDICATED_DIR}
+	COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_PDB_FILE:ghostinj> ${GMX_DEDICATED_DIR}
+	DEPENDS ghostinj
+	VERBATIM
+)

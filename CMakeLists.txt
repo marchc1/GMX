@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 4.0)
+
+project(gmx VERSION 0.1.0 LANGUAGES C CXX)
+
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+	message(FATAL_ERROR "GMX only targets 64-bit")
+endif()
+
+if(NOT WIN32)
+	message(FATAL_ERROR "The Linux platform layer isn't written yet")
+endif()
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(GMX_BUILD_TESTS "Build the test suite" ON)
+set(GMX_DEDICATED_DIR "" CACHE PATH "Dedicated server root, used by the deploy-dedicated target")
+
+include(cmake/GmxTargets.cmake)
+
+add_subdirectory(third_party)
+add_subdirectory(src)
+
+if(GMX_BUILD_TESTS)
+	enable_testing()
+	add_subdirectory(tests)
+endif()

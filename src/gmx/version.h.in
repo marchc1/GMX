@@ -1,0 +1,8 @@
+#pragma once
+
+#include <string_view>
+
+namespace gmx
+{
+	inline constexpr std::string_view Version = "@PROJECT_VERSION@";
+}
