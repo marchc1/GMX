@@ -45,7 +45,9 @@ TEST(PatchRegistry, OnlyAppliesToMatchingModule)
 	registry.Add(std::make_unique<FakePatch>("engine patch", "engine.dll", true, engine));
 	registry.Add(std::make_unique<FakePatch>("server patch", "server.dll", true, server));
 
-	EXPECT_TRUE(registry.ApplyFor(Image("engine.dll")).empty());
+	auto report = registry.ApplyFor(Image("engine.dll"));
+	EXPECT_TRUE(report.failures.empty());
+	EXPECT_EQ(report.applied, (std::vector<std::string>{"engine patch"}));
 	EXPECT_EQ(engine, 1);
 	EXPECT_EQ(server, 0);
 }
@@ -59,9 +61,11 @@ TEST(PatchRegistry, ReportsEveryFailure)
 	registry.Add(std::make_unique<FakePatch>("second", "engine.dll", true, applied));
 	registry.Add(std::make_unique<FakePatch>("third", "engine.dll", false, applied));
 
-	auto failures = registry.ApplyFor(Image("engine.dll"));
+	auto report = registry.ApplyFor(Image("engine.dll"));
+	const auto& failures = report.failures;
 
 	EXPECT_EQ(applied, 3);
+	EXPECT_EQ(report.applied, (std::vector<std::string>{"second"}));
 	ASSERT_EQ(failures.size(), 2u);
 	EXPECT_EQ(failures[0].patch, "first");
 	EXPECT_EQ(failures[1].patch, "third");
@@ -75,6 +79,8 @@ TEST(PatchRegistry, UnknownModuleIsIgnored)
 	gmx::PatchRegistry registry;
 	registry.Add(std::make_unique<FakePatch>("engine patch", "engine.dll", false, applied));
 
-	EXPECT_TRUE(registry.ApplyFor(Image("kernel32.dll")).empty());
+	auto report = registry.ApplyFor(Image("kernel32.dll"));
+	EXPECT_TRUE(report.applied.empty());
+	EXPECT_TRUE(report.failures.empty());
 	EXPECT_EQ(applied, 0);
 }

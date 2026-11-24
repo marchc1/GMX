@@ -14,13 +14,19 @@ namespace gmx
 		std::string reason;
 	};
 
+	struct PatchReport
+	{
+		std::vector<std::string> applied;
+		std::vector<PatchFailure> failures;
+	};
+
 	class PatchRegistry
 	{
 	public:
 		void Add(std::unique_ptr<Patch> patch);
 
 		/// Applies every patch for this module, and keeps going past failures so they all get reported
-		std::vector<PatchFailure> ApplyFor(const ModuleImage& image);
+		PatchReport ApplyFor(const ModuleImage& image);
 
 	private:
 		std::vector<std::unique_ptr<Patch>> patches_;

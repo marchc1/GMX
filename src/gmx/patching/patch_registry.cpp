@@ -7,19 +7,21 @@ namespace gmx
 		patches_.push_back(std::move(patch));
 	}
 
-	std::vector<PatchFailure> PatchRegistry::ApplyFor(const ModuleImage& image)
+	PatchReport PatchRegistry::ApplyFor(const ModuleImage& image)
 	{
-		std::vector<PatchFailure> failures;
+		PatchReport report;
 
 		for (auto& patch : patches_)
 		{
 			if (patch->Module() != image.name)
 				continue;
 
-			if (auto applied = patch->Apply(image); !applied)
-				failures.push_back({std::string(patch->Name()), applied.error()});
+			if (auto applied = patch->Apply(image); applied)
+				report.applied.emplace_back(patch->Name());
+			else
+				report.failures.push_back({std::string(patch->Name()), applied.error()});
 		}
 
-		return failures;
+		return report;
 	}
 }

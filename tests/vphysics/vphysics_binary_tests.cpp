@@ -1,0 +1,98 @@
+#include "gmx/platform/windows/pe_image.h"
+#include "gmx/vphysics/hull_patch.h"
+#include "gmx/vphysics/impact_patch.h"
+#include "gmx/vphysics/sleep_patch.h"
+#include "gmx/vphysics/vphysics_binary.h"
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <windows.h>
+
+// Maps the game's own vphysics.dll without running it, then resolves the map against it
+
+namespace
+{
+	class ShippedVPhysics : public testing::Test
+	{
+	protected:
+		void SetUp() override
+		{
+			auto path = std::filesystem::path(GMX_GAME_BIN_DIR) / "vphysics.dll";
+			if (!std::filesystem::exists(path))
+				GTEST_SKIP() << path << " not found";
+
+			module_ = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+			ASSERT_NE(module_, nullptr);
+			image_ = gmx::platform::windows::ImageFromBase(module_, "vphysics.dll");
+		}
+
+		void TearDown() override
+		{
+			if (module_)
+				FreeLibrary(module_);
+		}
+
+		bool InCode(const void* function) const
+		{
+			auto address = reinterpret_cast<const std::byte*>(function);
+			return address >= image_.code.data() && address < image_.code.data() + image_.code.size();
+		}
+
+		HMODULE module_ = nullptr;
+		gmx::ModuleImage image_;
+	};
+}
+
+TEST_F(ShippedVPhysics, ResolvesTheDoubleInterface)
+{
+	auto binary = gmx::vphysics::VPhysicsBinary::Find(image_);
+	ASSERT_TRUE(binary) << binary.error();
+
+	EXPECT_TRUE(InCode(reinterpret_cast<const void*>(binary->getObjectMatrix)));
+	EXPECT_TRUE(InCode(reinterpret_cast<const void*>(binary->beamToPosition)));
+	EXPECT_TRUE(InCode(reinterpret_cast<const void*>(binary->anglesToQuaternion)));
+	EXPECT_TRUE(InCode(reinterpret_cast<const void*>(binary->matrixToAngles)));
+
+	// what GMod 2026.09.17 has; a change here after an update is worth a look
+	EXPECT_EQ(binary->ivpObjectOffset, 0x10);
+	EXPECT_EQ(binary->shadowControllerOffset, 0x20);
+	EXPECT_EQ(binary->ivpFlagsOffset, 0x78);
+	EXPECT_EQ(binary->enableCollisionsSlot, 0x60);
+	EXPECT_EQ(binary->updateShadowSlot, 0x220);
+}
+
+TEST_F(ShippedVPhysics, LocatesTheImpactSolver)
+{
+	auto sites = gmx::vphysics::FastImpactSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+
+	EXPECT_TRUE(InCode(reinterpret_cast<const void*>(sites->solveImpact)));
+	EXPECT_EQ(sites->psiTimeOffset, 0x108);
+}
+
+TEST_F(ShippedVPhysics, LocatesTheHullManager)
+{
+	auto sites = gmx::vphysics::HullPatchSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+
+	EXPECT_TRUE(InCode(reinterpret_cast<const void*>(sites->coreBeam)));
+	EXPECT_TRUE(InCode(reinterpret_cast<const void*>(sites->hullUpdate)));
+}
+
+TEST_F(ShippedVPhysics, LocatesTheSleepVerdict)
+{
+	auto sites = gmx::vphysics::SleepPatchSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_TRUE(InCode(reinterpret_cast<const void*>(sites->verdict)));
+}
+
+TEST(HullPrecision, ResetsOnlyPastVanilla)
+{
+	using gmx::vphysics::NeedsHullReset;
+
+	EXPECT_FALSE(NeedsHullReset(1016.0, 0.0));
+	EXPECT_FALSE(NeedsHullReset(0.0, 1400.0));
+	EXPECT_TRUE(NeedsHullReset(0.0, 8.5e5));
+	EXPECT_TRUE(NeedsHullReset(3.4e4, 0.0));
+}

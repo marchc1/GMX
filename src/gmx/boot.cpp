@@ -2,6 +2,7 @@
 
 #include "gmx/fatal.h"
 #include "gmx/log.h"
+#include "gmx/patches.h"
 #include "gmx/patching/patch_registry.h"
 #include "gmx/platform/module_watcher.h"
 #include "gmx/platform/process.h"
@@ -19,7 +20,11 @@ namespace gmx
 
 		PatchRegistry& Patches()
 		{
-			static PatchRegistry registry;
+			static PatchRegistry registry = [] {
+				PatchRegistry patches;
+				AddPatches(patches);
+				return patches;
+			}();
 			return registry;
 		}
 
@@ -29,14 +34,17 @@ namespace gmx
 
 			Log::Info("module {} at {:#x}", image.name, image.base);
 
-			auto failures = Patches().ApplyFor(image);
-			if (failures.empty())
+			auto report = Patches().ApplyFor(image);
+			for (const auto& name : report.applied)
+				Log::Info("patch {} applied", name);
+
+			if (report.failures.empty())
 				return;
 
-			for (const auto& failure : failures)
+			for (const auto& failure : report.failures)
 				Log::Error("patch {} failed on {}: {}", failure.patch, image.name, failure.reason);
 
-			Fatal(std::format("{} patch(es) failed on {}", failures.size(), image.name));
+			Fatal(std::format("{} patch(es) failed on {}", report.failures.size(), image.name));
 		}
 	}
 

@@ -7,7 +7,15 @@ add_library(gmx STATIC
 	gmx/hooking/detour.cpp
 	gmx/math/transform.cpp
 	gmx/memory/signature.cpp
+	gmx/patches.cpp
 	gmx/patching/patch_registry.cpp
+	gmx/vphysics/fast_impact.cpp
+	gmx/vphysics/hull_patch.cpp
+	gmx/vphysics/impact_patch.cpp
+	gmx/vphysics/physics_object_double.cpp
+	gmx/vphysics/sleep_patch.cpp
+	gmx/vphysics/vphysics_binary.cpp
+	gmx/vphysics/vphysics_patch.cpp
 )
 
 if(WIN32)
@@ -37,6 +45,11 @@ endif()
 target_link_libraries(ghostinj PRIVATE gmx)
 set_target_properties(ghostinj PROPERTIES PREFIX "" OUTPUT_NAME ghostinj)
 gmx_configure_target(ghostinj)
+
+# For driving GMX from outside the game
+add_library(gmx_harness SHARED harness/gmx_harness.cpp)
+target_link_libraries(gmx_harness PRIVATE gmx)
+gmx_configure_target(gmx_harness)
 
 # dedicated.dll does LoadLibraryA("ghostinj.dll") with -usegh, so it goes next to srcds
 add_custom_target(deploy-dedicated

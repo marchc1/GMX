@@ -1,0 +1,67 @@
+#include "gmx/vphysics/physics_object_double.h"
+
+#include "gmx/math/vector.h"
+#include "gmx/memory/code.h"
+
+namespace gmx::vphysics
+{
+	namespace
+	{
+		template <class Fn>
+		Fn VirtualAt(const void* object, std::ptrdiff_t slot)
+		{
+			auto vtable = *static_cast<const std::uintptr_t* const*>(object);
+			return reinterpret_cast<Fn>(ReadAt<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(vtable) + slot));
+		}
+
+		template <class T>
+		T FieldAt(const void* object, std::ptrdiff_t offset)
+		{
+			return ReadAt<T>(reinterpret_cast<std::uintptr_t>(object) + offset);
+		}
+	}
+
+	void* PhysicsObjectDouble::IvpObject(GamePhysicsObject* object) const
+	{
+		return FieldAt<void*>(object, binary_.ivpObjectOffset);
+	}
+
+	PoseD PhysicsObjectDouble::GetPosition(GamePhysicsObject* object) const
+	{
+		IvpMatrix matrix;
+		binary_.getObjectMatrix(IvpObject(object), &matrix);
+
+		PoseD pose{.position = ToHlPosition(matrix.origin)};
+		binary_.matrixToAngles(&matrix, &pose.angles.pitch);
+		return pose;
+	}
+
+	void PhysicsObjectDouble::SetPosition(GamePhysicsObject* object, const math::Vector3d& position, const math::Angle& angles,
+		bool teleport) const
+	{
+		if (FieldAt<void*>(object, binary_.shadowControllerOffset))
+		{
+			using UpdateShadowFn = void (*)(GamePhysicsObject*, const math::Vector3f*, const math::Angle*, bool, float);
+			math::Vector3f floatPosition = position.ToFloat();
+			VirtualAt<UpdateShadowFn>(object, binary_.updateShadowSlot)(object, &floatPosition, &angles, false, 0.0f);
+		}
+
+		IvpPoint ivpPosition = ToIvpPosition(position);
+		IvpQuaternion rotation;
+		binary_.anglesToQuaternion(&angles.pitch, &rotation);
+
+		void* ivpObject = IvpObject(object);
+		bool resetContacts = teleport && (FieldAt<std::uint32_t>(ivpObject, binary_.ivpFlagsOffset) & binary_.collisionsEnabledFlag);
+
+		using EnableCollisionsFn = void (*)(GamePhysicsObject*, bool);
+		auto enableCollisions = VirtualAt<EnableCollisionsFn>(object, binary_.enableCollisionsSlot);
+
+		if (resetContacts)
+			enableCollisions(object, false);
+
+		binary_.beamToPosition(ivpObject, &rotation, &ivpPosition, 0);
+
+		if (resetContacts)
+			enableCollisions(object, true);
+	}
+}

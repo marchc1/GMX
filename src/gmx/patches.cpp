@@ -1,0 +1,19 @@
+#include "gmx/patches.h"
+
+#include "gmx/vphysics/hull_patch.h"
+#include "gmx/vphysics/impact_patch.h"
+#include "gmx/vphysics/sleep_patch.h"
+#include "gmx/vphysics/vphysics_patch.h"
+
+#include <memory>
+
+namespace gmx
+{
+	void AddPatches(PatchRegistry& registry)
+	{
+		registry.Add(std::make_unique<vphysics::DoubleInterfacePatch>());
+		registry.Add(std::make_unique<vphysics::FastImpactPatch>());
+		registry.Add(std::make_unique<vphysics::HullPrecisionPatch>());
+		registry.Add(std::make_unique<vphysics::SleepPrecisionPatch>());
+	}
+}
