@@ -19,4 +19,7 @@ namespace gmx::platform
 
 	/// Whether the object's class is className or derives from it, by its type record
 	bool DerivesFrom(const void* object, std::string_view className);
+
+	/// The whole object a base class pointer is part of, by its type record. Null when it has none
+	const void* CompleteObject(const void* object);
 }

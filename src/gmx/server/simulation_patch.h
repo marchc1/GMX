@@ -8,9 +8,8 @@
 // Far entities that move themselves (missiles, bolts, Lua entities on MOVETYPE_FLY) trace and step from their floats,
 // 1024-unit steps at 2^33. They move and think in an entity frame at their double origin, as do grenades, whose timer
 // detonates them from a trace (server/entity_frame.h).
-// NPCs think in one too, with the players and NPCs they could see placed, and what they keep for later (their route,
-// where they saw their enemy) relative to it (server/stored_positions.h).
-// NOTE: nextbots aren't framed yet
+// NPCs and nextbots think in one too, with the players, NPCs and nextbots they could see placed, and what they keep
+// for later (their route, where they saw their enemy) relative to it (server/stored_positions.h).
 // Damage taken inside a frame places the victim first, so what it does about it (breaking, exploding) is relative too
 
 namespace gmx::server

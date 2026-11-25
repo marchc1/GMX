@@ -67,6 +67,11 @@ namespace gmx::server
 			{.meta = "Vehicle", .name = "GetVehicleViewPosition", .results = Arg(1)},
 			{.meta = "Vehicle", .name = "CheckExitPoint", .results = Arg(1)},
 			{.library = "util", .name = "IsInWorld", .points = Arg(1), .atSelf = false},
+			{.meta = "CLuaLocomotion", .name = "Approach", .points = Arg(2), .locomotion = true},
+			{.meta = "CLuaLocomotion", .name = "FaceTowards", .points = Arg(2), .locomotion = true},
+			{.meta = "CLuaLocomotion", .name = "JumpAcrossGap", .points = Args({2, 3}), .locomotion = true},
+			{.meta = "NextBot", .name = "GetRangeTo", .points = Arg(2), .entities = Arg(2)},
+			{.meta = "NextBot", .name = "GetRangeSquaredTo", .points = Arg(2), .entities = Arg(2)},
 			{.library = "util", .name = "BlastDamage", .points = Arg(3), .atSelf = false},
 			{.library = "util", .name = "BlastDamageInfo", .points = Arg(2), .atSelf = false},
 			{.library = "util", .name = "DistanceToLine", .points = Args({1, 2, 3}), .results = Arg(2), .atSelf = false},
@@ -139,6 +144,21 @@ namespace gmx::server
 			}
 		}
 
+		// INextBotComponent::m_bot
+		constexpr std::ptrdiff_t ComponentBot = 0x10;
+
+		/// The nextbot a CLuaLocomotion belongs to
+		std::byte* LocomotionBot(lua_State* L, int index)
+		{
+			// the userdata holds a pointer to the CLuaLocomotion
+			auto* slot = static_cast<std::byte**>(lua::ValueAt(Lua(), L, index));
+			auto* locomotion = slot ? *slot : nullptr;
+			if (!locomotion || !platform::DerivesFrom(locomotion, "ILocomotion"))
+				return nullptr;
+			auto* bot = *reinterpret_cast<void**>(locomotion + ComponentBot);
+			return bot ? const_cast<std::byte*>(static_cast<const std::byte*>(platform::CompleteObject(bot))) : nullptr;
+		}
+
 		int FramedCall(lua_State* L)
 		{
 			const auto& api = Lua();
@@ -173,7 +193,15 @@ namespace gmx::server
 				needed = needed || Lossy(position) || (active && active->Placed(entity));
 				involved.push_back(entity);
 			};
-			if (spec.atSelf)
+			if (spec.locomotion)
+			{
+				// only with its bot placed
+				auto* bot = LocomotionBot(L, 1);
+				if (!bot)
+					return CallOriginal(L);
+				consider(bot);
+			}
+			else if (spec.atSelf)
 				consider(EntityArgument(L, 1));
 			for (int i = 1; i <= arguments; ++i)
 			{

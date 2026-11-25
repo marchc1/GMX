@@ -99,9 +99,7 @@ namespace gmx::server
 			case MoveTypeFlyGravity:
 			case MoveTypeNoclip:
 			case MoveTypeCustom:
-				return ByClass(state.moves, entity, [&] {
-					return !platform::DerivesFrom(entity, "CBasePlayer") && !platform::DerivesFrom(entity, "NextBotCombatCharacter");
-				});
+				return ByClass(state.moves, entity, [&] { return !platform::DerivesFrom(entity, "CBasePlayer"); });
 			case MoveTypeVPhysics:
 				return ByClass(state.grenades, entity, [&] { return platform::DerivesFrom(entity, "CBaseGrenade"); });
 			default:
@@ -109,13 +107,13 @@ namespace gmx::server
 			}
 		}
 
-		/// Players and NPCs: what AI looks at. And the sound entity: what it listens to, its sounds kept as stored
+		/// Players, NPCs and nextbots: what AI looks at. And the sound entity: what it listens to, its sounds kept as stored
 		/// positions
 		bool IsActor(std::byte* entity)
 		{
 			return ByClass(Current().actors, entity, [&] {
 				return platform::DerivesFrom(entity, "CBasePlayer") || platform::DerivesFrom(entity, "CAI_BaseNPC") ||
-					platform::DerivesFrom(entity, "CSoundEnt");
+					platform::DerivesFrom(entity, "NextBotCombatCharacter") || platform::DerivesFrom(entity, "CSoundEnt");
 			});
 		}
 

@@ -164,6 +164,21 @@ namespace gmx::platform
 		return false;
 	}
 
+	const void* CompleteObject(const void* object)
+	{
+		auto vtable = *static_cast<const std::uintptr_t* const*>(object);
+		auto image = ImageContaining(vtable);
+		if (!Contains(image, reinterpret_cast<std::uintptr_t>(vtable - 1), sizeof(std::uintptr_t)))
+			return nullptr;
+		auto locatorAddress = vtable[-1];
+		if (!Contains(image, locatorAddress, sizeof(CompleteObjectLocator)))
+			return nullptr;
+		auto locator = *reinterpret_cast<const CompleteObjectLocator*>(locatorAddress);
+		if (locator.signature != LocatorSignature)
+			return nullptr;
+		return static_cast<const std::byte*>(object) - locator.offset;
+	}
+
 	std::string_view ClassNameOf(const void* object)
 	{
 		auto vtable = *static_cast<const std::uintptr_t* const*>(object);

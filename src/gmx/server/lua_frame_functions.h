@@ -31,6 +31,8 @@ namespace gmx::server
 		bool fields = false;
 		/// The frame is at the entity in argument 1; otherwise at the first world point
 		bool atSelf = true;
+		/// Argument 1 is a nextbot's locomotion (CLuaLocomotion), standing for its nextbot
+		bool locomotion = false;
 		/// Only for entities of these classes or derived ones, if set (null-terminated)
 		const char* const* classes = nullptr;
 	};
