@@ -1,4 +1,5 @@
 #include "gmx/engine/partition_binary.h"
+#include "gmx/engine/trace_patch.h"
 #include "gmx/platform/windows/pe_image.h"
 
 #include <gtest/gtest.h>
@@ -55,4 +56,13 @@ TEST_F(ShippedEngine, FindsTheSpatialPartition)
 	EXPECT_EQ(binary->mdlEndLockSlot, 0xD8);
 	EXPECT_EQ(binary->rayExtentsOffset, 0x30);
 	EXPECT_EQ(binary->rayIsSweptOffset, 0x41);
+}
+
+TEST_F(ShippedEngine, FindsTheTraceClipAndWorldTrace)
+{
+	auto sites = gmx::engine::TraceSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_NE(sites->clipRayToCollideable, 0u);
+	EXPECT_NE(sites->boxTrace, 0u);
+	EXPECT_NE(sites->clearTrace, 0u);
 }
