@@ -1,8 +1,10 @@
 #pragma once
 
 #include "gmx/lua/lua_api.h"
+#include "gmx/math/vector.h"
 
 #include <expected>
+#include <optional>
 #include <string>
 
 // Vectors the game stores as floats for Lua to read back: networked vars, DTVars, damage and effect positions.
@@ -10,5 +12,10 @@
 
 namespace gmx::server
 {
+	/// A CTakeDamageInfo's damage (or reported) position, kept in double the way SetDamagePosition keeps it
+	void KeepDamagePosition(const void* info, bool reported, const math::Vector3d& position);
+	/// The double behind it, while its float is still that
+	std::optional<math::Vector3d> DamagePosition(const void* info, bool reported);
+
 	std::expected<void, std::string> InstallStoredVectors(const lua::Api& api, lua::lua_State* L);
 }

@@ -5,6 +5,7 @@
 #include "gmx/server/entities.h"
 #include "gmx/server/lua_wrapping.h"
 
+#include <cstring>
 #include <map>
 #include <optional>
 #include <string>
@@ -136,6 +137,42 @@ namespace gmx::server
 				vector->Set(found->second.value);
 			return results;
 		}
+	}
+
+	namespace
+	{
+		// CTakeDamageInfo: force, then these
+		constexpr std::ptrdiff_t DamagePositionField = 0x0C;
+		constexpr std::ptrdiff_t ReportedPositionField = 0x18;
+
+		const Store& DamageStore(bool reported)
+		{
+			return Stores[reported ? 3 : 2];
+		}
+
+		math::Vector3f DamageFloats(const void* info, bool reported)
+		{
+			math::Vector3f floats;
+			std::memcpy(&floats, static_cast<const std::byte*>(info) + (reported ? ReportedPositionField : DamagePositionField), sizeof(floats));
+			return floats;
+		}
+	}
+
+	void KeepDamagePosition(const void* info, bool reported, const math::Vector3d& position)
+	{
+		auto& kept = KeptValues();
+		if (kept.size() >= MaxKept)
+			kept.clear();
+		kept[Slot{&DamageStore(reported), info, std::string{}}] = {mirror::Narrow(position), position};
+	}
+
+	std::optional<math::Vector3d> DamagePosition(const void* info, bool reported)
+	{
+		auto& kept = KeptValues();
+		auto found = kept.find(Slot{&DamageStore(reported), info, std::string{}});
+		if (found == kept.end() || !mirror::SameBits(found->second.floats, DamageFloats(info, reported)))
+			return std::nullopt;
+		return found->second.value;
 	}
 
 	std::expected<void, std::string> InstallStoredVectors(const lua::Api& api, lua_State* L)

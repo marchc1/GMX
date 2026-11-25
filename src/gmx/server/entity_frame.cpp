@@ -4,6 +4,7 @@
 #include "gmx/mirror/mirror.h"
 #include "gmx/server/collision_property_patch.h"
 #include "gmx/server/entities.h"
+#include "gmx/server/frame_arguments.h"
 #include "gmx/vphysics/creation_patch.h"
 #include "gmx/vphysics/physics_object_double.h"
 #include "gmx/vphysics/position_patch.h"
@@ -17,7 +18,12 @@ namespace gmx::server
 	{
 		thread_local EntityFrame* active = nullptr;
 		/// Frames Lua calls suspended, innermost last (null where there was nothing to suspend)
-		thread_local std::vector<EntityFrame*> suspendedForLua;
+		struct Suspension
+		{
+			EntityFrame* frame;
+			ConvertedArguments arguments;
+		};
+		thread_local std::vector<Suspension> suspendedForLua;
 
 		// m_rgflCoordinateFrame's translation
 		constexpr std::array<std::size_t, 3> Translation = {3, 7, 11};
@@ -34,22 +40,29 @@ namespace gmx::server
 			frame[Translation[2]] = origin.z;
 		}
 
-		void OnLuaCall(bool entering)
+		void OnLuaCall(bool entering, lua::lua_State* L, int arguments)
 		{
 			if (entering)
 			{
 				auto* frame = (active && !active->Suspended()) ? active : nullptr;
+				Suspension suspension{frame, {}};
 				if (frame)
+				{
 					frame->Suspend();
-				suspendedForLua.push_back(frame);
+					suspension.arguments = ArgumentsToWorld(L, arguments, *frame);
+				}
+				suspendedForLua.push_back(std::move(suspension));
 				return;
 			}
 			if (suspendedForLua.empty())
 				return;
-			auto* frame = suspendedForLua.back();
+			auto suspension = std::move(suspendedForLua.back());
 			suspendedForLua.pop_back();
-			if (frame)
-				frame->Resume();
+			if (suspension.frame)
+			{
+				ArgumentsToFrame(L, suspension.arguments, *suspension.frame);
+				suspension.frame->Resume();
+			}
 		}
 	}
 

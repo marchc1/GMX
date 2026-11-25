@@ -6,6 +6,7 @@
 #include "gmx/server/collision_property_patch.h"
 #include "gmx/server/movement_patch.h"
 #include "gmx/server/player_physics_patch.h"
+#include "gmx/server/weapons_patch.h"
 
 #include <gtest/gtest.h>
 
@@ -119,4 +120,12 @@ TEST_F(ShippedServer, FindsWherePlayerPhysicsMovesThePlayer)
 	EXPECT_EQ(sites->physicsTarget, 0x2A50);
 	EXPECT_EQ(sites->oldOrigin, 0x2628);
 	EXPECT_EQ(sites->localOrigin, 0x3E4);
+}
+
+TEST_F(ShippedServer, FindsWhereWeaponsThink)
+{
+	auto sites = gmx::server::WeaponsSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->itemPostFrame - image_.base, 0x2FF630u);
+	EXPECT_EQ(sites->physgunSimulate - image_.base, 0x138B10u);
 }

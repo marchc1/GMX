@@ -9,7 +9,8 @@
 // with a position that only stands for a double: what GetPosition just gave back (setting only the angles), or
 // the entity's own float origin (Teleport, SetAbsAngles). Far out those keep their double instead.
 // SetPositionMatrix goes the same way. In a query frame (engine::QueryFrame) GetPosition, GetPositionMatrix,
-// SetPosition and SetPositionMatrix are relative to it
+// SetPosition and SetPositionMatrix are relative to it, and so are the world points given to GetVelocityAtPoint,
+// ApplyForceOffset, CalculateForceOffset and CalculateVelocityOffset
 
 namespace gmx::vphysics
 {

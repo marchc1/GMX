@@ -12,8 +12,8 @@ namespace gmx::lua
 	/// lua_pcall without setting the frame aside, for C++ that calls Lua's C functions in a frame on purpose
 	int PCallInFrame(lua_State* L, int arguments, int results);
 
-	/// Told when a call into Lua starts (true) and ends (false)
-	using CallObserver = void (*)(bool entering);
+	/// Told when a call into Lua starts (true) and ends (false), with its argument count
+	using CallObserver = void (*)(bool entering, lua_State* L, int arguments);
 	void SetCallObserver(CallObserver observer);
 
 	class LuaCallsPatch final : public Patch

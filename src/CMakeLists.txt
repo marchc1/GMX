@@ -29,6 +29,7 @@ add_library(gmx STATIC
 	gmx/server/entities.cpp
 	gmx/server/entities_patch.cpp
 	gmx/server/entity_frame.cpp
+	gmx/server/frame_arguments.cpp
 	gmx/server/lua_doubles_patch.cpp
 	gmx/server/lua_entity_functions.cpp
 	gmx/server/lua_frame_functions.cpp
@@ -40,6 +41,7 @@ add_library(gmx STATIC
 	gmx/server/player_physics_patch.cpp
 	gmx/server/collision_property_patch.cpp
 	gmx/server/server_binary.cpp
+	gmx/server/weapons_patch.cpp
 	gmx/vphysics/broadphase_patch.cpp
 	gmx/vphysics/constraint_frames.cpp
 	gmx/vphysics/constraint_patch.cpp

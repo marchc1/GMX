@@ -36,7 +36,7 @@ namespace gmx::server
 		}
 
 		constexpr int MaxArguments = 16;
-		constexpr std::array<const char*, 3> PointFields = {"Pos", "HitPos", "StartPos"};
+		constexpr std::array<const char*, 4> PointFields = {"Pos", "HitPos", "StartPos", "Src"};
 
 		// what their Spawn builds (ragdoll bones, vehicle wheels) is worked out from the entity's floats. Others, like
 		// constraints, go through GMX's own double paths and stay stock
@@ -61,6 +61,7 @@ namespace gmx::server
 			{.meta = "Entity", .name = "IsInWorld"},
 			{.meta = "Entity", .name = "SetCollisionBoundsWS", .points = Args({2, 3})},
 			{.meta = "Player", .name = "GetShootPos", .results = Arg(1)},
+			{.meta = "Entity", .name = "FireBullets", .tables = Arg(2)},
 			{.meta = "NPC", .name = "GetShootPos", .results = Arg(1)},
 			{.meta = "Vehicle", .name = "GetPassengerSeatPoint", .results = Arg(1)},
 			{.meta = "Vehicle", .name = "GetVehicleViewPosition", .results = Arg(1)},
@@ -176,6 +177,13 @@ namespace gmx::server
 			{
 				if (Has(spec.entities, i))
 					consider(EntityArgument(L, i));
+				if (Has(spec.tables, i) && api.type(L, i) == lua::Table)
+				{
+					api.getfield(L, i, "Src");
+					if (auto src = VectorArgument(L, -1))
+						needed = needed || Lossy(*src);
+					api.settop(L, -2);
+				}
 				if (Has(spec.points, i))
 				{
 					if (auto point = VectorArgument(L, i))
@@ -212,10 +220,30 @@ namespace gmx::server
 					if (auto point = VectorArgument(L, i))
 						ReplaceVector(L, i, *point - frame->Origin());
 				}
+				// the caller's tables get their own values back afterwards
+				std::vector<std::pair<lua::VectorRef, math::Vector3d>> moved;
+				for (int i = 1; i <= arguments; ++i)
+				{
+					if (!Has(spec.tables, i) || api.type(L, i) != lua::Table)
+						continue;
+					for (const char* field : PointFields)
+					{
+						api.getfield(L, i, field);
+						if (auto vector = lua::VectorRef::At(api, L, -1))
+						{
+							auto value = vector->Get();
+							vector->Set(value - frame->Origin());
+							moved.emplace_back(*vector, value);
+						}
+						api.settop(L, -2);
+					}
+				}
 
 				// Lua's calls stepped out of any frame on the way in
 				engine::QueryFrame queries(frame->Origin());
 				ok = CallOriginalInFrame(L, results);
+				for (const auto& [vector, value] : moved)
+					vector.Set(value);
 				if (ok)
 				{
 					for (int i = 1; i <= results; ++i)

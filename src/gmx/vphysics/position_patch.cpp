@@ -9,12 +9,42 @@
 #include "gmx/vphysics/vphysics_patch.h"
 
 #include <atomic>
+#include <cstdint>
+#include <format>
 #include <optional>
+#include <vector>
 
 namespace gmx::vphysics
 {
 	namespace
 	{
+		// IPhysicsObject's calls taking a world point
+		constexpr int GetVelocityAtPointSlot = 53;
+		constexpr int ApplyForceOffsetSlot = 60;
+		constexpr int CalculateForceOffsetSlot = 62;
+		constexpr int CalculateVelocityOffsetSlot = 63;
+
+		using GetVelocityAtPointFn = void (*)(void* object, const float* point, float* velocity);
+		using ApplyForceOffsetFn = void (*)(void* object, const float* force, const float* point);
+		using CalculateOffsetFn = void (*)(void* object, const float* force, const float* point, float* linear, float* angular);
+
+		/// Whether it starts by loading the inches to metres scale, as the point calls do
+		bool ScalesToMetres(std::uintptr_t function)
+		{
+			constexpr std::size_t Reach = 0x30;
+			for (std::size_t at = 0; at + 8 <= Reach; ++at)
+			{
+				auto code = function + at;
+				// movss xmm, [rip + disp32]
+				if (ReadAt<std::uint8_t>(code) != 0xF3 || ReadAt<std::uint8_t>(code + 1) != 0x0F || ReadAt<std::uint8_t>(code + 2) != 0x10
+					|| (ReadAt<std::uint8_t>(code + 3) & 0xC7) != 0x05)
+					continue;
+				auto scale = ReadAt<float>(code + 8 + ReadAt<std::int32_t>(code + 4));
+				return scale == 0.0254f;
+			}
+			return false;
+		}
+
 		struct State
 		{
 			VPhysicsBinary binary;
@@ -28,6 +58,11 @@ namespace gmx::vphysics
 			VPhysicsBinary::GetPositionFn originalGet = nullptr;
 			std::atomic<GameDataPosition> provider = nullptr;
 			std::atomic<FrameRelative> frameRelative = nullptr;
+			std::vector<Detour> pointDetours;
+			GetVelocityAtPointFn originalVelocityAtPoint = nullptr;
+			ApplyForceOffsetFn originalApplyForceOffset = nullptr;
+			CalculateOffsetFn originalForceOffset = nullptr;
+			CalculateOffsetFn originalVelocityOffset = nullptr;
 		};
 
 		State& Current()
@@ -144,6 +179,37 @@ namespace gmx::vphysics
 			position[1] = relative.y;
 			position[2] = relative.z;
 		}
+		/// In a frame the point is relative to it. These only use the point minus the core's position
+		template <class Call>
+		void CoreInFrame(void* object, Call call)
+		{
+			auto frame = FrameFor(Current(), object);
+			auto objects = DoublePhysicsObjects();
+			if (!frame || !objects)
+				return call();
+			auto relative = objects->RelativeTo(static_cast<GamePhysicsObject*>(object), *frame);
+			call();
+		}
+
+		void GetVelocityAtPointHook(void* object, const float* point, float* velocity)
+		{
+			CoreInFrame(object, [&] { Current().originalVelocityAtPoint(object, point, velocity); });
+		}
+
+		void ApplyForceOffsetHook(void* object, const float* force, const float* point)
+		{
+			CoreInFrame(object, [&] { Current().originalApplyForceOffset(object, force, point); });
+		}
+
+		void CalculateForceOffsetHook(void* object, const float* force, const float* point, float* linear, float* angular)
+		{
+			CoreInFrame(object, [&] { Current().originalForceOffset(object, force, point, linear, angular); });
+		}
+
+		void CalculateVelocityOffsetHook(void* object, const float* force, const float* point, float* linear, float* angular)
+		{
+			CoreInFrame(object, [&] { Current().originalVelocityOffset(object, force, point, linear, angular); });
+		}
 	}
 
 	std::optional<math::Vector3d> EntityOriginBehind(GamePhysicsObject* object, const math::Vector3f& position)
@@ -207,6 +273,31 @@ namespace gmx::vphysics
 		if (auto enabled = setMatrixDetour->Enable(); !enabled)
 			return enabled;
 		state.setMatrixDetour.emplace(std::move(*setMatrixDetour));
+
+		auto pointHook = [&]<class Fn>(int slot, Fn hook, Fn& original) -> std::expected<void, std::string>
+		{
+			auto function = binary->objectVTable[slot];
+			if (!ScalesToMetres(function))
+				return std::unexpected(std::format("IPhysicsObject slot {} doesn't look like a world point call", slot));
+			auto detour = Detour::Create(reinterpret_cast<void*>(function), reinterpret_cast<void*>(hook));
+			if (!detour)
+				return std::unexpected(detour.error());
+			original = detour->Original<Fn>();
+			if (auto enabled = detour->Enable(); !enabled)
+				return enabled;
+			state.pointDetours.push_back(std::move(*detour));
+			return {};
+		};
+		for (auto hooked : {
+				 pointHook(GetVelocityAtPointSlot, &GetVelocityAtPointHook, state.originalVelocityAtPoint),
+				 pointHook(ApplyForceOffsetSlot, &ApplyForceOffsetHook, state.originalApplyForceOffset),
+				 pointHook(CalculateForceOffsetSlot, &CalculateForceOffsetHook, state.originalForceOffset),
+				 pointHook(CalculateVelocityOffsetSlot, &CalculateVelocityOffsetHook, state.originalVelocityOffset),
+			 })
+		{
+			if (!hooked)
+				return hooked;
+		}
 		return {};
 	}
 }

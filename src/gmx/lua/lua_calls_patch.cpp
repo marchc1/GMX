@@ -36,34 +36,36 @@ namespace gmx::lua
 		class Observed
 		{
 		public:
-			Observed() : observer_(Current().observer.load())
+			Observed(lua_State* L, int arguments) : observer_(Current().observer.load()), L_(L), arguments_(arguments)
 			{
 				if (observer_)
-					observer_(true);
+					observer_(true, L_, arguments_);
 			}
 			~Observed()
 			{
 				if (observer_)
-					observer_(false);
+					observer_(false, L_, arguments_);
 			}
 			Observed(const Observed&) = delete;
 			Observed& operator=(const Observed&) = delete;
 
 		private:
 			CallObserver observer_;
+			lua_State* L_;
+			int arguments_;
 		};
 
 		void CallHook(lua_State* L, int arguments, int results)
 		{
 			engine::AbsoluteQueries absolute;
-			Observed observed;
+			Observed observed(L, arguments);
 			Current().call(L, arguments, results);
 		}
 
 		int PCallHook(lua_State* L, int arguments, int results, int handler)
 		{
 			engine::AbsoluteQueries absolute;
-			Observed observed;
+			Observed observed(L, arguments);
 			return Current().pcall(L, arguments, results, handler);
 		}
 	}
