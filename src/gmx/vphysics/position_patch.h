@@ -8,7 +8,8 @@
 // The float IPhysicsObject::SetPosition goes through float metres: 16 m steps at 2^33. Much of the game calls it
 // with a position that only stands for a double: what GetPosition just gave back (setting only the angles), or
 // the entity's own float origin (Teleport, SetAbsAngles). Far out those keep their double instead.
-// In a query frame (engine::QueryFrame) GetPosition and SetPosition are relative to it
+// SetPositionMatrix goes the same way. In a query frame (engine::QueryFrame) GetPosition, GetPositionMatrix,
+// SetPosition and SetPositionMatrix are relative to it
 
 namespace gmx::vphysics
 {
@@ -18,6 +19,10 @@ namespace gmx::vphysics
 	using GameDataPosition = std::optional<math::Vector3d> (*)(void* gameData, const math::Vector3f& position);
 
 	void SetGameDataPosition(GameDataPosition provider);
+
+	/// Objects made in the current frame and still relative to it: the frame's position calls leave them as stock
+	using FrameRelative = bool (*)(const void* object);
+	void SetFrameRelative(FrameRelative test);
 
 	/// The double behind a float position given for this object, if it's its entity's float origin or another it keeps
 	std::optional<math::Vector3d> EntityOriginBehind(GamePhysicsObject* object, const math::Vector3f& position);

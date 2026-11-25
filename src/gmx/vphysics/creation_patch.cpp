@@ -1,5 +1,7 @@
 #include "gmx/vphysics/creation_patch.h"
 
+#include "gmx/vphysics/vphysics_binary.h"
+
 #include "gmx/hooking/detour.h"
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
@@ -25,6 +27,7 @@ namespace gmx::vphysics
 
 		using CreatePolyFn = GamePhysicsObject* (*)(void* environment, void* collide, int material, const float* position,
 			const float* angles, const std::byte* params, std::uint8_t isStatic);
+		using DeleteFn = void* (*)(GamePhysicsObject* object, unsigned flags);
 		using CreateSphereFn = GamePhysicsObject* (*)(void* environment, float radius, int material, const float* position,
 			const float* angles, const std::byte* params, std::uint8_t isStatic);
 
@@ -33,13 +36,23 @@ namespace gmx::vphysics
 			std::vector<Detour> detours;
 			CreatePolyFn originalPoly = nullptr;
 			CreateSphereFn originalSphere = nullptr;
+			DeleteFn originalDelete = nullptr;
 			std::atomic<ObjectCreatedHandler> handler = nullptr;
+			std::atomic<ObjectDestroyedHandler> destroyed = nullptr;
 		};
 
 		State& Current()
 		{
 			static State state;
 			return state;
+		}
+
+		void* DeleteHook(GamePhysicsObject* object, unsigned flags)
+		{
+			auto& state = Current();
+			if (auto destroyed = state.destroyed.load())
+				destroyed(object);
+			return state.originalDelete(object, flags);
 		}
 
 		GamePhysicsObject* Created(GamePhysicsObject* object, const std::byte* params)
@@ -90,6 +103,11 @@ namespace gmx::vphysics
 		Current().handler = handler;
 	}
 
+	void SetObjectDestroyedHandler(ObjectDestroyedHandler handler)
+	{
+		Current().destroyed = handler;
+	}
+
 	std::expected<CreationSites, std::string> CreationSites::Locate(const ModuleImage& image)
 	{
 		auto poly = FindUnique(image, CreatePolyPattern, "CreatePhysicsObject");
@@ -107,10 +125,15 @@ namespace gmx::vphysics
 		if (!sites)
 			return std::unexpected(sites.error());
 
+		auto binary = VPhysicsBinary::Find(image);
+		if (!binary)
+			return std::unexpected(binary.error());
+
 		auto& state = Current();
 		for (auto hooked : {
 				 Hook(state, sites->createPolyObject, &CreatePolyHook, state.originalPoly),
 				 Hook(state, sites->createSphereObject, &CreateSphereHook, state.originalSphere),
+				 Hook(state, binary->objectVTable[0], &DeleteHook, state.originalDelete),
 			 })
 		{
 			if (!hooked)

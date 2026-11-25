@@ -119,6 +119,51 @@ namespace gmx::platform
 		return reinterpret_cast<const std::uintptr_t*>(image.base + references.front() + sizeof(std::uintptr_t));
 	}
 
+	bool DerivesFrom(const void* object, std::string_view className)
+	{
+		struct HierarchyDescriptor
+		{
+			std::uint32_t signature;
+			std::uint32_t attributes;
+			std::uint32_t baseCount;
+			std::uint32_t bases;
+		};
+		struct BaseDescriptor
+		{
+			std::uint32_t typeDescriptor;
+		};
+
+		auto vtable = *static_cast<const std::uintptr_t* const*>(object);
+		auto image = ImageContaining(vtable);
+		if (!Contains(image, reinterpret_cast<std::uintptr_t>(vtable - 1), sizeof(std::uintptr_t)))
+			return false;
+		auto locatorAddress = vtable[-1];
+		if (!Contains(image, locatorAddress, sizeof(CompleteObjectLocator)))
+			return false;
+		auto locator = *reinterpret_cast<const CompleteObjectLocator*>(locatorAddress);
+		auto base = reinterpret_cast<std::uintptr_t>(image.data());
+		if (locator.signature != LocatorSignature || !Contains(image, base + locator.classDescriptor, sizeof(HierarchyDescriptor)))
+			return false;
+
+		auto hierarchy = *reinterpret_cast<const HierarchyDescriptor*>(base + locator.classDescriptor);
+		if (!Contains(image, base + hierarchy.bases, hierarchy.baseCount * sizeof(std::uint32_t)))
+			return false;
+		auto* bases = reinterpret_cast<const std::uint32_t*>(base + hierarchy.bases);
+		for (std::uint32_t i = 0; i < hierarchy.baseCount; ++i)
+		{
+			if (!Contains(image, base + bases[i], sizeof(BaseDescriptor)))
+				return false;
+			auto typeDescriptor = reinterpret_cast<const BaseDescriptor*>(base + bases[i])->typeDescriptor;
+			auto name = base + typeDescriptor + TypeDescriptorName;
+			if (!Contains(image, name, 1))
+				continue;
+			std::string_view decorated(reinterpret_cast<const char*>(name), strnlen(reinterpret_cast<const char*>(name), 256));
+			if (decorated.size() == className.size() + 6 && decorated.substr(4, className.size()) == className && decorated.ends_with("@@"))
+				return true;
+		}
+		return false;
+	}
+
 	std::string_view ClassNameOf(const void* object)
 	{
 		auto vtable = *static_cast<const std::uintptr_t* const*>(object);

@@ -45,6 +45,13 @@ namespace gmx::vphysics
 		/// NOTE: UpdateShadow still takes a float position
 		void SetPosition(GamePhysicsObject* object, const math::Vector3d& position, const math::Angle& angles, bool teleport) const;
 
+		/// SetPositionMatrix with the origin in double. The rotation goes the way stock's does.
+		/// NOTE: not for shadow-controlled objects
+		void SetPositionMatrix(GamePhysicsObject* object, const float* matrix, const math::Vector3d& position, bool teleport) const;
+
+		/// Whether a shadow controller drives it
+		bool Shadowed(GamePhysicsObject* object) const;
+
 		/// Vphysics' world-position calls (ApplyForceOffset, GetVelocityAtPoint...) only ever use the position
 		/// minus the core's. Given the origin while this lives, they work on position exactly
 		RelativeCore RelativeTo(GamePhysicsObject* object, const math::Vector3d& position) const;

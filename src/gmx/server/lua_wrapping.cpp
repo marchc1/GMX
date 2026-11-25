@@ -1,5 +1,6 @@
 #include "gmx/server/lua_wrapping.h"
 
+#include "gmx/lua/lua_calls_patch.h"
 #include "gmx/lua/userdata.h"
 
 #include <format>
@@ -8,21 +9,24 @@ namespace gmx::server::wrapping
 {
 	namespace
 	{
-		void PushWrapper(const lua::Api& api, lua::lua_State* L, int original, lua::CFunction wrapper)
+		void PushWrapper(const lua::Api& api, lua::lua_State* L, int original, lua::CFunction wrapper, const void* data = nullptr)
 		{
 			api.pushvalue(L, original);
 			api.getfield(L, lua::RegistryIndex, "Vector");
-			api.pushcclosure(L, wrapper, 2);
+			if (!data)
+				return api.pushcclosure(L, wrapper, 2);
+			api.pushlightuserdata(L, const_cast<void*>(data));
+			api.pushcclosure(L, wrapper, 3);
 		}
 
 		/// Replaces table[field] (table at an absolute index) with a wrapper of what it holds
 		std::expected<void, std::string> WrapField(const lua::Api& api, lua::lua_State* L, int table, const char* field,
-			lua::CFunction wrapper, std::string_view what)
+			lua::CFunction wrapper, std::string_view what, const void* data = nullptr)
 		{
 			api.getfield(L, table, field);
 			if (api.type(L, -1) != lua::Function)
 				return std::unexpected(std::format("no {}", what));
-			PushWrapper(api, L, api.gettop(L), wrapper);
+			PushWrapper(api, L, api.gettop(L), wrapper, data);
 			api.setfield(L, table, field);
 			return {};
 		}
@@ -41,6 +45,18 @@ namespace gmx::server::wrapping
 		api.insert(L, 1);
 		api.call(L, arguments, lua::MultipleReturns);
 		return api.gettop(L);
+	}
+
+	bool CallOriginalInFrame(lua::lua_State* L, int& results)
+	{
+		const auto& api = Lua();
+		int arguments = api.gettop(L);
+		api.pushvalue(L, Original);
+		api.insert(L, 1);
+		if (lua::PCallInFrame(L, arguments, lua::MultipleReturns) != 0)
+			return false;
+		results = api.gettop(L);
+		return true;
 	}
 
 	std::optional<math::Vector3d> VectorArgument(lua::lua_State* L, int index)
@@ -102,6 +118,12 @@ namespace gmx::server::wrapping
 	std::expected<void, std::string> Wrap(const lua::Api& api, lua::lua_State* L, const char* metaName, const char* field,
 		lua::CFunction wrapper)
 	{
+		return WrapWith(api, L, metaName, field, wrapper, nullptr);
+	}
+
+	std::expected<void, std::string> WrapWith(const lua::Api& api, lua::lua_State* L, const char* metaName, const char* field,
+		lua::CFunction wrapper, const void* data)
+	{
 		int top = api.gettop(L);
 		api.getfield(L, lua::RegistryIndex, metaName);
 		if (api.type(L, -1) != lua::Table)
@@ -132,7 +154,7 @@ namespace gmx::server::wrapping
 				if (same)
 				{
 					api.pushstring(L, field);
-					PushWrapper(api, L, original, wrapper);
+					PushWrapper(api, L, original, wrapper, data);
 					api.rawset(L, table);
 				}
 			}
@@ -154,6 +176,12 @@ namespace gmx::server::wrapping
 	std::expected<void, std::string> WrapLibrary(const lua::Api& api, lua::lua_State* L, const char* library, const char* field,
 		lua::CFunction wrapper)
 	{
+		return WrapLibraryWith(api, L, library, field, wrapper, nullptr);
+	}
+
+	std::expected<void, std::string> WrapLibraryWith(const lua::Api& api, lua::lua_State* L, const char* library, const char* field,
+		lua::CFunction wrapper, const void* data)
+	{
 		int top = api.gettop(L);
 		api.getfield(L, lua::GlobalsIndex, library);
 		if (api.type(L, -1) != lua::Table)
@@ -161,7 +189,7 @@ namespace gmx::server::wrapping
 			api.settop(L, top);
 			return std::unexpected(std::format("no {} library", library));
 		}
-		auto wrapped = WrapField(api, L, api.gettop(L), field, wrapper, std::format("{}.{}", library, field));
+		auto wrapped = WrapField(api, L, api.gettop(L), field, wrapper, std::format("{}.{}", library, field), data);
 		api.settop(L, top);
 		return wrapped;
 	}

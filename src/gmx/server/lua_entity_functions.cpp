@@ -127,6 +127,33 @@ namespace gmx::server
 			return (entities && handle) ? entities->FromHandle(*handle) : nullptr;
 		}
 
+		/// GetLocalPos and GetNetworkOrigin: with no parent, the origin
+		int EntityLocalOrigin(lua_State* L)
+		{
+			auto entity = EntityArgument(L, 1);
+			int results = CallOriginal(L);
+			auto entities = TrackedEntities();
+			auto vector = results >= 1 ? lua::VectorRef::At(Lua(), L, 1) : std::nullopt;
+			if (entity && vector && !entities->HasParent(entity) && mirror::SameBits(vector->Floats(), *entities->AbsOrigin(entity)))
+				vector->Set(entities->Origin(entity));
+			return results;
+		}
+
+		int EntitySetLocalPos(lua_State* L)
+		{
+			auto handle = lua::EntityHandleAt(Lua(), L, 1);
+			auto entity = EntityArgument(L, 1);
+			auto target = VectorArgument(L, 2);
+			auto entities = TrackedEntities();
+			bool world = entity && target && !entities->HasParent(entity);
+			if (world)
+				entities->ExpectOrigin(entity, *target);
+			int results = CallOriginal(L);
+			if (world && entities->FromHandle(*handle) == entity && SameWithinFloat(*entities->AbsOrigin(entity), *target))
+				entities->AcceptOrigin(entity, *target);
+			return results;
+		}
+
 		int EntityLocalToWorld(lua_State* L)
 		{
 			auto entity = EntityArgument(L, 1);
@@ -473,6 +500,8 @@ namespace gmx::server
 		constexpr Wrapper Wrappers[] = {
 			{"Entity", "GetPos", EntityGetPos},
 			{"Entity", "SetPos", EntitySetPos},
+			// vehicles have their own
+			{"Vehicle", "SetPos", EntitySetPos},
 			{"Entity", "LocalToWorld", EntityLocalToWorld},
 			{"Entity", "WorldToLocal", EntityWorldToLocal},
 			{"Entity", "SetKeyValue", EntitySetKeyValue},
@@ -487,6 +516,9 @@ namespace gmx::server
 			{"PhysObj", "UpdateShadow", PhysObjUpdateShadow},
 			{"PhysObj", "ComputeShadowControl", PhysObjComputeShadowControl},
 			{"Entity", "WorldSpaceCenter", EntityWorldSpaceCenter},
+			{"Entity", "GetLocalPos", EntityLocalOrigin},
+			{"Entity", "GetNetworkOrigin", EntityLocalOrigin},
+			{"Entity", "SetLocalPos", EntitySetLocalPos},
 			{"Entity", "NearestPoint", EntityNearestPoint},
 			{"CMoveData", "GetOrigin", MoveDataGetOrigin},
 			{"CMoveData", "SetOrigin", MoveDataSetOrigin},

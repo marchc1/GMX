@@ -13,11 +13,15 @@ namespace gmx::server::wrapping
 {
 	inline constexpr int Original = lua::UpvalueIndex(1);
 	inline constexpr int VectorMetatable = lua::UpvalueIndex(2);
+	/// What WrapWith was given
+	inline constexpr int Data = lua::UpvalueIndex(3);
 
 	const lua::Api& Lua();
 
 	/// The stock function with this call's arguments. Its results replace them
 	int CallOriginal(lua::lua_State* L);
+	/// The same, in whatever query frame this thread is in. A Lua error comes back as false, its message on top
+	bool CallOriginalInFrame(lua::lua_State* L, int& results);
 
 	std::optional<math::Vector3d> VectorArgument(lua::lua_State* L, int index);
 
@@ -36,6 +40,11 @@ namespace gmx::server::wrapping
 	/// metaName.field, and the same function wherever else the registry's tables hold it
 	std::expected<void, std::string> Wrap(const lua::Api& api, lua::lua_State* L, const char* metaName, const char* field,
 		lua::CFunction wrapper);
+	/// Wrap with a third upvalue, data, for the wrapper
+	std::expected<void, std::string> WrapWith(const lua::Api& api, lua::lua_State* L, const char* metaName, const char* field,
+		lua::CFunction wrapper, const void* data);
+	std::expected<void, std::string> WrapLibraryWith(const lua::Api& api, lua::lua_State* L, const char* library, const char* field,
+		lua::CFunction wrapper, const void* data);
 	std::expected<void, std::string> WrapGlobal(const lua::Api& api, lua::lua_State* L, const char* name, lua::CFunction wrapper);
 	/// library.field, as in util.TraceLine
 	std::expected<void, std::string> WrapLibrary(const lua::Api& api, lua::lua_State* L, const char* library, const char* field,

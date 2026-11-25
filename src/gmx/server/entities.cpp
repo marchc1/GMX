@@ -113,6 +113,17 @@ namespace gmx::server
 		return (EngineFlags(entity) & DirtyAbsTransform) != 0;
 	}
 
+	void Entities::SetAbsTransformDirty(std::byte* entity)
+	{
+		*reinterpret_cast<std::int32_t*>(entity + binary_.engineFlagsOffset) |= DirtyAbsTransform;
+	}
+
+	bool Entities::HasParent(std::byte* entity) const
+	{
+		constexpr std::uint32_t InvalidHandle = 0xFFFFFFFF;
+		return *reinterpret_cast<const std::uint32_t*>(entity + binary_.moveParentOffset) != InvalidHandle;
+	}
+
 	std::int32_t Entities::EngineFlags(std::byte* entity) const
 	{
 		std::int32_t flags;

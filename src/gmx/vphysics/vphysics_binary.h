@@ -25,10 +25,22 @@ namespace gmx::vphysics
 
 		// CPhysicsObject::GetPosition and SetPosition, the float ones
 		using GetPositionFn = void (*)(void* object, float* position, float* angles);
+		/// matrix3x4_t out
+		using GetPositionMatrixFn = void (*)(void* object, float* matrix);
+		using SetPositionMatrixFn = void (*)(void* object, const float* matrix, bool teleport);
+		// HL matrix3x4_t -> IVP matrix (the origin through float metres), and an IVP matrix's rotation as a quaternion
+		using HlMatrixToIvpFn = void (*)(const float* matrix, IvpMatrix* out);
+		using MatrixToQuaternionFn = void (*)(IvpQuaternion* out, const IvpMatrix* matrix);
 		using SetPositionFn = void (*)(void* object, const float* position, const float* angles, bool teleport);
 
 		GetPositionFn getPosition = nullptr;
 		SetPositionFn setPosition = nullptr;
+		GetPositionMatrixFn getPositionMatrix = nullptr;
+		/// CPhysicsObject's vtable; slot 0 is its deleting destructor
+		const std::uintptr_t* objectVTable = nullptr;
+		SetPositionMatrixFn setPositionMatrix = nullptr;
+		HlMatrixToIvpFn hlMatrixToIvp = nullptr;
+		MatrixToQuaternionFn matrixToQuaternion = nullptr;
 
 		GetObjectMatrixFn getObjectMatrix = nullptr;
 		BeamToPositionFn beamToPosition = nullptr;

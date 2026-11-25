@@ -44,6 +44,11 @@ namespace gmx::vphysics
 
 		// IPhysicsObject slots, MSVC order (the symbolled Linux vphysics less its second destructor)
 		constexpr int GetPositionSlot = 47;
+		constexpr std::size_t GetPositionMatrixReach = 0x20;
+		// SetPositionMatrix: the matrix to IVP (lea rdx, [rsp+70h]; mov rcx, rdi), then its rotation to a quaternion
+		constexpr const char* SetPositionMatrixConversions = "48 8D 54 24 70 48 8B CF E8 ?? ?? ?? ?? 48 8D 54 24 70 48 8D 4C 24 50 E8";
+		constexpr std::size_t SetPositionMatrixToIvpCall = 8;
+		constexpr std::size_t SetPositionMatrixQuaternionCall = 23;
 		constexpr int GetGameDataSlot = 17;
 		// mov rax, [rcx + gameData]; ret
 		constexpr const char* GetGameData = "48 8B 41 ?? C3";
@@ -177,6 +182,35 @@ namespace gmx::vphysics
 		}
 		if (vtables.size() != 1)
 			return std::unexpected(std::format("{} vtables hold GetPosition, expected one", vtables.size()));
+
+		binary.objectVTable = reinterpret_cast<const std::uintptr_t*>(vtables.front());
+
+		// the slot after GetPosition, and the same object matrix
+		auto getPositionMatrix = reinterpret_cast<const std::uintptr_t*>(vtables.front())[GetPositionSlot + 1];
+		bool sameMatrix = false;
+		for (std::size_t at = 0; at + 5 <= GetPositionMatrixReach && !sameMatrix; ++at)
+		{
+			auto call = CallTarget(getPositionMatrix + at);
+			sameMatrix = call && *call == reinterpret_cast<std::uintptr_t>(binary.getObjectMatrix);
+		}
+		if (!sameMatrix)
+			return std::unexpected("CPhysicsObject::GetPositionMatrix doesn't look as expected");
+		binary.getPositionMatrix = reinterpret_cast<GetPositionMatrixFn>(getPositionMatrix);
+
+		// the slot before GetPosition
+		auto setPositionMatrix = reinterpret_cast<const std::uintptr_t*>(vtables.front())[GetPositionSlot - 1];
+		auto conversions = FindIn(After(setPositionMatrix, image), SetPositionMatrixConversions, "SetPositionMatrix conversions");
+		if (!conversions)
+			return std::unexpected(conversions.error());
+		for (Error error : {
+				 AssignCall(binary.hlMatrixToIvp, *conversions + SetPositionMatrixToIvpCall),
+				 AssignCall(binary.matrixToQuaternion, *conversions + SetPositionMatrixQuaternionCall),
+			 })
+		{
+			if (error)
+				return std::unexpected(*error);
+		}
+		binary.setPositionMatrix = reinterpret_cast<SetPositionMatrixFn>(setPositionMatrix);
 
 		auto getGameData = reinterpret_cast<const std::uintptr_t*>(vtables.front())[GetGameDataSlot];
 		auto signature = Signature::Parse(GetGameData);

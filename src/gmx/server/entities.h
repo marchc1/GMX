@@ -49,6 +49,8 @@ namespace gmx::server
 	public:
 		explicit Entities(const ServerBinary& binary) : binary_(binary) {}
 
+		const ServerBinary& Binary() const { return binary_; }
+
 		void Added(std::byte* entity, std::uint32_t handle);
 		void Removed(std::byte* entity, std::uint32_t handle);
 
@@ -64,6 +66,8 @@ namespace gmx::server
 		/// EFL_DIRTY_ABSTRANSFORM: m_vecAbsOrigin is stale until GetAbsOrigin recomputes it
 		bool AbsTransformDirty(std::byte* entity) const;
 		std::int32_t EngineFlags(std::byte* entity) const;
+		void SetAbsTransformDirty(std::byte* entity);
+		bool HasParent(std::byte* entity) const;
 		/// m_rgflCoordinateFrame, the game's float matrix3x4_t
 		float* CoordinateFrame(std::byte* entity) const;
 

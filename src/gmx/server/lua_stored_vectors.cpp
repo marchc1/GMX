@@ -1,0 +1,161 @@
+#include "gmx/server/lua_stored_vectors.h"
+
+#include "gmx/lua/userdata.h"
+#include "gmx/mirror/mirror.h"
+#include "gmx/server/entities.h"
+#include "gmx/server/lua_wrapping.h"
+
+#include <map>
+#include <optional>
+#include <string>
+#include <tuple>
+
+namespace gmx::server
+{
+	namespace
+	{
+		using lua::lua_State;
+		using namespace wrapping;
+
+		enum class Owner
+		{
+			/// argument 1 is an Entity
+			Entity,
+			/// argument 1 is a userdata (CTakeDamageInfo, CEffectData, CMoveData)
+			Userdata,
+		};
+
+		enum class Key
+		{
+			None,
+			/// argument 2 names the slot, a string or a number
+			Argument,
+		};
+
+		struct Store
+		{
+			const char* meta;
+			const char* setter;
+			const char* getter;
+			Owner owner;
+			Key key;
+			/// a second name for the same pair, or null
+			const char* aliasSetter = nullptr;
+			const char* aliasGetter = nullptr;
+		};
+
+		const Store Stores[] = {
+			{"Entity", "SetNW2Vector", "GetNW2Vector", Owner::Entity, Key::Argument, "SetNetworked2Vector", "GetNetworked2Vector"},
+			{"Entity", "SetDTVector", "GetDTVector", Owner::Entity, Key::Argument},
+			{"CTakeDamageInfo", "SetDamagePosition", "GetDamagePosition", Owner::Userdata, Key::None},
+			{"CTakeDamageInfo", "SetReportedPosition", "GetReportedPosition", Owner::Userdata, Key::None},
+			{"CEffectData", "SetOrigin", "GetOrigin", Owner::Userdata, Key::None},
+			{"CEffectData", "SetStart", "GetStart", Owner::Userdata, Key::None},
+			{"CMoveData", "SetConstraintCenter", "GetConstraintCenter", Owner::Userdata, Key::None},
+		};
+
+		// past this many, forget them all
+		constexpr std::size_t MaxKept = 1 << 16;
+
+		struct Kept
+		{
+			math::Vector3f floats;
+			math::Vector3d value;
+		};
+
+		using Slot = std::tuple<const Store*, const void*, std::string>;
+
+		std::map<Slot, Kept>& KeptValues()
+		{
+			static std::map<Slot, Kept> kept;
+			return kept;
+		}
+
+		const void* OwnerOf(lua_State* L, const Store& store)
+		{
+			if (store.owner == Owner::Userdata)
+				return lua::ValueAt(Lua(), L, 1);
+			auto handle = lua::EntityHandleAt(Lua(), L, 1);
+			auto entities = TrackedEntities();
+			return (entities && handle) ? entities->FromHandle(*handle) : nullptr;
+		}
+
+		std::optional<Slot> SlotOf(lua_State* L, const Store& store)
+		{
+			auto* owner = OwnerOf(L, store);
+			if (!owner)
+				return std::nullopt;
+			std::string key;
+			if (store.key == Key::Argument)
+			{
+				const auto& api = Lua();
+				if (api.type(L, 2) != lua::String && api.type(L, 2) != lua::Number)
+					return std::nullopt;
+				std::size_t length = 0;
+				// a number's string, the way Lua prints it, without converting the stack slot
+				if (api.type(L, 2) == lua::Number)
+					key = std::to_string(api.tonumber(L, 2));
+				else
+					key.assign(api.tolstring(L, 2, &length), length);
+			}
+			return Slot{&store, owner, std::move(key)};
+		}
+
+		int Setter(lua_State* L)
+		{
+			const auto& store = *static_cast<const Store*>(Lua().touserdata(L, Data));
+			auto slot = SlotOf(L, store);
+			auto value = VectorArgument(L, store.key == Key::Argument ? 3 : 2);
+			int results = CallOriginal(L);
+			if (!slot || !value)
+				return results;
+			auto& kept = KeptValues();
+			auto floats = mirror::Narrow(*value);
+			if (math::Vector3d(floats) == *value)
+			{
+				kept.erase(*slot);
+				return results;
+			}
+			if (kept.size() >= MaxKept)
+				kept.clear();
+			kept[*slot] = {floats, *value};
+			return results;
+		}
+
+		int Getter(lua_State* L)
+		{
+			const auto& store = *static_cast<const Store*>(Lua().touserdata(L, Data));
+			auto slot = SlotOf(L, store);
+			int results = CallOriginal(L);
+			auto vector = results >= 1 ? lua::VectorRef::At(Lua(), L, 1) : std::nullopt;
+			if (!slot || !vector)
+				return results;
+			auto& kept = KeptValues();
+			auto found = kept.find(*slot);
+			if (found != kept.end() && mirror::SameBits(found->second.floats, vector->Floats()))
+				vector->Set(found->second.value);
+			return results;
+		}
+	}
+
+	std::expected<void, std::string> InstallStoredVectors(const lua::Api& api, lua_State* L)
+	{
+		std::string missing;
+		auto wrap = [&](const char* meta, const char* field, lua::CFunction function, const Store& store) {
+			if (!field)
+				return;
+			if (auto wrapped = WrapWith(api, L, meta, field, function, &store); !wrapped)
+				missing += (missing.empty() ? "" : ", ") + wrapped.error();
+		};
+		for (const auto& store : Stores)
+		{
+			wrap(store.meta, store.setter, &Setter, store);
+			wrap(store.meta, store.getter, &Getter, store);
+			wrap(store.meta, store.aliasSetter, &Setter, store);
+			wrap(store.meta, store.aliasGetter, &Getter, store);
+		}
+		if (!missing.empty())
+			return std::unexpected(missing);
+		return {};
+	}
+}

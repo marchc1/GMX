@@ -7,6 +7,7 @@
 #include "gmx/platform/process.h"
 #include "gmx/platform/rtti.h"
 #include "gmx/server/entities.h"
+#include "gmx/server/entity_frame.h"
 #include "gmx/server/server_binary.h"
 #include "gmx/mirror/mirror.h"
 #include "gmx/vphysics/constraint_frames.h"
@@ -72,7 +73,11 @@ namespace gmx::server
 			state.originalOnAdd(list, handleEntity, handle);
 
 			if (auto entity = BaseEntityOf(state, handleEntity))
+			{
 				state.entities->Added(entity, HandleValue(handle));
+				if (auto* frame = EntityFrame::Active())
+					frame->Created(entity);
+			}
 		}
 
 		void OnRemoveEntityHook(void* list, void* handleEntity, const void* handle)
@@ -82,6 +87,8 @@ namespace gmx::server
 			{
 				if (state.monitor)
 					state.monitor->ForgetOwner(entity);
+				if (auto* frame = EntityFrame::Active())
+					frame->Removed(entity);
 				state.entities->Removed(entity, HandleValue(handle));
 			}
 
@@ -121,6 +128,20 @@ namespace gmx::server
 			auto entity = static_cast<std::byte*>(gameData);
 			if (!objects || !entity || !state.entities->Origins().Tracks(state.entities->AbsOrigin(entity)))
 				return;
+
+			// made in an entity frame: relative to it until it ends
+			if (auto* entityFrame = EntityFrame::Active(); entityFrame && !entityFrame->Suspended() && engine::FrameOrigin())
+			{
+				entityFrame->CreatedObject(object);
+				return;
+			}
+			// made in another frame, from positions relative to it
+			if (auto frame = engine::FrameOrigin())
+			{
+				auto pose = objects->GetPosition(object);
+				objects->SetPosition(object, *frame + pose.position, pose.angles, true);
+				return;
+			}
 
 			auto floatOrigin = *state.entities->AbsOrigin(entity);
 			// far out the game's float 0.0254 alone is inches off
@@ -260,6 +281,7 @@ namespace gmx::server
 		}
 
 		vphysics::SetObjectCreatedHandler(&ObjectCreated);
+		ConnectEntityFrames();
 		vphysics::SetGameDataPosition(&GameDataOrigin);
 
 		if (state.tracing)

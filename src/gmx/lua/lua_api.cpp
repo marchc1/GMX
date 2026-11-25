@@ -45,6 +45,7 @@ namespace gmx::lua
 		Resolve(luaShared, "lua_pushnil", api.pushnil, missing);
 		Resolve(luaShared, "lua_pushnumber", api.pushnumber, missing);
 		Resolve(luaShared, "lua_pushboolean", api.pushboolean, missing);
+		Resolve(luaShared, "lua_pushlightuserdata", api.pushlightuserdata, missing);
 		Resolve(luaShared, "lua_pushstring", api.pushstring, missing);
 		Resolve(luaShared, "lua_pushlstring", api.pushlstring, missing);
 		Resolve(luaShared, "lua_pushcclosure", api.pushcclosure, missing);

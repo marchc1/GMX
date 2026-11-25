@@ -55,6 +55,7 @@ namespace gmx::lua
 		void (*pushnil)(lua_State*) = nullptr;
 		void (*pushnumber)(lua_State*, double) = nullptr;
 		void (*pushboolean)(lua_State*, int) = nullptr;
+		void (*pushlightuserdata)(lua_State*, void*) = nullptr;
 		void (*pushstring)(lua_State*, const char*) = nullptr;
 		void (*pushlstring)(lua_State*, const char*, std::size_t) = nullptr;
 		void (*pushcclosure)(lua_State*, CFunction, int) = nullptr;

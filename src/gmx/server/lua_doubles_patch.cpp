@@ -9,6 +9,9 @@
 #include "gmx/memory/code.h"
 #include "gmx/platform/process.h"
 #include "gmx/server/lua_entity_functions.h"
+#include "gmx/server/lua_frame_functions.h"
+#include "gmx/server/lua_matrix_functions.h"
+#include "gmx/server/lua_stored_vectors.h"
 #include "gmx/server/lua_query_functions.h"
 #include "gmx/server/server_binary.h"
 
@@ -51,6 +54,12 @@ namespace gmx::server
 				return std::unexpected(std::format("entity functions: {}", entities.error()));
 			if (auto queries = InstallQueryFunctions(*api, L); !queries)
 				return std::unexpected(std::format("query functions: {}", queries.error()));
+			if (auto framed = InstallFramedFunctions(*api, L); !framed)
+				Log::Warning("lua: not wrapped: {}", framed.error());
+			if (auto matrices = InstallMatrixFunctions(*api, L); !matrices)
+				Log::Warning("lua: not wrapped: {}", matrices.error());
+			if (auto stored = InstallStoredVectors(*api, L); !stored)
+				Log::Warning("lua: not wrapped: {}", stored.error());
 
 			if (platform::HasLaunchOption(lua::TraceLuaOption))
 			{

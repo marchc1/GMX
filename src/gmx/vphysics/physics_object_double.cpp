@@ -1,5 +1,7 @@
 #include "gmx/vphysics/physics_object_double.h"
 
+#include <cstring>
+
 #include "gmx/math/vector.h"
 #include "gmx/memory/code.h"
 
@@ -70,6 +72,34 @@ namespace gmx::vphysics
 		float position[3];
 		binary_.getPosition(object, position, nullptr);
 		return {position[0], position[1], position[2]};
+	}
+
+	bool PhysicsObjectDouble::Shadowed(GamePhysicsObject* object) const
+	{
+		return FieldAt<void*>(object, binary_.shadowControllerOffset) != nullptr;
+	}
+
+	void PhysicsObjectDouble::SetPositionMatrix(GamePhysicsObject* object, const float* matrix, const math::Vector3d& position,
+		bool teleport) const
+	{
+		float rotation[12];
+		std::memcpy(rotation, matrix, sizeof(rotation));
+		rotation[3] = rotation[7] = rotation[11] = 0.0f;
+		IvpMatrix ivp;
+		binary_.hlMatrixToIvp(rotation, &ivp);
+		IvpQuaternion quaternion;
+		binary_.matrixToQuaternion(&quaternion, &ivp);
+		IvpPoint ivpPosition = ToIvpPosition(position);
+
+		void* ivpObject = IvpObject(object);
+		bool resetContacts = teleport && (FieldAt<std::uint32_t>(ivpObject, binary_.ivpFlagsOffset) & binary_.collisionsEnabledFlag);
+		using EnableCollisionsFn = void (*)(GamePhysicsObject*, bool);
+		auto enableCollisions = VirtualAt<EnableCollisionsFn>(object, binary_.enableCollisionsSlot);
+		if (resetContacts)
+			enableCollisions(object, false);
+		binary_.beamToPosition(ivpObject, &quaternion, &ivpPosition, 0);
+		if (resetContacts)
+			enableCollisions(object, true);
 	}
 
 	void PhysicsObjectDouble::SetPosition(GamePhysicsObject* object, const math::Vector3d& position, const math::Angle& angles,

@@ -2,8 +2,10 @@
 
 #include "gmx/engine/double_queries.h"
 #include "gmx/hooking/detour.h"
+#include "gmx/lua/lua_api.h"
 #include "gmx/platform/module.h"
 
+#include <atomic>
 #include <format>
 #include <optional>
 #include <tuple>
@@ -13,7 +15,6 @@ namespace gmx::lua
 {
 	namespace
 	{
-		struct lua_State;
 		using CallFn = void (*)(lua_State* L, int arguments, int results);
 		using PCallFn = int (*)(lua_State* L, int arguments, int results, int handler);
 
@@ -22,6 +23,7 @@ namespace gmx::lua
 			std::vector<Detour> detours;
 			CallFn call = nullptr;
 			PCallFn pcall = nullptr;
+			std::atomic<CallObserver> observer = nullptr;
 		};
 
 		State& Current()
@@ -30,17 +32,52 @@ namespace gmx::lua
 			return state;
 		}
 
+		/// Tells the observer, both ways
+		class Observed
+		{
+		public:
+			Observed() : observer_(Current().observer.load())
+			{
+				if (observer_)
+					observer_(true);
+			}
+			~Observed()
+			{
+				if (observer_)
+					observer_(false);
+			}
+			Observed(const Observed&) = delete;
+			Observed& operator=(const Observed&) = delete;
+
+		private:
+			CallObserver observer_;
+		};
+
 		void CallHook(lua_State* L, int arguments, int results)
 		{
 			engine::AbsoluteQueries absolute;
+			Observed observed;
 			Current().call(L, arguments, results);
 		}
 
 		int PCallHook(lua_State* L, int arguments, int results, int handler)
 		{
 			engine::AbsoluteQueries absolute;
+			Observed observed;
 			return Current().pcall(L, arguments, results, handler);
 		}
+	}
+
+	void SetCallObserver(CallObserver observer)
+	{
+		Current().observer = observer;
+	}
+
+	int PCallInFrame(lua_State* L, int arguments, int results)
+	{
+		if (auto pcall = Current().pcall)
+			return pcall(L, arguments, results, 0);
+		return LoadedApi()->pcall(L, arguments, results, 0);
 	}
 
 	std::expected<void, std::string> LuaCallsPatch::Apply(const ModuleImage& image)

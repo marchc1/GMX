@@ -16,4 +16,7 @@ namespace gmx::platform
 
 	/// Class name of a polymorphic object, as the compiler records it. Empty when it has no type record
 	std::string_view ClassNameOf(const void* object);
+
+	/// Whether the object's class is className or derives from it, by its type record
+	bool DerivesFrom(const void* object, std::string_view className);
 }

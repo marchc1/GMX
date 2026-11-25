@@ -168,6 +168,16 @@ namespace gmx::server
 			return std::unexpected(std::format("CBaseEntity::m_rgflCoordinateFrame: {}", coordinateFrame.error()));
 		binary.coordinateFrameOffset = *coordinateFrame;
 
+		auto localOrigin = FindDataDescOffset(image, "m_vecOrigin", FieldType::Vector);
+		if (!localOrigin)
+			return std::unexpected(std::format("CBaseEntity::m_vecOrigin: {}", localOrigin.error()));
+		binary.localOriginOffset = *localOrigin;
+
+		auto moveParent = FindDataDescOffset(image, "m_hMoveParent", FieldType::Unchecked);
+		if (!moveParent)
+			return std::unexpected(std::format("CBaseEntity::m_hMoveParent: {}", moveParent.error()));
+		binary.moveParentOffset = *moveParent;
+
 		auto initLuaClasses = FindUniqueIn(image.code, InitLuaClassesPattern, "InitLuaClasses");
 		if (!initLuaClasses)
 			return std::unexpected(initLuaClasses.error());

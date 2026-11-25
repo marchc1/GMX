@@ -15,6 +15,7 @@
 #include <format>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace gmx::server
@@ -206,6 +207,29 @@ namespace gmx::server
 			return true;
 		}
 
+	}
+
+	bool PoseBonesAgain(std::byte* entity)
+	{
+		const auto& state = Current();
+		if (!state.getBoneCache)
+			return false;
+		// per vtable, they're few
+		thread_local std::unordered_map<std::uintptr_t, bool> animating;
+		auto vtable = ReadAt<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(entity));
+		auto [known, added] = animating.try_emplace(vtable, false);
+		if (added)
+			known->second = platform::DerivesFrom(entity, "CBaseAnimating");
+		if (!known->second)
+			return false;
+		auto cache = static_cast<std::byte*>(state.getBoneCache(ReadAt<void*>(reinterpret_cast<std::uintptr_t>(entity + BoneCacheHandle))));
+		if (cache)
+			std::memcpy(cache, &BonesStale, sizeof(BonesStale));
+		return true;
+	}
+
+	namespace
+	{
 		struct Moved
 		{
 			std::unique_ptr<AtOrigin> scope;

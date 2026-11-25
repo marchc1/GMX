@@ -26,6 +26,9 @@ namespace gmx::server
 		static std::expected<CollisionPropertySites, std::string> Locate(const ModuleImage& image);
 	};
 
+	/// For an animating entity: its bones, posed again the next time they're asked for. False if it has none GMX knows
+	bool PoseBonesAgain(std::byte* entity);
+
 	class CollisionPropertyPatch final : public Patch
 	{
 	public:

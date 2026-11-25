@@ -18,6 +18,10 @@ namespace gmx::vphysics
 	/// One listener. Called inside creation, before the game has the object
 	void SetObjectCreatedHandler(ObjectCreatedHandler handler);
 
+	using ObjectDestroyedHandler = void (*)(GamePhysicsObject* object);
+	/// One listener. Called as an object is deleted, before anything of it is gone
+	void SetObjectDestroyedHandler(ObjectDestroyedHandler handler);
+
 	struct CreationSites
 	{
 		/// CreatePhysicsObject(env, collide, material, position, angles, params, static), behind CreatePolyObject(Static)
