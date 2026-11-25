@@ -1,5 +1,6 @@
 #include "gmx/platform/windows/pe_image.h"
 #include "gmx/vphysics/constraint_patch.h"
+#include "gmx/vphysics/constraint_solver_patch.h"
 #include "gmx/vphysics/creation_patch.h"
 #include "gmx/vphysics/hull_patch.h"
 #include "gmx/vphysics/impact_patch.h"
@@ -124,4 +125,15 @@ TEST_F(ShippedVPhysics, FindsConstraintCreationAndTheFloatPositionCalls)
 	ASSERT_TRUE(binary) << binary.error();
 	EXPECT_EQ(binary->gameDataOffset, 8);
 	EXPECT_TRUE(InCode(reinterpret_cast<const void*>(binary->setPosition)));
+}
+
+TEST_F(ShippedVPhysics, LocatesTheConstraintSolver)
+{
+	auto sites = gmx::vphysics::ConstraintSolverSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->solve - image_.base, 0x3C780u);
+	EXPECT_EQ(sites->bodiesOffset, 0x40);
+	EXPECT_EQ(sites->bodyCountOffset, 0x3A);
+	EXPECT_EQ(sites->coreOffset, 0xE8);
+	EXPECT_EQ(sites->coreOriginOffset, 0xF0);
 }

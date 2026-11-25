@@ -9,6 +9,7 @@
 #include "gmx/server/entities.h"
 #include "gmx/server/server_binary.h"
 #include "gmx/mirror/mirror.h"
+#include "gmx/vphysics/constraint_frames.h"
 #include "gmx/vphysics/creation_patch.h"
 #include "gmx/vphysics/position_patch.h"
 #include "gmx/vphysics/vphysics_patch.h"
@@ -118,8 +119,9 @@ namespace gmx::server
 				return;
 
 			auto floatOrigin = *state.entities->AbsOrigin(entity);
+			// far out the game's float 0.0254 alone is inches off
 			auto origin = state.entities->Origin(entity);
-			if (origin == math::Vector3d(floatOrigin))
+			if (origin == math::Vector3d(floatOrigin) && !vphysics::IsFar(origin))
 				return;
 
 			// ragdoll bones and the like aren't made at the entity origin
