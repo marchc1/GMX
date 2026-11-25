@@ -16,6 +16,10 @@ namespace gmx::engine
 
 	void SetElementBoundsProvider(ElementBoundsProvider provider);
 
+	/// Each element an entity search (box, sphere, point) finds in a query frame, before the engine gets it
+	using FoundInFrame = void (*)(void* entity);
+	void SetFoundInFrame(FoundInFrame found);
+
 	/// The world's bounds, as the engine gave them to the partition at map load
 	std::optional<partition::Bounds> MapBounds();
 

@@ -2,6 +2,7 @@
 
 #include "gmx/engine/double_queries.h"
 #include "gmx/hooking/detour.h"
+#include "gmx/memory/signature.h"
 #include "gmx/memory/code.h"
 #include "gmx/mirror/mirror.h"
 #include "gmx/vphysics/constraint_frames.h"
@@ -23,10 +24,14 @@ namespace gmx::vphysics
 		constexpr int ApplyForceOffsetSlot = 60;
 		constexpr int CalculateForceOffsetSlot = 62;
 		constexpr int CalculateVelocityOffsetSlot = 63;
+		// GetShadowPosition: where the object will be at the next PSI, from its core
+		constexpr int GetShadowPositionSlot = 69;
+		constexpr const char* GetShadowPositionPattern = "48 89 5C 24 08 57 48 81 EC A0 00 00 00 48 8B 49 10 48 8B DA 49 8B F8";
 
 		using GetVelocityAtPointFn = void (*)(void* object, const float* point, float* velocity);
 		using ApplyForceOffsetFn = void (*)(void* object, const float* force, const float* point);
 		using CalculateOffsetFn = void (*)(void* object, const float* force, const float* point, float* linear, float* angular);
+		using GetShadowPositionFn = int (*)(void* object, float* position, float* angles);
 
 		/// Whether it starts by loading the inches to metres scale, as the point calls do
 		bool ScalesToMetres(std::uintptr_t function)
@@ -63,6 +68,7 @@ namespace gmx::vphysics
 			ApplyForceOffsetFn originalApplyForceOffset = nullptr;
 			CalculateOffsetFn originalForceOffset = nullptr;
 			CalculateOffsetFn originalVelocityOffset = nullptr;
+			GetShadowPositionFn originalShadowPosition = nullptr;
 		};
 
 		State& Current()
@@ -210,6 +216,13 @@ namespace gmx::vphysics
 		{
 			CoreInFrame(object, [&] { Current().originalVelocityOffset(object, force, point, linear, angular); });
 		}
+
+		int GetShadowPositionHook(void* object, float* position, float* angles)
+		{
+			int result = 0;
+			CoreInFrame(object, [&] { result = Current().originalShadowPosition(object, position, angles); });
+			return result;
+		}
 	}
 
 	std::optional<math::Vector3d> EntityOriginBehind(GamePhysicsObject* object, const math::Vector3f& position)
@@ -288,6 +301,18 @@ namespace gmx::vphysics
 			state.pointDetours.push_back(std::move(*detour));
 			return {};
 		};
+		auto shadowPattern = Signature::Parse(GetShadowPositionPattern);
+		auto shadowPosition = binary->objectVTable[GetShadowPositionSlot];
+		if (!shadowPattern || !shadowPattern->MatchesStartOf({reinterpret_cast<const std::byte*>(shadowPosition), 0x20}))
+			return std::unexpected("IPhysicsObject::GetShadowPosition doesn't look as expected");
+		auto shadowDetour = Detour::Create(reinterpret_cast<void*>(shadowPosition), reinterpret_cast<void*>(&GetShadowPositionHook));
+		if (!shadowDetour)
+			return std::unexpected(shadowDetour.error());
+		state.originalShadowPosition = shadowDetour->Original<GetShadowPositionFn>();
+		if (auto enabled = shadowDetour->Enable(); !enabled)
+			return enabled;
+		state.pointDetours.push_back(std::move(*shadowDetour));
+
 		for (auto hooked : {
 				 pointHook(GetVelocityAtPointSlot, &GetVelocityAtPointHook, state.originalVelocityAtPoint),
 				 pointHook(ApplyForceOffsetSlot, &ApplyForceOffsetHook, state.originalApplyForceOffset),

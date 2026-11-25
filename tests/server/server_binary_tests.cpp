@@ -130,6 +130,10 @@ TEST_F(ShippedServer, FindsWhereWeaponsThink)
 	ASSERT_TRUE(sites) << sites.error();
 	EXPECT_EQ(sites->itemPostFrame - image_.base, 0x2FF630u);
 	EXPECT_EQ(sites->physgunSimulate - image_.base, 0x138B10u);
+	EXPECT_EQ(sites->grabSimulate - image_.base, 0x6D50C0u);
+	EXPECT_EQ(sites->updateObject - image_.base, 0x6D58A0u);
+	EXPECT_EQ(sites->playerUse - image_.base, 0x8B500u);
+	EXPECT_EQ(sites->pickupUse - image_.base, 0x6CDE50u);
 }
 
 TEST_F(ShippedServer, FindsRadiusDamage)

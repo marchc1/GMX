@@ -46,6 +46,7 @@ namespace gmx::engine
 			std::vector<Detour> detours;
 			InitFn originalInit = nullptr;
 			std::atomic<ElementBoundsProvider> provider = nullptr;
+			std::atomic<FoundInFrame> found = nullptr;
 			std::optional<partition::Bounds> map;
 		};
 
@@ -153,13 +154,16 @@ namespace gmx::engine
 		thread_local std::size_t Matches::depth_ = 0;
 
 		/// Enumerators can remove or hide what they're given, so each match is checked before it's passed on
-		void Enumerate(const std::vector<partition::Match>& matches, void* enumerator)
+		void Enumerate(const std::vector<partition::Match>& matches, void* enumerator, bool search = false)
 		{
 			auto enumElement = VirtualAt<EnumElementFn>(enumerator, 0);
+			auto found = search && FrameOrigin() ? Current().found.load() : nullptr;
 			for (const auto& match : matches)
 			{
 				if (!Grid().StillValid(match))
 					continue;
+				if (found)
+					found(match.entity);
 				if (enumElement(enumerator, match.entity) == IterationStop)
 					return;
 			}
@@ -262,7 +266,7 @@ namespace gmx::engine
 			QueryScope scope(mask);
 			Matches matches;
 			Grid().QueryBox(mask, {DoublePoint(mins), DoublePoint(maxs)}, matches.List());
-			Enumerate(matches.List(), enumerator);
+			Enumerate(matches.List(), enumerator, true);
 		}
 
 		void EnumerateInSphere(void*, int lists, const float* origin, float radius, bool, void* enumerator)
@@ -274,7 +278,7 @@ namespace gmx::engine
 			auto center = DoublePoint(origin);
 			math::Vector3d reach{radius, radius, radius};
 			Grid().QueryBox(mask, {center - reach, center + reach}, matches.List());
-			Enumerate(matches.List(), enumerator);
+			Enumerate(matches.List(), enumerator, true);
 		}
 
 		void EnumerateAlongRay(void*, int lists, const std::byte* ray, bool, void* enumerator)
@@ -304,7 +308,7 @@ namespace gmx::engine
 			QueryScope scope(mask);
 			Matches matches;
 			Grid().QueryPoint(mask, DoublePoint(point), matches.List());
-			Enumerate(matches.List(), enumerator);
+			Enumerate(matches.List(), enumerator, true);
 		}
 
 		void Init(void* self, const float* worldMin, const float* worldMax)
@@ -381,6 +385,11 @@ namespace gmx::engine
 	std::optional<partition::Bounds> MapBounds()
 	{
 		return Current().map;
+	}
+
+	void SetFoundInFrame(FoundInFrame found)
+	{
+		Current().found = found;
 	}
 
 	void SetElementBoundsProvider(ElementBoundsProvider provider)

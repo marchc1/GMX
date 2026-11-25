@@ -1,5 +1,6 @@
 #include "gmx/server/entity_frame.h"
 
+#include "gmx/engine/partition_patch.h"
 #include "gmx/lua/lua_calls_patch.h"
 #include "gmx/mirror/mirror.h"
 #include "gmx/server/collision_property_patch.h"
@@ -297,6 +298,11 @@ namespace gmx::server
 		vphysics::SetObjectDestroyedHandler([](vphysics::GamePhysicsObject* object) {
 			if (active)
 				active->DestroyedObject(object);
+		});
+		// what a search in the frame finds is read relative to it
+		engine::SetFoundInFrame([](void* entity) {
+			if (active && !active->Suspended())
+				active->Place(static_cast<std::byte*>(entity));
 		});
 		vphysics::SetFrameRelative([](const void* object) { return active && !active->Suspended() && active->MadeObject(object); });
 	}
