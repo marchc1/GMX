@@ -121,6 +121,8 @@ TEST_F(ShippedVPhysics, FindsConstraintCreationAndTheFloatPositionCalls)
 	EXPECT_EQ(sites->sliding - image_.base, 0xD600u);
 	EXPECT_EQ(sites->spring - image_.base, 0x216D0u);
 	EXPECT_EQ(sites->hingeAnchor - image_.base, 0x3B9A0u);
+	EXPECT_EQ(sites->pulley - image_.base, 0xD420u);
+	EXPECT_EQ(sites->pulleyInit - image_.base, 0x3BB30u);
 
 	auto binary = gmx::vphysics::VPhysicsBinary::Find(image_);
 	ASSERT_TRUE(binary) << binary.error();
@@ -137,6 +139,8 @@ TEST_F(ShippedVPhysics, LocatesTheConstraintSolver)
 	EXPECT_EQ(sites->bodyCountOffset, 0x3A);
 	EXPECT_EQ(sites->coreOffset, 0xE8);
 	EXPECT_EQ(sites->coreOriginOffset, 0xF0);
+	EXPECT_EQ(sites->constraintsOffset, 0x30);
+	EXPECT_EQ(sites->constraintCountOffset, 0x2A);
 }
 
 TEST_F(ShippedVPhysics, LocatesTheMindistSearches)

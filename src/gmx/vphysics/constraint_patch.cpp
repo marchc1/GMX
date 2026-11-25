@@ -5,13 +5,16 @@
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
 #include "gmx/vphysics/ivp.h"
+#include "gmx/vphysics/pulley_points.h"
 #include "gmx/vphysics/vphysics_patch.h"
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace gmx::vphysics
@@ -38,6 +41,7 @@ namespace gmx::vphysics
 			{"length", "48 8B C4 53 57 48 81 EC 88 00 00 00 F3 0F 10 1D ?? ?? ?? ?? 0F 57 C0 F3", &ConstraintSites::length},
 			{"ragdoll", "40 55 56 41 54 41 55 41 56 48 8D AC 24 70 FE FF FF 48 81 EC 90 02 00 00", &ConstraintSites::ragdoll},
 			{"sliding", "48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 55 41 54 41 55 41 56 41 57 48 8D 68 C8 48 81 EC 10", &ConstraintSites::sliding},
+			{"pulley", "48 8B C4 55 53 57 48 8D 68 A1 48 81 EC B0 00 00 00 F3 0F 10 1D ?? ?? ?? ?? 0F 57 C0 F3 0F 10 15", &ConstraintSites::pulley},
 		};
 
 		// sub_1800216D0(world, start, end, springparams_t*)
@@ -46,6 +50,15 @@ namespace gmx::vphysics
 		// sub_18003B9A0(template, index, const float* local): anchors[index + 1] = local
 		constexpr const char* AnchorPattern =
 			"41 8B 00 4C 63 CA 49 FF C1 49 C1 E1 05 41 89 04 09 41 8B 40 04 41 89 44 09 04 41 8B 40 08 41 89 44 09 08 C3";
+
+		// sub_18003BB30(pulley, blueprint): a flat copy, pulley points to +0x50 and +0x60
+		constexpr const char* PulleyInitPattern =
+			"8B 42 04 89 41 70 8B 42 08 89 41 74 8B 02 89 41 78 8B 42 0C 89 41 7C 8B 42 10 89 41 30 8B 42 14 89 41 34 "
+			"8B 42 18 89 41 38 8B 42 20 89 41 40 8B 42 24 89 41 44 8B 42 28 89 41 48 8B 42 30 89 41 50 8B 42 34 89 41 54 "
+			"8B 42 38 89 41 58 8B 42 40 89 41 60 8B 42 44 89 41 64 8B 42 48 89 41 68 0F B6 42 50 88 81 80 00 00 00 C3";
+
+		// CPhysicsConstraint::m_HkConstraint
+		constexpr std::ptrdiff_t HavanaConstraintOffset = 0x20;
 
 		// parameter layouts, from the shipped DLL's use of them
 		constexpr std::size_t Breakable = 24;
@@ -74,6 +87,12 @@ namespace gmx::vphysics
 			constexpr std::size_t WorldPosition = 0;
 			constexpr std::size_t WorldAxis = 12;
 		}
+		namespace Pulley
+		{
+			constexpr std::size_t PulleyPositions = Breakable;
+			constexpr std::size_t ObjectPositions = Breakable + 24;
+			constexpr std::size_t Total = Breakable + 48;
+		}
 		namespace Spring
 		{
 			constexpr std::size_t Start = 16;
@@ -84,6 +103,7 @@ namespace gmx::vphysics
 		using CreatorFn = void* (*)(void* world, GamePhysicsObject* reference, GamePhysicsObject* attached, void* group, std::byte* params);
 		using SpringFn = void* (*)(void* world, GamePhysicsObject* start, GamePhysicsObject* end, std::byte* params);
 		using AnchorFn = void (*)(void* hinge, int index, const float* local);
+		using PulleyInitFn = void (*)(void* pulley, const void* blueprint);
 
 		enum Kind
 		{
@@ -93,6 +113,7 @@ namespace gmx::vphysics
 			KindLength,
 			KindRagdoll,
 			KindSliding,
+			KindPulley,
 			Kinds,
 		};
 
@@ -102,6 +123,7 @@ namespace gmx::vphysics
 			std::array<CreatorFn, Kinds> originals{};
 			SpringFn originalSpring = nullptr;
 			AnchorFn originalAnchor = nullptr;
+			PulleyInitFn originalPulleyInit = nullptr;
 			std::atomic<ConstraintSourceProvider> provider = nullptr;
 		};
 
@@ -118,6 +140,14 @@ namespace gmx::vphysics
 			math::Vector3d world;
 		};
 		thread_local std::optional<HingeAnchors> hingeAnchors;
+
+		/// While a far pulley is being made: its points, and the Havana pulley once made
+		struct PendingPulley
+		{
+			std::array<IvpPoint, 2> points;
+			void* pulley = nullptr;
+		};
+		thread_local std::optional<PendingPulley> pendingPulley;
 
 		template <class T>
 		T Get(const std::byte* params, std::size_t offset)
@@ -276,12 +306,71 @@ namespace gmx::vphysics
 			return HingeAnchors{{pair.reference, pair.attached}, source->Origin()};
 		}
 
+		/// CPhysPulley's points are the entity's origin and its position2. Its length is addlength plus both sides measured
+		/// in float, the second times the entity's own gearratio, which is 0 unless set (the params carry 1)
+		std::optional<PendingPulley> FixPulley(const Pair& pair, std::byte* params)
+		{
+			auto source = Source();
+			if (!source || !source->position2)
+				return std::nullopt;
+
+			auto game = Get<std::array<math::Vector3f, 2>>(params, Pulley::PulleyPositions);
+			std::array<math::Vector3d, 2> points = {source->Origin(), *source->position2};
+			if (!CloseEnough(game[0], points[0], pair.Distance()) || !CloseEnough(game[1], points[1], pair.Distance()))
+				return std::nullopt;
+
+			auto objects = Get<std::array<math::Vector3f, 2>>(params, Pulley::ObjectPositions);
+			std::array<math::Vector3d, 2> ends = {math::VectorTransform(math::Vector3d(objects[0]), pair.reference),
+				math::VectorTransform(math::Vector3d(objects[1]), pair.attached)};
+			double gear = source->gearRatio.value_or(0.0);
+			double total = source->addLength.value_or(0.0) + math::Length(ends[0] - points[0]) + gear * math::Length(ends[1] - points[1]);
+			if (std::abs(Get<float>(params, Pulley::Total) - total) <= FloatSlack(pair.Distance()) * (2.0 + gear))
+				Put(params, Pulley::Total, static_cast<float>(total));
+
+			return PendingPulley{.points = {ToIvpPosition(points[0]), ToIvpPosition(points[1])}};
+		}
+
+		void* VTableOf(const void* object)
+		{
+			return ReadAt<void*>(reinterpret_cast<std::uintptr_t>(object));
+		}
+
+		void* MakePulley(void* world, GamePhysicsObject* reference, GamePhysicsObject* attached, void* group, std::byte* params,
+			const std::optional<Pair>& pair)
+		{
+			auto original = Current().originals[KindPulley];
+			pendingPulley = pair ? FixPulley(*pair, params) : std::nullopt;
+			auto constraint = original(world, reference, attached, group, params);
+			auto pending = std::exchange(pendingPulley, std::nullopt);
+
+			auto listed = constraint ? ReadAt<void*>(reinterpret_cast<std::uintptr_t>(constraint) + HavanaConstraintOffset) : nullptr;
+			if (!listed)
+				return constraint;
+			if (!pending || !pending->pulley)
+			{
+				ForgetPulley(listed);
+				return constraint;
+			}
+			RegisterPulley(listed, {.pulley = pending->pulley, .owner = constraint, .listedVTable = VTableOf(listed),
+				.pulleyVTable = VTableOf(pending->pulley), .points = pending->points});
+			return constraint;
+		}
+
+		void PulleyInitHook(void* pulley, const void* blueprint)
+		{
+			Current().originalPulleyInit(pulley, blueprint);
+			if (pendingPulley)
+				pendingPulley->pulley = pulley;
+		}
+
 		template <Kind kind>
 		void* CreatorHook(void* world, GamePhysicsObject* reference, GamePhysicsObject* attached, void* group, std::byte* params)
 		{
 			auto& state = Current();
 			auto original = state.originals[kind];
 			auto pair = params ? FarPair(reference, attached) : std::nullopt;
+			if constexpr (kind == KindPulley)
+				return MakePulley(world, reference, attached, group, params, pair);
 			if (!pair)
 				return original(world, reference, attached, group, params);
 
@@ -430,6 +519,11 @@ namespace gmx::vphysics
 		if (!anchor)
 			return std::unexpected(anchor.error());
 		sites.hingeAnchor = *anchor;
+
+		auto pulleyInit = FindUnique(image, PulleyInitPattern, "pulley init");
+		if (!pulleyInit)
+			return std::unexpected(pulleyInit.error());
+		sites.pulleyInit = *pulleyInit;
 		return sites;
 	}
 
@@ -448,6 +542,8 @@ namespace gmx::vphysics
 				 Hook(state, sites->length, &CreatorHook<KindLength>, o[KindLength]),
 				 Hook(state, sites->ragdoll, &CreatorHook<KindRagdoll>, o[KindRagdoll]),
 				 Hook(state, sites->sliding, &CreatorHook<KindSliding>, o[KindSliding]),
+				 Hook(state, sites->pulley, &CreatorHook<KindPulley>, o[KindPulley]),
+				 Hook(state, sites->pulleyInit, &PulleyInitHook, state.originalPulleyInit),
 				 Hook(state, sites->spring, &SpringHook, state.originalSpring),
 				 Hook(state, sites->hingeAnchor, &AnchorHook, state.originalAnchor),
 			 })

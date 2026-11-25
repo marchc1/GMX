@@ -25,6 +25,10 @@ namespace gmx::vphysics
 		std::optional<math::Vector3d> springAxis;
 		/// The rope's explicit "length", which wins over the measured one when positive
 		std::optional<double> length;
+		/// A pulley's second pulley point, the length it adds, and its gear ratio
+		std::optional<math::Vector3d> position2;
+		std::optional<double> addLength;
+		std::optional<double> gearRatio;
 
 		math::Vector3d Origin() const { return frame.Origin(); }
 	};

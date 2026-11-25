@@ -35,10 +35,11 @@ namespace gmx::server
 			{"CPhysLength", CreateConstraintSlot, 0xA8},
 			{"CPhysSlideConstraint", CreateConstraintSlot, 0x90},
 			{"CRagdollConstraint", CreateConstraintSlot, 0x78},
+			{"CPhysPulley", CreateConstraintSlot, 0xA0},
 			{"CPhysicsSpring", ActivateSlot, 0x68},
 		};
 		constexpr std::size_t ClassCount = std::size(Classes);
-		constexpr std::size_t FunctionReach = 0x400;
+		constexpr std::size_t FunctionReach = 0x600;
 
 		using CreateConstraintFn = void* (*)(std::byte* self, void* group, const void* info);
 		using ActivateFn = void (*)(std::byte* self);
@@ -84,6 +85,9 @@ namespace gmx::server
 				source.slideAxis = keyValues->Vector("slideaxis");
 				source.springAxis = keyValues->Vector("springaxis");
 				source.length = keyValues->Number("length");
+				source.position2 = keyValues->Vector("position2");
+				source.addLength = keyValues->Number("addlength");
+				source.gearRatio = keyValues->Number("gearratio");
 			}
 			return source;
 		}

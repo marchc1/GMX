@@ -89,5 +89,5 @@ TEST_F(ShippedServer, FindsWhereConstraintsAreMade)
 {
 	auto sites = gmx::server::ConstraintSourceSites::Locate(image_);
 	ASSERT_TRUE(sites) << sites.error();
-	EXPECT_EQ(sites->entries.size(), 7u);
+	EXPECT_EQ(sites->entries.size(), 8u);
 }

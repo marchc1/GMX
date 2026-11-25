@@ -4,6 +4,7 @@
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
 #include "gmx/vphysics/ivp.h"
+#include "gmx/vphysics/pulley_points.h"
 
 #include <algorithm>
 #include <array>
@@ -33,6 +34,13 @@ namespace gmx::vphysics
 		constexpr std::size_t SecondCoreField = 19;
 		constexpr std::size_t CoreOriginField = 28;
 
+		// Its setup loop over the constraints: the array, then the count
+		constexpr const char* ConstraintsPattern =
+			"48 8B 43 ?? 41 0F 28 DC 4C 8B C7 F3 44 0F 11 64 24 20 49 8B D6 48 89 7C 35 C0 48 8B 0C 06 48 8B 01 FF 50 18 "
+			"48 63 C8 41 FF C7 0F B7 43 ?? 48 8D";
+		constexpr std::size_t ConstraintsField = 3;
+		constexpr std::size_t ConstraintCountField = 45;
+
 		constexpr std::size_t SolveReach = 0x500;
 
 		using SolveFn = void (*)(void* system, void* info, void* unused);
@@ -42,6 +50,14 @@ namespace gmx::vphysics
 		{
 			Origin* origin;
 			Origin value;
+		};
+
+		using Floats = std::array<float, 3>;
+
+		struct SavedFloats
+		{
+			Floats* at;
+			Floats value;
 		};
 
 		struct State
@@ -86,6 +102,26 @@ namespace gmx::vphysics
 			return far;
 		}
 
+		/// Far pulleys' points, as they'd be with the bodies shifted
+		void ShiftPulleys(const ConstraintSolverSites& sites, void* system, const Origin& shift, std::vector<SavedFloats>& saved)
+		{
+			auto count = Field<std::uint16_t>(system, sites.constraintCountOffset);
+			auto constraints = Field<void**>(system, sites.constraintsOffset);
+			for (std::uint16_t i = 0; i < count; ++i)
+			{
+				auto pulley = constraints[i] ? ListedPulley(constraints[i]) : std::nullopt;
+				if (!pulley)
+					continue;
+				for (int k = 0; k < 2; ++k)
+				{
+					auto at = reinterpret_cast<Floats*>(static_cast<std::byte*>(pulley->pulley) + PulleyPointOffsets[k]);
+					saved.push_back({at, *at});
+					const auto& point = pulley->points[k];
+					*at = {static_cast<float>(point.x - shift[0]), static_cast<float>(point.y - shift[1]), static_cast<float>(point.z - shift[2])};
+				}
+			}
+		}
+
 		void SolveHook(void* system, void* info, void* unused)
 		{
 			const State& state = *Installed();
@@ -98,11 +134,16 @@ namespace gmx::vphysics
 
 			for (const SavedOrigin& s : saved)
 				*s.origin = {s.value[0] - (*shift)[0], s.value[1] - (*shift)[1], s.value[2] - (*shift)[2]};
+			thread_local std::vector<SavedFloats> pulleys;
+			pulleys.clear();
+			ShiftPulleys(state.sites, system, *shift, pulleys);
 
 			state.original(system, info, unused);
 
 			for (const SavedOrigin& s : saved)
 				*s.origin = s.value;
+			for (const SavedFloats& s : pulleys)
+				*s.at = s.value;
 		}
 
 		std::expected<std::uintptr_t, std::string> FindIn(std::span<const std::byte> code, const char* pattern, const char* what)
@@ -132,6 +173,9 @@ namespace gmx::vphysics
 		auto cores = FindIn(body, CoresPattern, "constraint system cores");
 		if (!cores)
 			return std::unexpected(cores.error());
+		auto constraints = FindIn(body, ConstraintsPattern, "constraint system constraints");
+		if (!constraints)
+			return std::unexpected(constraints.error());
 
 		ConstraintSolverSites sites{
 			.solve = *solve,
@@ -139,6 +183,8 @@ namespace gmx::vphysics
 			.bodyCountOffset = ReadAt<std::uint8_t>(*bodies + BodyCountField),
 			.coreOffset = ReadAt<std::int32_t>(*cores + CoreField),
 			.coreOriginOffset = ReadAt<std::int32_t>(*cores + CoreOriginField),
+			.constraintsOffset = ReadAt<std::uint8_t>(*constraints + ConstraintsField),
+			.constraintCountOffset = ReadAt<std::uint8_t>(*constraints + ConstraintCountField),
 		};
 		if (ReadAt<std::int32_t>(*cores + SecondCoreField) != sites.coreOffset)
 			return std::unexpected("constraint system solve reads two different core offsets");

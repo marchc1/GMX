@@ -38,6 +38,7 @@ add_library(gmx STATIC
 	gmx/vphysics/constraint_solver_patch.cpp
 	gmx/vphysics/mindist_patch.cpp
 	gmx/vphysics/position_patch.cpp
+	gmx/vphysics/pulley_points.cpp
 	gmx/vphysics/sleep_patch.cpp
 	gmx/vphysics/vphysics_binary.cpp
 	gmx/vphysics/vphysics_patch.cpp

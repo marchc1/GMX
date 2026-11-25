@@ -28,9 +28,12 @@ namespace gmx::vphysics
 		std::uintptr_t length = 0;
 		std::uintptr_t ragdoll = 0;
 		std::uintptr_t sliding = 0;
+		std::uintptr_t pulley = 0;
 		std::uintptr_t spring = 0;
 		/// Sets a hinge anchor from a local position in IVP metres
 		std::uintptr_t hingeAnchor = 0;
+		/// hk_Pulley_Constraint's init from its blueprint, for both its constructors
+		std::uintptr_t pulleyInit = 0;
 
 		static std::expected<ConstraintSites, std::string> Locate(const ModuleImage& image);
 	};
