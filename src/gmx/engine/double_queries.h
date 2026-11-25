@@ -4,6 +4,7 @@
 
 #include <optional>
 #include <span>
+#include <utility>
 
 // The engine's queries and traces take float Vectors and Ray_ts. A caller that has the doubles (a Lua wrapper)
 // says so for the length of its call, and the partition and traces take the doubles wherever they're handed
@@ -32,6 +33,8 @@ namespace gmx::engine
 	public:
 		explicit DoubleQuery(std::span<const math::Vector3d> points);
 		explicit DoubleQuery(const QueryRay& ray);
+		/// Floats a caller works out itself from its arguments, and the doubles they stand for
+		explicit DoubleQuery(std::span<const std::pair<math::Vector3f, math::Vector3d>> mapped);
 		~DoubleQuery();
 		DoubleQuery(const DoubleQuery&) = delete;
 		DoubleQuery& operator=(const DoubleQuery&) = delete;
@@ -39,6 +42,7 @@ namespace gmx::engine
 	private:
 		std::size_t points_ = 0;
 		std::size_t rays_ = 0;
+		std::size_t mapped_ = 0;
 	};
 
 	/// The double a query point stands for, or the float itself

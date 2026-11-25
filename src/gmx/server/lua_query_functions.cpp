@@ -245,6 +245,72 @@ namespace gmx::server
 		}
 	}
 
+	namespace
+	{
+		/// FindInCone(origin, normal, range, cosine): the entities in the box origin +- range whose centre lies within
+		/// the cone. Far out the box is given in double, and the cone is tested here in double instead of in float
+		int EntsFindInCone(lua_State* L)
+		{
+			const auto& api = Lua();
+			auto origin = VectorArgument(L, 1);
+			auto normal = VectorArgument(L, 2);
+			if (!origin || !normal || !AnyFar({*origin}) || api.type(L, 3) != lua::Number || api.type(L, 4) != lua::Number)
+				return CallOriginal(L);
+
+			// the stock box is a unit wider than the range
+			double range = api.tonumber(L, 3);
+			double cosine = api.tonumber(L, 4);
+			auto floatOrigin = mirror::Narrow(*origin);
+			auto floatRange = static_cast<float>(range) + 1.0f;
+			math::Vector3f lo{floatOrigin.x - floatRange, floatOrigin.y - floatRange, floatOrigin.z - floatRange};
+			math::Vector3f hi{floatOrigin.x + floatRange, floatOrigin.y + floatRange, floatOrigin.z + floatRange};
+			math::Vector3d reach{range + 1.0, range + 1.0, range + 1.0};
+			std::array box{std::pair{lo, *origin - reach}, std::pair{hi, *origin + reach}};
+
+			api.pushnumber(L, -2.0);
+			api.insert(L, 4);
+			api.remove(L, 5);
+			int results;
+			{
+				engine::DoubleQuery query(box);
+				results = CallOriginal(L);
+			}
+			if (results < 1 || api.type(L, 1) != lua::Table)
+				return results;
+
+			int found = 1;
+			api.createtable(L, 0, 0);
+			int kept = api.gettop(L);
+			int count = 0;
+			for (int i = 1;; ++i)
+			{
+				api.pushnumber(L, i);
+				api.rawget(L, found);
+				if (api.type(L, -1) == lua::Nil)
+				{
+					api.settop(L, kept);
+					break;
+				}
+				int entity = api.gettop(L);
+				if (auto center = MethodVector(L, entity, "WorldSpaceCenter"))
+				{
+					auto toward = *center - *origin;
+					double length = math::Length(toward);
+					double along = length > 0.0 ? math::Dot(toward, *normal) / length : 0.0;
+					if (along > cosine)
+					{
+						api.pushvalue(L, entity);
+						api.rawseti(L, kept, ++count);
+					}
+				}
+				api.settop(L, kept);
+			}
+			api.insert(L, 1);
+			api.settop(L, 1);
+			return 1;
+		}
+	}
+
 	std::expected<void, std::string> InstallQueryFunctions(const lua::Api& api, lua_State* L)
 	{
 		struct Wrapper
@@ -260,6 +326,7 @@ namespace gmx::server
 			{"ents", "FindInBox", EntsFindInBox},
 			{"ents", "FindAlongRay", EntsFindAlongRay},
 			{"ents", "FindInSphere", EntsFindInSphere},
+			{"ents", "FindInCone", EntsFindInCone},
 		};
 		for (const auto& [library, field, function] : Wrappers)
 		{

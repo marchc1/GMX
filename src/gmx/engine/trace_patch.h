@@ -10,7 +10,8 @@
 // relative to the double origin, then the trace is put back into world space. What's clipped is a fraction and a
 // normal, the same wherever the pair is.
 // Outside the map's bounds there's no world: stock already finds none there for a ray with a length, but far out a
-// ray can be shorter than a float step and comes to the BSP as a point in its solid outside
+// ray can be shorter than a float step and comes to the BSP as a point in its solid outside. A point out there is
+// empty too
 
 namespace gmx::engine
 {
@@ -28,6 +29,8 @@ namespace gmx::engine
 		/// CM_BoxTrace, the world part of TraceRay, and CM_ClearTrace
 		std::uintptr_t boxTrace = 0;
 		std::uintptr_t clearTrace = 0;
+		/// CM_PointContents, the world part of GetPointContents
+		std::uintptr_t pointContents = 0;
 
 		static std::expected<TraceSites, std::string> Locate(const ModuleImage& image);
 	};

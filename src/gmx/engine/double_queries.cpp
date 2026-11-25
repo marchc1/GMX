@@ -11,6 +11,7 @@ namespace gmx::engine
 	{
 		thread_local std::vector<math::Vector3d> points;
 		thread_local std::vector<QueryRay> rays;
+		thread_local std::vector<std::pair<math::Vector3f, math::Vector3d>> mapped;
 
 		math::Vector3f FloatsOf(const float* v)
 		{
@@ -51,10 +52,16 @@ namespace gmx::engine
 		rays.push_back(ray);
 	}
 
+	DoubleQuery::DoubleQuery(std::span<const std::pair<math::Vector3f, math::Vector3d>> given) : mapped_(given.size())
+	{
+		mapped.insert(mapped.end(), given.begin(), given.end());
+	}
+
 	DoubleQuery::~DoubleQuery()
 	{
 		points.resize(points.size() - points_);
 		rays.resize(rays.size() - rays_);
+		mapped.resize(mapped.size() - mapped_);
 	}
 
 	std::optional<math::Vector3d> RegisteredPoint(const float* v)
@@ -64,6 +71,11 @@ namespace gmx::engine
 		{
 			if (mirror::SameBits(mirror::Narrow(points[i]), given))
 				return points[i];
+		}
+		for (auto i = mapped.size(); i-- > 0;)
+		{
+			if (mirror::SameBits(mapped[i].first, given))
+				return mapped[i].second;
 		}
 		return std::nullopt;
 	}

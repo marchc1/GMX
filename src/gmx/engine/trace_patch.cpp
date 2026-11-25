@@ -39,6 +39,12 @@ namespace gmx::engine
 		constexpr const char* BoxTracePattern =
 			"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 40 45 0F B6 F1 41 8B E8 8B F2 48 8B F9 E8";
 
+		// IEngineTrace::GetPointContents, and in it the world's: CM_PointContents(point, 0)
+		constexpr int GetPointContentsSlot = 0;
+		constexpr const char* WorldContentsCallPattern = "33 D2 48 8B CD 4D 8B F0 E8";
+		constexpr std::size_t WorldContentsCall = 8;
+		constexpr const char* PointContentsPattern = "40 55 48 83 EC 40 83 3D ?? ?? ?? ?? 00 48 8B E9 75 08 33 C0";
+
 		// Ray_t
 		constexpr std::ptrdiff_t RayStart = 0x0;
 		constexpr std::ptrdiff_t RayDelta = 0x10;
@@ -64,6 +70,7 @@ namespace gmx::engine
 		using ClipFn = void (*)(void* self, const std::byte* ray, unsigned mask, void* collideable, std::byte* trace);
 		using BoxTraceFn = void (*)(const std::byte* ray, int headNode, int mask, bool computeEndpoint, std::byte* trace);
 		using ClearTraceFn = void (*)(std::byte* trace);
+		using PointContentsFn = int (*)(const float* point, int headNode);
 
 		struct State
 		{
@@ -71,6 +78,7 @@ namespace gmx::engine
 			ClipFn original = nullptr;
 			BoxTraceFn originalBoxTrace = nullptr;
 			ClearTraceFn clearTrace = nullptr;
+			PointContentsFn originalPointContents = nullptr;
 			std::atomic<CollideableToOriginFn> toOrigin = nullptr;
 			std::atomic<CollideableBackFn> back = nullptr;
 		};
@@ -161,6 +169,38 @@ namespace gmx::engine
 		}
 	}
 
+	namespace
+	{
+		int PointContentsHook(const float* point, int headNode)
+		{
+			auto& state = Current();
+			auto map = MapBounds();
+			auto at = DoublePoint(point);
+			partition::Bounds here{at, at};
+			if (!map || headNode != 0 || partition::Overlaps(here, *map) || partition::Overlaps(here, StockWorld))
+				return state.originalPointContents(point, headNode);
+			return 0;
+		}
+
+		std::expected<std::uintptr_t, std::string> CallAfter(std::uintptr_t function, const char* pattern, std::size_t call,
+			const char* target, const char* what)
+		{
+			auto callSignature = Signature::Parse(pattern);
+			auto targetSignature = Signature::Parse(target);
+			if (!callSignature || !targetSignature)
+				return std::unexpected(std::format("{}: signatures don't parse", what));
+			auto at = callSignature->FindUnique({reinterpret_cast<const std::byte*>(function), 0x200});
+			if (!at)
+				return std::unexpected(std::format("{}: {}", what, at.error()));
+			auto found = CallTarget(function + *at + call);
+			if (!found)
+				return std::unexpected(found.error());
+			if (!targetSignature->MatchesStartOf({reinterpret_cast<const std::byte*>(*found), 0x100}))
+				return std::unexpected(std::format("{} doesn't look as expected", what));
+			return *found;
+		}
+	}
+
 	void SetCollideableMover(CollideableToOriginFn toOrigin, CollideableBackFn back)
 	{
 		auto& state = Current();
@@ -198,7 +238,13 @@ namespace gmx::engine
 		if (!boxSignature->MatchesStartOf({reinterpret_cast<const std::byte*>(*boxTrace), 0x100}))
 			return std::unexpected("CM_BoxTrace doesn't look as expected");
 
-		return TraceSites{.clipRayToCollideable = function, .boxTrace = *boxTrace, .clearTrace = *clearTrace};
+		auto pointContents = CallAfter((*vtable)[GetPointContentsSlot], WorldContentsCallPattern, WorldContentsCall,
+			PointContentsPattern, "CM_PointContents");
+		if (!pointContents)
+			return std::unexpected(pointContents.error());
+
+		return TraceSites{.clipRayToCollideable = function, .boxTrace = *boxTrace, .clearTrace = *clearTrace,
+			.pointContents = *pointContents};
 	}
 
 	std::expected<void, std::string> TracePatch::Apply(const ModuleImage& image)
@@ -212,6 +258,8 @@ namespace gmx::engine
 		for (auto [target, hook, original] : {
 				 std::tuple{sites->clipRayToCollideable, reinterpret_cast<void*>(&ClipHook), reinterpret_cast<void**>(&state.original)},
 				 std::tuple{sites->boxTrace, reinterpret_cast<void*>(&BoxTraceHook), reinterpret_cast<void**>(&state.originalBoxTrace)},
+				 std::tuple{sites->pointContents, reinterpret_cast<void*>(&PointContentsHook),
+					 reinterpret_cast<void**>(&state.originalPointContents)},
 			 })
 		{
 			auto detour = Detour::Create(reinterpret_cast<void*>(target), hook);
