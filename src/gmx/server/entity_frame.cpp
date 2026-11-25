@@ -140,6 +140,7 @@ namespace gmx::server
 		// whatever reads its double meanwhile still gets it
 		entities_.AcceptOrigin(entity, entry.value);
 		entry.bones = PoseBonesAgain(entity);
+		entry.stored = StoredPositions::ToFrame(entity, origin_);
 		entry.active = true;
 		return true;
 	}
@@ -177,6 +178,8 @@ namespace gmx::server
 				local = abs;
 			PutTranslation(frame, abs);
 		}
+		StoredPositions::ToWorld(entry.entity, entry.stored, origin_);
+		entry.stored.clear();
 		entities_.AcceptOrigin(entry.entity, entry.value);
 		// and where it really is for everyone else
 		if (entry.bones)
@@ -204,6 +207,7 @@ namespace gmx::server
 			local = *abs;
 		PutTranslation(entities_.CoordinateFrame(entity), *abs);
 		entities_.AcceptOrigin(entity, value);
+		StoredPositions::CreatedToWorld(entity, origin_);
 		PoseBonesAgain(entity);
 	}
 

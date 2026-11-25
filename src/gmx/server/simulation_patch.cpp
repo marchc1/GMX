@@ -5,12 +5,15 @@
 #include "gmx/platform/rtti.h"
 #include "gmx/server/entities.h"
 #include "gmx/server/entity_frame.h"
+#include "gmx/server/stored_positions.h"
 #include "gmx/vphysics/constraint_frames.h"
 
+#include <cstring>
 #include <format>
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <vector>
 
 namespace gmx::server
 {
@@ -24,6 +27,17 @@ namespace gmx::server
 		// switch (GetMoveType())
 		constexpr const char* MoveTypeSwitchPattern = "44 0F B6 83 ?? ?? ?? ?? 41 83 F8 0B";
 		constexpr std::size_t PhysicsSimulateSize = 0x300;
+
+		// CBaseEntity's vtable: GetDataDescMap, `lea rax, map` then `ret`
+		constexpr int DataDescSlot = 11;
+		constexpr const char* DataDescPattern = "48 8D 05 ?? ?? ?? ?? C3";
+
+		// CAI_BaseNPC's vtable: GetEnemies, `mov rax, [rcx + m_pEnemies]` then `ret`
+		constexpr int GetEnemiesSlot = 0x11B8 / 8;
+		constexpr const char* GetEnemiesPattern = "48 8B 81 ?? ?? ?? ?? C3";
+
+		// what an NPC sees and goes for: players and NPCs within it are placed in its frame
+		constexpr double SightReach = 8192.0;
 
 		// if (!g_pGameRules) return; g_pGameRules->Damage_NoPhysicsForce(info.GetDamageType())
 		constexpr const char* TakeDamagePattern =
@@ -53,6 +67,8 @@ namespace gmx::server
 			// by vtable
 			std::unordered_map<const void*, bool> moves;
 			std::unordered_map<const void*, bool> grenades;
+			std::unordered_map<const void*, bool> actors;
+			std::unordered_map<const void*, bool> sounds;
 		};
 
 		State& Current()
@@ -84,14 +100,43 @@ namespace gmx::server
 			case MoveTypeNoclip:
 			case MoveTypeCustom:
 				return ByClass(state.moves, entity, [&] {
-					return !platform::DerivesFrom(entity, "CBasePlayer") && !platform::DerivesFrom(entity, "CAI_BaseNPC") &&
-						!platform::DerivesFrom(entity, "NextBotCombatCharacter");
+					return !platform::DerivesFrom(entity, "CBasePlayer") && !platform::DerivesFrom(entity, "NextBotCombatCharacter");
 				});
 			case MoveTypeVPhysics:
 				return ByClass(state.grenades, entity, [&] { return platform::DerivesFrom(entity, "CBaseGrenade"); });
 			default:
 				return false;
 			}
+		}
+
+		/// Players and NPCs: what AI looks at. And the sound entity: what it listens to, its sounds kept as stored
+		/// positions
+		bool IsActor(std::byte* entity)
+		{
+			return ByClass(Current().actors, entity, [&] {
+				return platform::DerivesFrom(entity, "CBasePlayer") || platform::DerivesFrom(entity, "CAI_BaseNPC") ||
+					platform::DerivesFrom(entity, "CSoundEnt");
+			});
+		}
+
+		bool IsSoundEnt(std::byte* entity)
+		{
+			return ByClass(Current().sounds, entity, [&] { return platform::DerivesFrom(entity, "CSoundEnt"); });
+		}
+
+		void PlaceActorsAround(EntityFrame& frame, Entities& entities, std::byte* npc, const math::Vector3d& origin)
+		{
+			std::vector<std::byte*> near;
+			entities.ForEach([&](std::byte* entity) {
+				if (entity == npc || !IsActor(entity) || !entities.Origins().Tracks(entities.AbsOrigin(entity)))
+					return;
+				auto offset = entities.Origin(entity) - origin;
+				if (offset.x * offset.x + offset.y * offset.y + offset.z * offset.z <= SightReach * SightReach ||
+					IsSoundEnt(entity))
+					near.push_back(entity);
+			});
+			for (auto* entity : near)
+				frame.Place(entity);
 		}
 
 		void PhysicsSimulateHook(std::byte* entity)
@@ -107,6 +152,8 @@ namespace gmx::server
 
 			EntityFrame frame(*entities, origin);
 			frame.Place(entity);
+			if (IsActor(entity))
+				PlaceActorsAround(frame, *entities, entity, origin);
 			state.originalSimulate(entity);
 		}
 
@@ -133,13 +180,29 @@ namespace gmx::server
 			moveTypeSwitch->FindAll(simulateBytes).size() != 1)
 			return std::unexpected("CBaseEntity::PhysicsSimulate doesn't look as expected");
 
+		auto dataDesc = (*baseEntity)[DataDescSlot];
+		auto dataDescPattern = Signature::Parse(DataDescPattern);
+		if (!dataDescPattern || !dataDescPattern->MatchesStartOf({reinterpret_cast<const std::byte*>(dataDesc), 8}))
+			return std::unexpected("CBaseEntity::GetDataDescMap doesn't look as expected");
+
+		auto npc = platform::FindVTable(image, "CAI_BaseNPC");
+		if (!npc)
+			return std::unexpected(npc.error());
+		auto getEnemies = (*npc)[GetEnemiesSlot];
+		auto enemiesPattern = Signature::Parse(GetEnemiesPattern);
+		if (!enemiesPattern || !enemiesPattern->MatchesStartOf({reinterpret_cast<const std::byte*>(getEnemies), 8}))
+			return std::unexpected("CAI_BaseNPC::GetEnemies doesn't look as expected");
+		std::int32_t enemies;
+		std::memcpy(&enemies, reinterpret_cast<const std::byte*>(getEnemies) + 3, sizeof(enemies));
+
 		auto damagePattern = Signature::Parse(TakeDamagePattern);
 		if (!damagePattern)
 			return std::unexpected(damagePattern.error());
 		auto damage = damagePattern->FindUnique(image.code);
 		if (!damage)
 			return std::unexpected(std::format("CBaseEntity::TakeDamage: {}", damage.error()));
-		return SimulationSites{.physicsSimulate = simulate, .takeDamage = reinterpret_cast<std::uintptr_t>(image.code.data()) + *damage};
+		return SimulationSites{.physicsSimulate = simulate, .takeDamage = reinterpret_cast<std::uintptr_t>(image.code.data()) + *damage,
+			.enemiesOffset = enemies};
 	}
 
 	std::expected<void, std::string> SimulationPatch::Apply(const ModuleImage& image)
@@ -158,6 +221,7 @@ namespace gmx::server
 			return std::unexpected(damage.error());
 		auto& state = Current();
 		state.moveTypeOffset = binary->moveTypeOffset;
+		StoredPositions::Configure(DataDescSlot, binary->absOriginOffset, sites->enemiesOffset);
 		state.originalSimulate = simulate->Original<PhysicsSimulateFn>();
 		state.originalDamage = damage->Original<TakeDamageFn>();
 		if (auto enabled = damage->Enable(); !enabled)

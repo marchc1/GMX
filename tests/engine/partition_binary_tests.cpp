@@ -1,4 +1,5 @@
 #include "gmx/engine/partition_binary.h"
+#include "gmx/engine/pvs_patch.h"
 #include "gmx/engine/trace_patch.h"
 #include "gmx/platform/windows/pe_image.h"
 
@@ -56,6 +57,14 @@ TEST_F(ShippedEngine, FindsTheSpatialPartition)
 	EXPECT_EQ(binary->mdlEndLockSlot, 0xD8);
 	EXPECT_EQ(binary->rayExtentsOffset, 0x30);
 	EXPECT_EQ(binary->rayIsSweptOffset, 0x41);
+}
+
+TEST_F(ShippedEngine, FindsThePvsChecks)
+{
+	auto sites = gmx::engine::PvsSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->originInPvs - image_.base, 0x173D10u);
+	EXPECT_EQ(sites->boxInPvs - image_.base, 0x173D80u);
 }
 
 TEST_F(ShippedEngine, FindsTheTraceClipAndWorldTrace)

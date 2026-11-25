@@ -1,6 +1,7 @@
 #include "gmx/patches.h"
 
 #include "gmx/engine/partition_patch.h"
+#include "gmx/engine/pvs_patch.h"
 #include "gmx/engine/trace_patch.h"
 #include "gmx/lua/lua_calls_patch.h"
 #include "gmx/lua/userdata_patch.h"
@@ -49,6 +50,7 @@ namespace gmx
 		registry.Add(std::make_unique<vphysics::ShadowPatch>());
 		registry.Add(std::make_unique<engine::PartitionPatch>());
 		registry.Add(std::make_unique<engine::TracePatch>());
+		registry.Add(std::make_unique<engine::PvsPatch>());
 		registry.Add(std::make_unique<server::CoordLimitPatch>());
 		registry.Add(std::make_unique<server::EntitiesPatch>());
 		registry.Add(std::make_unique<server::LuaDoublesPatch>());

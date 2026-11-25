@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gmx/engine/double_queries.h"
+#include "gmx/server/stored_positions.h"
 #include "gmx/math/vector.h"
 
 #include <array>
@@ -15,6 +16,7 @@
 // - Anything that reads a placed entity's double meanwhile still gets it. If the call moves one, its new place is
 //   taken relative to the frame.
 // - Entities made during the frame are taken as relative to it too, and moved out to world space at the end.
+// - What a placed entity stores for later (server/stored_positions.h) is relative to the frame too.
 // - Lua called from inside sees the world as it is: the frame is suspended for it (lua_calls_patch).
 // This is NOT thread safe: entities belong to the game thread
 
@@ -64,6 +66,7 @@ namespace gmx::server
 			math::Vector3f savedAbs;
 			math::Vector3f savedLocal;
 			std::array<float, 3> savedTranslation{};
+			std::vector<StoredPositions::Moved> stored;
 			math::Vector3f placedAbs;
 			bool localIsAbs = false;
 			bool dirty = false;

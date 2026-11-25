@@ -5,6 +5,7 @@ add_library(gmx STATIC
 	gmx/engine/partition_binary.cpp
 	gmx/engine/double_queries.cpp
 	gmx/engine/partition_patch.cpp
+	gmx/engine/pvs_patch.cpp
 	gmx/engine/trace_patch.cpp
 	gmx/fatal.cpp
 	gmx/log.cpp
@@ -42,6 +43,7 @@ add_library(gmx STATIC
 	gmx/server/collision_property_patch.cpp
 	gmx/server/server_binary.cpp
 	gmx/server/simulation_patch.cpp
+	gmx/server/stored_positions.cpp
 	gmx/server/explosions_patch.cpp
 	gmx/server/weapons_patch.cpp
 	gmx/vphysics/broadphase_patch.cpp

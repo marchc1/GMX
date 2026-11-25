@@ -6,6 +6,7 @@
 #include "gmx/mirror/mirror.h"
 #include "gmx/server/entities.h"
 #include "gmx/server/lua_wrapping.h"
+#include "gmx/server/stored_positions.h"
 #include "gmx/server/movement_patch.h"
 #include "gmx/vphysics/constraint_frames.h"
 #include "gmx/vphysics/vphysics_patch.h"
@@ -151,6 +152,32 @@ namespace gmx::server
 			int results = CallOriginal(L);
 			if (world && entities->FromHandle(*handle) == entity && SameWithinFloat(*entities->AbsOrigin(entity), *target))
 				entities->AcceptOrigin(entity, *target);
+			return results;
+		}
+
+		/// An NPC position setter: the AI stores the float, and the double is kept beside it. data: the Vector's index
+		int NpcStoredSetter(lua_State* L)
+		{
+			auto index = static_cast<int>(reinterpret_cast<std::uintptr_t>(Lua().touserdata(L, Data)));
+			auto entity = EntityArgument(L, 1);
+			auto value = VectorArgument(L, index);
+			int results = CallOriginal(L);
+			if (entity && value && vphysics::IsFar(*value))
+				StoredPositions::KeepMatching(entity, *value);
+			return results;
+		}
+
+		/// ...and a getter gives it back
+		int NpcStoredGetter(lua_State* L)
+		{
+			auto entity = EntityArgument(L, 1);
+			int results = CallOriginal(L);
+			auto vector = results >= 1 ? lua::VectorRef::At(Lua(), L, 1) : std::nullopt;
+			if (entity && vector)
+			{
+				if (auto kept = StoredPositions::MatchingKept(entity, vector->Floats()))
+					vector->Set(*kept);
+			}
 			return results;
 		}
 
@@ -527,6 +554,17 @@ namespace gmx::server
 		for (const auto& [meta, field, function] : Wrappers)
 		{
 			if (auto wrapped = Wrap(api, L, meta, field, function); !wrapped)
+				return wrapped;
+		}
+
+		for (auto [field, index] : {std::pair{"SetLastPosition", 2}, std::pair{"NavSetGoalPos", 2}, std::pair{"UpdateEnemyMemory", 3}})
+		{
+			if (auto wrapped = WrapWith(api, L, "NPC", field, NpcStoredSetter, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(index))); !wrapped)
+				return wrapped;
+		}
+		for (auto field : {"GetLastPosition", "GetEnemyLastKnownPos", "GetEnemyLastSeenPos"})
+		{
+			if (auto wrapped = Wrap(api, L, "NPC", field, NpcStoredGetter); !wrapped)
 				return wrapped;
 		}
 

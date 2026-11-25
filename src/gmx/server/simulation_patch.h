@@ -8,7 +8,9 @@
 // Far entities that move themselves (missiles, bolts, Lua entities on MOVETYPE_FLY) trace and step from their floats,
 // 1024-unit steps at 2^33. They move and think in an entity frame at their double origin, as do grenades, whose timer
 // detonates them from a trace (server/entity_frame.h).
-// NOTE: NPCs and nextbots aren't framed. Their AI keeps other entities' positions as floats
+// NPCs think in one too, with the players and NPCs they could see placed, and what they keep for later (their route,
+// where they saw their enemy) relative to it (server/stored_positions.h).
+// NOTE: nextbots aren't framed yet
 // Damage taken inside a frame places the victim first, so what it does about it (breaking, exploding) is relative too
 
 namespace gmx::server
@@ -19,6 +21,8 @@ namespace gmx::server
 		std::uintptr_t physicsSimulate = 0;
 		/// CBaseEntity::TakeDamage(const CTakeDamageInfo&)
 		std::uintptr_t takeDamage = 0;
+		/// CAI_BaseNPC::m_pEnemies
+		std::ptrdiff_t enemiesOffset = 0;
 
 		static std::expected<SimulationSites, std::string> Locate(const ModuleImage& image);
 	};

@@ -151,4 +151,5 @@ TEST_F(ShippedServer, FindsWhereEntitiesSimulate)
 	ASSERT_TRUE(sites) << sites.error();
 	EXPECT_EQ(sites->physicsSimulate - image_.base, 0x3CD120u);
 	EXPECT_EQ(sites->takeDamage - image_.base, 0x2E90E0u);
+	EXPECT_EQ(sites->enemiesOffset, 0x2548);
 }
