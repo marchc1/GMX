@@ -57,6 +57,14 @@ namespace gmx::server
 		/// Null for handles that aren't a live entity
 		std::byte* FromHandle(std::uint32_t handle) const;
 
+		/// NOTE: visit can't add or remove entities
+		template <class Visit>
+		void ForEach(Visit&& visit) const
+		{
+			for (const auto& [handle, entity] : byHandle_)
+				visit(entity);
+		}
+
 		math::Vector3f* AbsOrigin(std::byte* entity) const;
 		/// IPhysicsObject*, null without one
 		void* PhysicsObject(std::byte* entity) const;

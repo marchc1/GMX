@@ -6,6 +6,7 @@
 #include "gmx/server/collision_property_patch.h"
 #include "gmx/server/movement_patch.h"
 #include "gmx/server/player_physics_patch.h"
+#include "gmx/server/explosions_patch.h"
 #include "gmx/server/weapons_patch.h"
 
 #include <gtest/gtest.h>
@@ -128,4 +129,12 @@ TEST_F(ShippedServer, FindsWhereWeaponsThink)
 	ASSERT_TRUE(sites) << sites.error();
 	EXPECT_EQ(sites->itemPostFrame - image_.base, 0x2FF630u);
 	EXPECT_EQ(sites->physgunSimulate - image_.base, 0x138B10u);
+}
+
+TEST_F(ShippedServer, FindsRadiusDamage)
+{
+	auto sites = gmx::server::ExplosionsSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->radiusDamage - image_.base, 0x2C37D0u);
+	EXPECT_EQ(sites->insertSound - image_.base, 0x455E20u);
 }

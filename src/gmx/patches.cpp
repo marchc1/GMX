@@ -12,6 +12,7 @@
 #include "gmx/server/movement_patch.h"
 #include "gmx/server/player_physics_patch.h"
 #include "gmx/server/weapons_patch.h"
+#include "gmx/server/explosions_patch.h"
 #include "gmx/vphysics/broadphase_patch.h"
 #include "gmx/vphysics/constraint_patch.h"
 #include "gmx/vphysics/constraint_solver_patch.h"
@@ -51,6 +52,7 @@ namespace gmx
 		registry.Add(std::make_unique<server::MovementPatch>());
 		registry.Add(std::make_unique<server::PlayerPhysicsPatch>());
 		registry.Add(std::make_unique<server::WeaponsPatch>());
+		registry.Add(std::make_unique<server::ExplosionsPatch>());
 		registry.Add(std::make_unique<lua::UserdataPatch>());
 		registry.Add(std::make_unique<lua::LuaCallsPatch>());
 	}

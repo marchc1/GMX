@@ -67,6 +67,8 @@ namespace gmx::server
 			{.meta = "Vehicle", .name = "GetVehicleViewPosition", .results = Arg(1)},
 			{.meta = "Vehicle", .name = "CheckExitPoint", .results = Arg(1)},
 			{.library = "util", .name = "IsInWorld", .points = Arg(1), .atSelf = false},
+			{.library = "util", .name = "BlastDamage", .points = Arg(3), .atSelf = false},
+			{.library = "util", .name = "BlastDamageInfo", .points = Arg(2), .atSelf = false},
 			{.library = "util", .name = "DistanceToLine", .points = Args({1, 2, 3}), .results = Arg(2), .atSelf = false},
 			{.library = "util", .name = "IntersectRayWithOBB", .points = Args({1, 3}), .results = Arg(1), .atSelf = false},
 			{.library = "util", .name = "IntersectRayWithPlane", .points = Args({1, 3}), .results = Arg(1), .atSelf = false},
