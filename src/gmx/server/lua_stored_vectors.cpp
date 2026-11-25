@@ -4,7 +4,9 @@
 #include "gmx/mirror/mirror.h"
 #include "gmx/server/entities.h"
 #include "gmx/server/lua_wrapping.h"
+#include "gmx/vphysics/contact_point_patch.h"
 
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <optional>
@@ -164,6 +166,27 @@ namespace gmx::server
 		if (kept.size() >= MaxKept)
 			kept.clear();
 		kept[Slot{&DamageStore(reported), info, std::string{}}] = {mirror::Narrow(position), position};
+	}
+
+	void ContactPointsToDouble(lua_State* L, int arguments)
+	{
+		if (!vphysics::HasRecentContactPoints())
+			return;
+		vphysics::AgeRecentContactPoints();
+		const auto& api = Lua();
+		int top = api.gettop(L);
+		for (int i = std::max(top - arguments + 1, 1); i <= top; ++i)
+		{
+			if (api.type(L, i) != lua::Table)
+				continue;
+			api.getfield(L, i, "HitPos");
+			if (auto vector = lua::VectorRef::At(api, L, -1))
+			{
+				if (auto value = vphysics::RecentContactPoint(vector->Floats()))
+					vector->Set(*value);
+			}
+			api.settop(L, top);
+		}
 	}
 
 	std::optional<math::Vector3d> DamagePosition(const void* info, bool reported)

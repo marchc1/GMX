@@ -11,11 +11,13 @@
 #include "gmx/server/lua_doubles_patch.h"
 #include "gmx/server/movement_patch.h"
 #include "gmx/server/player_physics_patch.h"
+#include "gmx/server/simulation_patch.h"
 #include "gmx/server/weapons_patch.h"
 #include "gmx/server/explosions_patch.h"
 #include "gmx/vphysics/broadphase_patch.h"
 #include "gmx/vphysics/constraint_patch.h"
 #include "gmx/vphysics/constraint_solver_patch.h"
+#include "gmx/vphysics/contact_point_patch.h"
 #include "gmx/vphysics/creation_patch.h"
 #include "gmx/vphysics/position_patch.h"
 #include "gmx/vphysics/shadow_patch.h"
@@ -43,6 +45,7 @@ namespace gmx
 		registry.Add(std::make_unique<vphysics::BroadphasePatch>());
 		registry.Add(std::make_unique<vphysics::VehiclePatch>());
 		registry.Add(std::make_unique<vphysics::PositionPatch>());
+		registry.Add(std::make_unique<vphysics::ContactPointPatch>());
 		registry.Add(std::make_unique<vphysics::ShadowPatch>());
 		registry.Add(std::make_unique<engine::PartitionPatch>());
 		registry.Add(std::make_unique<engine::TracePatch>());
@@ -55,6 +58,7 @@ namespace gmx
 		registry.Add(std::make_unique<server::PlayerPhysicsPatch>());
 		registry.Add(std::make_unique<server::WeaponsPatch>());
 		registry.Add(std::make_unique<server::ExplosionsPatch>());
+		registry.Add(std::make_unique<server::SimulationPatch>());
 		registry.Add(std::make_unique<lua::UserdataPatch>());
 		registry.Add(std::make_unique<lua::LuaCallsPatch>());
 	}

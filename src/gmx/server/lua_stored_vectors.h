@@ -17,5 +17,8 @@ namespace gmx::server
 	/// The double behind it, while its float is still that
 	std::optional<math::Vector3d> DamagePosition(const void* info, bool reported);
 
+	/// A collision table's HitPos (PhysicsCollide) in double, among the arguments of a Lua call about to start
+	void ContactPointsToDouble(lua::lua_State* L, int arguments);
+
 	std::expected<void, std::string> InstallStoredVectors(const lua::Api& api, lua::lua_State* L);
 }

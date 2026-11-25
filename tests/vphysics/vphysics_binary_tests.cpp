@@ -2,6 +2,7 @@
 #include "gmx/vphysics/broadphase_patch.h"
 #include "gmx/vphysics/constraint_patch.h"
 #include "gmx/vphysics/constraint_solver_patch.h"
+#include "gmx/vphysics/contact_point_patch.h"
 #include "gmx/vphysics/creation_patch.h"
 #include "gmx/vphysics/hull_patch.h"
 #include "gmx/vphysics/impact_patch.h"
@@ -182,4 +183,11 @@ TEST_F(ShippedVPhysics, FindsTheVehicleControllers)
 	ASSERT_TRUE(sites) << sites.error();
 	EXPECT_EQ(sites->forceSimulate - image_.base, 0x922D0u);
 	EXPECT_EQ(sites->airboatSimulate - image_.base, 0x7960u);
+}
+
+TEST_F(ShippedVPhysics, FindsTheContactPoint)
+{
+	auto sites = gmx::vphysics::ContactPointSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->getContactPoint - image_.base, 0x13550u);
 }

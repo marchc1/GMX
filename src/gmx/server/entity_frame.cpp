@@ -5,12 +5,14 @@
 #include "gmx/server/collision_property_patch.h"
 #include "gmx/server/entities.h"
 #include "gmx/server/frame_arguments.h"
+#include "gmx/server/lua_stored_vectors.h"
 #include "gmx/vphysics/creation_patch.h"
 #include "gmx/vphysics/physics_object_double.h"
 #include "gmx/vphysics/position_patch.h"
 #include "gmx/vphysics/vphysics_patch.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace gmx::server
 {
@@ -33,6 +35,12 @@ namespace gmx::server
 			return *reinterpret_cast<math::Vector3f*>(entity + offset);
 		}
 
+		template <class Vector>
+		double Largest(const Vector& v)
+		{
+			return std::max({std::abs(double(v.x)), std::abs(double(v.y)), std::abs(double(v.z))});
+		}
+
 		void PutTranslation(float* frame, const math::Vector3f& origin)
 		{
 			frame[Translation[0]] = origin.x;
@@ -44,6 +52,7 @@ namespace gmx::server
 		{
 			if (entering)
 			{
+				ContactPointsToDouble(L, arguments);
 				auto* frame = (active && !active->Suspended()) ? active : nullptr;
 				Suspension suspension{frame, {}};
 				if (frame)
@@ -141,11 +150,16 @@ namespace gmx::server
 		entry.active = false;
 		auto localOffset = entities_.Binary().localOriginOffset;
 		auto& abs = *entities_.AbsOrigin(entry.entity);
+		auto& local = FloatsAt(entry.entity, localOffset);
 		auto* frame = entities_.CoordinateFrame(entry.entity);
-		if (mirror::SameBits(abs, entry.placedAbs))
+		bool absMoved = !mirror::SameBits(abs, entry.placedAbs);
+		// SetLocalOrigin leaves the abs origin stale
+		bool unparented = entry.localIsAbs && !entities_.HasParent(entry.entity);
+		bool localMoved = unparented && !mirror::SameBits(local, entry.placedAbs);
+		if (!absMoved && !localMoved)
 		{
 			abs = entry.savedAbs;
-			FloatsAt(entry.entity, localOffset) = entry.savedLocal;
+			local = entry.savedLocal;
 			for (std::size_t i = 0; i < 3; ++i)
 				frame[Translation[i]] = entry.savedTranslation[i];
 			// worked out from the placed one meanwhile: again from the real one
@@ -155,10 +169,11 @@ namespace gmx::server
 		else
 		{
 			// the call moved it
-			entry.value = Absolute(abs);
+			bool stale = entities_.AbsTransformDirty(entry.entity);
+			entry.value = Absolute((localMoved && (stale || !absMoved)) ? local : abs);
 			abs = mirror::Narrow(entry.value);
-			if (entry.localIsAbs)
-				FloatsAt(entry.entity, localOffset) = abs;
+			if (unparented)
+				local = abs;
 			PutTranslation(frame, abs);
 		}
 		entities_.AcceptOrigin(entry.entity, entry.value);
@@ -173,11 +188,19 @@ namespace gmx::server
 		if (!entities_.Origins().Tracks(abs))
 			return;
 		auto localOffset = entities_.Binary().localOriginOffset;
-		bool localIsAbs = !entities_.HasParent(entity) && mirror::SameBits(FloatsAt(entity, localOffset), *abs);
-		auto value = Absolute(*abs);
+		auto& local = FloatsAt(entity, localOffset);
+		bool parented = entities_.HasParent(entity);
+		// a stale transform: its abs origin isn't worked out yet, the local one is where it is
+		bool stale = !parented && entities_.AbsTransformDirty(entity);
+		const auto& relative = stale ? local : *abs;
+		// made from something the frame didn't place
+		if (Largest(relative) > Largest(origin_) * 0.5)
+			return;
+		bool localIsAbs = stale || (!parented && mirror::SameBits(local, *abs));
+		auto value = Absolute(relative);
 		*abs = mirror::Narrow(value);
 		if (localIsAbs)
-			FloatsAt(entity, localOffset) = *abs;
+			local = *abs;
 		PutTranslation(entities_.CoordinateFrame(entity), *abs);
 		entities_.AcceptOrigin(entity, value);
 		PoseBonesAgain(entity);

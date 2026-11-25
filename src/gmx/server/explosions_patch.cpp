@@ -4,6 +4,7 @@
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
 #include "gmx/mirror/mirror.h"
+#include "gmx/platform/rtti.h"
 #include "gmx/server/entities.h"
 #include "gmx/server/entity_frame.h"
 #include "gmx/server/lua_stored_vectors.h"
@@ -32,12 +33,19 @@ namespace gmx::server
 		// CTakeDamageInfo: m_vecDamagePosition, m_vecReportedPosition
 		constexpr std::ptrdiff_t DamagePositionOffset = 0x0C;
 		constexpr std::ptrdiff_t ReportedPositionOffset = 0x18;
+		// m_hInflictor
+		constexpr std::ptrdiff_t InflictorOffset = 0x24;
+
+		// CBaseEntity's vtable: WorldSpaceCenter, CCollisionProperty's inlined
+		constexpr int WorldSpaceCenterSlot = 0x4B8 / 8;
+		constexpr const char* WorldSpaceCenterPattern = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8D 99 E8 01 00 00 E8";
 
 		// what the sphere query can still find past the radius: an entity's bounds around its origin
 		constexpr double Reach = 1024.0;
 
 		using RadiusDamageFn = void (*)(std::byte* info, const float* source, float radius, int classIgnore, void* ignore);
 		using InsertSoundFn = void (*)(int type, const float* origin, int volume, float duration, void* owner, int channel, void* target);
+		using WorldSpaceCenterFn = const float* (*)(std::byte* entity);
 
 		struct State
 		{
@@ -45,6 +53,7 @@ namespace gmx::server
 			std::optional<Detour> soundDetour;
 			RadiusDamageFn original = nullptr;
 			InsertSoundFn originalSound = nullptr;
+			WorldSpaceCenterFn worldSpaceCenter = nullptr;
 		};
 
 		State& Current()
@@ -115,6 +124,57 @@ namespace gmx::server
 			math::Vector3f saved_[2];
 		};
 
+		math::Vector3f GameCentre(std::byte* entity)
+		{
+			const float* centre = Current().worldSpaceCenter(entity);
+			return {centre[0], centre[1], centre[2]};
+		}
+
+		/// A blast the game makes itself is centred on what made it: its origin or its centre, plus whatever the caller
+		/// added
+		std::optional<math::Vector3d> CentreFromInflictor(Entities& entities, std::byte* info, const math::Vector3f& floats)
+		{
+			auto* inflictor = entities.FromHandle(*reinterpret_cast<const std::uint32_t*>(info + InflictorOffset));
+			if (!inflictor || !entities.Origins().Tracks(entities.AbsOrigin(inflictor)))
+				return std::nullopt;
+			// works the transform out first if it's stale
+			auto gameCentre = GameCentre(inflictor);
+			auto gameOrigin = *entities.AbsOrigin(inflictor);
+			auto origin = entities.Origin(inflictor);
+			if (!vphysics::IsFar(origin))
+				return std::nullopt;
+			std::optional<math::Vector3d> centre;
+			{
+				EntityFrame frame(entities, origin);
+				if (frame.Place(inflictor))
+					centre = origin + math::Vector3d(GameCentre(inflictor));
+			}
+
+			std::optional<math::Vector3d> best;
+			double closest = Reach;
+			auto consider = [&](const math::Vector3d& value, const math::Vector3f& game) {
+				auto added = math::Vector3d(floats) - math::Vector3d(game);
+				if (Largest(added) >= closest)
+					return;
+				closest = Largest(added);
+				best = value + added;
+			};
+			if (centre)
+				consider(*centre, gameCentre);
+			consider(origin, gameOrigin);
+			return best;
+		}
+
+		/// In a frame at the centre, with what's in reach placed
+		void RunAt(Entities& entities, const math::Vector3d& centre, std::byte* info, float radius, int classIgnore, void* ignore)
+		{
+			EntityFrame frame(entities, centre);
+			PlaceAround(frame, entities, centre, radius);
+			InfoInFrame relative(info, centre);
+			const float zero[3] = {};
+			Current().original(info, zero, radius, classIgnore, ignore);
+		}
+
 		void RadiusDamageHook(std::byte* info, const float* source, float radius, int classIgnore, void* ignore)
 		{
 			auto& state = Current();
@@ -126,6 +186,15 @@ namespace gmx::server
 			auto* active = EntityFrame::Active();
 			if (active && !active->Suspended())
 			{
+				// from something the frame didn't place
+				if (Largest(math::Vector3d(floats)) > Largest(active->Origin()) * 0.5)
+				{
+					active->Suspend();
+					auto centre = CentreFromInflictor(*entities, info, floats).value_or(math::Vector3d(floats));
+					RunAt(*entities, centre, info, radius, classIgnore, ignore);
+					active->Resume();
+					return;
+				}
 				PlaceAround(*active, *entities, active->Origin() + math::Vector3d(floats), radius);
 				InfoInFrame relative(info, active->Origin());
 				return state.original(info, source, radius, classIgnore, ignore);
@@ -134,11 +203,7 @@ namespace gmx::server
 			math::Vector3d centre(floats);
 			if (!vphysics::IsFar(centre))
 				return state.original(info, source, radius, classIgnore, ignore);
-			EntityFrame frame(*entities, centre);
-			PlaceAround(frame, *entities, centre, radius);
-			InfoInFrame relative(info, centre);
-			const float zero[3] = {};
-			state.original(info, zero, radius, classIgnore, ignore);
+			RunAt(*entities, CentreFromInflictor(*entities, info, floats).value_or(centre), info, radius, classIgnore, ignore);
 		}
 
 		/// AI hears sounds made in a frame where they are in the world
@@ -172,7 +237,15 @@ namespace gmx::server
 		auto insertSound = CallTarget(radiusDamage + calls.front() + soundCall->Size() - 1);
 		if (!insertSound)
 			return std::unexpected(insertSound.error());
-		return ExplosionsSites{.radiusDamage = radiusDamage, .insertSound = *insertSound};
+
+		auto baseEntity = platform::FindVTable(image, "CBaseEntity");
+		if (!baseEntity)
+			return std::unexpected(baseEntity.error());
+		auto worldSpaceCenter = (*baseEntity)[WorldSpaceCenterSlot];
+		auto centrePattern = Signature::Parse(WorldSpaceCenterPattern);
+		if (!centrePattern || !centrePattern->MatchesStartOf({reinterpret_cast<const std::byte*>(worldSpaceCenter), 0x20}))
+			return std::unexpected("CBaseEntity::WorldSpaceCenter doesn't look as expected");
+		return ExplosionsSites{.radiusDamage = radiusDamage, .insertSound = *insertSound, .worldSpaceCenter = worldSpaceCenter};
 	}
 
 	std::expected<void, std::string> ExplosionsPatch::Apply(const ModuleImage& image)
@@ -189,6 +262,7 @@ namespace gmx::server
 		auto& state = Current();
 		state.original = detour->Original<RadiusDamageFn>();
 		state.originalSound = sound->Original<InsertSoundFn>();
+		state.worldSpaceCenter = reinterpret_cast<WorldSpaceCenterFn>(sites->worldSpaceCenter);
 		if (auto enabled = sound->Enable(); !enabled)
 			return enabled;
 		state.soundDetour.emplace(std::move(*sound));
