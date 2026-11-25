@@ -335,10 +335,10 @@ namespace gmx::vphysics
 			return ReadAt<void*>(reinterpret_cast<std::uintptr_t>(object));
 		}
 
-		void* MakePulley(void* world, GamePhysicsObject* reference, GamePhysicsObject* attached, void* group, std::byte* params,
-			const std::optional<Pair>& pair)
+		void* PulleyCreatorHook(void* world, GamePhysicsObject* reference, GamePhysicsObject* attached, void* group, std::byte* params)
 		{
 			auto original = Current().originals[KindPulley];
+			auto pair = params ? FarPair(reference, attached) : std::nullopt;
 			pendingPulley = pair ? FixPulley(*pair, params) : std::nullopt;
 			auto constraint = original(world, reference, attached, group, params);
 			auto pending = std::exchange(pendingPulley, std::nullopt);
@@ -369,8 +369,6 @@ namespace gmx::vphysics
 			auto& state = Current();
 			auto original = state.originals[kind];
 			auto pair = params ? FarPair(reference, attached) : std::nullopt;
-			if constexpr (kind == KindPulley)
-				return MakePulley(world, reference, attached, group, params, pair);
 			if (!pair)
 				return original(world, reference, attached, group, params);
 
@@ -542,7 +540,7 @@ namespace gmx::vphysics
 				 Hook(state, sites->length, &CreatorHook<KindLength>, o[KindLength]),
 				 Hook(state, sites->ragdoll, &CreatorHook<KindRagdoll>, o[KindRagdoll]),
 				 Hook(state, sites->sliding, &CreatorHook<KindSliding>, o[KindSliding]),
-				 Hook(state, sites->pulley, &CreatorHook<KindPulley>, o[KindPulley]),
+				 Hook(state, sites->pulley, &PulleyCreatorHook, o[KindPulley]),
 				 Hook(state, sites->pulleyInit, &PulleyInitHook, state.originalPulleyInit),
 				 Hook(state, sites->spring, &SpringHook, state.originalSpring),
 				 Hook(state, sites->hingeAnchor, &AnchorHook, state.originalAnchor),
