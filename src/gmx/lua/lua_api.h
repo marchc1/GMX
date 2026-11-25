@@ -6,7 +6,7 @@
 #include <expected>
 #include <string>
 
-// The LuaJIT 2.1 C API lua_shared exports, resolved at runtime. GMX ships no Lua of its own
+// The LuaJIT 2.1 C API lua_shared exports, resolved at runtime
 
 namespace gmx::lua
 {

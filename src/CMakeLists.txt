@@ -4,6 +4,7 @@ add_library(gmx STATIC
 	gmx/boot.cpp
 	gmx/engine/partition_binary.cpp
 	gmx/engine/double_queries.cpp
+	gmx/engine/handshake_patch.cpp
 	gmx/engine/partition_patch.cpp
 	gmx/engine/pvs_patch.cpp
 	gmx/engine/trace_patch.cpp
@@ -85,7 +86,7 @@ target_include_directories(gmx PUBLIC
 	${CMAKE_CURRENT_SOURCE_DIR}
 	${CMAKE_CURRENT_BINARY_DIR}/generated
 )
-target_link_libraries(gmx PRIVATE minhook)
+target_link_libraries(gmx PRIVATE minhook ws2_32)
 gmx_configure_target(gmx)
 if(GMX_AVX2)
 	gmx_enable_avx2(gmx)
