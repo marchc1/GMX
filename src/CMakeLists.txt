@@ -36,6 +36,7 @@ add_library(gmx STATIC
 	gmx/vphysics/impact_patch.cpp
 	gmx/vphysics/physics_object_double.cpp
 	gmx/vphysics/constraint_solver_patch.cpp
+	gmx/vphysics/mindist_patch.cpp
 	gmx/vphysics/position_patch.cpp
 	gmx/vphysics/sleep_patch.cpp
 	gmx/vphysics/vphysics_binary.cpp

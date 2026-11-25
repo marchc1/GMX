@@ -4,6 +4,7 @@
 #include "gmx/vphysics/creation_patch.h"
 #include "gmx/vphysics/hull_patch.h"
 #include "gmx/vphysics/impact_patch.h"
+#include "gmx/vphysics/mindist_patch.h"
 #include "gmx/vphysics/sleep_patch.h"
 #include "gmx/vphysics/vphysics_binary.h"
 
@@ -136,4 +137,13 @@ TEST_F(ShippedVPhysics, LocatesTheConstraintSolver)
 	EXPECT_EQ(sites->bodyCountOffset, 0x3A);
 	EXPECT_EQ(sites->coreOffset, 0xE8);
 	EXPECT_EQ(sites->coreOriginOffset, 0xF0);
+}
+
+TEST_F(ShippedVPhysics, LocatesTheMindistSearches)
+{
+	auto sites = gmx::vphysics::MindistSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->recalc - image_.base, 0x95AD0u);
+	EXPECT_EQ(sites->recalcExact - image_.base, 0x95CB0u);
+	EXPECT_EQ(sites->getCacheObject - image_.base, 0x94680u);
 }

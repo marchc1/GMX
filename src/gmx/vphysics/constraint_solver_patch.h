@@ -10,9 +10,6 @@
 
 namespace gmx::vphysics
 {
-	/// Metres. Inside it the solve runs untouched
-	inline constexpr double FarConstraintDistance = 16384.0 * 0.0254;
-
 	struct ConstraintSolverSites
 	{
 		/// hk_Local_Constraint_System::apply_effector_PSI

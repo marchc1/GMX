@@ -3,10 +3,10 @@
 #include "gmx/hooking/detour.h"
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
+#include "gmx/vphysics/ivp.h"
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <format>
 #include <optional>
 #include <span>
@@ -57,11 +57,6 @@ namespace gmx::vphysics
 			return state;
 		}
 
-		bool IsFar(const Origin& origin)
-		{
-			return std::ranges::any_of(origin, [](double v) { return std::abs(v) > FarConstraintDistance; });
-		}
-
 		template <class T>
 		T Field(const void* base, std::ptrdiff_t offset)
 		{
@@ -85,7 +80,7 @@ namespace gmx::vphysics
 					continue;
 
 				saved.push_back({origin, *origin});
-				if (!far && IsFar(*origin))
+				if (!far && IsFarIvp(origin->data()))
 					far = *origin;
 			}
 			return far;

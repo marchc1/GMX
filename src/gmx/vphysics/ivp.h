@@ -2,6 +2,8 @@
 
 #include "gmx/math/vector.h"
 
+#include <cmath>
+
 // IVP's own types as the shipped vphysics.dll lays them out, and the HL <-> IVP conversion
 
 namespace gmx::vphysics
@@ -46,5 +48,15 @@ namespace gmx::vphysics
 	constexpr math::Vector3d ToHlPosition(const IvpPoint& ivp)
 	{
 		return {ivp.x * InchesPerMetre, ivp.z * InchesPerMetre, -ivp.y * InchesPerMetre};
+	}
+
+	/// Metres. The stock world ends inside it (16384 in)
+	inline constexpr double FarIvpDistance = 16384.0 * MetresPerInch;
+
+	/// An IVP position (three doubles) out past the stock world
+	inline bool IsFarIvp(const double* position)
+	{
+		return std::abs(position[0]) > FarIvpDistance || std::abs(position[1]) > FarIvpDistance ||
+			std::abs(position[2]) > FarIvpDistance;
 	}
 }
