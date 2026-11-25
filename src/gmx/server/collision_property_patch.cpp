@@ -56,6 +56,23 @@ namespace gmx::server
 		// m_rgflCoordinateFrame's translation
 		constexpr std::array<int, 3> FrameOrigin = {3, 7, 11};
 
+		// CBaseEntity::TestHitboxes's slot
+		constexpr int TestHitboxesSlot = 14;
+
+		// CBaseAnimating::GetBoneCache up to Studio_GetBoneCache(m_boneCacheHandle)
+		constexpr const char* GetBoneCachePattern =
+			"48 89 5C 24 18 41 56 B8 40 30 00 00 E8 ?? ?? ?? ?? 48 2B E0 80 B9 0D 04 00 00 00 48 8B D9 0F 85 ?? ?? ?? ?? "
+			"48 83 B9 F8 16 00 00 00 75 12 E8 ?? ?? ?? ?? 48 85 C0 74 08 48 8B CB E8 ?? ?? ?? ?? 4C 8B B3 F8 16 00 00 "
+			"4D 85 F6 0F 84 ?? ?? ?? ?? 48 8B 8B 28 16 00 00 48 89 B4 24 50 30 00 00 48 89 BC 24 58 30 00 00 E8";
+		constexpr std::size_t StudioGetBoneCacheCall = 103;
+		// ...which TestHitboxes calls once the hitbox set is there
+		constexpr const char* GetBoneCacheCallPattern = "83 78 04 00 0F 84 ?? ?? ?? ?? 48 8B CB E8";
+		constexpr std::size_t GetBoneCacheCall = 13;
+
+		// CBaseAnimating::m_boneCacheHandle, CBoneCache::m_timeValid
+		constexpr std::ptrdiff_t BoneCacheHandle = 0x1628;
+		constexpr double BonesStale = -1.0;
+
 		// ICollideable::GetSolid, GetSolidFlags
 		constexpr int GetSolidSlot = 13;
 		constexpr int GetSolidFlagsSlot = 14;
@@ -65,11 +82,14 @@ namespace gmx::server
 
 		using BoundsFn = void (*)(std::byte* collision, float* mins, float* maxs);
 		using CollideableIntFn = int (*)(void* collideable);
+		using GetBoneCacheFn = void* (*)(void* handle);
 
 		struct State
 		{
 			std::uintptr_t vtable = 0;
 			std::uintptr_t networkedVTable = 0;
+			std::uintptr_t animatingTestHitboxes = 0;
+			GetBoneCacheFn getBoneCache = nullptr;
 			std::optional<Detour> detour;
 			BoundsFn original = nullptr;
 		};
@@ -173,10 +193,30 @@ namespace gmx::server
 			return reinterpret_cast<CollideableIntFn>(vtable[slot])(collideable);
 		}
 
-		thread_local std::vector<std::unique_ptr<AtOrigin>> atOrigin;
+		/// For an entity whose hitboxes are CBaseAnimating's: its bones, posed again the next time they're asked for
+		bool MakeBonesStale(std::byte* entity)
+		{
+			const auto& state = Current();
+			auto vtable = ReadAt<const std::uintptr_t*>(reinterpret_cast<std::uintptr_t>(entity));
+			if (!state.getBoneCache || vtable[TestHitboxesSlot] != state.animatingTestHitboxes)
+				return false;
+			auto cache = static_cast<std::byte*>(state.getBoneCache(ReadAt<void*>(reinterpret_cast<std::uintptr_t>(entity + BoneCacheHandle))));
+			if (cache)
+				std::memcpy(cache, &BonesStale, sizeof(BonesStale));
+			return true;
+		}
+
+		struct Moved
+		{
+			std::unique_ptr<AtOrigin> scope;
+			std::byte* entity;
+			bool hitboxes;
+		};
+
+		thread_local std::vector<Moved> atOrigin;
 
 		/// For a trace: a far server entity, unless it tests collisions in its own code
-		bool CollideableToOrigin(void* collideable, math::Vector3d* origin)
+		bool CollideableToOrigin(void* collideable, math::Vector3d* origin, bool* hitboxes)
 		{
 			auto entities = TrackedEntities();
 			auto vtable = ReadAt<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(collideable));
@@ -192,14 +232,22 @@ namespace gmx::server
 			if (CallInt(collideable, GetSolidSlot) == SolidCustom || (CallInt(collideable, GetSolidFlagsSlot) & CustomTests))
 				return false;
 
-			atOrigin.push_back(std::make_unique<AtOrigin>(*entities, outer));
+			atOrigin.push_back({std::make_unique<AtOrigin>(*entities, outer), outer, false});
+			// posed at the origin for the clip
+			atOrigin.back().hitboxes = MakeBonesStale(outer);
+			*hitboxes = atOrigin.back().hitboxes;
 			*origin = position;
 			return true;
 		}
 
 		void CollideableBack(void*)
 		{
+			auto moved = std::move(atOrigin.back());
 			atOrigin.pop_back();
+			moved.scope.reset();
+			// and where it really is for everyone else
+			if (moved.hitboxes)
+				MakeBonesStale(moved.entity);
 		}
 
 		std::optional<partition::Bounds> ElementBounds(void* entity, const float* mins, const float* maxs)
@@ -248,8 +296,29 @@ namespace gmx::server
 		if (auto matched = Matches(*compute, ComputeSurroundingBoxPattern, "CCollisionProperty::ComputeSurroundingBox"); !matched)
 			return std::unexpected(matched.error());
 
+		auto animating = platform::FindVTable(image, "CBaseAnimating");
+		if (!animating)
+			return std::unexpected(animating.error());
+		auto testHitboxes = (*animating)[TestHitboxesSlot];
+		auto callSignature = Signature::Parse(GetBoneCacheCallPattern);
+		auto cacheSignature = Signature::Parse(GetBoneCachePattern);
+		if (!callSignature || !cacheSignature)
+			return std::unexpected("bone cache signatures don't parse");
+		auto call = callSignature->FindUnique({reinterpret_cast<const std::byte*>(testHitboxes), 0x100});
+		if (!call)
+			return std::unexpected(std::format("CBaseAnimating::TestHitboxes: {}", call.error()));
+		auto getBoneCache = CallTarget(testHitboxes + *call + GetBoneCacheCall);
+		if (!getBoneCache)
+			return std::unexpected(getBoneCache.error());
+		if (!cacheSignature->MatchesStartOf({reinterpret_cast<const std::byte*>(*getBoneCache), 0x100}))
+			return std::unexpected("CBaseAnimating::GetBoneCache doesn't look as expected");
+		auto studio = CallTarget(*getBoneCache + StudioGetBoneCacheCall);
+		if (!studio)
+			return std::unexpected(studio.error());
+
 		return CollisionPropertySites{.vtable = reinterpret_cast<std::uintptr_t>(*vtable),
-			.networkedVTable = reinterpret_cast<std::uintptr_t>(*networked), .worldSpaceSurroundingBounds = function};
+			.networkedVTable = reinterpret_cast<std::uintptr_t>(*networked), .worldSpaceSurroundingBounds = function,
+			.animatingTestHitboxes = testHitboxes, .studioGetBoneCache = *studio};
 	}
 
 	std::expected<void, std::string> CollisionPropertyPatch::Apply(const ModuleImage& image)
@@ -266,6 +335,8 @@ namespace gmx::server
 		auto& state = Current();
 		state.vtable = sites->vtable;
 		state.networkedVTable = sites->networkedVTable;
+		state.animatingTestHitboxes = sites->animatingTestHitboxes;
+		state.getBoneCache = reinterpret_cast<GetBoneCacheFn>(sites->studioGetBoneCache);
 		state.original = detour->Original<BoundsFn>();
 		if (auto enabled = detour->Enable(); !enabled)
 			return enabled;

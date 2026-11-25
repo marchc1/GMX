@@ -115,7 +115,8 @@ namespace gmx::engine
 			auto& state = Current();
 			auto toOrigin = state.toOrigin.load();
 			math::Vector3d origin;
-			if (!toOrigin || !collideable || !toOrigin(collideable, &origin))
+			bool hitboxes = false;
+			if (!toOrigin || !collideable || !toOrigin(collideable, &origin, &hitboxes))
 				return state.original(self, ray, mask, collideable, trace);
 
 			auto doubles = DoubleRay(reinterpret_cast<const float*>(ray + RayStart), reinterpret_cast<const float*>(ray + RayDelta));
@@ -128,8 +129,8 @@ namespace gmx::engine
 			Put(relative, RayDelta, mirror::Narrow(delta));
 			Put(relative, RayIsSwept, math::LengthSqr(delta) != 0.0);
 
-			// hitboxes are posed in world space, by game code that would see the entity at the origin
-			state.original(self, relative, mask & ~ContentsHitbox, collideable, trace);
+			// hitboxes are posed by game code, which only poses them at the origin where the owner says so
+			state.original(self, relative, hitboxes ? mask : mask & ~ContentsHitbox, collideable, trace);
 			state.back.load()(collideable);
 
 			auto startPos = start + DoubleAt(ray, RayStartOffset);

@@ -15,8 +15,9 @@
 
 namespace gmx::engine
 {
-	/// Puts a collideable's entity at the origin, giving its double origin. False if it can't or needn't
-	using CollideableToOriginFn = bool (*)(void* collideable, math::Vector3d* origin);
+	/// Puts a collideable's entity at the origin, giving its double origin and whether its hitboxes are posed there
+	/// too. False if it can't or needn't
+	using CollideableToOriginFn = bool (*)(void* collideable, math::Vector3d* origin, bool* hitboxes);
 	/// Puts it back
 	using CollideableBackFn = void (*)(void* collideable);
 
