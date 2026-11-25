@@ -3,6 +3,7 @@
 #include "gmx/server/coord_limit_patch.h"
 #include "gmx/server/datadesc.h"
 #include "gmx/server/server_binary.h"
+#include "gmx/server/surrounding_bounds_patch.h"
 
 #include <gtest/gtest.h>
 
@@ -90,4 +91,11 @@ TEST_F(ShippedServer, FindsWhereConstraintsAreMade)
 	auto sites = gmx::server::ConstraintSourceSites::Locate(image_);
 	ASSERT_TRUE(sites) << sites.error();
 	EXPECT_EQ(sites->entries.size(), 8u);
+}
+
+TEST_F(ShippedServer, FindsWhereSurroundingBoundsAreKept)
+{
+	auto sites = gmx::server::SurroundingBoundsSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->worldSpaceSurroundingBounds - image_.base, 0x3243F0u);
 }

@@ -34,6 +34,15 @@ namespace gmx::server
 		std::unordered_map<std::string, double> numbers_;
 	};
 
+	/// An entity's surrounding bounds in double, and the floats the game was given for them
+	struct SurroundingBounds
+	{
+		math::Vector3f mins;
+		math::Vector3f maxs;
+		math::Vector3d doubleMins;
+		math::Vector3d doubleMaxs;
+	};
+
 	class Entities
 	{
 	public:
@@ -53,6 +62,9 @@ namespace gmx::server
 		bool MovedByPhysics(std::byte* entity) const;
 		/// EFL_DIRTY_ABSTRANSFORM: m_vecAbsOrigin is stale until GetAbsOrigin recomputes it
 		bool AbsTransformDirty(std::byte* entity) const;
+		std::int32_t EngineFlags(std::byte* entity) const;
+		/// m_rgflCoordinateFrame, the game's float matrix3x4_t
+		float* CoordinateFrame(std::byte* entity) const;
 
 		/// The double, or the float if something else wrote it since
 		math::Vector3d Origin(std::byte* entity);
@@ -67,11 +79,16 @@ namespace gmx::server
 		KeyValues& KeyValuesFor(std::byte* entity) { return keyValues_[entity]; }
 		const KeyValues* KeyValuesOf(std::byte* entity) const;
 
+		void SetSurroundingBounds(std::byte* entity, const SurroundingBounds& bounds) { surrounding_[entity] = bounds; }
+		void ForgetSurroundingBounds(std::byte* entity) { surrounding_.erase(entity); }
+		const SurroundingBounds* SurroundingBoundsOf(std::byte* entity) const;
+
 	private:
 		ServerBinary binary_;
 		mirror::ShadowTable origins_;
 		std::unordered_map<std::uint32_t, std::byte*> byHandle_;
 		std::unordered_map<std::byte*, KeyValues> keyValues_;
+		std::unordered_map<std::byte*, SurroundingBounds> surrounding_;
 	};
 
 	/// Null until server.dll has loaded

@@ -5,8 +5,17 @@
 // Takes the engine's spatial partition over with gmx::partition::SpatialGrid: no world bounds, double inside.
 // Traces, touches and entity searches all find their candidates here
 
+#include "gmx/partition/spatial_grid.h"
+
+#include <optional>
+
 namespace gmx::engine
 {
+	/// The double bounds behind the float ones the engine gives for an element, when its owner knows them
+	using ElementBoundsProvider = std::optional<partition::Bounds> (*)(void* entity, const float* mins, const float* maxs);
+
+	void SetElementBoundsProvider(ElementBoundsProvider provider);
+
 	class PartitionPatch final : public Patch
 	{
 	public:

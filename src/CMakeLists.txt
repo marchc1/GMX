@@ -27,6 +27,7 @@ add_library(gmx STATIC
 	gmx/server/entities_patch.cpp
 	gmx/server/lua_doubles_patch.cpp
 	gmx/server/lua_entity_functions.cpp
+	gmx/server/surrounding_bounds_patch.cpp
 	gmx/server/server_binary.cpp
 	gmx/vphysics/constraint_frames.cpp
 	gmx/vphysics/constraint_patch.cpp

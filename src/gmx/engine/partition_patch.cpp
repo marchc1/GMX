@@ -4,6 +4,7 @@
 #include "gmx/hooking/detour.h"
 #include "gmx/partition/spatial_grid.h"
 
+#include <atomic>
 #include <optional>
 #include <vector>
 
@@ -43,6 +44,7 @@ namespace gmx::engine
 			std::vector<QueryCallback> callbacks;
 			std::vector<Detour> detours;
 			InitFn originalInit = nullptr;
+			std::atomic<ElementBoundsProvider> provider = nullptr;
 		};
 
 		State& Current()
@@ -161,13 +163,20 @@ namespace gmx::engine
 			}
 		}
 
+		partition::Bounds ElementBounds(void* entity, const float* mins, const float* maxs)
+		{
+			auto provider = Current().provider.load();
+			auto bounds = (provider && entity) ? provider(entity, mins, maxs) : std::nullopt;
+			return bounds ? *bounds : BoundsOf(mins, maxs);
+		}
+
 		Handle CreateHandleInserted(void*, void* entity, int lists, const float* mins, const float* maxs)
 		{
 			auto handle = Grid().Create(entity);
 			if (handle == partition::InvalidHandle)
 				return handle;
 			Grid().AddLists(handle, static_cast<ListMask>(lists));
-			Grid().Place(handle, BoundsOf(mins, maxs));
+			Grid().Place(handle, ElementBounds(entity, mins, maxs));
 			return handle;
 		}
 
@@ -204,7 +213,7 @@ namespace gmx::engine
 
 		void ElementMoved(void*, Handle handle, const float* mins, const float* maxs)
 		{
-			Grid().Move(handle, BoundsOf(mins, maxs));
+			Grid().Move(handle, ElementBounds(Grid().EntityOf(handle), mins, maxs));
 		}
 
 		int HideElement(void*, Handle handle)
@@ -361,5 +370,10 @@ namespace gmx::engine
 			}
 		}
 		return {};
+	}
+
+	void SetElementBoundsProvider(ElementBoundsProvider provider)
+	{
+		Current().provider = provider;
 	}
 }

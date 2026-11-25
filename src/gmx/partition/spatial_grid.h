@@ -75,6 +75,9 @@ namespace gmx::partition
 
 		void SetHidden(Handle handle, bool hidden);
 
+		/// What the handle was made for, or null for a dead one
+		void* EntityOf(Handle handle) const;
+
 		/// Whether a match is still the same, unhidden element
 		bool StillValid(const Match& match) const;
 

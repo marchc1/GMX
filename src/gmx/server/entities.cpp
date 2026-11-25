@@ -79,6 +79,7 @@ namespace gmx::server
 		origins_.ForgetOwner(entity);
 		byHandle_.erase(handle);
 		keyValues_.erase(entity);
+		surrounding_.erase(entity);
 	}
 
 	std::byte* Entities::FromHandle(std::uint32_t handle) const
@@ -106,9 +107,25 @@ namespace gmx::server
 
 	bool Entities::AbsTransformDirty(std::byte* entity) const
 	{
+		return (EngineFlags(entity) & DirtyAbsTransform) != 0;
+	}
+
+	std::int32_t Entities::EngineFlags(std::byte* entity) const
+	{
 		std::int32_t flags;
 		std::memcpy(&flags, entity + binary_.engineFlagsOffset, sizeof(flags));
-		return (flags & DirtyAbsTransform) != 0;
+		return flags;
+	}
+
+	float* Entities::CoordinateFrame(std::byte* entity) const
+	{
+		return reinterpret_cast<float*>(entity + binary_.coordinateFrameOffset);
+	}
+
+	const SurroundingBounds* Entities::SurroundingBoundsOf(std::byte* entity) const
+	{
+		auto found = surrounding_.find(entity);
+		return found == surrounding_.end() ? nullptr : &found->second;
 	}
 
 	math::Vector3d Entities::Origin(std::byte* entity)

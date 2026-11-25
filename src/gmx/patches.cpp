@@ -6,6 +6,7 @@
 #include "gmx/server/coord_limit_patch.h"
 #include "gmx/server/entities_patch.h"
 #include "gmx/server/lua_doubles_patch.h"
+#include "gmx/server/surrounding_bounds_patch.h"
 #include "gmx/vphysics/constraint_patch.h"
 #include "gmx/vphysics/constraint_solver_patch.h"
 #include "gmx/vphysics/creation_patch.h"
@@ -36,6 +37,7 @@ namespace gmx
 		registry.Add(std::make_unique<server::EntitiesPatch>());
 		registry.Add(std::make_unique<server::LuaDoublesPatch>());
 		registry.Add(std::make_unique<server::ConstraintSourcesPatch>());
+		registry.Add(std::make_unique<server::SurroundingBoundsPatch>());
 		registry.Add(std::make_unique<lua::UserdataPatch>());
 	}
 }

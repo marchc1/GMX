@@ -185,6 +185,14 @@ namespace gmx::partition
 		count_ = 0;
 	}
 
+	void* SpatialGrid::EntityOf(Handle handle) const
+	{
+		std::shared_lock lock(mutex_);
+		if (handle >= elements_.size() || !elements_[handle].alive)
+			return nullptr;
+		return elements_[handle].entity;
+	}
+
 	Handle SpatialGrid::Create(void* entity)
 	{
 		std::unique_lock lock(mutex_);
