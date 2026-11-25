@@ -1,0 +1,69 @@
+#pragma once
+
+#include "gmx/lua/lua_api.h"
+#include "gmx/math/angle.h"
+#include "gmx/math/vector.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+
+// GMod's userdata on x64: a pointer to the value, then a type byte, then (for Vector and Angle) the value itself.
+// Everything reads the value through the pointer, including binary modules, so GMX keeps the float Vector there and
+// puts the doubles after it, in a userdata it makes bigger
+//
+//   +0   value pointer (-> +16)
+//   +8   type
+//   +16  float x, y, z     what the game and modules read and write
+//   +32  double x, y, z    GMX's, valid while the floats are them rounded
+
+namespace gmx::lua
+{
+	inline constexpr std::uint8_t TypeEntity = 9;
+	inline constexpr std::uint8_t TypeVector = 10;
+	inline constexpr std::uint8_t TypeAngle = 11;
+
+	inline constexpr std::size_t ValueOffset = 0;
+	inline constexpr std::size_t TypeOffset = 8;
+	inline constexpr std::size_t InlineValueOffset = 16;
+
+	/// What GMod asks NewUserdata for, for a Vector or an Angle
+	inline constexpr std::size_t StockVectorSize = 0x20;
+
+	inline constexpr std::size_t DoublesOffset = 32;
+	inline constexpr std::size_t GmxVectorSize = DoublesOffset + 3 * sizeof(double);
+
+	/// Fills the doubles of a fresh userdata with NaN, so the floats win until GMX writes it
+	void MarkDoublesUnset(void* userdata);
+
+	std::uint8_t TypeOf(const void* userdata);
+
+	/// A Vector on the Lua stack
+	class VectorRef
+	{
+	public:
+		static std::optional<VectorRef> At(const Api& api, lua_State* L, int index);
+
+		math::Vector3d Get() const;
+		void Set(const math::Vector3d& value) const;
+
+		bool HasDoubles() const { return doubles_ != nullptr; }
+
+	private:
+		VectorRef(float* floats, double* doubles) : floats_(floats), doubles_(doubles) {}
+
+		float* floats_;
+		double* doubles_;
+	};
+
+	/// metatable: stack index of the Vector metatable
+	void PushVector(const Api& api, lua_State* L, const math::Vector3d& value, int metatable);
+
+	std::optional<math::Angle> AngleAt(const Api& api, lua_State* L, int index);
+
+	/// The CBaseHandle an Entity userdata holds
+	std::optional<std::uint32_t> EntityHandleAt(const Api& api, lua_State* L, int index);
+
+	/// What any other userdata's value pointer points at, like a PhysObj's IPhysicsObject
+	void* ValueAt(const Api& api, lua_State* L, int index);
+}

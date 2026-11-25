@@ -27,6 +27,49 @@ namespace gmx::server
 		// keeps `simulating` in ebx
 		constexpr const char* GameFramePattern = "40 53 48 83 EC 40 80 3D ?? ?? ?? ?? 00 0F B6 DA";
 
+		// the class list loop with CLuaClass::InitClasses inlined, up to `mov rcx, [g_Lua]`
+		constexpr const char* InitLuaClassesPattern =
+			"48 83 EC 28 48 8B 05 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? 48 89 5C 24 30 48 89 6C 24 38 33 ED "
+			"48 89 74 24 40 48 89 7C 24 48 4C 89 74 24 20 44 8B F5 39 68 10 0F 8E ?? ?? ?? ?? 0F 1F 44 00 00 "
+			"48 8B 00 41 8B CE 48 8B 3C C8 48 8B 0D";
+		constexpr const char* InitLuaClassesError = "Error initializing class %s\n";
+
+		constexpr const char* VPhysicsUpdatePattern =
+			"48 8B C4 55 48 8B EC 48 81 EC 80 00 00 00 48 89 58 10 48 8B DA 48 89 78 F0 48 8B F9";
+		constexpr const char* VPhysicsUpdateWarning = "Ignoring unreasonable position (%f,%f,%f) from vphysics! (entity %s)\n";
+		/// How far into the function each warning is used
+		constexpr std::size_t FunctionReach = 0x400;
+
+		std::expected<std::uintptr_t, std::string> FindUniqueIn(std::span<const std::byte> code, const char* pattern, const char* what)
+		{
+			auto signature = Signature::Parse(pattern);
+			if (!signature)
+				return std::unexpected(std::format("{}: {}", what, signature.error()));
+			auto offset = signature->FindUnique(code);
+			if (!offset)
+				return std::unexpected(std::format("{}: {}", what, offset.error()));
+			return reinterpret_cast<std::uintptr_t>(code.data()) + *offset;
+		}
+
+		/// Whether code within reach of function loads the address of this string (lea reg, [rip + text])
+		bool ReferencesString(const ModuleImage& image, std::uintptr_t function, std::string_view text)
+		{
+			std::string_view haystack(reinterpret_cast<const char*>(image.image.data()), image.image.size());
+			auto found = haystack.find(std::string(text) + '\0');
+			if (found == std::string_view::npos)
+				return false;
+			auto target = image.base + found;
+
+			for (auto at = function; at + 7 <= function + FunctionReach; ++at)
+			{
+				auto rex = ReadAt<std::uint8_t>(at);
+				if ((rex & 0xFB) == 0x48 && ReadAt<std::uint8_t>(at + 1) == 0x8D && (ReadAt<std::uint8_t>(at + 2) & 0xC7) == 0x05 &&
+					RelativeTarget(at + 3) == target)
+					return true;
+			}
+			return false;
+		}
+
 		std::span<const std::byte> BytesAt(const ModuleImage& image, std::uintptr_t address)
 		{
 			auto begin = reinterpret_cast<std::uintptr_t>(image.image.data());
@@ -49,7 +92,26 @@ namespace gmx::server
 		}
 	}
 
+	namespace
+	{
+		std::expected<ServerBinary, std::string> Search(const ModuleImage& image);
+	}
+
 	std::expected<ServerBinary, std::string> ServerBinary::Find(const ModuleImage& image)
+	{
+		static std::uintptr_t cachedBase = 0;
+		static std::expected<ServerBinary, std::string> cached = std::unexpected("not searched");
+		if (cachedBase != image.base)
+		{
+			cached = Search(image);
+			cachedBase = image.base;
+		}
+		return cached;
+	}
+
+	namespace
+	{
+	std::expected<ServerBinary, std::string> Search(const ModuleImage& image)
 	{
 		auto entityList = platform::FindVTable(image, "CGlobalEntityList");
 		if (!entityList)
@@ -86,6 +148,38 @@ namespace gmx::server
 			return std::unexpected(std::format("CBaseEntity::m_vecAbsOrigin: {}", absOrigin.error()));
 		binary.absOriginOffset = *absOrigin;
 
+		auto physicsObject = FindDataDescOffset(image, "m_pPhysicsObject", FieldType::Custom);
+		if (!physicsObject)
+			return std::unexpected(std::format("CBaseEntity::m_pPhysicsObject: {}", physicsObject.error()));
+		binary.physicsObjectOffset = *physicsObject;
+
+		auto moveType = FindDataDescOffset(image, "m_MoveType", FieldType::Unchecked);
+		if (!moveType)
+			return std::unexpected(std::format("CBaseEntity::m_MoveType: {}", moveType.error()));
+		binary.moveTypeOffset = *moveType;
+
+		auto engineFlags = FindDataDescOffset(image, "m_iEFlags", FieldType::Integer);
+		if (!engineFlags)
+			return std::unexpected(std::format("CBaseEntity::m_iEFlags: {}", engineFlags.error()));
+		binary.engineFlagsOffset = *engineFlags;
+
+		auto initLuaClasses = FindUniqueIn(image.code, InitLuaClassesPattern, "InitLuaClasses");
+		if (!initLuaClasses)
+			return std::unexpected(initLuaClasses.error());
+		if (!ReferencesString(image, *initLuaClasses, InitLuaClassesError))
+			return std::unexpected("InitLuaClasses doesn't report class errors as expected");
+		binary.initLuaClasses = *initLuaClasses;
+		binary.luaInterfaceGlobal = RelativeTarget(*initLuaClasses + Signature::Parse(InitLuaClassesPattern)->Size());
+
+		auto vphysicsUpdate = FindUniqueIn(image.code, VPhysicsUpdatePattern, "CBaseEntity::VPhysicsUpdate");
+		if (!vphysicsUpdate)
+			return std::unexpected(vphysicsUpdate.error());
+		if (!ReferencesString(image, *vphysicsUpdate, VPhysicsUpdateWarning))
+			return std::unexpected("CBaseEntity::VPhysicsUpdate doesn't warn about vphysics positions as expected");
+		binary.vphysicsUpdate = *vphysicsUpdate;
+
+
 		return binary;
+	}
 	}
 }

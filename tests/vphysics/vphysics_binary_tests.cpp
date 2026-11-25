@@ -1,4 +1,5 @@
 #include "gmx/platform/windows/pe_image.h"
+#include "gmx/vphysics/creation_patch.h"
 #include "gmx/vphysics/hull_patch.h"
 #include "gmx/vphysics/impact_patch.h"
 #include "gmx/vphysics/sleep_patch.h"
@@ -95,4 +96,12 @@ TEST(HullPrecision, ResetsOnlyPastVanilla)
 	EXPECT_FALSE(NeedsHullReset(0.0, 1400.0));
 	EXPECT_TRUE(NeedsHullReset(0.0, 8.5e5));
 	EXPECT_TRUE(NeedsHullReset(3.4e4, 0.0));
+}
+
+TEST_F(ShippedVPhysics, FindsObjectCreation)
+{
+	auto sites = gmx::vphysics::CreationSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->createPolyObject - image_.base, 0x1B340u);
+	EXPECT_EQ(sites->createSphereObject - image_.base, 0x1B6F0u);
 }

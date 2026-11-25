@@ -15,8 +15,13 @@ namespace gmx::server
 	/// typedescription_t::fieldType values used here
 	enum class FieldType : int
 	{
+		/// Some entries store their type from a register, so it can't be read
+		Unchecked = -1,
 		String = 2,
 		Vector = 3,
+		Integer = 5,
+		Character = 8,
+		Custom = 11,
 		PositionVector = 15,
 	};
 

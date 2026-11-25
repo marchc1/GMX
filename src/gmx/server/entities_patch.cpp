@@ -1,13 +1,15 @@
-#include "gmx/server/origin_mirror_patch.h"
+#include "gmx/server/entities_patch.h"
 
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
 #include "gmx/mirror/divergence_monitor.h"
 #include "gmx/mirror/divergence_report.h"
-#include "gmx/mirror/shadow_table.h"
 #include "gmx/platform/process.h"
 #include "gmx/platform/rtti.h"
+#include "gmx/server/entities.h"
 #include "gmx/server/server_binary.h"
+#include "gmx/vphysics/creation_patch.h"
+#include "gmx/vphysics/vphysics_patch.h"
 
 #include <chrono>
 #include <optional>
@@ -19,23 +21,24 @@ namespace gmx::server
 	{
 		using EntityListFn = void (*)(void* list, void* handleEntity, const void* handle);
 		using GameFrameFn = void (*)(void* gameDll, bool simulating);
+		using VPhysicsUpdateFn = void (*)(std::byte* entity, void* physics);
 		using GetBaseEntityFn = std::byte* (*)(void* handleEntity);
 
 		using Clock = std::chrono::steady_clock;
 		constexpr auto ReportInterval = std::chrono::seconds(30);
 
-		constexpr mirror::Field AbsOrigin{"m_vecAbsOrigin"};
-
 		struct State
 		{
 			ServerBinary binary;
-			mirror::ShadowTable table;
+			std::optional<Entities> entities;
+			bool tracing = false;
 			// made on the first frame, so the watchpoints belong to the game thread
 			std::optional<mirror::DivergenceMonitor> monitor;
 
 			EntityListFn originalOnAdd = nullptr;
 			EntityListFn originalOnRemove = nullptr;
 			GameFrameFn originalGameFrame = nullptr;
+			VPhysicsUpdateFn originalVPhysicsUpdate = nullptr;
 			std::vector<Detour> detours;
 
 			Clock::time_point nextReport{};
@@ -55,9 +58,9 @@ namespace gmx::server
 			return getBaseEntity(handleEntity);
 		}
 
-		math::Vector3f* AbsOriginOf(const State& state, std::byte* entity)
+		std::uint32_t HandleValue(const void* handle)
 		{
-			return reinterpret_cast<math::Vector3f*>(entity + state.binary.absOriginOffset);
+			return *static_cast<const std::uint32_t*>(handle);
 		}
 
 		void OnAddEntityHook(void* list, void* handleEntity, const void* handle)
@@ -66,7 +69,7 @@ namespace gmx::server
 			state.originalOnAdd(list, handleEntity, handle);
 
 			if (auto entity = BaseEntityOf(state, handleEntity))
-				state.table.Track(AbsOriginOf(state, entity), AbsOrigin, entity);
+				state.entities->Added(entity, HandleValue(handle));
 		}
 
 		void OnRemoveEntityHook(void* list, void* handleEntity, const void* handle)
@@ -76,11 +79,51 @@ namespace gmx::server
 			{
 				if (state.monitor)
 					state.monitor->ForgetOwner(entity);
-				else
-					state.table.ForgetOwner(entity);
+				state.entities->Removed(entity, HandleValue(handle));
 			}
 
 			state.originalOnRemove(list, handleEntity, handle);
+		}
+
+		/// Physics just moved the entity, through float. Its double comes from the physics object
+		void VPhysicsUpdateHook(std::byte* entity, void* physics)
+		{
+			auto& state = Current();
+			state.originalVPhysicsUpdate(entity, physics);
+
+			auto objects = vphysics::DoublePhysicsObjects();
+			if (!objects || !physics || !state.entities->Origins().Tracks(state.entities->AbsOrigin(entity)))
+				return;
+
+			// shadows follow their entity; for them the entity's origin is the source
+			if (!state.entities->MovedByPhysics(entity))
+				return;
+
+			// parented and unreasonable positions don't take the physics position
+			auto pose = objects->GetPosition(static_cast<vphysics::GamePhysicsObject*>(physics));
+			if (SameWithinFloat(*state.entities->AbsOrigin(entity), pose.position))
+				state.entities->AcceptOrigin(entity, pose.position);
+		}
+
+		/// A physics object is being made for an entity, at its float origin through float metres. Most code sets
+		/// the position before Spawn, so the entity's double can be much finer than that
+		void ObjectCreated(vphysics::GamePhysicsObject* object, void* gameData)
+		{
+			auto& state = Current();
+			auto objects = vphysics::DoublePhysicsObjects();
+			auto entity = static_cast<std::byte*>(gameData);
+			if (!objects || !entity || !state.entities->Origins().Tracks(state.entities->AbsOrigin(entity)))
+				return;
+
+			auto floatOrigin = *state.entities->AbsOrigin(entity);
+			auto origin = state.entities->Origin(entity);
+			if (origin == math::Vector3d(floatOrigin))
+				return;
+
+			// ragdoll bones and the like aren't made at the entity origin
+			auto pose = objects->GetPosition(object);
+			if (SameWithinFloat(floatOrigin, pose.position))
+				objects->SetPosition(object, origin, pose.angles, true);
 		}
 
 		void StartMonitor(State& state)
@@ -100,10 +143,10 @@ namespace gmx::server
 			std::optional<platform::WriteWatchpoints> sampling;
 			if (watchpoints)
 				sampling.emplace(std::move(*watchpoints));
-			state.monitor.emplace(state.table, std::move(sampling), std::move(options));
+			state.monitor.emplace(state.entities->Origins(), std::move(sampling), std::move(options));
 			state.nextReport = Clock::now() + ReportInterval;
 
-			Log::Info("mirror: watching m_vecAbsOrigin of {} entities, {}", state.table.Size(),
+			Log::Info("mirror: watching m_vecAbsOrigin of {} entities, {}", state.entities->Origins().Size(),
 				state.monitor->Sampling() ? "sampling writers" : "counting only");
 		}
 
@@ -119,7 +162,7 @@ namespace gmx::server
 				return;
 			state.reportedDivergences = monitor.Divergences().Total();
 
-			Log::Info("mirror: {} shadows, {} divergences, {} writes caught at {} sites", state.table.Size(),
+			Log::Info("mirror: {} shadows, {} divergences, {} writes caught at {} sites", state.entities->Origins().Size(),
 				monitor.Divergences().Total(), monitor.Writers().Total(), monitor.Writers().Distinct());
 			for (const auto& line : mirror::DescribeDivergences(monitor, 10))
 				Log::Info("mirror:   {}", line);
@@ -131,6 +174,8 @@ namespace gmx::server
 		{
 			auto& state = Current();
 			state.originalGameFrame(gameDll, simulating);
+			if (!state.tracing)
+				return;
 
 			if (!state.monitor)
 				StartMonitor(state);
@@ -151,22 +196,28 @@ namespace gmx::server
 		}
 	}
 
-	std::expected<void, std::string> OriginMirrorPatch::Apply(const ModuleImage& image)
+	Entities* TrackedEntities()
+	{
+		auto& entities = Current().entities;
+		return entities ? &*entities : nullptr;
+	}
+
+	std::expected<void, std::string> EntitiesPatch::Apply(const ModuleImage& image)
 	{
 		auto binary = ServerBinary::Find(image);
 		if (!binary)
 			return std::unexpected(binary.error());
 
-		if (!platform::HasLaunchOption(TraceWritesOption))
-			return {};
-
 		auto& state = Current();
 		state.binary = *binary;
+		state.entities.emplace(*binary);
+		state.tracing = platform::HasLaunchOption(TraceWritesOption);
 
 		for (auto hooked : {
 				 Hook(state, binary->onAddEntity, &OnAddEntityHook, state.originalOnAdd),
 				 Hook(state, binary->onRemoveEntity, &OnRemoveEntityHook, state.originalOnRemove),
 				 Hook(state, binary->gameFrame, &GameFrameHook, state.originalGameFrame),
+				 Hook(state, binary->vphysicsUpdate, &VPhysicsUpdateHook, state.originalVPhysicsUpdate),
 			 })
 		{
 			if (!hooked)
@@ -185,7 +236,10 @@ namespace gmx::server
 			}
 		}
 
-		Log::Info("mirror: {} given, tracing writes to m_vecAbsOrigin (+{:#x})", TraceWritesOption, binary->absOriginOffset);
+		vphysics::SetObjectCreatedHandler(&ObjectCreated);
+
+		if (state.tracing)
+			Log::Info("mirror: {} given, tracing writes to m_vecAbsOrigin (+{:#x})", TraceWritesOption, binary->absOriginOffset);
 		return {};
 	}
 }

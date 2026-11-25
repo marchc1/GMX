@@ -1,0 +1,81 @@
+#include "gmx/server/lua_doubles_patch.h"
+
+#include "gmx/fatal.h"
+#include "gmx/hooking/detour.h"
+#include "gmx/log.h"
+#include "gmx/lua/userdata_patch.h"
+#include "gmx/lua/vector_library.h"
+#include "gmx/memory/code.h"
+#include "gmx/server/lua_entity_functions.h"
+#include "gmx/server/server_binary.h"
+
+#include <format>
+#include <optional>
+
+namespace gmx::server
+{
+	namespace
+	{
+		using InitLuaClassesFn = void (*)(void* luaInterface);
+
+		struct State
+		{
+			std::uintptr_t luaInterfaceGlobal = 0;
+			std::optional<Detour> detour;
+			InitLuaClassesFn original = nullptr;
+		};
+
+		State& Current()
+		{
+			static State state;
+			return state;
+		}
+
+		std::expected<void, std::string> Install()
+		{
+			auto api = lua::LoadedApi();
+			if (!api)
+				return std::unexpected("lua_shared.dll's API isn't loaded");
+
+			auto luaInterface = ReadAt<void*>(Current().luaInterfaceGlobal);
+			auto L = lua::StateOf(luaInterface);
+			if (!L)
+				return std::unexpected("no server lua_State");
+
+			if (auto vectors = lua::InstallVectorLibrary(*api, L); !vectors)
+				return std::unexpected(std::format("Vector: {}", vectors.error()));
+			if (auto entities = InstallEntityFunctions(*api, L); !entities)
+				return std::unexpected(std::format("entity functions: {}", entities.error()));
+			return {};
+		}
+
+		void InitLuaClassesHook(void* luaInterface)
+		{
+			Current().original(luaInterface);
+
+			// Lua would run on float vectors without saying so
+			if (auto installed = Install(); !installed)
+				Fatal(std::format("server lua doubles: {}", installed.error()));
+			Log::Info("lua: double Vector and entity positions installed");
+		}
+	}
+
+	std::expected<void, std::string> LuaDoublesPatch::Apply(const ModuleImage& image)
+	{
+		auto binary = ServerBinary::Find(image);
+		if (!binary)
+			return std::unexpected(binary.error());
+
+		auto detour = Detour::Create(reinterpret_cast<void*>(binary->initLuaClasses), reinterpret_cast<void*>(&InitLuaClassesHook));
+		if (!detour)
+			return std::unexpected(detour.error());
+
+		auto& state = Current();
+		state.luaInterfaceGlobal = binary->luaInterfaceGlobal;
+		state.original = detour->Original<InitLuaClassesFn>();
+		if (auto enabled = detour->Enable(); !enabled)
+			return enabled;
+		state.detour.emplace(std::move(*detour));
+		return {};
+	}
+}

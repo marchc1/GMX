@@ -18,12 +18,25 @@ namespace gmx::server
 		std::uintptr_t onRemoveEntity = 0;
 		/// CServerGameDLL::GameFrame(bool)
 		std::uintptr_t gameFrame = 0;
+		/// CBaseEntity::VPhysicsUpdate(IPhysicsObject*), where physics moves an entity
+		std::uintptr_t vphysicsUpdate = 0;
+		/// InitLuaClasses: the Lua metatables exist after it, and no script has run yet
+		std::uintptr_t initLuaClasses = 0;
+		/// g_Lua, the server's ILuaInterface*
+		std::uintptr_t luaInterfaceGlobal = 0;
 
 		/// IServerUnknown::GetBaseEntity, in bytes into the vtable
 		std::ptrdiff_t getBaseEntitySlot = 0;
 		/// CBaseEntity::m_vecAbsOrigin
 		std::ptrdiff_t absOriginOffset = 0;
+		/// CBaseEntity::m_pPhysicsObject
+		std::ptrdiff_t physicsObjectOffset = 0;
+		/// CBaseEntity::m_MoveType, a byte
+		std::ptrdiff_t moveTypeOffset = 0;
+		/// CBaseEntity::m_iEFlags
+		std::ptrdiff_t engineFlagsOffset = 0;
 
+		/// Cached per image, several patches use it
 		static std::expected<ServerBinary, std::string> Find(const ModuleImage& image);
 	};
 }

@@ -87,26 +87,31 @@ namespace gmx::server
 			return ((rex & 0x4) << 1) | ((modrm >> 3) & 0x7);
 		}
 
-		/// Entries `lea reg, name` + `mov [entry], reg` point at
+		/// Entries `lea reg, name` then `mov [entry], reg` point at. Other stores can sit between the two
 		std::vector<std::uintptr_t> FindInitializedEntries(const Bytes& code, std::uintptr_t name)
 		{
-			std::vector<std::uintptr_t> entries;
 			constexpr std::size_t Lea = 7;
 			constexpr std::size_t Mov = 7;
-			for (std::size_t at = 0; at + Lea + Mov <= code.span.size(); ++at)
+			constexpr std::size_t Window = 48;
+
+			std::vector<std::uintptr_t> entries;
+			for (std::size_t at = 0; at + Lea + Window <= code.span.size(); ++at)
 			{
 				if (!IsRexW(code.U8(at)) || code.U8(at + 1) != 0x8D || !IsRipModRm(code.U8(at + 2)))
 					continue;
 				if (code.Target(at + 3, at + Lea) != name)
 					continue;
 
-				auto mov = at + Lea;
-				if (!IsRexW(code.U8(mov)) || code.U8(mov + 1) != 0x89 || !IsRipModRm(code.U8(mov + 2)))
-					continue;
-				if (RegisterOf(code.U8(mov), code.U8(mov + 2)) != RegisterOf(code.U8(at), code.U8(at + 2)))
-					continue;
-
-				entries.push_back(code.Target(mov + 3, mov + Mov));
+				int reg = RegisterOf(code.U8(at), code.U8(at + 2));
+				for (auto mov = at + Lea; mov + Mov <= at + Lea + Window; ++mov)
+				{
+					if (IsRexW(code.U8(mov)) && code.U8(mov + 1) == 0x89 && IsRipModRm(code.U8(mov + 2)) &&
+						RegisterOf(code.U8(mov), code.U8(mov + 2)) == reg)
+					{
+						entries.push_back(code.Target(mov + 3, mov + Mov));
+						break;
+					}
+				}
 			}
 			return entries;
 		}
@@ -141,8 +146,8 @@ namespace gmx::server
 			{
 				auto types = FindImmediateStores(code, entry + TypeFromName);
 				auto offsets = FindImmediateStores(code, entry + OffsetFromName);
-				if (types.size() == 1 && offsets.size() == 1)
-					entries.push_back({types.front(), offsets.front()});
+				if (types.size() <= 1 && offsets.size() == 1)
+					entries.push_back({types.empty() ? static_cast<int>(FieldType::Unchecked) : types.front(), offsets.front()});
 			}
 			return entries;
 		}
@@ -170,7 +175,8 @@ namespace gmx::server
 		auto entries = FromInitializers(image, *name);
 		auto statics = FromStaticTables(image, *name);
 		entries.insert(entries.end(), statics.begin(), statics.end());
-		std::erase_if(entries, [type](const Entry& entry) { return entry.type != static_cast<int>(type); });
+		if (type != FieldType::Unchecked)
+			std::erase_if(entries, [type](const Entry& entry) { return entry.type != static_cast<int>(type); });
 
 		if (entries.size() != 1)
 			return std::unexpected(std::format("{} datadesc entries for {} of type {}, expected one", entries.size(),

@@ -12,7 +12,7 @@ namespace gmx::mirror
 	void ShadowTable::Track(math::Vector3f* mirror, const Field& field, const void* owner)
 	{
 		Forget(mirror);
-		entries_.emplace(mirror, Entry{.value = Widen(*mirror), .field = &field, .owner = owner});
+		entries_.emplace(mirror, Entry{.value = Widen(*mirror), .seen = *mirror, .field = &field, .owner = owner});
 		byOwner_.emplace(owner, mirror);
 	}
 
@@ -67,6 +67,16 @@ namespace gmx::mirror
 			return;
 		}
 		Store(entry->second.value, *mirror, value);
+		entry->second.seen = *mirror;
+	}
+
+	void ShadowTable::Accept(math::Vector3f* mirror, const math::Vector3d& value)
+	{
+		auto entry = entries_.find(mirror);
+		if (entry == entries_.end())
+			return;
+		entry->second.value = value;
+		entry->second.seen = *mirror;
 	}
 
 	std::size_t ShadowTable::Sweep()
@@ -79,9 +89,12 @@ namespace gmx::mirror
 
 	void ShadowTable::Resolve(math::Vector3f* mirror, Entry& entry, std::size_t& diverged)
 	{
-		auto before = entry.value;
-		if (mirror::Resolve(entry.value, *mirror) == Resolution::Kept)
+		if (SameBits(*mirror, entry.seen))
 			return;
+
+		auto before = entry.value;
+		entry.value = Widen(*mirror);
+		entry.seen = *mirror;
 
 		++diverged;
 		if (onDivergence_)

@@ -1,8 +1,11 @@
 #include "gmx/patches.h"
 
 #include "gmx/engine/partition_patch.h"
+#include "gmx/lua/userdata_patch.h"
 #include "gmx/server/coord_limit_patch.h"
-#include "gmx/server/origin_mirror_patch.h"
+#include "gmx/server/entities_patch.h"
+#include "gmx/server/lua_doubles_patch.h"
+#include "gmx/vphysics/creation_patch.h"
 #include "gmx/vphysics/hull_patch.h"
 #include "gmx/vphysics/impact_patch.h"
 #include "gmx/vphysics/sleep_patch.h"
@@ -18,8 +21,11 @@ namespace gmx
 		registry.Add(std::make_unique<vphysics::FastImpactPatch>());
 		registry.Add(std::make_unique<vphysics::HullPrecisionPatch>());
 		registry.Add(std::make_unique<vphysics::SleepPrecisionPatch>());
+		registry.Add(std::make_unique<vphysics::CreationPatch>());
 		registry.Add(std::make_unique<engine::PartitionPatch>());
 		registry.Add(std::make_unique<server::CoordLimitPatch>());
-		registry.Add(std::make_unique<server::OriginMirrorPatch>());
+		registry.Add(std::make_unique<server::EntitiesPatch>());
+		registry.Add(std::make_unique<server::LuaDoublesPatch>());
+		registry.Add(std::make_unique<lua::UserdataPatch>());
 	}
 }

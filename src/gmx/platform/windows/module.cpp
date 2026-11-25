@@ -40,6 +40,12 @@ namespace gmx::platform
 		return windows::ImageFromBase(module, NameOf(module));
 	}
 
+	void* FindExport(const ModuleImage& image, std::string_view name)
+	{
+		auto module = reinterpret_cast<HMODULE>(image.base);
+		return reinterpret_cast<void*>(GetProcAddress(module, std::string(name).c_str()));
+	}
+
 	void ForEachLoadedModule(const std::function<void(const ModuleImage&)>& visit)
 	{
 		auto process = GetCurrentProcess();

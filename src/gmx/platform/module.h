@@ -28,5 +28,8 @@ namespace gmx::platform
 
 	std::optional<ModuleImage> ModuleContaining(const void* address);
 
+	/// An exported function or variable, null if there's none by that name
+	void* FindExport(const ModuleImage& image, std::string_view name);
+
 	void ForEachLoadedModule(const std::function<void(const ModuleImage&)>& visit);
 }

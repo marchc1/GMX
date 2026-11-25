@@ -50,6 +50,12 @@ TEST_F(ShippedServer, FindsEverythingTheOriginMirrorNeeds)
 	EXPECT_EQ(Rva(binary->gameFrame), 0x36F300u);
 	EXPECT_EQ(binary->getBaseEntitySlot, 0x28);
 	EXPECT_EQ(binary->absOriginOffset, 0x33C);
+	EXPECT_EQ(binary->physicsObjectOffset, 0x290);
+	EXPECT_EQ(binary->moveTypeOffset, 0x1D6);
+	EXPECT_EQ(binary->engineFlagsOffset, 0x190);
+	EXPECT_EQ(Rva(binary->vphysicsUpdate), 0x2F2660u);
+	EXPECT_EQ(Rva(binary->initLuaClasses), 0x13B160u);
+	EXPECT_EQ(Rva(binary->luaInterfaceGlobal), 0xD98BD8u);
 }
 
 TEST_F(ShippedServer, FindsTheEntityCoordLimit)

@@ -6,6 +6,10 @@ add_library(gmx STATIC
 	gmx/engine/partition_patch.cpp
 	gmx/fatal.cpp
 	gmx/log.cpp
+	gmx/lua/lua_api.cpp
+	gmx/lua/userdata.cpp
+	gmx/lua/userdata_patch.cpp
+	gmx/lua/vector_library.cpp
 	gmx/hooking/detour.cpp
 	gmx/math/transform.cpp
 	gmx/memory/signature.cpp
@@ -17,8 +21,12 @@ add_library(gmx STATIC
 	gmx/patching/patch_registry.cpp
 	gmx/server/coord_limit_patch.cpp
 	gmx/server/datadesc.cpp
-	gmx/server/origin_mirror_patch.cpp
+	gmx/server/entities.cpp
+	gmx/server/entities_patch.cpp
+	gmx/server/lua_doubles_patch.cpp
+	gmx/server/lua_entity_functions.cpp
 	gmx/server/server_binary.cpp
+	gmx/vphysics/creation_patch.cpp
 	gmx/vphysics/fast_impact.cpp
 	gmx/vphysics/hull_patch.cpp
 	gmx/vphysics/impact_patch.cpp

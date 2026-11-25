@@ -24,7 +24,9 @@ namespace gmx::mirror
 		math::Vector3f written;
 	};
 
-	/// Doubles for float vectors the game owns, keyed by the float's address
+	/// Doubles for float vectors the game owns, keyed by the float's address.
+	/// A float is unconverted-written when it differs from the float last seen with the double, not from the double
+	/// rounded: the game rounds its own way (vphysics goes through float metres)
 	/// This is NOT thread safe
 	class ShadowTable
 	{
@@ -43,7 +45,10 @@ namespace gmx::mirror
 
 		/// Untracked floats read as themselves
 		math::Vector3d Read(math::Vector3f* mirror);
+		/// Writes both
 		void Write(math::Vector3f* mirror, const math::Vector3d& value);
+		/// The game already wrote the float for this value, its own way
+		void Accept(math::Vector3f* mirror, const math::Vector3d& value);
 
 		/// Resolves every shadow, so writes are seen even when nothing converted reads them. Returns how many diverged
 		std::size_t Sweep();
@@ -54,6 +59,7 @@ namespace gmx::mirror
 		struct Entry
 		{
 			math::Vector3d value;
+			math::Vector3f seen;
 			const Field* field = nullptr;
 			const void* owner = nullptr;
 		};

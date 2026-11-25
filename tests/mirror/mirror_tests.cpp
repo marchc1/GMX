@@ -183,3 +183,25 @@ TEST(Tally, RanksMostFrequentFirst)
 	EXPECT_EQ(tally.Total(), 8u);
 	EXPECT_EQ(tally.Distinct(), 3u);
 }
+
+TEST(ShadowTable, AcceptKeepsTheGamesOwnRounding)
+{
+	mirror::ShadowTable table;
+	int seen = 0;
+	table.OnDivergence([&](const mirror::Divergence&) { ++seen; });
+
+	Vector3f origin;
+	table.Track(&origin, Origin, nullptr);
+
+	// the game wrote its float for Far, one step off ours
+	origin = {std::nextafter(static_cast<float>(Far), 0.0f), 0.0f, 0.0f};
+	table.Accept(&origin, {Far, 0.0, 0.0});
+
+	EXPECT_EQ(table.Read(&origin), (Vector3d{Far, 0.0, 0.0}));
+	EXPECT_EQ(table.Sweep(), 0u);
+	EXPECT_EQ(seen, 0);
+
+	origin.x = 3.0f;
+	EXPECT_EQ(table.Read(&origin), (Vector3d{3.0, 0.0, 0.0}));
+	EXPECT_EQ(seen, 1);
+}
