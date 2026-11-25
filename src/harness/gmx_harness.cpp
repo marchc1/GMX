@@ -9,6 +9,7 @@
 #include <cstring>
 #include <format>
 #include <string>
+#include <vector>
 
 #if defined(_WIN32)
 #define GMX_HARNESS_API extern "C" __declspec(dllexport)
@@ -27,10 +28,22 @@ namespace
 		out[length] = '\0';
 	}
 
+	std::vector<std::string>& SkippedPatches()
+	{
+		static std::vector<std::string> skipped;
+		return skipped;
+	}
+
 	gmx::vphysics::GamePhysicsObject* Object(void* object)
 	{
 		return static_cast<gmx::vphysics::GamePhysicsObject*>(object);
 	}
+}
+
+/// Leaves out a patch by name, for comparing runs with and without it. Call before gmx_harness_apply
+GMX_HARNESS_API void gmx_harness_skip(const char* name)
+{
+	SkippedPatches().emplace_back(name);
 }
 
 /// Applies every GMX patch to the modules already loaded. Returns 1 on success, or 0 and the reasons in error
@@ -42,6 +55,8 @@ GMX_HARNESS_API int gmx_harness_apply(char* error, int errorSize)
 
 	gmx::PatchRegistry patches;
 	gmx::AddPatches(patches);
+	for (const auto& name : SkippedPatches())
+		patches.Remove(name);
 
 	std::string failures;
 	gmx::platform::ForEachLoadedModule([&](const gmx::ModuleImage& image) {

@@ -7,6 +7,11 @@ namespace gmx
 		patches_.push_back(std::move(patch));
 	}
 
+	void PatchRegistry::Remove(std::string_view name)
+	{
+		std::erase_if(patches_, [&](const std::unique_ptr<Patch>& patch) { return patch->Name() == name; });
+	}
+
 	PatchReport PatchRegistry::ApplyFor(const ModuleImage& image)
 	{
 		PatchReport report;

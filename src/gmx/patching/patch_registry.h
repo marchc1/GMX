@@ -4,6 +4,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace gmx
@@ -24,6 +25,8 @@ namespace gmx
 	{
 	public:
 		void Add(std::unique_ptr<Patch> patch);
+		/// Drops a patch by name before anything is applied
+		void Remove(std::string_view name);
 
 		/// Applies every patch for this module, and keeps going past failures so they all get reported
 		PatchReport ApplyFor(const ModuleImage& image);
