@@ -1,5 +1,6 @@
-#include "gmx/vphysics/position_patch.h"
+﻿#include "gmx/vphysics/position_patch.h"
 
+#include "gmx/engine/double_queries.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/memory/code.h"
 #include "gmx/mirror/mirror.h"
@@ -18,7 +19,9 @@ namespace gmx::vphysics
 		{
 			VPhysicsBinary binary;
 			std::optional<Detour> detour;
+			std::optional<Detour> getDetour;
 			VPhysicsBinary::SetPositionFn original = nullptr;
+			VPhysicsBinary::GetPositionFn originalGet = nullptr;
 			std::atomic<GameDataPosition> provider = nullptr;
 		};
 
@@ -57,15 +60,32 @@ namespace gmx::vphysics
 		{
 			auto& state = Current();
 			auto requested = FloatsAt(position);
-			if (!IsFar(math::Vector3d(requested)))
+			auto frame = engine::FrameOrigin();
+			if (!frame && !IsFar(math::Vector3d(requested)))
 				return state.original(object, position, angles, teleport);
 
 			auto behind = Behind(state, object, requested);
+			if (!behind && frame)
+				behind = *frame + math::Vector3d(requested);
 			if (!behind)
 				return state.original(object, position, angles, teleport);
 
 			DoublePhysicsObjects()->SetPosition(static_cast<GamePhysicsObject*>(object), *behind,
 				math::Angle{angles[0], angles[1], angles[2]}, teleport);
+		}
+
+		void GetPositionHook(void* object, float* position, float* angles)
+		{
+			auto& state = Current();
+			state.originalGet(object, position, angles);
+			auto frame = engine::FrameOrigin();
+			auto objects = DoublePhysicsObjects();
+			if (!frame || !position || !objects)
+				return;
+			auto relative = mirror::Narrow(objects->GetPosition(static_cast<GamePhysicsObject*>(object)).position - *frame);
+			position[0] = relative.x;
+			position[1] = relative.y;
+			position[2] = relative.z;
 		}
 	}
 
@@ -94,12 +114,20 @@ namespace gmx::vphysics
 		if (!detour)
 			return std::unexpected(detour.error());
 
+		auto getDetour = Detour::Create(reinterpret_cast<void*>(binary->getPosition), reinterpret_cast<void*>(&GetPositionHook));
+		if (!getDetour)
+			return std::unexpected(getDetour.error());
+
 		auto& state = Current();
 		state.binary = *binary;
 		state.original = detour->Original<VPhysicsBinary::SetPositionFn>();
+		state.originalGet = getDetour->Original<VPhysicsBinary::GetPositionFn>();
 		if (auto enabled = detour->Enable(); !enabled)
 			return enabled;
 		state.detour.emplace(std::move(*detour));
+		if (auto enabled = getDetour->Enable(); !enabled)
+			return enabled;
+		state.getDetour.emplace(std::move(*getDetour));
 		return {};
 	}
 }

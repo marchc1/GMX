@@ -110,35 +110,53 @@ namespace gmx::engine
 			std::memcpy(base + offset, &value, sizeof(T));
 		}
 
+		/// A trace in world space, put where its caller wants it: in its frame, if it's in one
+		void PutTrace(std::byte* trace, const math::Vector3d& startPos, const math::Vector3d& delta, double distanceShift)
+		{
+			auto frame = FrameOrigin().value_or(math::Vector3d{});
+			auto fraction = Get<float>(trace, TraceFraction);
+			Put(trace, TraceStart, mirror::Narrow(startPos - frame));
+			Put(trace, TraceEnd, mirror::Narrow(startPos + delta * static_cast<double>(fraction) - frame));
+			auto normal = DoubleAt(trace, TraceNormal);
+			Put(trace, TraceDistance, static_cast<float>(Get<float>(trace, TraceDistance) + distanceShift - math::Dot(normal, frame)));
+		}
+
+		/// A copy of the ray, starting at start
+		void RayFrom(const std::byte* ray, const math::Vector3d& start, const math::Vector3d& delta, std::byte* copy)
+		{
+			std::memcpy(copy, ray, RaySize);
+			Put(copy, RayStart, mirror::Narrow(start));
+			Put(copy, RayDelta, mirror::Narrow(delta));
+			Put(copy, RayIsSwept, math::LengthSqr(delta) != 0.0);
+		}
+
 		void ClipHook(void* self, const std::byte* ray, unsigned mask, void* collideable, std::byte* trace)
 		{
 			auto& state = Current();
+			auto doubles = DoubleRay(reinterpret_cast<const float*>(ray + RayStart), reinterpret_cast<const float*>(ray + RayDelta));
+			auto start = doubles ? doubles->start : DoubleAt(ray, RayStart);
+			auto delta = doubles ? doubles->delta : DoubleAt(ray, RayDelta);
+			auto startPos = start + DoubleAt(ray, RayStartOffset);
+			alignas(16) std::byte moved[RaySize];
+
 			auto toOrigin = state.toOrigin.load();
 			math::Vector3d origin;
 			bool hitboxes = false;
 			if (!toOrigin || !collideable || !toOrigin(collideable, &origin, &hitboxes))
-				return state.original(self, ray, mask, collideable, trace);
+			{
+				if (!FrameOrigin())
+					return state.original(self, ray, mask, collideable, trace);
+				// in a frame, the rest of the world still wants the ray where it is
+				RayFrom(ray, start, delta, moved);
+				state.original(self, moved, mask, collideable, trace);
+				return PutTrace(trace, startPos, delta, 0.0);
+			}
 
-			auto doubles = DoubleRay(reinterpret_cast<const float*>(ray + RayStart), reinterpret_cast<const float*>(ray + RayDelta));
-			auto start = doubles ? doubles->start : DoubleAt(ray, RayStart);
-			auto delta = doubles ? doubles->delta : DoubleAt(ray, RayDelta);
-
-			alignas(16) std::byte relative[RaySize];
-			std::memcpy(relative, ray, RaySize);
-			Put(relative, RayStart, mirror::Narrow(start - origin));
-			Put(relative, RayDelta, mirror::Narrow(delta));
-			Put(relative, RayIsSwept, math::LengthSqr(delta) != 0.0);
-
+			RayFrom(ray, start - origin, delta, moved);
 			// hitboxes are posed by game code, which only poses them at the origin where the owner says so
-			state.original(self, relative, hitboxes ? mask : mask & ~ContentsHitbox, collideable, trace);
+			state.original(self, moved, hitboxes ? mask : mask & ~ContentsHitbox, collideable, trace);
 			state.back.load()(collideable);
-
-			auto startPos = start + DoubleAt(ray, RayStartOffset);
-			auto fraction = Get<float>(trace, TraceFraction);
-			Put(trace, TraceStart, mirror::Narrow(startPos));
-			Put(trace, TraceEnd, mirror::Narrow(startPos + delta * static_cast<double>(fraction)));
-			auto normal = DoubleAt(trace, TraceNormal);
-			Put(trace, TraceDistance, static_cast<float>(Get<float>(trace, TraceDistance) + math::Dot(normal, origin)));
+			PutTrace(trace, startPos, delta, math::Dot(DoubleAt(trace, TraceNormal), origin));
 		}
 
 		/// The ray's whole swept box, in double where its caller has the doubles
@@ -159,14 +177,21 @@ namespace gmx::engine
 			auto& state = Current();
 			auto map = MapBounds();
 			math::Vector3d start, delta;
-			auto swept = map ? SweptBox(ray, start, delta) : partition::Bounds{};
-			if (!map || headNode != 0 || partition::Overlaps(swept, *map) || partition::Overlaps(swept, StockWorld))
+			auto swept = SweptBox(ray, start, delta);
+			auto startPos = start + DoubleAt(ray, RayStartOffset);
+			bool world = !map || headNode != 0 || partition::Overlaps(swept, *map) || partition::Overlaps(swept, StockWorld);
+			if (world && !FrameOrigin())
 				return state.originalBoxTrace(ray, headNode, mask, computeEndpoint, trace);
+			if (world)
+			{
+				alignas(16) std::byte moved[RaySize];
+				RayFrom(ray, start, delta, moved);
+				state.originalBoxTrace(moved, headNode, mask, computeEndpoint, trace);
+				return PutTrace(trace, startPos, delta, 0.0);
+			}
 
 			state.clearTrace(trace);
-			auto startPos = start + DoubleAt(ray, RayStartOffset);
-			Put(trace, TraceStart, mirror::Narrow(startPos));
-			Put(trace, TraceEnd, mirror::Narrow(startPos + delta));
+			PutTrace(trace, startPos, delta, 0.0);
 		}
 	}
 
@@ -178,9 +203,13 @@ namespace gmx::engine
 			auto map = MapBounds();
 			auto at = DoublePoint(point);
 			partition::Bounds here{at, at};
-			if (!map || headNode != 0 || partition::Overlaps(here, *map) || partition::Overlaps(here, StockWorld))
+			if (map && headNode == 0 && !partition::Overlaps(here, *map) && !partition::Overlaps(here, StockWorld))
+				return 0;
+			if (!FrameOrigin())
 				return state.originalPointContents(point, headNode);
-			return 0;
+			auto absolute = mirror::Narrow(at);
+			float where[3] = {absolute.x, absolute.y, absolute.z};
+			return state.originalPointContents(where, headNode);
 		}
 
 		std::expected<std::uintptr_t, std::string> CallAfter(std::uintptr_t function, const char* pattern, std::size_t call,

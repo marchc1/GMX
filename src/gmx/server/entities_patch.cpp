@@ -88,22 +88,26 @@ namespace gmx::server
 			state.originalOnRemove(list, handleEntity, handle);
 		}
 
-		/// Physics just moved the entity, through float. Its double comes from the physics object
+		/// Physics is moving the entity, through float. Its double comes from the physics object
 		void VPhysicsUpdateHook(std::byte* entity, void* physics)
 		{
 			auto& state = Current();
+			auto objects = vphysics::DoublePhysicsObjects();
+			// shadows follow their entity; for them the entity's origin is the source
+			if (!objects || !physics || !state.entities->Origins().Tracks(state.entities->AbsOrigin(entity)) ||
+				!state.entities->MovedByPhysics(entity))
+				return state.originalVPhysicsUpdate(entity, physics);
+
+			// the game updates the partition and touches as soon as it sets the float, and those want the double
+			auto object = static_cast<vphysics::GamePhysicsObject*>(physics);
+			auto pose = objects->GetPosition(object);
+			auto written = objects->GameGetPosition(object);
+			if (SameWithinFloat(written, pose.position))
+				state.entities->ExpectOrigin(entity, written, pose.position);
+
 			state.originalVPhysicsUpdate(entity, physics);
 
-			auto objects = vphysics::DoublePhysicsObjects();
-			if (!objects || !physics || !state.entities->Origins().Tracks(state.entities->AbsOrigin(entity)))
-				return;
-
-			// shadows follow their entity; for them the entity's origin is the source
-			if (!state.entities->MovedByPhysics(entity))
-				return;
-
 			// parented and unreasonable positions don't take the physics position
-			auto pose = objects->GetPosition(static_cast<vphysics::GamePhysicsObject*>(physics));
 			if (SameWithinFloat(*state.entities->AbsOrigin(entity), pose.position))
 				state.entities->AcceptOrigin(entity, pose.position);
 		}
@@ -130,14 +134,19 @@ namespace gmx::server
 				objects->SetPosition(object, origin, pose.angles, true);
 		}
 
-		/// A float position vphysics was given for an entity's object: its origin, if that's what it is
+		/// A float position vphysics was given for an entity's object: its origin, or another the entity keeps
 		std::optional<math::Vector3d> GameDataOrigin(void* gameData, const math::Vector3f& position)
 		{
 			auto& entities = *Current().entities;
 			auto entity = static_cast<std::byte*>(gameData);
-			if (!entities.Origins().Tracks(entities.AbsOrigin(entity)) || !mirror::SameBits(*entities.AbsOrigin(entity), position))
+			if (!entities.Origins().Tracks(entities.AbsOrigin(entity)))
 				return std::nullopt;
-			return entities.Origin(entity);
+			// often the same float as the origin, and not the same double
+			if (auto standIn = entities.TakeStandIn(entity, position))
+				return standIn;
+			if (mirror::SameBits(*entities.AbsOrigin(entity), position))
+				return entities.Origin(entity);
+			return std::nullopt;
 		}
 
 		void StartMonitor(State& state)

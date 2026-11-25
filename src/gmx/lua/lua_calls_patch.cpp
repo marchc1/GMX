@@ -1,0 +1,78 @@
+#include "gmx/lua/lua_calls_patch.h"
+
+#include "gmx/engine/double_queries.h"
+#include "gmx/hooking/detour.h"
+#include "gmx/platform/module.h"
+
+#include <format>
+#include <optional>
+#include <tuple>
+#include <vector>
+
+namespace gmx::lua
+{
+	namespace
+	{
+		struct lua_State;
+		using CallFn = void (*)(lua_State* L, int arguments, int results);
+		using PCallFn = int (*)(lua_State* L, int arguments, int results, int handler);
+
+		struct State
+		{
+			std::vector<Detour> detours;
+			CallFn call = nullptr;
+			PCallFn pcall = nullptr;
+		};
+
+		State& Current()
+		{
+			static State state;
+			return state;
+		}
+
+		void CallHook(lua_State* L, int arguments, int results)
+		{
+			engine::AbsoluteQueries absolute;
+			Current().call(L, arguments, results);
+		}
+
+		int PCallHook(lua_State* L, int arguments, int results, int handler)
+		{
+			engine::AbsoluteQueries absolute;
+			return Current().pcall(L, arguments, results, handler);
+		}
+	}
+
+	std::expected<void, std::string> LuaCallsPatch::Apply(const ModuleImage& image)
+	{
+		auto call = platform::FindExport(image, "lua_call");
+		auto pcall = platform::FindExport(image, "lua_pcall");
+		if (!call || !pcall)
+			return std::unexpected(std::format("{} doesn't export lua_call and lua_pcall", image.name));
+
+		auto& state = Current();
+		for (auto [target, hook, original] : {
+				 std::tuple{call, reinterpret_cast<void*>(&CallHook), reinterpret_cast<void**>(&state.call)},
+				 std::tuple{pcall, reinterpret_cast<void*>(&PCallHook), reinterpret_cast<void**>(&state.pcall)},
+			 })
+		{
+			auto detour = Detour::Create(target, hook);
+			if (!detour)
+			{
+				state.detours.clear();
+				return std::unexpected(detour.error());
+			}
+			*original = detour->Original<void*>();
+			state.detours.push_back(std::move(*detour));
+		}
+		for (auto& detour : state.detours)
+		{
+			if (auto enabled = detour.Enable(); !enabled)
+			{
+				state.detours.clear();
+				return enabled;
+			}
+		}
+		return {};
+	}
+}

@@ -7,7 +7,8 @@
 
 // The float IPhysicsObject::SetPosition goes through float metres: 16 m steps at 2^33. Much of the game calls it
 // with a position that only stands for a double: what GetPosition just gave back (setting only the angles), or
-// the entity's own float origin (Teleport, SetAbsAngles). Far out those keep their double instead
+// the entity's own float origin (Teleport, SetAbsAngles). Far out those keep their double instead.
+// In a query frame (engine::QueryFrame) GetPosition and SetPosition are relative to it
 
 namespace gmx::vphysics
 {
@@ -18,7 +19,7 @@ namespace gmx::vphysics
 
 	void SetGameDataPosition(GameDataPosition provider);
 
-	/// The double behind a float position given for this object, if it's its entity's float origin
+	/// The double behind a float position given for this object, if it's its entity's float origin or another it keeps
 	std::optional<math::Vector3d> EntityOriginBehind(GamePhysicsObject* object, const math::Vector3f& position);
 
 	class PositionPatch final : public Patch

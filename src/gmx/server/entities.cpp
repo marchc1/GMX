@@ -1,5 +1,7 @@
 #include "gmx/server/entities.h"
 
+#include "gmx/mirror/mirror.h"
+
 #include <cmath>
 #include <algorithm>
 #include <cctype>
@@ -80,6 +82,7 @@ namespace gmx::server
 		byHandle_.erase(handle);
 		keyValues_.erase(entity);
 		surrounding_.erase(entity);
+		standIns_.erase(entity);
 	}
 
 	std::byte* Entities::FromHandle(std::uint32_t handle) const
@@ -140,6 +143,26 @@ namespace gmx::server
 		auto matrix = math::Matrix3x4d::FromFloat(frame);
 		matrix.SetOrigin(Origin(entity));
 		return matrix;
+	}
+
+	std::optional<math::Vector3d> Entities::TakeStandIn(std::byte* entity, const math::Vector3f& floats)
+	{
+		auto known = standIns_.find(entity);
+		if (known == standIns_.end() || !mirror::SameBits(known->second.first, floats))
+			return std::nullopt;
+		auto value = known->second.second;
+		standIns_.erase(known);
+		return value;
+	}
+
+	void Entities::ExpectOrigin(std::byte* entity, const math::Vector3d& origin)
+	{
+		origins_.Expect(AbsOrigin(entity), mirror::Narrow(origin), origin);
+	}
+
+	void Entities::ExpectOrigin(std::byte* entity, const math::Vector3f& written, const math::Vector3d& origin)
+	{
+		origins_.Expect(AbsOrigin(entity), written, origin);
 	}
 
 	void Entities::AcceptOrigin(std::byte* entity, const math::Vector3d& origin)

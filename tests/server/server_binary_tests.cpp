@@ -1,9 +1,11 @@
-#include "gmx/platform/windows/pe_image.h"
+﻿#include "gmx/platform/windows/pe_image.h"
 #include "gmx/server/constraint_sources_patch.h"
 #include "gmx/server/coord_limit_patch.h"
 #include "gmx/server/datadesc.h"
 #include "gmx/server/server_binary.h"
 #include "gmx/server/collision_property_patch.h"
+#include "gmx/server/movement_patch.h"
+#include "gmx/server/player_physics_patch.h"
 
 #include <gtest/gtest.h>
 
@@ -98,4 +100,23 @@ TEST_F(ShippedServer, FindsWhereSurroundingBoundsAreKept)
 	auto sites = gmx::server::CollisionPropertySites::Locate(image_);
 	ASSERT_TRUE(sites) << sites.error();
 	EXPECT_EQ(sites->worldSpaceSurroundingBounds - image_.base, 0x3243F0u);
+}
+
+TEST_F(ShippedServer, FindsWhereMovementRuns)
+{
+	auto sites = gmx::server::MovementSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->processMovement - image_.base, 0x3795D0u);
+	EXPECT_EQ(sites->moveOrigin, 0x98);
+}
+
+TEST_F(ShippedServer, FindsWherePlayerPhysicsMovesThePlayer)
+{
+	auto sites = gmx::server::PlayerPhysicsSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->shadowUpdate - image_.base, 0x3FA060u);
+	EXPECT_EQ(sites->postThink - image_.base, 0x3F5680u);
+	EXPECT_EQ(sites->physicsTarget, 0x2A50);
+	EXPECT_EQ(sites->oldOrigin, 0x2628);
+	EXPECT_EQ(sites->localOrigin, 0x3E4);
 }

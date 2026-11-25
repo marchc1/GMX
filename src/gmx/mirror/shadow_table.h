@@ -4,6 +4,8 @@
 
 #include <cstddef>
 #include <functional>
+#include <optional>
+#include <utility>
 #include <string_view>
 #include <unordered_map>
 
@@ -49,6 +51,8 @@ namespace gmx::mirror
 		void Write(math::Vector3f* mirror, const math::Vector3d& value);
 		/// The game already wrote the float for this value, its own way
 		void Accept(math::Vector3f* mirror, const math::Vector3d& value);
+		/// The game is about to write this float for this value. Taken the next time the float changes, if it's to that, or now if it already is that
+		void Expect(math::Vector3f* mirror, const math::Vector3f& written, const math::Vector3d& value);
 
 		/// Resolves every shadow, so writes are seen even when nothing converted reads them. Returns how many diverged
 		std::size_t Sweep();
@@ -62,6 +66,7 @@ namespace gmx::mirror
 			math::Vector3f seen;
 			const Field* field = nullptr;
 			const void* owner = nullptr;
+			std::optional<std::pair<math::Vector3f, math::Vector3d>> expected;
 		};
 
 		void Resolve(math::Vector3f* mirror, Entry& entry, std::size_t& diverged);

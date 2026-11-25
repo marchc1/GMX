@@ -205,3 +205,38 @@ TEST(ShadowTable, AcceptKeepsTheGamesOwnRounding)
 	EXPECT_EQ(table.Read(&origin), (Vector3d{3.0, 0.0, 0.0}));
 	EXPECT_EQ(seen, 1);
 }
+
+TEST(ShadowTable, ExpectTakesTheWriteItWasToldAbout)
+{
+	mirror::ShadowTable table;
+	int seen = 0;
+	table.OnDivergence([&](const mirror::Divergence&) { ++seen; });
+
+	Vector3f origin;
+	table.Track(&origin, Origin, nullptr);
+
+	Vector3d moved{Far + 1500.25, 0.0, 0.0};
+	table.Expect(&origin, mirror::Narrow(moved), moved);
+	EXPECT_EQ(table.Read(&origin), (Vector3d{}));
+	origin = mirror::Narrow(moved);
+	EXPECT_EQ(table.Read(&origin), moved);
+	EXPECT_EQ(seen, 0);
+
+	// anything else is an unconverted write
+	table.Expect(&origin, mirror::Narrow(Vector3d{Far, 0.0, 0.0}), {Far, 0.0, 0.0});
+	origin.x = 3.0f;
+	EXPECT_EQ(table.Read(&origin), (Vector3d{3.0, 0.0, 0.0}));
+	EXPECT_EQ(seen, 1);
+}
+
+TEST(ShadowTable, ExpectingTheFloatAlreadyThereTakesItNow)
+{
+	mirror::ShadowTable table;
+	Vector3f origin{static_cast<float>(Far), 0.0f, 0.0f};
+	table.Track(&origin, Origin, nullptr);
+
+	// a step smaller than the float's spacing: the game's write leaves it as it is
+	Vector3d moved{Far + 2.5, 0.0, 0.0};
+	table.Expect(&origin, mirror::Narrow(moved), moved);
+	EXPECT_EQ(table.Read(&origin), moved);
+}

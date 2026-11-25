@@ -158,4 +158,6 @@ TEST_F(ShippedVPhysics, LocatesTheShadowControllerUpdate)
 	auto sites = gmx::vphysics::ShadowSites::Locate(image_);
 	ASSERT_TRUE(sites) << sites.error();
 	EXPECT_EQ(sites->update - image_.base, 0x208E0u);
+	EXPECT_EQ(sites->playerUpdate - image_.base, 0x20640u);
+	EXPECT_EQ(sites->toGroundSpace - image_.base, 0x708A0u);
 }

@@ -12,6 +12,7 @@ namespace gmx::engine
 		thread_local std::vector<math::Vector3d> points;
 		thread_local std::vector<QueryRay> rays;
 		thread_local std::vector<std::pair<math::Vector3f, math::Vector3d>> mapped;
+		thread_local std::optional<math::Vector3d> frame;
 
 		math::Vector3f FloatsOf(const float* v)
 		{
@@ -64,6 +65,31 @@ namespace gmx::engine
 		mapped.resize(mapped.size() - mapped_);
 	}
 
+	QueryFrame::QueryFrame(const math::Vector3d& origin) : outer_(frame)
+	{
+		frame = origin;
+	}
+
+	QueryFrame::~QueryFrame()
+	{
+		frame = outer_;
+	}
+
+	AbsoluteQueries::AbsoluteQueries() : outer_(frame)
+	{
+		frame.reset();
+	}
+
+	AbsoluteQueries::~AbsoluteQueries()
+	{
+		frame = outer_;
+	}
+
+	std::optional<math::Vector3d> FrameOrigin()
+	{
+		return frame;
+	}
+
 	std::optional<math::Vector3d> RegisteredPoint(const float* v)
 	{
 		auto given = FloatsOf(v);
@@ -82,7 +108,9 @@ namespace gmx::engine
 
 	math::Vector3d DoublePoint(const float* v)
 	{
-		return RegisteredPoint(v).value_or(math::Vector3d(FloatsOf(v)));
+		if (auto registered = RegisteredPoint(v))
+			return *registered;
+		return math::Vector3d(FloatsOf(v)) + frame.value_or(math::Vector3d{});
 	}
 
 	std::optional<RayDoubles> DoubleRay(const float* start, const float* delta)
@@ -98,6 +126,8 @@ namespace gmx::engine
 				return RayDoubles{.start = ray.start + (ray.mins + ray.maxs) * 0.5, .delta = ray.end - ray.start};
 			}
 		}
+		if (frame)
+			return RayDoubles{.start = math::Vector3d(givenStart) + *frame, .delta = math::Vector3d(givenDelta)};
 		return std::nullopt;
 	}
 }

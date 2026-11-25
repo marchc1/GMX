@@ -79,6 +79,21 @@ namespace gmx::mirror
 		entry->second.seen = *mirror;
 	}
 
+	void ShadowTable::Expect(math::Vector3f* mirror, const math::Vector3f& written, const math::Vector3d& value)
+	{
+		auto entry = entries_.find(mirror);
+		if (entry == entries_.end())
+			return;
+		// the write won't change the float
+		if (SameBits(written, entry->second.seen) && SameBits(*mirror, entry->second.seen))
+		{
+			entry->second.value = value;
+			entry->second.expected.reset();
+			return;
+		}
+		entry->second.expected = std::pair{written, value};
+	}
+
 	std::size_t ShadowTable::Sweep()
 	{
 		std::size_t diverged = 0;
@@ -91,6 +106,14 @@ namespace gmx::mirror
 	{
 		if (SameBits(*mirror, entry.seen))
 			return;
+
+		auto expected = std::exchange(entry.expected, std::nullopt);
+		if (expected && SameBits(*mirror, expected->first))
+		{
+			entry.value = expected->second;
+			entry.seen = *mirror;
+			return;
+		}
 
 		auto before = entry.value;
 		entry.value = Widen(*mirror);

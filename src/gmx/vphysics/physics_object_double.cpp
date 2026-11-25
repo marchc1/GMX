@@ -65,6 +65,13 @@ namespace gmx::vphysics
 		return pose;
 	}
 
+	math::Vector3f PhysicsObjectDouble::GameGetPosition(GamePhysicsObject* object) const
+	{
+		float position[3];
+		binary_.getPosition(object, position, nullptr);
+		return {position[0], position[1], position[2]};
+	}
+
 	void PhysicsObjectDouble::SetPosition(GamePhysicsObject* object, const math::Vector3d& position, const math::Angle& angles,
 		bool teleport) const
 	{

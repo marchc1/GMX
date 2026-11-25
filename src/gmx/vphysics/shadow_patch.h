@@ -6,7 +6,8 @@
 
 // A shadow controller keeps its target in double, but IPhysicsObject::UpdateShadow hands it a float: 1024-unit
 // steps at 2^33, and a held prop jumps between them. Far out, when the float stands for a double (the entity's
-// own origin, or one a Lua wrapper has the double of), the target is that double
+// own origin, or one a Lua wrapper has the double of), the target is that double.
+// The player controller is the same, and only takes a target when its float moved
 
 namespace gmx::vphysics
 {
@@ -14,6 +15,10 @@ namespace gmx::vphysics
 	{
 		/// CShadowController::Update
 		std::uintptr_t update = 0;
+		/// CPlayerController::Update
+		std::uintptr_t playerUpdate = 0;
+		/// IVP_U_Matrix::vimult4, world to the ground's space
+		std::uintptr_t toGroundSpace = 0;
 
 		static std::expected<ShadowSites, std::string> Locate(const ModuleImage& image);
 	};

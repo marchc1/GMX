@@ -45,11 +45,41 @@ namespace gmx::engine
 		std::size_t mapped_ = 0;
 	};
 
+	/// While it lives, this thread's engine queries are made relative to origin (a far player's movement), and what
+	/// traces give back is relative to it too
+	class [[nodiscard]] QueryFrame
+	{
+	public:
+		explicit QueryFrame(const math::Vector3d& origin);
+		~QueryFrame();
+		QueryFrame(const QueryFrame&) = delete;
+		QueryFrame& operator=(const QueryFrame&) = delete;
+
+	private:
+		std::optional<math::Vector3d> outer_;
+	};
+
+	/// Queries in world space again for a while, as Lua's are
+	class [[nodiscard]] AbsoluteQueries
+	{
+	public:
+		AbsoluteQueries();
+		~AbsoluteQueries();
+		AbsoluteQueries(const AbsoluteQueries&) = delete;
+		AbsoluteQueries& operator=(const AbsoluteQueries&) = delete;
+
+	private:
+		std::optional<math::Vector3d> outer_;
+	};
+
+	/// The current frame's origin, if this thread's queries are relative
+	std::optional<math::Vector3d> FrameOrigin();
+
 	/// The double a query point stands for, or the float itself
 	math::Vector3d DoublePoint(const float* v);
 	/// Only if this thread registered one for it
 	std::optional<math::Vector3d> RegisteredPoint(const float* v);
 
-	/// A Ray_t's start and delta in double, if one of this thread's rays made it
+	/// A Ray_t's start and delta in double, if one of this thread's rays made it, or the frame's ray
 	std::optional<RayDoubles> DoubleRay(const float* start, const float* delta);
 }

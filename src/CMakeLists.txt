@@ -9,6 +9,7 @@ add_library(gmx STATIC
 	gmx/fatal.cpp
 	gmx/log.cpp
 	gmx/lua/lua_api.cpp
+	gmx/lua/lua_calls_patch.cpp
 	gmx/lua/precision_tracer.cpp
 	gmx/lua/userdata.cpp
 	gmx/lua/userdata_patch.cpp
@@ -31,6 +32,8 @@ add_library(gmx STATIC
 	gmx/server/lua_entity_functions.cpp
 	gmx/server/lua_query_functions.cpp
 	gmx/server/lua_wrapping.cpp
+	gmx/server/movement_patch.cpp
+	gmx/server/player_physics_patch.cpp
 	gmx/server/collision_property_patch.cpp
 	gmx/server/server_binary.cpp
 	gmx/vphysics/constraint_frames.cpp

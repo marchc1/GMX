@@ -2,12 +2,15 @@
 
 #include "gmx/engine/partition_patch.h"
 #include "gmx/engine/trace_patch.h"
+#include "gmx/lua/lua_calls_patch.h"
 #include "gmx/lua/userdata_patch.h"
 #include "gmx/server/collision_property_patch.h"
 #include "gmx/server/constraint_sources_patch.h"
 #include "gmx/server/coord_limit_patch.h"
 #include "gmx/server/entities_patch.h"
 #include "gmx/server/lua_doubles_patch.h"
+#include "gmx/server/movement_patch.h"
+#include "gmx/server/player_physics_patch.h"
 #include "gmx/vphysics/constraint_patch.h"
 #include "gmx/vphysics/constraint_solver_patch.h"
 #include "gmx/vphysics/creation_patch.h"
@@ -42,6 +45,9 @@ namespace gmx
 		registry.Add(std::make_unique<server::LuaDoublesPatch>());
 		registry.Add(std::make_unique<server::ConstraintSourcesPatch>());
 		registry.Add(std::make_unique<server::CollisionPropertyPatch>());
+		registry.Add(std::make_unique<server::MovementPatch>());
+		registry.Add(std::make_unique<server::PlayerPhysicsPatch>());
 		registry.Add(std::make_unique<lua::UserdataPatch>());
+		registry.Add(std::make_unique<lua::LuaCallsPatch>());
 	}
 }

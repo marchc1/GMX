@@ -6,6 +6,7 @@
 #include "gmx/mirror/mirror.h"
 #include "gmx/server/entities.h"
 #include "gmx/server/lua_wrapping.h"
+#include "gmx/server/movement_patch.h"
 #include "gmx/vphysics/constraint_frames.h"
 #include "gmx/vphysics/vphysics_patch.h"
 
@@ -64,9 +65,13 @@ namespace gmx::server
 		{
 			auto handle = lua::EntityHandleAt(Lua(), L, 1);
 			auto target = VectorArgument(L, 2);
+			auto entities = TrackedEntities();
+			auto before = (entities && handle) ? entities->FromHandle(*handle) : nullptr;
+			// what the teleport moves along with the entity (its physics, a player's shadow) wants the double too
+			if (before && target)
+				entities->ExpectOrigin(before, *target);
 			int results = CallOriginal(L);
 
-			auto entities = TrackedEntities();
 			auto entity = (entities && handle) ? entities->FromHandle(*handle) : nullptr;
 			if (!entity || !target)
 				return results;
@@ -427,6 +432,34 @@ namespace gmx::server
 			return results;
 		}
 
+
+		int MoveDataGetOrigin(lua_State* L)
+		{
+			auto move = lua::ValueAt(Lua(), L, 1);
+			int results = CallOriginal(L);
+			auto vector = results >= 1 ? lua::VectorRef::At(Lua(), L, 1) : std::nullopt;
+			if (!move || !vector)
+				return results;
+			// mid-move the float is relative to the move's frame
+			if (auto frame = MoveFrame(move))
+				vector->Set(*frame + math::Vector3d(vector->Floats()));
+			else if (auto origin = MoveOrigin(move))
+				vector->Set(*origin);
+			return results;
+		}
+
+		int MoveDataSetOrigin(lua_State* L)
+		{
+			auto move = lua::ValueAt(Lua(), L, 1);
+			auto target = VectorArgument(L, 2);
+			auto frame = move ? MoveFrame(move) : std::nullopt;
+			if (frame && target)
+				ReplaceVector(L, 2, *target - *frame);
+			int results = CallOriginal(L);
+			if (move && target && !frame && vphysics::IsFar(*target))
+				SetMoveOrigin(move, *target);
+			return results;
+		}
 	}
 
 	std::expected<void, std::string> InstallEntityFunctions(const lua::Api& api, lua_State* L)
@@ -455,6 +488,8 @@ namespace gmx::server
 			{"PhysObj", "ComputeShadowControl", PhysObjComputeShadowControl},
 			{"Entity", "WorldSpaceCenter", EntityWorldSpaceCenter},
 			{"Entity", "NearestPoint", EntityNearestPoint},
+			{"CMoveData", "GetOrigin", MoveDataGetOrigin},
+			{"CMoveData", "SetOrigin", MoveDataSetOrigin},
 		};
 
 		for (const auto& [meta, field, function] : Wrappers)

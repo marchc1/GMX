@@ -38,6 +38,8 @@ namespace gmx::vphysics
 
 		/// GetPosition: entity origin, interpolated to the environment's current time
 		PoseD GetPosition(GamePhysicsObject* object) const;
+		/// The float GetPosition, as the game gets it
+		math::Vector3f GameGetPosition(GamePhysicsObject* object) const;
 
 		/// SetPosition: same steps as the game's, including UpdateShadow and the teleport collision reset.
 		/// NOTE: UpdateShadow still takes a float position

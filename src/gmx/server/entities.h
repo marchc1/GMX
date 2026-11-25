@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 // Every server entity from CGlobalEntityList::OnAddEntity to OnRemoveEntity, with a double for its m_vecAbsOrigin.
 // This is NOT thread safe: entities are made, moved and removed on the game thread
@@ -70,6 +71,10 @@ namespace gmx::server
 		math::Vector3d Origin(std::byte* entity);
 		/// The game wrote this origin as its float
 		void AcceptOrigin(std::byte* entity, const math::Vector3d& origin);
+		/// The game is about to write this origin as its float
+		void ExpectOrigin(std::byte* entity, const math::Vector3d& origin);
+		/// ...or as this float, rounded its own way
+		void ExpectOrigin(std::byte* entity, const math::Vector3f& written, const math::Vector3d& origin);
 
 		/// EntityToWorldTransform: the game's rotation with the double origin. As current as the game's matrix
 		math::Matrix3x4d ToWorld(std::byte* entity);
@@ -78,6 +83,11 @@ namespace gmx::server
 
 		KeyValues& KeyValuesFor(std::byte* entity) { return keyValues_[entity]; }
 		const KeyValues* KeyValuesOf(std::byte* entity) const;
+
+		/// A float position the game keeps for an entity besides its origin, like a player's physics target
+		void SetStandIn(std::byte* entity, const math::Vector3f& floats, const math::Vector3d& value) { standIns_[entity] = {floats, value}; }
+		/// Its double, the first time the game passes that float on
+		std::optional<math::Vector3d> TakeStandIn(std::byte* entity, const math::Vector3f& floats);
 
 		void SetSurroundingBounds(std::byte* entity, const SurroundingBounds& bounds) { surrounding_[entity] = bounds; }
 		void ForgetSurroundingBounds(std::byte* entity) { surrounding_.erase(entity); }
@@ -89,6 +99,7 @@ namespace gmx::server
 		std::unordered_map<std::uint32_t, std::byte*> byHandle_;
 		std::unordered_map<std::byte*, KeyValues> keyValues_;
 		std::unordered_map<std::byte*, SurroundingBounds> surrounding_;
+		std::unordered_map<std::byte*, std::pair<math::Vector3f, math::Vector3d>> standIns_;
 	};
 
 	/// Null until server.dll has loaded
