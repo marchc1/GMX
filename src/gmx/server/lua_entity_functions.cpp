@@ -1,5 +1,6 @@
 #include "gmx/server/lua_entity_functions.h"
 
+#include "gmx/engine/double_queries.h"
 #include "gmx/lua/userdata.h"
 #include "gmx/math/transform.h"
 #include "gmx/mirror/mirror.h"
@@ -9,6 +10,7 @@
 #include "gmx/vphysics/vphysics_patch.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <format>
 
@@ -241,6 +243,53 @@ namespace gmx::server
 			return RelativeToPosition(L, 2, false);
 		}
 
+		/// The shadow controller is given the float of the target; this says what double it stands for
+		int PhysObjUpdateShadow(lua_State* L)
+		{
+			auto target = VectorArgument(L, 2);
+			if (!target || !vphysics::IsFar(*target))
+				return CallOriginal(L);
+			std::array targets{*target};
+			engine::DoubleQuery query(targets);
+			return CallOriginal(L);
+		}
+
+		/// Shadow control only uses the target minus the core's position: far out it's given a copy of the params
+		/// with the target at the origin while the core is moved by -target. Not when it may teleport, which it
+		/// would do to the origin
+		int PhysObjComputeShadowControl(lua_State* L)
+		{
+			const auto& api = Lua();
+			auto object = lua::ValueAt(api, L, 1);
+			auto target = VectorField(L, 2, "pos");
+			auto objects = vphysics::DoublePhysicsObjects();
+			if (!object || !target || !objects || !vphysics::IsFar(*target))
+				return CallOriginal(L);
+
+			api.getfield(L, 2, "teleportdistance");
+			double teleport = api.type(L, -1) == lua::Number ? api.tonumber(L, -1) : 0.0;
+			api.settop(L, -2);
+			if (teleport > 0.0)
+				return CallOriginal(L);
+
+			api.createtable(L, 0, 0);
+			int copy = api.gettop(L);
+			api.pushnil(L);
+			while (api.next(L, 2))
+			{
+				api.pushvalue(L, -2);
+				api.insert(L, -2);
+				api.rawset(L, copy);
+			}
+			lua::PushVector(api, L, {}, VectorMetatable);
+			api.setfield(L, copy, "pos");
+			api.insert(L, 2);
+			api.remove(L, 3);
+
+			auto relative = objects->RelativeTo(PhysicsObjectOf(object), *target);
+			return CallOriginal(L);
+		}
+
 		// SOLID_NONE, SOLID_BBOX, FSOLID_FORCE_WORLD_ALIGNED
 		constexpr int SolidNone = 0;
 		constexpr int SolidBox = 2;
@@ -402,6 +451,8 @@ namespace gmx::server
 			{"PhysObj", "CalculateForceOffset", PhysObjCalculateForceOffset},
 			{"PhysObj", "CalculateVelocityOffset", PhysObjCalculateVelocityOffset},
 			{"PhysObj", "GetVelocityAtPoint", PhysObjGetVelocityAtPoint},
+			{"PhysObj", "UpdateShadow", PhysObjUpdateShadow},
+			{"PhysObj", "ComputeShadowControl", PhysObjComputeShadowControl},
 			{"Entity", "WorldSpaceCenter", EntityWorldSpaceCenter},
 			{"Entity", "NearestPoint", EntityNearestPoint},
 		};

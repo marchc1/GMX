@@ -43,6 +43,8 @@ namespace gmx::engine
 
 	/// The double a query point stands for, or the float itself
 	math::Vector3d DoublePoint(const float* v);
+	/// Only if this thread registered one for it
+	std::optional<math::Vector3d> RegisteredPoint(const float* v);
 
 	/// A Ray_t's start and delta in double, if one of this thread's rays made it
 	std::optional<RayDoubles> DoubleRay(const float* start, const float* delta);

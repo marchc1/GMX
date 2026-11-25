@@ -18,6 +18,9 @@ namespace gmx::vphysics
 
 	void SetGameDataPosition(GameDataPosition provider);
 
+	/// The double behind a float position given for this object, if it's its entity's float origin
+	std::optional<math::Vector3d> EntityOriginBehind(GamePhysicsObject* object, const math::Vector3f& position);
+
 	class PositionPatch final : public Patch
 	{
 	public:

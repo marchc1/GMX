@@ -69,6 +69,16 @@ namespace gmx::vphysics
 		}
 	}
 
+	std::optional<math::Vector3d> EntityOriginBehind(GamePhysicsObject* object, const math::Vector3f& position)
+	{
+		auto& state = Current();
+		auto provider = state.provider.load();
+		if (!provider || !object)
+			return std::nullopt;
+		auto gameData = ReadAt<void*>(reinterpret_cast<std::uintptr_t>(object) + state.binary.gameDataOffset);
+		return gameData ? provider(gameData, position) : std::nullopt;
+	}
+
 	void SetGameDataPosition(GameDataPosition provider)
 	{
 		Current().provider = provider;

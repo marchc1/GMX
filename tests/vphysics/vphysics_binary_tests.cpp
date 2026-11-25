@@ -5,6 +5,7 @@
 #include "gmx/vphysics/hull_patch.h"
 #include "gmx/vphysics/impact_patch.h"
 #include "gmx/vphysics/mindist_patch.h"
+#include "gmx/vphysics/shadow_patch.h"
 #include "gmx/vphysics/sleep_patch.h"
 #include "gmx/vphysics/vphysics_binary.h"
 
@@ -150,4 +151,11 @@ TEST_F(ShippedVPhysics, LocatesTheMindistSearches)
 	EXPECT_EQ(sites->recalc - image_.base, 0x95AD0u);
 	EXPECT_EQ(sites->recalcExact - image_.base, 0x95CB0u);
 	EXPECT_EQ(sites->getCacheObject - image_.base, 0x94680u);
+}
+
+TEST_F(ShippedVPhysics, LocatesTheShadowControllerUpdate)
+{
+	auto sites = gmx::vphysics::ShadowSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->update - image_.base, 0x208E0u);
 }

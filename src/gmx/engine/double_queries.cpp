@@ -57,7 +57,7 @@ namespace gmx::engine
 		rays.resize(rays.size() - rays_);
 	}
 
-	math::Vector3d DoublePoint(const float* v)
+	std::optional<math::Vector3d> RegisteredPoint(const float* v)
 	{
 		auto given = FloatsOf(v);
 		for (auto i = points.size(); i-- > 0;)
@@ -65,7 +65,12 @@ namespace gmx::engine
 			if (mirror::SameBits(mirror::Narrow(points[i]), given))
 				return points[i];
 		}
-		return math::Vector3d(given);
+		return std::nullopt;
+	}
+
+	math::Vector3d DoublePoint(const float* v)
+	{
+		return RegisteredPoint(v).value_or(math::Vector3d(FloatsOf(v)));
 	}
 
 	std::optional<RayDoubles> DoubleRay(const float* start, const float* delta)
