@@ -1,5 +1,7 @@
 #include "gmx/server/entities_patch.h"
 
+#include "gmx/engine/origin_encoding_patch.h"
+
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
 #include "gmx/mirror/divergence_monitor.h"
@@ -170,6 +172,20 @@ namespace gmx::server
 			return std::nullopt;
 		}
 
+		/// What a wide m_vecOrigin sends for an entity: its double, where the floats are its unparented origin
+		std::optional<math::Vector3d> NetworkedOrigin(int index, const math::Vector3f& floats)
+		{
+			auto& state = Current();
+			if (!state.entities)
+				return std::nullopt;
+			auto& entities = *state.entities;
+			auto* entity = entities.FromIndex(index);
+			if (!entity || entities.HasParent(entity) || !entities.Origins().Tracks(entities.AbsOrigin(entity)) ||
+				!mirror::SameBits(*entities.AbsOrigin(entity), floats))
+				return std::nullopt;
+			return entities.Origin(entity);
+		}
+
 		void StartMonitor(State& state)
 		{
 			auto watchpoints = platform::WriteWatchpoints::Install();
@@ -283,6 +299,7 @@ namespace gmx::server
 		vphysics::SetObjectCreatedHandler(&ObjectCreated);
 		ConnectEntityFrames();
 		vphysics::SetGameDataPosition(&GameDataOrigin);
+		engine::SetOriginProvider(&NetworkedOrigin);
 
 		if (state.tracing)
 			Log::Info("mirror: {} given, tracing writes to m_vecAbsOrigin (+{:#x})", TraceWritesOption, binary->absOriginOffset);

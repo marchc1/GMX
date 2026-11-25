@@ -5,6 +5,7 @@ add_library(gmx STATIC
 	gmx/engine/partition_binary.cpp
 	gmx/engine/double_queries.cpp
 	gmx/engine/handshake_patch.cpp
+	gmx/engine/origin_encoding_patch.cpp
 	gmx/engine/partition_patch.cpp
 	gmx/engine/pvs_patch.cpp
 	gmx/engine/trace_patch.cpp

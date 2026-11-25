@@ -11,6 +11,17 @@ namespace gmx::server
 {
 	namespace
 	{
+		// CBaseHandle: the entity index in the low bits, a serial number above
+		constexpr std::uint32_t IndexBits = 14;
+
+		int IndexOf(std::uint32_t handle)
+		{
+			return static_cast<int>(handle & ((1u << IndexBits) - 1));
+		}
+	}
+
+	namespace
+	{
 		/// vphysics goes through float metres and float 39.37, a couple of float steps all told
 		constexpr double FloatSteps = 4.0;
 
@@ -74,15 +85,24 @@ namespace gmx::server
 	{
 		origins_.Track(AbsOrigin(entity), AbsOriginField, entity);
 		byHandle_[handle] = entity;
+		byIndex_[IndexOf(handle)] = entity;
 	}
 
 	void Entities::Removed(std::byte* entity, std::uint32_t handle)
 	{
 		origins_.ForgetOwner(entity);
 		byHandle_.erase(handle);
+		if (auto found = byIndex_.find(IndexOf(handle)); found != byIndex_.end() && found->second == entity)
+			byIndex_.erase(found);
 		keyValues_.erase(entity);
 		surrounding_.erase(entity);
 		standIns_.erase(entity);
+	}
+
+	std::byte* Entities::FromIndex(int index) const
+	{
+		auto found = byIndex_.find(index);
+		return found == byIndex_.end() ? nullptr : found->second;
 	}
 
 	std::byte* Entities::FromHandle(std::uint32_t handle) const

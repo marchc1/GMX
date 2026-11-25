@@ -1,5 +1,6 @@
 #include "gmx/engine/handshake_patch.h"
 
+#include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
 #include "gmx/platform/process.h"
@@ -159,6 +160,7 @@ namespace gmx::engine
 			{
 				state.kind = ServerKind::Checking;
 				state.protocol = 0;
+				SetWideOrigins(false);
 			}
 
 			// the server's yes, tagged for a client that probed
@@ -211,6 +213,7 @@ namespace gmx::engine
 				auto stripped = WithoutTag(buffer, got, tag);
 				state.protocol = stripped ? tag.version : 0;
 				state.kind = stripped ? ServerKind::Gmx : ServerKind::Stock;
+				SetWideOrigins(stripped.has_value());
 				Log::Info("handshake: the server is {}", stripped ? std::format("GMX (protocol {})", tag.version) : "stock");
 				return stripped ? *stripped : got;
 			}
@@ -233,6 +236,9 @@ namespace gmx::engine
 			return std::unexpected("ws2_32.dll isn't there");
 		auto& state = Current();
 		state.allowStock = platform::HasLaunchOption(AllowStockOption);
+		// every client of a server that turns stock away can take doubles
+		if (platform::IsDedicatedServer())
+			SetWideOrigins(!state.allowStock);
 		auto hook = [&](const char* name, void* replacement, void** original) -> std::expected<void, std::string> {
 			auto* target = reinterpret_cast<void*>(GetProcAddress(ws2, name));
 			if (!target)

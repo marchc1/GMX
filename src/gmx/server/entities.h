@@ -56,6 +56,8 @@ namespace gmx::server
 
 		/// Null for handles that aren't a live entity
 		std::byte* FromHandle(std::uint32_t handle) const;
+		/// By entity index (the handle's low bits), as the engine numbers edicts
+		std::byte* FromIndex(int index) const;
 
 		/// NOTE: visit can't add or remove entities
 		template <class Visit>
@@ -109,6 +111,7 @@ namespace gmx::server
 		ServerBinary binary_;
 		mirror::ShadowTable origins_;
 		std::unordered_map<std::uint32_t, std::byte*> byHandle_;
+		std::unordered_map<int, std::byte*> byIndex_;
 		std::unordered_map<std::byte*, KeyValues> keyValues_;
 		std::unordered_map<std::byte*, SurroundingBounds> surrounding_;
 		std::unordered_map<std::byte*, std::pair<math::Vector3f, math::Vector3d>> standIns_;

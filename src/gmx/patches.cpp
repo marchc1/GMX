@@ -1,6 +1,7 @@
 #include "gmx/patches.h"
 
 #include "gmx/engine/handshake_patch.h"
+#include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/engine/partition_patch.h"
 #include "gmx/engine/pvs_patch.h"
 #include "gmx/engine/trace_patch.h"
@@ -43,6 +44,7 @@ namespace gmx
 		if (host == Host::Client)
 		{
 			registry.Add(std::make_unique<engine::HandshakePatch>());
+			registry.Add(std::make_unique<engine::OriginEncodingPatch>());
 			registry.Add(std::make_unique<lua::MenuStatusPatch>());
 			if (platform::HasLaunchOption(platform::BackgroundOption))
 				registry.Add(std::make_unique<platform::FrameCapturePatch>());
@@ -66,6 +68,7 @@ namespace gmx
 		registry.Add(std::make_unique<engine::TracePatch>());
 		registry.Add(std::make_unique<engine::PvsPatch>());
 		registry.Add(std::make_unique<engine::HandshakePatch>());
+		registry.Add(std::make_unique<engine::OriginEncodingPatch>());
 		registry.Add(std::make_unique<server::CoordLimitPatch>());
 		registry.Add(std::make_unique<server::EntitiesPatch>());
 		registry.Add(std::make_unique<server::LuaDoublesPatch>());
