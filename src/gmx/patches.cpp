@@ -11,6 +11,7 @@
 #include "gmx/server/lua_doubles_patch.h"
 #include "gmx/server/movement_patch.h"
 #include "gmx/server/player_physics_patch.h"
+#include "gmx/vphysics/broadphase_patch.h"
 #include "gmx/vphysics/constraint_patch.h"
 #include "gmx/vphysics/constraint_solver_patch.h"
 #include "gmx/vphysics/creation_patch.h"
@@ -36,6 +37,7 @@ namespace gmx
 		registry.Add(std::make_unique<vphysics::ConstraintPatch>());
 		registry.Add(std::make_unique<vphysics::ConstraintSolverPatch>());
 		registry.Add(std::make_unique<vphysics::MindistPrecisionPatch>());
+		registry.Add(std::make_unique<vphysics::BroadphasePatch>());
 		registry.Add(std::make_unique<vphysics::PositionPatch>());
 		registry.Add(std::make_unique<vphysics::ShadowPatch>());
 		registry.Add(std::make_unique<engine::PartitionPatch>());

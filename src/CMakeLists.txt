@@ -36,6 +36,7 @@ add_library(gmx STATIC
 	gmx/server/player_physics_patch.cpp
 	gmx/server/collision_property_patch.cpp
 	gmx/server/server_binary.cpp
+	gmx/vphysics/broadphase_patch.cpp
 	gmx/vphysics/constraint_frames.cpp
 	gmx/vphysics/constraint_patch.cpp
 	gmx/vphysics/creation_patch.cpp

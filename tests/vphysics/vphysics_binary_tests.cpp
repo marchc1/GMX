@@ -1,4 +1,5 @@
 #include "gmx/platform/windows/pe_image.h"
+#include "gmx/vphysics/broadphase_patch.h"
 #include "gmx/vphysics/constraint_patch.h"
 #include "gmx/vphysics/constraint_solver_patch.h"
 #include "gmx/vphysics/creation_patch.h"
@@ -160,4 +161,16 @@ TEST_F(ShippedVPhysics, LocatesTheShadowControllerUpdate)
 	EXPECT_EQ(sites->update - image_.base, 0x208E0u);
 	EXPECT_EQ(sites->playerUpdate - image_.base, 0x20640u);
 	EXPECT_EQ(sites->toGroundSpace - image_.base, 0x708A0u);
+}
+
+TEST_F(ShippedVPhysics, FindsTheBroadphase)
+{
+	auto sites = gmx::vphysics::BroadphaseSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->insert - image_.base, 0x9ECB0u);
+	EXPECT_EQ(sites->optimalBox - image_.base, 0x9DF30u);
+	EXPECT_EQ(sites->collect - image_.base, 0x9E3D0u);
+	EXPECT_EQ(sites->collectSubbox - image_.base, 0x9E630u);
+	EXPECT_EQ(sites->growVector - image_.base, 0x72BA0u);
+	EXPECT_EQ(sites->elementDestructor - image_.base, 0x9DAE0u);
 }
