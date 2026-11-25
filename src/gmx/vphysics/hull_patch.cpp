@@ -6,6 +6,7 @@
 #include "gmx/memory/signature.h"
 
 #include <climits>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <optional>
@@ -36,10 +37,19 @@ namespace gmx::vphysics
 		// IVP_Hull_Manager
 		constexpr std::ptrdiff_t HullAccumulated = 0x18;
 		constexpr std::ptrdiff_t HullResetTime = 0x1C;
+		/// The synapse list's smallest value, and its first entry (none: 0xFFFF)
+		constexpr std::ptrdiff_t HullMinimum = 0x30;
+		constexpr std::ptrdiff_t HullFirst = 0x38;
+		constexpr std::uint32_t NoSynapse = 0xFFFF;
+		/// IVP_U_MINLIST_MAXVALUE, what an empty list reports
+		constexpr float EmptyMinimum = 1.0e10f;
 
 		// the list sub_18009A690 walks
 		constexpr std::ptrdiff_t HullListCount = 0x2;
 		constexpr std::ptrdiff_t HullListArray = 0x8;
+
+		/// Metres. IVP's empty hull list reports 1e10 as its minimum
+		constexpr double MaxBeamStep = 1.0e9;
 
 		using CoreBeamFn = void (*)(void* core, const double* rotation, const double* position, int optimize);
 		using HullUpdateFn = void (*)(void* environment, void* hulls);
@@ -63,9 +73,19 @@ namespace gmx::vphysics
 			return reinterpret_cast<std::uintptr_t>(base) + offset;
 		}
 
+		/// IVP's reset takes what the hull has moved off every value, the empty list's 1e10 included. Over 1e10 m in
+		/// all, that falls below the hull's total and IVP looks for an event in a list with nothing in it
+		void KeepEmptyMinimum(void* hull)
+		{
+			if (ReadAt<std::uint32_t>(Address(hull, HullFirst)) != NoSynapse)
+				return;
+			std::memcpy(reinterpret_cast<void*>(Address(hull, HullMinimum)), &EmptyMinimum, sizeof(EmptyMinimum));
+		}
+
 		/// Makes IVP's own "reset due" check pass the next time it looks
 		void ResetIfNeeded(void* hull, double extra)
 		{
+			KeepEmptyMinimum(hull);
 			auto accumulated = ReadAt<float>(Address(hull, HullAccumulated));
 			if (!NeedsHullReset(accumulated, extra))
 				return;
@@ -74,17 +94,33 @@ namespace gmx::vphysics
 			std::memcpy(reinterpret_cast<void*>(Address(hull, HullResetTime)), &due, sizeof(due));
 		}
 
-		void CoreBeamHook(void* core, const double* rotation, const double* position, int optimize)
+		void Beam(void* core, const double* rotation, const double* position, int optimize, double jump)
 		{
-			auto current = ReadAt<math::Vector3d>(Address(core, CorePosition));
-			double jump = math::Distance(current, {position[0], position[1], position[2]});
-
 			auto count = ReadAt<std::uint16_t>(Address(core, CoreObjectCount));
 			auto objects = ReadAt<void* const*>(Address(core, CoreObjects));
 			for (std::uint16_t i = 0; i < count; ++i)
 				ResetIfNeeded(reinterpret_cast<void*>(Address(objects[i], ObjectHull)), jump);
 
 			Installed()->originalCoreBeam(core, rotation, position, optimize);
+			for (std::uint16_t i = 0; i < count; ++i)
+				KeepEmptyMinimum(reinterpret_cast<void*>(Address(objects[i], ObjectHull)));
+		}
+
+		void CoreBeamHook(void* core, const double* rotation, const double* position, int optimize)
+		{
+			auto current = ReadAt<math::Vector3d>(Address(core, CorePosition));
+			math::Vector3d target{position[0], position[1], position[2]};
+			double jump = math::Distance(current, target);
+
+			// a longer jump would put the hull total past IVP's "no events" sentinel in one go
+			int steps = static_cast<int>(std::ceil(jump / MaxBeamStep));
+			for (int step = 1; step < steps; ++step)
+			{
+				auto through = current + (target - current) * (static_cast<double>(step) / steps);
+				double at[3] = {through.x, through.y, through.z};
+				Beam(core, rotation, at, optimize, jump / steps);
+			}
+			Beam(core, rotation, position, optimize, steps > 1 ? jump / steps : jump);
 		}
 
 		void HullUpdateHook(void* environment, void* hulls)
@@ -95,6 +131,8 @@ namespace gmx::vphysics
 				ResetIfNeeded(entries[i], 0.0);
 
 			Installed()->originalHullUpdate(environment, hulls);
+			for (std::uint16_t i = 0; i < count; ++i)
+				KeepEmptyMinimum(entries[i]);
 		}
 
 		std::expected<std::uintptr_t, std::string> FindUnique(const ModuleImage& image, const char* pattern, const char* what)
