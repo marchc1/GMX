@@ -8,6 +8,7 @@
 #include "gmx/vphysics/mindist_patch.h"
 #include "gmx/vphysics/shadow_patch.h"
 #include "gmx/vphysics/sleep_patch.h"
+#include "gmx/vphysics/vehicle_patch.h"
 #include "gmx/vphysics/vphysics_binary.h"
 
 #include <gtest/gtest.h>
@@ -173,4 +174,12 @@ TEST_F(ShippedVPhysics, FindsTheBroadphase)
 	EXPECT_EQ(sites->collectSubbox - image_.base, 0x9E630u);
 	EXPECT_EQ(sites->growVector - image_.base, 0x72BA0u);
 	EXPECT_EQ(sites->elementDestructor - image_.base, 0x9DAE0u);
+}
+
+TEST_F(ShippedVPhysics, FindsTheVehicleControllers)
+{
+	auto sites = gmx::vphysics::VehicleSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->forceSimulate - image_.base, 0x922D0u);
+	EXPECT_EQ(sites->airboatSimulate - image_.base, 0x7960u);
 }

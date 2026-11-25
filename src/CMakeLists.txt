@@ -57,6 +57,7 @@ add_library(gmx STATIC
 	gmx/vphysics/pulley_points.cpp
 	gmx/vphysics/shadow_patch.cpp
 	gmx/vphysics/sleep_patch.cpp
+	gmx/vphysics/vehicle_patch.cpp
 	gmx/vphysics/vphysics_binary.cpp
 	gmx/vphysics/vphysics_patch.cpp
 )

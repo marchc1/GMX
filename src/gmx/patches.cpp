@@ -23,6 +23,7 @@
 #include "gmx/vphysics/impact_patch.h"
 #include "gmx/vphysics/mindist_patch.h"
 #include "gmx/vphysics/sleep_patch.h"
+#include "gmx/vphysics/vehicle_patch.h"
 #include "gmx/vphysics/vphysics_patch.h"
 
 #include <memory>
@@ -40,6 +41,7 @@ namespace gmx
 		registry.Add(std::make_unique<vphysics::ConstraintSolverPatch>());
 		registry.Add(std::make_unique<vphysics::MindistPrecisionPatch>());
 		registry.Add(std::make_unique<vphysics::BroadphasePatch>());
+		registry.Add(std::make_unique<vphysics::VehiclePatch>());
 		registry.Add(std::make_unique<vphysics::PositionPatch>());
 		registry.Add(std::make_unique<vphysics::ShadowPatch>());
 		registry.Add(std::make_unique<engine::PartitionPatch>());
