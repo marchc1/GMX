@@ -1,0 +1,236 @@
+#include "gmx/engine/trace_patch.h"
+
+#include "gmx/engine/double_queries.h"
+#include "gmx/engine/partition_patch.h"
+#include "gmx/hooking/detour.h"
+#include "gmx/memory/code.h"
+#include "gmx/memory/signature.h"
+#include "gmx/mirror/mirror.h"
+#include "gmx/platform/rtti.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstring>
+#include <format>
+#include <optional>
+#include <tuple>
+#include <vector>
+
+namespace gmx::engine
+{
+	namespace
+	{
+		// IEngineTrace: GetPointContents, GetPointContents_Collideable, ClipRayToEntity, ClipRayToCollideable
+		constexpr int ClipRayToCollideableSlot = 3;
+
+		// Up to the trace's start and end: CM_ClearTrace, startpos = m_Start + m_StartOffset, endpos = startpos + m_Delta
+		constexpr const char* ClipPattern =
+			"40 53 55 57 41 54 41 55 41 56 41 57 48 83 EC 50 48 8B AC 24 B0 00 00 00 4C 8B E1 48 8B CD 4D 8B F1 45 8B E8 "
+			"4C 8B FA E8 ?? ?? ?? ?? F3 41 0F 10 57 20 49 8B CE F3 41 0F 58 17 F3 0F 11 55 00 F3 41 0F 10 4F 24 "
+			"F3 41 0F 58 4F 04 F3 0F 11 4D 04 F3 41 0F 10 47 28 F3 41 0F 58 47 08 F3 0F 11 45 08 F3 41 0F 58 57 10";
+
+		constexpr std::size_t ClearTraceCall = 39;
+
+		// IEngineTrace::TraceRay, and in it the world trace: CM_BoxTrace(ray, 0, mask, true, trace)
+		constexpr int TraceRaySlot = 4;
+		constexpr const char* WorldTraceCallPattern = "41 B1 01 48 89 7C 24 20 45 8B C5 33 D2 48 8B CE 48 8B D8 E8";
+		constexpr std::size_t WorldTraceCall = 19;
+		constexpr const char* BoxTracePattern =
+			"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 40 45 0F B6 F1 41 8B E8 8B F2 48 8B F9 E8";
+
+		// Ray_t
+		constexpr std::ptrdiff_t RayStart = 0x0;
+		constexpr std::ptrdiff_t RayDelta = 0x10;
+		constexpr std::ptrdiff_t RayStartOffset = 0x20;
+		constexpr std::ptrdiff_t RayExtents = 0x30;
+		constexpr std::ptrdiff_t RayIsSwept = 0x41;
+		constexpr std::size_t RaySize = 0x50;
+
+		// trace_t
+		constexpr std::ptrdiff_t TraceStart = 0x0;
+		constexpr std::ptrdiff_t TraceEnd = 0xC;
+		constexpr std::ptrdiff_t TraceNormal = 0x18;
+		constexpr std::ptrdiff_t TraceDistance = 0x24;
+		constexpr std::ptrdiff_t TraceFraction = 0x2C;
+
+		constexpr unsigned ContentsHitbox = 0x40000000;
+
+		// MAX_COORD_INTEGER: anything inside is a trace vanilla can make, and keeps its stock result
+		constexpr double StockWorldExtent = 16384.0;
+		constexpr partition::Bounds StockWorld{{-StockWorldExtent, -StockWorldExtent, -StockWorldExtent},
+			{StockWorldExtent, StockWorldExtent, StockWorldExtent}};
+
+		using ClipFn = void (*)(void* self, const std::byte* ray, unsigned mask, void* collideable, std::byte* trace);
+		using BoxTraceFn = void (*)(const std::byte* ray, int headNode, int mask, bool computeEndpoint, std::byte* trace);
+		using ClearTraceFn = void (*)(std::byte* trace);
+
+		struct State
+		{
+			std::vector<Detour> detours;
+			ClipFn original = nullptr;
+			BoxTraceFn originalBoxTrace = nullptr;
+			ClearTraceFn clearTrace = nullptr;
+			std::atomic<CollideableToOriginFn> toOrigin = nullptr;
+			std::atomic<CollideableBackFn> back = nullptr;
+		};
+
+		State& Current()
+		{
+			static State state;
+			return state;
+		}
+
+		math::Vector3d DoubleAt(const std::byte* base, std::ptrdiff_t offset)
+		{
+			std::array<float, 3> v;
+			std::memcpy(v.data(), base + offset, sizeof(v));
+			return {v[0], v[1], v[2]};
+		}
+
+		template <class T>
+		T Get(const std::byte* base, std::ptrdiff_t offset)
+		{
+			T value;
+			std::memcpy(&value, base + offset, sizeof(T));
+			return value;
+		}
+
+		template <class T>
+		void Put(std::byte* base, std::ptrdiff_t offset, const T& value)
+		{
+			std::memcpy(base + offset, &value, sizeof(T));
+		}
+
+		void ClipHook(void* self, const std::byte* ray, unsigned mask, void* collideable, std::byte* trace)
+		{
+			auto& state = Current();
+			auto toOrigin = state.toOrigin.load();
+			math::Vector3d origin;
+			if (!toOrigin || !collideable || !toOrigin(collideable, &origin))
+				return state.original(self, ray, mask, collideable, trace);
+
+			auto doubles = DoubleRay(reinterpret_cast<const float*>(ray + RayStart), reinterpret_cast<const float*>(ray + RayDelta));
+			auto start = doubles ? doubles->start : DoubleAt(ray, RayStart);
+			auto delta = doubles ? doubles->delta : DoubleAt(ray, RayDelta);
+
+			alignas(16) std::byte relative[RaySize];
+			std::memcpy(relative, ray, RaySize);
+			Put(relative, RayStart, mirror::Narrow(start - origin));
+			Put(relative, RayDelta, mirror::Narrow(delta));
+			Put(relative, RayIsSwept, math::LengthSqr(delta) != 0.0);
+
+			// hitboxes are posed in world space, by game code that would see the entity at the origin
+			state.original(self, relative, mask & ~ContentsHitbox, collideable, trace);
+			state.back.load()(collideable);
+
+			auto startPos = start + DoubleAt(ray, RayStartOffset);
+			auto fraction = Get<float>(trace, TraceFraction);
+			Put(trace, TraceStart, mirror::Narrow(startPos));
+			Put(trace, TraceEnd, mirror::Narrow(startPos + delta * static_cast<double>(fraction)));
+			auto normal = DoubleAt(trace, TraceNormal);
+			Put(trace, TraceDistance, static_cast<float>(Get<float>(trace, TraceDistance) + math::Dot(normal, origin)));
+		}
+
+		/// The ray's whole swept box, in double where its caller has the doubles
+		partition::Bounds SweptBox(const std::byte* ray, math::Vector3d& start, math::Vector3d& delta)
+		{
+			auto doubles = DoubleRay(reinterpret_cast<const float*>(ray + RayStart), reinterpret_cast<const float*>(ray + RayDelta));
+			start = doubles ? doubles->start : DoubleAt(ray, RayStart);
+			delta = doubles ? doubles->delta : DoubleAt(ray, RayDelta);
+			auto extents = DoubleAt(ray, RayExtents);
+			auto end = start + delta;
+			math::Vector3d lo{std::min(start.x, end.x), std::min(start.y, end.y), std::min(start.z, end.z)};
+			math::Vector3d hi{std::max(start.x, end.x), std::max(start.y, end.y), std::max(start.z, end.z)};
+			return {lo - extents, hi + extents};
+		}
+
+		void BoxTraceHook(const std::byte* ray, int headNode, int mask, bool computeEndpoint, std::byte* trace)
+		{
+			auto& state = Current();
+			auto map = MapBounds();
+			math::Vector3d start, delta;
+			auto swept = map ? SweptBox(ray, start, delta) : partition::Bounds{};
+			if (!map || headNode != 0 || partition::Overlaps(swept, *map) || partition::Overlaps(swept, StockWorld))
+				return state.originalBoxTrace(ray, headNode, mask, computeEndpoint, trace);
+
+			state.clearTrace(trace);
+			auto startPos = start + DoubleAt(ray, RayStartOffset);
+			Put(trace, TraceStart, mirror::Narrow(startPos));
+			Put(trace, TraceEnd, mirror::Narrow(startPos + delta));
+		}
+	}
+
+	void SetCollideableMover(CollideableToOriginFn toOrigin, CollideableBackFn back)
+	{
+		auto& state = Current();
+		state.back = back;
+		state.toOrigin = toOrigin;
+	}
+
+	std::expected<TraceSites, std::string> TraceSites::Locate(const ModuleImage& image)
+	{
+		auto vtable = platform::FindVTable(image, "CEngineTraceServer");
+		if (!vtable)
+			return std::unexpected(vtable.error());
+
+		auto function = (*vtable)[ClipRayToCollideableSlot];
+		auto signature = Signature::Parse(ClipPattern);
+		if (!signature)
+			return std::unexpected(signature.error());
+		if (!signature->MatchesStartOf({reinterpret_cast<const std::byte*>(function), 0x100}))
+			return std::unexpected("CEngineTraceServer::ClipRayToCollideable doesn't look as expected");
+		auto clearTrace = CallTarget(function + ClearTraceCall);
+		if (!clearTrace)
+			return std::unexpected(clearTrace.error());
+
+		auto traceRay = (*vtable)[TraceRaySlot];
+		auto callSignature = Signature::Parse(WorldTraceCallPattern);
+		auto boxSignature = Signature::Parse(BoxTracePattern);
+		if (!callSignature || !boxSignature)
+			return std::unexpected("trace signatures don't parse");
+		auto at = callSignature->FindUnique({reinterpret_cast<const std::byte*>(traceRay), 0x200});
+		if (!at)
+			return std::unexpected(std::format("TraceRay's world trace: {}", at.error()));
+		auto boxTrace = CallTarget(traceRay + *at + WorldTraceCall);
+		if (!boxTrace)
+			return std::unexpected(boxTrace.error());
+		if (!boxSignature->MatchesStartOf({reinterpret_cast<const std::byte*>(*boxTrace), 0x100}))
+			return std::unexpected("CM_BoxTrace doesn't look as expected");
+
+		return TraceSites{.clipRayToCollideable = function, .boxTrace = *boxTrace, .clearTrace = *clearTrace};
+	}
+
+	std::expected<void, std::string> TracePatch::Apply(const ModuleImage& image)
+	{
+		auto sites = TraceSites::Locate(image);
+		if (!sites)
+			return std::unexpected(sites.error());
+
+		auto& state = Current();
+		state.clearTrace = reinterpret_cast<ClearTraceFn>(sites->clearTrace);
+		for (auto [target, hook, original] : {
+				 std::tuple{sites->clipRayToCollideable, reinterpret_cast<void*>(&ClipHook), reinterpret_cast<void**>(&state.original)},
+				 std::tuple{sites->boxTrace, reinterpret_cast<void*>(&BoxTraceHook), reinterpret_cast<void**>(&state.originalBoxTrace)},
+			 })
+		{
+			auto detour = Detour::Create(reinterpret_cast<void*>(target), hook);
+			if (!detour)
+			{
+				state.detours.clear();
+				return std::unexpected(detour.error());
+			}
+			*original = detour->Original<void*>();
+			state.detours.push_back(std::move(*detour));
+		}
+		for (auto& detour : state.detours)
+		{
+			if (auto enabled = detour.Enable(); !enabled)
+			{
+				state.detours.clear();
+				return enabled;
+			}
+		}
+		return {};
+	}
+}

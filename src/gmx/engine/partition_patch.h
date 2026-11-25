@@ -16,6 +16,9 @@ namespace gmx::engine
 
 	void SetElementBoundsProvider(ElementBoundsProvider provider);
 
+	/// The world's bounds, as the engine gave them to the partition at map load
+	std::optional<partition::Bounds> MapBounds();
+
 	class PartitionPatch final : public Patch
 	{
 	public:

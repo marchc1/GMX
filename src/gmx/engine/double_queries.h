@@ -1,0 +1,49 @@
+#pragma once
+
+#include "gmx/math/vector.h"
+
+#include <optional>
+#include <span>
+
+// The engine's queries and traces take float Vectors and Ray_ts. A caller that has the doubles (a Lua wrapper)
+// says so for the length of its call, and the partition and traces take the doubles wherever they're handed
+// exactly the floats those would have become
+
+namespace gmx::engine
+{
+	struct QueryRay
+	{
+		math::Vector3d start;
+		math::Vector3d end;
+		math::Vector3d mins;
+		math::Vector3d maxs;
+	};
+
+	/// Ray_t's m_Start (centred in the box) and m_Delta
+	struct RayDoubles
+	{
+		math::Vector3d start;
+		math::Vector3d delta;
+	};
+
+	/// While it lives, this thread's queries take these doubles for their floats
+	class [[nodiscard]] DoubleQuery
+	{
+	public:
+		explicit DoubleQuery(std::span<const math::Vector3d> points);
+		explicit DoubleQuery(const QueryRay& ray);
+		~DoubleQuery();
+		DoubleQuery(const DoubleQuery&) = delete;
+		DoubleQuery& operator=(const DoubleQuery&) = delete;
+
+	private:
+		std::size_t points_ = 0;
+		std::size_t rays_ = 0;
+	};
+
+	/// The double a query point stands for, or the float itself
+	math::Vector3d DoublePoint(const float* v);
+
+	/// A Ray_t's start and delta in double, if one of this thread's rays made it
+	std::optional<RayDoubles> DoubleRay(const float* start, const float* delta);
+}

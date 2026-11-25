@@ -1,5 +1,6 @@
 #include "gmx/engine/partition_patch.h"
 
+#include "gmx/engine/double_queries.h"
 #include "gmx/engine/partition_binary.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/partition/spatial_grid.h"
@@ -45,6 +46,7 @@ namespace gmx::engine
 			std::vector<Detour> detours;
 			InitFn originalInit = nullptr;
 			std::atomic<ElementBoundsProvider> provider = nullptr;
+			std::optional<partition::Bounds> map;
 		};
 
 		State& Current()
@@ -259,7 +261,7 @@ namespace gmx::engine
 			auto mask = static_cast<ListMask>(lists);
 			QueryScope scope(mask);
 			Matches matches;
-			Grid().QueryBox(mask, BoundsOf(mins, maxs), matches.List());
+			Grid().QueryBox(mask, {DoublePoint(mins), DoublePoint(maxs)}, matches.List());
 			Enumerate(matches.List(), enumerator);
 		}
 
@@ -269,7 +271,7 @@ namespace gmx::engine
 			auto mask = static_cast<ListMask>(lists);
 			QueryScope scope(mask);
 			Matches matches;
-			auto center = VectorOf(origin);
+			auto center = DoublePoint(origin);
 			math::Vector3d reach{radius, radius, radius};
 			Grid().QueryBox(mask, {center - reach, center + reach}, matches.List());
 			Enumerate(matches.List(), enumerator);
@@ -282,11 +284,14 @@ namespace gmx::engine
 			QueryScope scope(mask);
 			Matches matches;
 
-			auto start = VectorAt(ray, RayStart);
+			auto doubles = DoubleRay(reinterpret_cast<const float*>(ray + RayStart), reinterpret_cast<const float*>(ray + RayDelta));
+			auto start = doubles ? doubles->start : VectorAt(ray, RayStart);
+			auto delta = doubles ? doubles->delta : VectorAt(ray, RayDelta);
 			auto extents = VectorAt(ray, binary.rayExtentsOffset);
-			bool swept = *reinterpret_cast<const bool*>(ray + binary.rayIsSweptOffset);
+			// a far ray can be shorter than a float step: the engine's Ray_t says it isn't swept
+			bool swept = doubles ? math::LengthSqr(delta) != 0.0 : *reinterpret_cast<const bool*>(ray + binary.rayIsSweptOffset);
 			if (swept)
-				Grid().QuerySweep(mask, {start, VectorAt(ray, RayDelta), extents}, matches.List());
+				Grid().QuerySweep(mask, {start, delta, extents}, matches.List());
 			else
 				Grid().QueryBox(mask, {start - extents, start + extents}, matches.List());
 
@@ -298,7 +303,7 @@ namespace gmx::engine
 			auto mask = static_cast<ListMask>(lists);
 			QueryScope scope(mask);
 			Matches matches;
-			Grid().QueryPoint(mask, VectorOf(point), matches.List());
+			Grid().QueryPoint(mask, DoublePoint(point), matches.List());
 			Enumerate(matches.List(), enumerator);
 		}
 
@@ -307,6 +312,7 @@ namespace gmx::engine
 			// the stock Init drops every handle, so this does too
 			Current().originalInit(self, worldMin, worldMax);
 			Grid().Clear();
+			Current().map = BoundsOf(worldMin, worldMax);
 		}
 
 		template <class Fn>
@@ -370,6 +376,11 @@ namespace gmx::engine
 			}
 		}
 		return {};
+	}
+
+	std::optional<partition::Bounds> MapBounds()
+	{
+		return Current().map;
 	}
 
 	void SetElementBoundsProvider(ElementBoundsProvider provider)

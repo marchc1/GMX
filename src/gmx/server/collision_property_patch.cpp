@@ -1,6 +1,7 @@
-#include "gmx/server/surrounding_bounds_patch.h"
+#include "gmx/server/collision_property_patch.h"
 
 #include "gmx/engine/partition_patch.h"
+#include "gmx/engine/trace_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
@@ -12,7 +13,9 @@
 #include <array>
 #include <cstring>
 #include <format>
+#include <memory>
 #include <optional>
+#include <vector>
 
 namespace gmx::server
 {
@@ -47,13 +50,26 @@ namespace gmx::server
 
 		constexpr std::int32_t DirtySurroundingBounds = 1 << 14;
 
+		// CCollisionProperty::UpdatePartition's
+		constexpr double PartitionBloat = 1.0;
+
 		// m_rgflCoordinateFrame's translation
 		constexpr std::array<int, 3> FrameOrigin = {3, 7, 11};
 
+		// ICollideable::GetSolid, GetSolidFlags
+		constexpr int GetSolidSlot = 13;
+		constexpr int GetSolidFlagsSlot = 14;
+		// SOLID_CUSTOM, FSOLID_CUSTOMRAYTEST | FSOLID_CUSTOMBOXTEST: the entity's own TestCollision, game code
+		constexpr int SolidCustom = 5;
+		constexpr int CustomTests = 0x3;
+
 		using BoundsFn = void (*)(std::byte* collision, float* mins, float* maxs);
+		using CollideableIntFn = int (*)(void* collideable);
 
 		struct State
 		{
+			std::uintptr_t vtable = 0;
+			std::uintptr_t networkedVTable = 0;
 			std::optional<Detour> detour;
 			BoundsFn original = nullptr;
 		};
@@ -151,14 +167,52 @@ namespace gmx::server
 			entities->SetSurroundingBounds(outer, bounds);
 		}
 
+		int CallInt(void* collideable, int slot)
+		{
+			auto vtable = ReadAt<const std::uintptr_t*>(reinterpret_cast<std::uintptr_t>(collideable));
+			return reinterpret_cast<CollideableIntFn>(vtable[slot])(collideable);
+		}
+
+		thread_local std::vector<std::unique_ptr<AtOrigin>> atOrigin;
+
+		/// For a trace: a far server entity, unless it tests collisions in its own code
+		bool CollideableToOrigin(void* collideable, math::Vector3d* origin)
+		{
+			auto entities = TrackedEntities();
+			auto vtable = ReadAt<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(collideable));
+			if (!entities || (vtable != Current().vtable && vtable != Current().networkedVTable))
+				return false;
+
+			auto outer = ReadAt<std::byte*>(reinterpret_cast<std::uintptr_t>(collideable) + Outer);
+			if (!outer || !entities->Origins().Tracks(entities->AbsOrigin(outer)) || entities->AbsTransformDirty(outer))
+				return false;
+			auto position = entities->Origin(outer);
+			if (!vphysics::IsFar(position))
+				return false;
+			if (CallInt(collideable, GetSolidSlot) == SolidCustom || (CallInt(collideable, GetSolidFlagsSlot) & CustomTests))
+				return false;
+
+			atOrigin.push_back(std::make_unique<AtOrigin>(*entities, outer));
+			*origin = position;
+			return true;
+		}
+
+		void CollideableBack(void*)
+		{
+			atOrigin.pop_back();
+		}
+
 		std::optional<partition::Bounds> ElementBounds(void* entity, const float* mins, const float* maxs)
 		{
 			auto entities = TrackedEntities();
 			auto bounds = entities ? entities->SurroundingBoundsOf(static_cast<std::byte*>(entity)) : nullptr;
-			if (!bounds || !mirror::SameBits(bounds->mins, math::Vector3f{mins[0], mins[1], mins[2]}) ||
-				!mirror::SameBits(bounds->maxs, math::Vector3f{maxs[0], maxs[1], maxs[2]}))
+			// UpdatePartition bloats them by a unit, adding to the float origin itself: its own rounding off
+			math::Vector3d bloat{PartitionBloat, PartitionBloat, PartitionBloat};
+			partition::Bounds bloated{bounds ? bounds->doubleMins - bloat : math::Vector3d{}, bounds ? bounds->doubleMaxs + bloat : math::Vector3d{}};
+			if (!bounds || !SameWithinFloat(math::Vector3f{mins[0], mins[1], mins[2]}, bloated.min) ||
+				!SameWithinFloat(math::Vector3f{maxs[0], maxs[1], maxs[2]}, bloated.max))
 				return std::nullopt;
-			return partition::Bounds{bounds->doubleMins, bounds->doubleMaxs};
+			return bloated;
 		}
 
 		std::expected<void, std::string> Matches(std::uintptr_t function, const char* pattern, const char* what)
@@ -173,11 +227,16 @@ namespace gmx::server
 		}
 	}
 
-	std::expected<SurroundingBoundsSites, std::string> SurroundingBoundsSites::Locate(const ModuleImage& image)
+	std::expected<CollisionPropertySites, std::string> CollisionPropertySites::Locate(const ModuleImage& image)
 	{
 		auto vtable = platform::FindVTable(image, "CCollisionProperty");
 		if (!vtable)
 			return std::unexpected(vtable.error());
+
+		// what CBaseEntity's m_Collision really is
+		auto networked = platform::FindVTable(image, "NetworkVar_m_Collision@CBaseEntity");
+		if (!networked)
+			return std::unexpected(networked.error());
 
 		auto function = (*vtable)[WorldSpaceSurroundingBoundsSlot];
 		if (auto matched = Matches(function, WorldSpaceSurroundingBoundsPattern, "CCollisionProperty::WorldSpaceSurroundingBounds"); !matched)
@@ -189,12 +248,13 @@ namespace gmx::server
 		if (auto matched = Matches(*compute, ComputeSurroundingBoxPattern, "CCollisionProperty::ComputeSurroundingBox"); !matched)
 			return std::unexpected(matched.error());
 
-		return SurroundingBoundsSites{.worldSpaceSurroundingBounds = function};
+		return CollisionPropertySites{.vtable = reinterpret_cast<std::uintptr_t>(*vtable),
+			.networkedVTable = reinterpret_cast<std::uintptr_t>(*networked), .worldSpaceSurroundingBounds = function};
 	}
 
-	std::expected<void, std::string> SurroundingBoundsPatch::Apply(const ModuleImage& image)
+	std::expected<void, std::string> CollisionPropertyPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = SurroundingBoundsSites::Locate(image);
+		auto sites = CollisionPropertySites::Locate(image);
 		if (!sites)
 			return std::unexpected(sites.error());
 
@@ -204,12 +264,15 @@ namespace gmx::server
 			return std::unexpected(detour.error());
 
 		auto& state = Current();
+		state.vtable = sites->vtable;
+		state.networkedVTable = sites->networkedVTable;
 		state.original = detour->Original<BoundsFn>();
 		if (auto enabled = detour->Enable(); !enabled)
 			return enabled;
 		state.detour.emplace(std::move(*detour));
 
 		engine::SetElementBoundsProvider(&ElementBounds);
+		engine::SetCollideableMover(&CollideableToOrigin, &CollideableBack);
 		return {};
 	}
 }

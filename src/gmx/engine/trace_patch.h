@@ -1,0 +1,42 @@
+#pragma once
+
+#include "gmx/math/vector.h"
+#include "gmx/patching/patch.h"
+
+#include <cstdint>
+
+// The engine clips a trace against each entity with the entity's float origin and matrix: 1024-unit steps at 2^33.
+// Against a far entity whose owner can put it at the origin for a moment, the clip runs there with the ray given
+// relative to the double origin, then the trace is put back into world space. What's clipped is a fraction and a
+// normal, the same wherever the pair is.
+// Outside the map's bounds there's no world: stock already finds none there for a ray with a length, but far out a
+// ray can be shorter than a float step and comes to the BSP as a point in its solid outside
+
+namespace gmx::engine
+{
+	/// Puts a collideable's entity at the origin, giving its double origin. False if it can't or needn't
+	using CollideableToOriginFn = bool (*)(void* collideable, math::Vector3d* origin);
+	/// Puts it back
+	using CollideableBackFn = void (*)(void* collideable);
+
+	void SetCollideableMover(CollideableToOriginFn toOrigin, CollideableBackFn back);
+
+	struct TraceSites
+	{
+		/// CEngineTraceServer::ClipRayToCollideable
+		std::uintptr_t clipRayToCollideable = 0;
+		/// CM_BoxTrace, the world part of TraceRay, and CM_ClearTrace
+		std::uintptr_t boxTrace = 0;
+		std::uintptr_t clearTrace = 0;
+
+		static std::expected<TraceSites, std::string> Locate(const ModuleImage& image);
+	};
+
+	class TracePatch final : public Patch
+	{
+	public:
+		std::string_view Name() const override { return "engine relative traces"; }
+		std::string_view Module() const override { return "engine.dll"; }
+		std::expected<void, std::string> Apply(const ModuleImage& image) override;
+	};
+}

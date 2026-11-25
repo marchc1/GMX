@@ -9,6 +9,7 @@
 #include "gmx/memory/code.h"
 #include "gmx/platform/process.h"
 #include "gmx/server/lua_entity_functions.h"
+#include "gmx/server/lua_query_functions.h"
 #include "gmx/server/server_binary.h"
 
 #include <format>
@@ -48,6 +49,8 @@ namespace gmx::server
 				return std::unexpected(std::format("Vector: {}", vectors.error()));
 			if (auto entities = InstallEntityFunctions(*api, L); !entities)
 				return std::unexpected(std::format("entity functions: {}", entities.error()));
+			if (auto queries = InstallQueryFunctions(*api, L); !queries)
+				return std::unexpected(std::format("query functions: {}", queries.error()));
 
 			if (platform::HasLaunchOption(lua::TraceLuaOption))
 			{

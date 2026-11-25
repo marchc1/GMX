@@ -1,0 +1,86 @@
+#include "gmx/engine/double_queries.h"
+
+#include "gmx/mirror/mirror.h"
+
+#include <utility>
+#include <vector>
+
+namespace gmx::engine
+{
+	namespace
+	{
+		thread_local std::vector<math::Vector3d> points;
+		thread_local std::vector<QueryRay> rays;
+
+		math::Vector3f FloatsOf(const float* v)
+		{
+			return {v[0], v[1], v[2]};
+		}
+
+		/// Ray_t::Init in float, as the game makes it from the floats it's given
+		struct FloatRay
+		{
+			math::Vector3f start;
+			math::Vector3f delta;
+		};
+
+		FloatRay AsGameMakesIt(const QueryRay& ray)
+		{
+			auto start = mirror::Narrow(ray.start);
+			auto end = mirror::Narrow(ray.end);
+			auto mins = mirror::Narrow(ray.mins);
+			auto maxs = mirror::Narrow(ray.maxs);
+			auto axis = [](float s, float e, float lo, float hi) {
+				float offset = (lo + hi) * 0.5f;
+				return std::pair{s + offset, e - s};
+			};
+			auto [x, dx] = axis(start.x, end.x, mins.x, maxs.x);
+			auto [y, dy] = axis(start.y, end.y, mins.y, maxs.y);
+			auto [z, dz] = axis(start.z, end.z, mins.z, maxs.z);
+			return FloatRay{.start = {x, y, z}, .delta = {dx, dy, dz}};
+		}
+	}
+
+	DoubleQuery::DoubleQuery(std::span<const math::Vector3d> given) : points_(given.size())
+	{
+		points.insert(points.end(), given.begin(), given.end());
+	}
+
+	DoubleQuery::DoubleQuery(const QueryRay& ray) : rays_(1)
+	{
+		rays.push_back(ray);
+	}
+
+	DoubleQuery::~DoubleQuery()
+	{
+		points.resize(points.size() - points_);
+		rays.resize(rays.size() - rays_);
+	}
+
+	math::Vector3d DoublePoint(const float* v)
+	{
+		auto given = FloatsOf(v);
+		for (auto i = points.size(); i-- > 0;)
+		{
+			if (mirror::SameBits(mirror::Narrow(points[i]), given))
+				return points[i];
+		}
+		return math::Vector3d(given);
+	}
+
+	std::optional<RayDoubles> DoubleRay(const float* start, const float* delta)
+	{
+		auto givenStart = FloatsOf(start);
+		auto givenDelta = FloatsOf(delta);
+		for (auto i = rays.size(); i-- > 0;)
+		{
+			auto made = AsGameMakesIt(rays[i]);
+			if (mirror::SameBits(made.start, givenStart) && mirror::SameBits(made.delta, givenDelta))
+			{
+				const auto& ray = rays[i];
+				return RayDoubles{.start = ray.start + (ray.mins + ray.maxs) * 0.5, .delta = ray.end - ray.start};
+			}
+		}
+		return std::nullopt;
+	}
+}

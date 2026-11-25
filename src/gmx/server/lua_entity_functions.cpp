@@ -4,6 +4,7 @@
 #include "gmx/math/transform.h"
 #include "gmx/mirror/mirror.h"
 #include "gmx/server/entities.h"
+#include "gmx/server/lua_wrapping.h"
 #include "gmx/vphysics/constraint_frames.h"
 #include "gmx/vphysics/vphysics_patch.h"
 
@@ -16,33 +17,7 @@ namespace gmx::server
 	namespace
 	{
 		using lua::lua_State;
-
-		constexpr int Original = lua::UpvalueIndex(1);
-		constexpr int VectorMetatable = lua::UpvalueIndex(2);
-
-		const lua::Api& Lua()
-		{
-			return *lua::LoadedApi();
-		}
-
-		/// The stock function with this call's arguments. Its results replace them
-		int CallOriginal(lua_State* L)
-		{
-			const auto& api = Lua();
-			int arguments = api.gettop(L);
-			api.pushvalue(L, Original);
-			api.insert(L, 1);
-			api.call(L, arguments, lua::MultipleReturns);
-			return api.gettop(L);
-		}
-
-		std::optional<math::Vector3d> VectorArgument(lua_State* L, int index)
-		{
-			auto vector = lua::VectorRef::At(Lua(), L, index);
-			if (!vector)
-				return std::nullopt;
-			return vector->Get();
-		}
+		using namespace wrapping;
 
 		auto PhysicsObjectOf(void* object)
 		{
@@ -226,39 +201,6 @@ namespace gmx::server
 			});
 		}
 
-		/// Replaces the argument at index
-		void ReplaceVector(lua_State* L, int index, const math::Vector3d& value)
-		{
-			const auto& api = Lua();
-			lua::PushVector(api, L, value, VectorMetatable);
-			api.insert(L, index);
-			api.remove(L, index + 1);
-		}
-
-		/// self:method(), its results left on the stack. False if there's no such method
-		bool CallMethod(lua_State* L, const char* method, int results)
-		{
-			const auto& api = Lua();
-			api.getfield(L, 1, method);
-			if (api.type(L, -1) != lua::Function)
-			{
-				api.settop(L, -2);
-				return false;
-			}
-			api.pushvalue(L, 1);
-			api.call(L, 1, results);
-			return true;
-		}
-
-		bool MethodIsTrue(lua_State* L, const char* method)
-		{
-			const auto& api = Lua();
-			int top = api.gettop(L);
-			bool result = CallMethod(L, method, 1) && api.toboolean(L, -1) != 0;
-			api.settop(L, top);
-			return result;
-		}
-
 		/// A stock PhysObj call taking a world position: far out, it's given the origin with the object's core
 		/// moved by -position. Vphysics only uses the position minus the core's, which then comes out exact
 		int RelativeToPosition(lua_State* L, int positionIndex, bool wakes)
@@ -303,6 +245,16 @@ namespace gmx::server
 		constexpr int SolidNone = 0;
 		constexpr int SolidBox = 2;
 		constexpr int ForceWorldAligned = 0x40;
+
+		/// Whether the stock float result can't be vanilla's: the entity's double isn't its float, or it's far
+		bool NeedsDouble(std::byte* entity)
+		{
+			auto entities = TrackedEntities();
+			if (!entities || !entities->Origins().Tracks(entities->AbsOrigin(entity)))
+				return false;
+			auto origin = entities->Origin(entity);
+			return vphysics::IsFar(origin) || math::Vector3d(mirror::Narrow(origin)) != origin;
+		}
 
 		/// CCollisionProperty's collision space: the entity's frame, or world axes at its origin
 		std::optional<math::Matrix3x4d> CollisionToWorld(lua_State* L, std::byte* entity)
@@ -350,7 +302,7 @@ namespace gmx::server
 		int EntityWorldSpaceCenter(lua_State* L)
 		{
 			auto entity = EntityArgument(L, 1);
-			auto frame = entity ? CollisionToWorld(L, entity) : std::nullopt;
+			auto frame = (entity && NeedsDouble(entity)) ? CollisionToWorld(L, entity) : std::nullopt;
 			auto center = frame ? LocalVector(L, "OBBCenter") : std::nullopt;
 			return AgreeingResult(L, [&]() -> std::optional<math::Vector3d> {
 				if (!center)
@@ -364,7 +316,7 @@ namespace gmx::server
 		{
 			auto entity = EntityArgument(L, 1);
 			auto world = VectorArgument(L, 2);
-			auto frame = (entity && world) ? CollisionToWorld(L, entity) : std::nullopt;
+			auto frame = (entity && world && NeedsDouble(entity)) ? CollisionToWorld(L, entity) : std::nullopt;
 			auto mins = frame ? LocalVector(L, "OBBMins") : std::nullopt;
 			auto maxs = frame ? LocalVector(L, "OBBMaxs") : std::nullopt;
 			return AgreeingResult(L, [&]() -> std::optional<math::Vector3d> {
@@ -426,72 +378,6 @@ namespace gmx::server
 			return results;
 		}
 
-		void PushWrapper(const lua::Api& api, lua_State* L, int original, lua::CFunction wrapper)
-		{
-			api.pushvalue(L, original);
-			api.getfield(L, lua::RegistryIndex, "Vector");
-			api.pushcclosure(L, wrapper, 2);
-		}
-
-		std::expected<void, std::string> WrapGlobal(const lua::Api& api, lua_State* L, const char* name, lua::CFunction wrapper)
-		{
-			int top = api.gettop(L);
-			api.getfield(L, lua::GlobalsIndex, name);
-			if (api.type(L, -1) != lua::Function)
-			{
-				api.settop(L, top);
-				return std::unexpected(std::format("no global {}", name));
-			}
-			PushWrapper(api, L, api.gettop(L), wrapper);
-			api.setfield(L, lua::GlobalsIndex, name);
-			api.settop(L, top);
-			return {};
-		}
-
-		/// Wraps metaName.field, and the same function wherever else the registry's tables hold it
-		std::expected<void, std::string> Wrap(const lua::Api& api, lua_State* L, const char* metaName, const char* field,
-			lua::CFunction wrapper)
-		{
-			int top = api.gettop(L);
-			api.getfield(L, lua::RegistryIndex, metaName);
-			if (api.type(L, -1) != lua::Table)
-			{
-				api.settop(L, top);
-				return std::unexpected(std::format("no {} metatable", metaName));
-			}
-
-			api.pushstring(L, field);
-			api.rawget(L, -2);
-			int original = api.gettop(L);
-			if (api.type(L, original) != lua::Function)
-			{
-				api.settop(L, top);
-				return std::unexpected(std::format("no {}:{}", metaName, field));
-			}
-
-			api.pushnil(L);
-			while (api.next(L, lua::RegistryIndex))
-			{
-				int table = api.gettop(L);
-				if (api.type(L, table) == lua::Table)
-				{
-					api.pushstring(L, field);
-					api.rawget(L, table);
-					bool same = api.rawequal(L, -1, original) != 0;
-					api.settop(L, table);
-					if (same)
-					{
-						api.pushstring(L, field);
-						PushWrapper(api, L, original, wrapper);
-						api.rawset(L, table);
-					}
-				}
-				api.settop(L, table - 1);
-			}
-
-			api.settop(L, top);
-			return {};
-		}
 	}
 
 	std::expected<void, std::string> InstallEntityFunctions(const lua::Api& api, lua_State* L)
