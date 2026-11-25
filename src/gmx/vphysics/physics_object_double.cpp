@@ -21,6 +21,35 @@ namespace gmx::vphysics
 		}
 	}
 
+	RelativeCore::RelativeCore(double* origin, double* position, const IvpPoint& shift) : fields_{origin, position}
+	{
+		const double by[3] = {shift.x, shift.y, shift.z};
+		for (int field = 0; field < 2; ++field)
+		{
+			for (int k = 0; k < 3; ++k)
+			{
+				saved_[field][k] = fields_[field][k];
+				fields_[field][k] -= by[k];
+			}
+		}
+	}
+
+	RelativeCore::~RelativeCore()
+	{
+		for (int field = 0; field < 2; ++field)
+		{
+			for (int k = 0; k < 3; ++k)
+				fields_[field][k] = saved_[field][k];
+		}
+	}
+
+	RelativeCore PhysicsObjectDouble::RelativeTo(GamePhysicsObject* object, const math::Vector3d& position) const
+	{
+		auto core = static_cast<std::byte*>(FieldAt<void*>(IvpObject(object), binary_.coreOffset));
+		return RelativeCore(reinterpret_cast<double*>(core + binary_.coreOriginOffset),
+			reinterpret_cast<double*>(core + binary_.corePositionOffset), ToIvpPosition(position));
+	}
+
 	void* PhysicsObjectDouble::IvpObject(GamePhysicsObject* object) const
 	{
 		return FieldAt<void*>(object, binary_.ivpObjectOffset);

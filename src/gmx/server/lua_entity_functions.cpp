@@ -4,8 +4,10 @@
 #include "gmx/math/transform.h"
 #include "gmx/mirror/mirror.h"
 #include "gmx/server/entities.h"
+#include "gmx/vphysics/constraint_frames.h"
 #include "gmx/vphysics/vphysics_patch.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <format>
 
@@ -224,6 +226,157 @@ namespace gmx::server
 			});
 		}
 
+		/// Replaces the argument at index
+		void ReplaceVector(lua_State* L, int index, const math::Vector3d& value)
+		{
+			const auto& api = Lua();
+			lua::PushVector(api, L, value, VectorMetatable);
+			api.insert(L, index);
+			api.remove(L, index + 1);
+		}
+
+		/// self:method(), its results left on the stack. False if there's no such method
+		bool CallMethod(lua_State* L, const char* method, int results)
+		{
+			const auto& api = Lua();
+			api.getfield(L, 1, method);
+			if (api.type(L, -1) != lua::Function)
+			{
+				api.settop(L, -2);
+				return false;
+			}
+			api.pushvalue(L, 1);
+			api.call(L, 1, results);
+			return true;
+		}
+
+		bool MethodIsTrue(lua_State* L, const char* method)
+		{
+			const auto& api = Lua();
+			int top = api.gettop(L);
+			bool result = CallMethod(L, method, 1) && api.toboolean(L, -1) != 0;
+			api.settop(L, top);
+			return result;
+		}
+
+		/// A stock PhysObj call taking a world position: far out, it's given the origin with the object's core
+		/// moved by -position. Vphysics only uses the position minus the core's, which then comes out exact
+		int RelativeToPosition(lua_State* L, int positionIndex, bool wakes)
+		{
+			auto object = lua::ValueAt(Lua(), L, 1);
+			auto position = VectorArgument(L, positionIndex);
+			auto objects = vphysics::DoublePhysicsObjects();
+			bool forceGiven = positionIndex == 2 || VectorArgument(L, 2);
+			if (!object || !position || !objects || !forceGiven || !vphysics::IsFar(*position))
+				return CallOriginal(L);
+
+			// waking puts it back into collision detection, which has to see it where it is
+			if (wakes && MethodIsTrue(L, "IsMoveable"))
+				CallMethod(L, "Wake", 0);
+
+			ReplaceVector(L, positionIndex, {});
+			auto relative = objects->RelativeTo(PhysicsObjectOf(object), *position);
+			return CallOriginal(L);
+		}
+
+		int PhysObjApplyForceOffset(lua_State* L)
+		{
+			return RelativeToPosition(L, 3, true);
+		}
+
+		int PhysObjCalculateForceOffset(lua_State* L)
+		{
+			return RelativeToPosition(L, 3, false);
+		}
+
+		int PhysObjCalculateVelocityOffset(lua_State* L)
+		{
+			return RelativeToPosition(L, 3, false);
+		}
+
+		int PhysObjGetVelocityAtPoint(lua_State* L)
+		{
+			return RelativeToPosition(L, 2, false);
+		}
+
+		// SOLID_NONE, SOLID_BBOX, FSOLID_FORCE_WORLD_ALIGNED
+		constexpr int SolidNone = 0;
+		constexpr int SolidBox = 2;
+		constexpr int ForceWorldAligned = 0x40;
+
+		/// CCollisionProperty's collision space: the entity's frame, or world axes at its origin
+		std::optional<math::Matrix3x4d> CollisionToWorld(lua_State* L, std::byte* entity)
+		{
+			const auto& api = Lua();
+			int top = api.gettop(L);
+			bool ok = CallMethod(L, "GetSolid", 1) && CallMethod(L, "GetSolidFlags", 1);
+			int solid = ok ? static_cast<int>(api.tonumber(L, -2)) : SolidNone;
+			int flags = ok ? static_cast<int>(api.tonumber(L, -1)) : 0;
+			api.settop(L, top);
+			if (!ok)
+				return std::nullopt;
+
+			auto entities = TrackedEntities();
+			if (solid == SolidNone || solid == SolidBox || (flags & ForceWorldAligned))
+				return math::AngleMatrix(math::Angle{}, entities->Origin(entity));
+			return entities->ToWorld(entity);
+		}
+
+		/// self:method() for a local Vector
+		std::optional<math::Vector3d> LocalVector(lua_State* L, const char* method)
+		{
+			const auto& api = Lua();
+			int top = api.gettop(L);
+			std::optional<math::Vector3d> vector;
+			if (CallMethod(L, method, 1))
+				vector = VectorArgument(L, -1);
+			api.settop(L, top);
+			return vector;
+		}
+
+		/// Our double result, if the stock float one agrees with it: the same calculation, just float
+		template <class Compute>
+		int AgreeingResult(lua_State* L, Compute compute)
+		{
+			return ReplacingResult(L, [&]() -> std::optional<math::Vector3d> {
+				auto ours = compute();
+				auto stock = VectorArgument(L, 1);
+				if (!ours || !stock || !SameWithinFloat(mirror::Narrow(*stock), *ours))
+					return std::nullopt;
+				return ours;
+			});
+		}
+
+		int EntityWorldSpaceCenter(lua_State* L)
+		{
+			auto entity = EntityArgument(L, 1);
+			auto frame = entity ? CollisionToWorld(L, entity) : std::nullopt;
+			auto center = frame ? LocalVector(L, "OBBCenter") : std::nullopt;
+			return AgreeingResult(L, [&]() -> std::optional<math::Vector3d> {
+				if (!center)
+					return std::nullopt;
+				return math::VectorTransform(*center, *frame);
+			});
+		}
+
+		/// CCollisionProperty::CalcNearestPoint: the closest point of the collision box
+		int EntityNearestPoint(lua_State* L)
+		{
+			auto entity = EntityArgument(L, 1);
+			auto world = VectorArgument(L, 2);
+			auto frame = (entity && world) ? CollisionToWorld(L, entity) : std::nullopt;
+			auto mins = frame ? LocalVector(L, "OBBMins") : std::nullopt;
+			auto maxs = frame ? LocalVector(L, "OBBMaxs") : std::nullopt;
+			return AgreeingResult(L, [&]() -> std::optional<math::Vector3d> {
+				if (!mins || !maxs)
+					return std::nullopt;
+				auto local = math::VectorITransform(*world, *frame);
+				for (std::size_t i = 0; i < 3; ++i)
+					local[i] = std::clamp(local[i], (*mins)[i], (*maxs)[i]);
+				return math::VectorTransform(local, *frame);
+			});
+		}
+
 		/// "x y z" as UTIL_StringToVector reads it, all three or nothing
 		std::optional<math::Vector3d> ParseVector(const char* text)
 		{
@@ -359,6 +512,12 @@ namespace gmx::server
 			{"PhysObj", "SetPos", PhysObjSetPos},
 			{"PhysObj", "LocalToWorld", PhysObjLocalToWorld},
 			{"PhysObj", "WorldToLocal", PhysObjWorldToLocal},
+			{"PhysObj", "ApplyForceOffset", PhysObjApplyForceOffset},
+			{"PhysObj", "CalculateForceOffset", PhysObjCalculateForceOffset},
+			{"PhysObj", "CalculateVelocityOffset", PhysObjCalculateVelocityOffset},
+			{"PhysObj", "GetVelocityAtPoint", PhysObjGetVelocityAtPoint},
+			{"Entity", "WorldSpaceCenter", EntityWorldSpaceCenter},
+			{"Entity", "NearestPoint", EntityNearestPoint},
 		};
 
 		for (const auto& [meta, field, function] : Wrappers)

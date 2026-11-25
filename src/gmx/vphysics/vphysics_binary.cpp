@@ -49,6 +49,18 @@ namespace gmx::vphysics
 		constexpr const char* GetGameData = "48 8B 41 ?? C3";
 		constexpr std::size_t GetGameDataField = 3;
 
+		// A constraint system's penetration push reading a pair's cores and their matrix origins
+		constexpr const char* CoreOrigins =
+			"4C 8B BA ?? ?? ?? ?? 4C 8B 2C C1 48 8D 4C 24 ?? 4D 8B B5 ?? ?? ?? ?? F2 41 0F 10 86 ?? ?? ?? ?? F2 41 0F 5C 87";
+		constexpr std::size_t CoreOriginsCore = 3;
+		constexpr std::size_t CoreOriginsSecondCore = 19;
+		constexpr std::size_t CoreOriginsOrigin = 28;
+
+		// IVP_Cache_Object refresh adding up the core's position
+		constexpr const char* CorePositions =
+			"F2 0F 58 99 ?? ?? ?? ?? F2 0F 11 9B A0 00 00 00 48 8D 6B 40 F2 0F 11 93 A8 00 00 00 48 8B D5";
+		constexpr std::size_t CorePositionsPosition = 4;
+
 		// How far into a function its second signature can be
 		constexpr std::size_t FunctionReach = 0x100;
 
@@ -173,6 +185,18 @@ namespace gmx::vphysics
 			!signature->MatchesStartOf(After(getGameData, image)))
 			return std::unexpected("CPhysicsObject::GetGameData doesn't look as expected");
 		binary.gameDataOffset = ReadAt<std::uint8_t>(getGameData + GetGameDataField);
+
+		auto coreOrigins = FindIn(image.code, CoreOrigins, "IVP_Core origins");
+		if (!coreOrigins)
+			return std::unexpected(coreOrigins.error());
+		auto corePositions = FindIn(image.code, CorePositions, "IVP_Core position");
+		if (!corePositions)
+			return std::unexpected(corePositions.error());
+		binary.coreOffset = ReadAt<std::int32_t>(*coreOrigins + CoreOriginsCore);
+		binary.coreOriginOffset = ReadAt<std::int32_t>(*coreOrigins + CoreOriginsOrigin);
+		binary.corePositionOffset = ReadAt<std::int32_t>(*corePositions + CorePositionsPosition);
+		if (ReadAt<std::int32_t>(*coreOrigins + CoreOriginsSecondCore) != binary.coreOffset)
+			return std::unexpected("IVP_Core origins read two different core offsets");
 
 		return binary;
 	}
