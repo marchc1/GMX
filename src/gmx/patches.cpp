@@ -4,7 +4,11 @@
 #include "gmx/engine/pvs_patch.h"
 #include "gmx/engine/trace_patch.h"
 #include "gmx/lua/lua_calls_patch.h"
+#include "gmx/lua/menu_status_patch.h"
 #include "gmx/lua/userdata_patch.h"
+#include "gmx/platform/background_window.h"
+#include "gmx/platform/frame_capture_patch.h"
+#include "gmx/platform/process.h"
 #include "gmx/server/collision_property_patch.h"
 #include "gmx/server/constraint_sources_patch.h"
 #include "gmx/server/coord_limit_patch.h"
@@ -33,8 +37,16 @@
 
 namespace gmx
 {
-	void AddPatches(PatchRegistry& registry)
+	void AddPatches(PatchRegistry& registry, Host host)
 	{
+		if (host == Host::Client)
+		{
+			registry.Add(std::make_unique<lua::MenuStatusPatch>());
+			if (platform::HasLaunchOption(platform::BackgroundOption))
+				registry.Add(std::make_unique<platform::FrameCapturePatch>());
+			return;
+		}
+
 		registry.Add(std::make_unique<vphysics::DoubleInterfacePatch>());
 		registry.Add(std::make_unique<vphysics::FastImpactPatch>());
 		registry.Add(std::make_unique<vphysics::HullPrecisionPatch>());

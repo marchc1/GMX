@@ -14,4 +14,7 @@ namespace gmx::platform
 
 	/// Whether the process was started with this option, like "-gmx_trace_writes"
 	bool HasLaunchOption(std::string_view option);
+
+	/// srcds, as opposed to the game client
+	bool IsDedicatedServer();
 }

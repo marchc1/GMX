@@ -30,6 +30,16 @@ namespace gmx::platform
 		return std::wstring_view(path.data(), length);
 	}
 
+	bool IsDedicatedServer()
+	{
+		std::array<wchar_t, MAX_PATH> path{};
+		auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+		auto name = std::filesystem::path(std::wstring_view(path.data(), length)).filename().wstring();
+		for (auto& c : name)
+			c = static_cast<wchar_t>(std::towlower(c));
+		return name.starts_with(L"srcds");
+	}
+
 	bool HasLaunchOption(std::string_view option)
 	{
 		std::wstring_view line(GetCommandLineW());

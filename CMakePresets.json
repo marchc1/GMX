@@ -10,7 +10,8 @@
 			"cacheVariables": {
 				"CMAKE_C_COMPILER": "cl",
 				"CMAKE_CXX_COMPILER": "cl",
-				"GMX_DEDICATED_DIR": "$env{GMX_DEDICATED_DIR}"
+				"GMX_DEDICATED_DIR": "$env{GMX_DEDICATED_DIR}",
+				"GMX_CLIENT_DIR": "$env{GMX_CLIENT_DIR}"
 			},
 			"condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
 		}

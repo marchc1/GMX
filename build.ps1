@@ -2,7 +2,9 @@ param(
 	[ValidateSet("debug", "release")]
 	[string]$Config = "debug",
 	[switch]$Test,
-	[switch]$Deploy
+	[switch]$Deploy,
+	# the game client: launcher.dll and gmx.dll, after the stock launcher.dll is kept as launcher_stock.dll
+	[switch]$DeployClient
 )
 
 $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
@@ -32,6 +34,11 @@ try {
 	if ($Deploy) {
 		cmake --build --preset "windows-$Config" --target deploy-dedicated
 		if ($LASTEXITCODE) { throw "deploy failed" }
+	}
+
+	if ($DeployClient) {
+		cmake --build --preset "windows-$Config" --target deploy-client
+		if ($LASTEXITCODE) { throw "client deploy failed" }
 	}
 }
 finally {

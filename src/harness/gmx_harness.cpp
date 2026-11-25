@@ -54,7 +54,7 @@ GMX_HARNESS_API int gmx_harness_apply(char* error, int errorSize)
 		return 1;
 
 	gmx::PatchRegistry patches;
-	gmx::AddPatches(patches);
+	gmx::AddPatches(patches, gmx::Host::Dedicated);
 	for (const auto& name : SkippedPatches())
 		patches.Remove(name);
 

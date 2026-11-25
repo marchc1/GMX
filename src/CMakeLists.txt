@@ -11,6 +11,7 @@ add_library(gmx STATIC
 	gmx/log.cpp
 	gmx/lua/lua_api.cpp
 	gmx/lua/lua_calls_patch.cpp
+	gmx/lua/menu_status_patch.cpp
 	gmx/lua/precision_tracer.cpp
 	gmx/lua/userdata.cpp
 	gmx/lua/userdata_patch.cpp
@@ -73,6 +74,8 @@ if(WIN32)
 		gmx/platform/windows/module_watcher.cpp
 		gmx/platform/windows/pe_image.cpp
 		gmx/platform/windows/process.cpp
+		gmx/platform/windows/background_window.cpp
+		gmx/platform/windows/frame_capture_patch.cpp
 		gmx/platform/windows/rtti.cpp
 		gmx/platform/windows/watchpoints.cpp
 	)
@@ -97,10 +100,28 @@ target_link_libraries(ghostinj PRIVATE gmx)
 set_target_properties(ghostinj PROPERTIES PREFIX "" OUTPUT_NAME ghostinj)
 gmx_configure_target(ghostinj)
 
+# The game client's launcher.dll: hands over to the stock one, loading gmx.dll first with -gmx
+if(WIN32)
+	add_library(gmx_launcher SHARED launcher/windows/launcher.cpp launcher/windows/launcher.def)
+	set_target_properties(gmx_launcher PROPERTIES PREFIX "" OUTPUT_NAME launcher)
+	gmx_configure_target(gmx_launcher)
+endif()
+
 # For driving GMX from outside the game
 add_library(gmx_harness SHARED harness/gmx_harness.cpp)
 target_link_libraries(gmx_harness PRIVATE gmx)
 gmx_configure_target(gmx_harness)
+
+# The client keeps GMX beside the stock launcher, renamed launcher_stock.dll by hand once
+if(WIN32 AND GMX_CLIENT_DIR)
+	add_custom_target(deploy-client
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:gmx_launcher> ${GMX_CLIENT_DIR}/bin/win64/launcher.dll
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:ghostinj> ${GMX_CLIENT_DIR}/bin/win64/gmx.dll
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_PDB_FILE:ghostinj> ${GMX_CLIENT_DIR}/bin/win64/gmx.pdb
+		DEPENDS gmx_launcher ghostinj
+		VERBATIM
+	)
+endif()
 
 # dedicated.dll does LoadLibraryA("ghostinj.dll") with -usegh, so it goes next to srcds
 add_custom_target(deploy-dedicated

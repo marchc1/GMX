@@ -1,0 +1,261 @@
+#include "gmx/platform/frame_capture_patch.h"
+
+#include "gmx/hooking/detour.h"
+#include "gmx/log.h"
+#include "gmx/platform/module.h"
+#include "gmx/platform/process.h"
+
+#include <atomic>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+#include <d3d9.h>
+
+namespace gmx::platform
+{
+	namespace
+	{
+		// vtable slots: IDirect3D9::CreateDevice, IDirect3D9Ex::CreateDeviceEx, IDirect3DDevice9::Present,
+		// IDirect3DDevice9Ex::PresentEx
+		constexpr int CreateDeviceSlot = 16;
+		constexpr int CreateDeviceExSlot = 20;
+		constexpr int PresentSlot = 17;
+		constexpr int PresentExSlot = 121;
+
+		// how often to look for a request
+		constexpr int FramesPerCheck = 30;
+
+		using CreateFn = IDirect3D9* (WINAPI*)(UINT);
+		using CreateExFn = HRESULT(WINAPI*)(UINT, IDirect3D9Ex**);
+		using CreateDeviceFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*,
+			IDirect3DDevice9**);
+		using CreateDeviceExFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3D9Ex*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*,
+			D3DDISPLAYMODEEX*, IDirect3DDevice9Ex**);
+		using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
+		using PresentExFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9Ex*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD);
+
+		struct State
+		{
+			std::mutex mutex;
+			std::vector<Detour> detours;
+			CreateFn create = nullptr;
+			CreateExFn createEx = nullptr;
+			CreateDeviceFn createDevice = nullptr;
+			CreateDeviceExFn createDeviceEx = nullptr;
+			PresentFn present = nullptr;
+			PresentExFn presentEx = nullptr;
+			std::atomic<int> frames = 0;
+		};
+
+		State& Current()
+		{
+			static State state;
+			return state;
+		}
+
+		void* Slot(void* object, int slot)
+		{
+			return (*static_cast<void***>(object))[slot];
+		}
+
+		/// Detours a COM method the first time an object with it shows up
+		template <class Fn>
+		void HookOnce(void* object, int slot, void* replacement, Fn& original)
+		{
+			auto& state = Current();
+			std::scoped_lock lock(state.mutex);
+			if (original)
+				return;
+			auto detour = Detour::Create(Slot(object, slot), replacement);
+			if (!detour)
+			{
+				Log::Error("frame capture: {}", detour.error());
+				return;
+			}
+			original = detour->Original<Fn>();
+			if (auto enabled = detour->Enable(); !enabled)
+			{
+				original = nullptr;
+				Log::Error("frame capture: {}", enabled.error());
+				return;
+			}
+			state.detours.push_back(std::move(*detour));
+		}
+
+		std::filesystem::path RequestPath()
+		{
+			return ThisModulePath().replace_filename("gmx_capture.request");
+		}
+
+		/// 32-bit top-down BMP of BGRX rows
+		bool WriteBmp(const std::filesystem::path& path, const D3DLOCKED_RECT& locked, UINT width, UINT height)
+		{
+			BITMAPINFOHEADER info{};
+			info.biSize = sizeof(info);
+			info.biWidth = static_cast<LONG>(width);
+			info.biHeight = -static_cast<LONG>(height);
+			info.biPlanes = 1;
+			info.biBitCount = 32;
+			info.biCompression = BI_RGB;
+			auto rowBytes = width * 4;
+			BITMAPFILEHEADER file{};
+			file.bfType = 0x4D42;
+			file.bfOffBits = sizeof(file) + sizeof(info);
+			file.bfSize = file.bfOffBits + rowBytes * height;
+
+			std::ofstream out(path, std::ios::binary);
+			if (!out)
+				return false;
+			out.write(reinterpret_cast<const char*>(&file), sizeof(file));
+			out.write(reinterpret_cast<const char*>(&info), sizeof(info));
+			auto* rows = static_cast<const char*>(locked.pBits);
+			for (UINT y = 0; y < height; ++y)
+				out.write(rows + y * locked.Pitch, rowBytes);
+			return static_cast<bool>(out);
+		}
+
+		void Capture(IDirect3DDevice9* device, const std::filesystem::path& path)
+		{
+			IDirect3DSurface9* back = nullptr;
+			if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back)))
+				return Log::Error("frame capture: no back buffer");
+			D3DSURFACE_DESC desc{};
+			back->GetDesc(&desc);
+
+			// a multisampled back buffer is resolved first
+			IDirect3DSurface9* source = back;
+			IDirect3DSurface9* resolved = nullptr;
+			if (desc.MultiSampleType != D3DMULTISAMPLE_NONE &&
+				SUCCEEDED(device->CreateRenderTarget(desc.Width, desc.Height, desc.Format, D3DMULTISAMPLE_NONE, 0, FALSE, &resolved, nullptr)) &&
+				SUCCEEDED(device->StretchRect(back, nullptr, resolved, nullptr, D3DTEXF_NONE)))
+				source = resolved;
+
+			IDirect3DSurface9* memory = nullptr;
+			bool written = false;
+			if (SUCCEEDED(device->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &memory, nullptr)) &&
+				SUCCEEDED(device->GetRenderTargetData(source, memory)))
+			{
+				D3DLOCKED_RECT locked{};
+				if (SUCCEEDED(memory->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
+				{
+					written = WriteBmp(path, locked, desc.Width, desc.Height);
+					memory->UnlockRect();
+				}
+			}
+			if (memory)
+				memory->Release();
+			if (resolved)
+				resolved->Release();
+			back->Release();
+			if (written)
+				Log::Info("frame capture: {}x{} to {}", desc.Width, desc.Height, path.string());
+			else
+				Log::Error("frame capture: couldn't read the back buffer (format {})", static_cast<int>(desc.Format));
+		}
+
+		void MaybeCapture(IDirect3DDevice9* device)
+		{
+			if (++Current().frames % FramesPerCheck != 0)
+				return;
+			auto request = RequestPath();
+			std::error_code error;
+			if (!std::filesystem::exists(request, error))
+				return;
+			std::filesystem::path out;
+			{
+				std::ifstream in(request);
+				std::string line;
+				if (std::getline(in, line) && !line.empty())
+					out = line;
+			}
+			std::filesystem::remove(request, error);
+			if (out.empty())
+				out = ThisModulePath().replace_filename("gmx_capture.bmp");
+			Capture(device, out);
+		}
+
+		HRESULT STDMETHODCALLTYPE PresentHook(IDirect3DDevice9* device, const RECT* source, const RECT* destination, HWND window,
+			const RGNDATA* dirty)
+		{
+			MaybeCapture(device);
+			return Current().present(device, source, destination, window, dirty);
+		}
+
+		HRESULT STDMETHODCALLTYPE PresentExHook(IDirect3DDevice9Ex* device, const RECT* source, const RECT* destination, HWND window,
+			const RGNDATA* dirty, DWORD flags)
+		{
+			MaybeCapture(device);
+			return Current().presentEx(device, source, destination, window, dirty, flags);
+		}
+
+		void WatchDevice(IDirect3DDevice9* device, bool ex)
+		{
+			HookOnce(device, PresentSlot, reinterpret_cast<void*>(&PresentHook), Current().present);
+			if (ex)
+				HookOnce(device, PresentExSlot, reinterpret_cast<void*>(&PresentExHook), Current().presentEx);
+		}
+
+		HRESULT STDMETHODCALLTYPE CreateDeviceHook(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type, HWND window, DWORD flags,
+			D3DPRESENT_PARAMETERS* parameters, IDirect3DDevice9** device)
+		{
+			auto result = Current().createDevice(d3d, adapter, type, window, flags, parameters, device);
+			if (SUCCEEDED(result) && device && *device)
+				WatchDevice(*device, false);
+			return result;
+		}
+
+		HRESULT STDMETHODCALLTYPE CreateDeviceExHook(IDirect3D9Ex* d3d, UINT adapter, D3DDEVTYPE type, HWND window, DWORD flags,
+			D3DPRESENT_PARAMETERS* parameters, D3DDISPLAYMODEEX* mode, IDirect3DDevice9Ex** device)
+		{
+			auto result = Current().createDeviceEx(d3d, adapter, type, window, flags, parameters, mode, device);
+			if (SUCCEEDED(result) && device && *device)
+				WatchDevice(*device, true);
+			return result;
+		}
+
+		IDirect3D9* WINAPI CreateHook(UINT version)
+		{
+			auto* d3d = Current().create(version);
+			if (d3d)
+				HookOnce(d3d, CreateDeviceSlot, reinterpret_cast<void*>(&CreateDeviceHook), Current().createDevice);
+			return d3d;
+		}
+
+		HRESULT WINAPI CreateExHook(UINT version, IDirect3D9Ex** d3d)
+		{
+			auto result = Current().createEx(version, d3d);
+			if (SUCCEEDED(result) && d3d && *d3d)
+			{
+				HookOnce(*d3d, CreateDeviceSlot, reinterpret_cast<void*>(&CreateDeviceHook), Current().createDevice);
+				HookOnce(*d3d, CreateDeviceExSlot, reinterpret_cast<void*>(&CreateDeviceExHook), Current().createDeviceEx);
+			}
+			return result;
+		}
+	}
+
+	std::expected<void, std::string> FrameCapturePatch::Apply(const ModuleImage& image)
+	{
+		auto& state = Current();
+		auto hook = [&](const char* name, void* replacement, void** original) -> std::expected<void, std::string> {
+			auto* target = FindExport(image, name);
+			if (!target)
+				return std::unexpected(std::format("{} doesn't export {}", image.name, name));
+			auto detour = Detour::Create(target, replacement);
+			if (!detour)
+				return std::unexpected(detour.error());
+			*original = detour->Original<void*>();
+			if (auto enabled = detour->Enable(); !enabled)
+				return enabled;
+			state.detours.push_back(std::move(*detour));
+			return {};
+		};
+		if (auto hooked = hook("Direct3DCreate9", reinterpret_cast<void*>(&CreateHook), reinterpret_cast<void**>(&state.create)); !hooked)
+			return hooked;
+		return hook("Direct3DCreate9Ex", reinterpret_cast<void*>(&CreateExHook), reinterpret_cast<void**>(&state.createEx));
+	}
+}
