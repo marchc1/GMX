@@ -7,6 +7,7 @@
 #include <format>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace gmx::vphysics
 {
@@ -40,6 +41,13 @@ namespace gmx::vphysics
 		constexpr std::size_t SetPositionBeamCall = 51;
 
 		constexpr std::uint32_t CollisionsEnabledFlag = 0x100;
+
+		// IPhysicsObject slots, MSVC order (the symbolled Linux vphysics less its second destructor)
+		constexpr int GetPositionSlot = 47;
+		constexpr int GetGameDataSlot = 17;
+		// mov rax, [rcx + gameData]; ret
+		constexpr const char* GetGameData = "48 8B 41 ?? C3";
+		constexpr std::size_t GetGameDataField = 3;
 
 		// How far into a function its second signature can be
 		constexpr std::size_t FunctionReach = 0x100;
@@ -143,6 +151,28 @@ namespace gmx::vphysics
 
 		if (binary.updateShadowSlot % 8 != 0 || binary.enableCollisionsSlot % 8 != 0)
 			return std::unexpected("vtable slots aren't pointer aligned");
+
+		binary.getPosition = reinterpret_cast<GetPositionFn>(sites->getPosition);
+		binary.setPosition = reinterpret_cast<SetPositionFn>(sites->setPosition);
+
+		// CPhysicsObject's vtable is the one place holding GetPosition at its slot
+		std::vector<std::uintptr_t> vtables;
+		auto image64 = reinterpret_cast<const std::uintptr_t*>(image.image.data());
+		for (std::size_t i = GetPositionSlot; i < image.image.size() / sizeof(std::uintptr_t); ++i)
+		{
+			if (image64[i] == sites->getPosition)
+				vtables.push_back(reinterpret_cast<std::uintptr_t>(&image64[i - GetPositionSlot]));
+		}
+		if (vtables.size() != 1)
+			return std::unexpected(std::format("{} vtables hold GetPosition, expected one", vtables.size()));
+
+		auto getGameData = reinterpret_cast<const std::uintptr_t*>(vtables.front())[GetGameDataSlot];
+		auto signature = Signature::Parse(GetGameData);
+		auto codeStart = reinterpret_cast<std::uintptr_t>(image.code.data());
+		if (getGameData < codeStart || getGameData >= codeStart + image.code.size() ||
+			!signature->MatchesStartOf(After(getGameData, image)))
+			return std::unexpected("CPhysicsObject::GetGameData doesn't look as expected");
+		binary.gameDataOffset = ReadAt<std::uint8_t>(getGameData + GetGameDataField);
 
 		return binary;
 	}

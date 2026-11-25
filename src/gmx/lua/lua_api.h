@@ -48,6 +48,9 @@ namespace gmx::lua
 		int (*toboolean)(lua_State*, int) = nullptr;
 		const char* (*tolstring)(lua_State*, int, std::size_t*) = nullptr;
 		void* (*touserdata)(lua_State*, int) = nullptr;
+		int (*iscfunction)(lua_State*, int) = nullptr;
+		CFunction (*tocfunction)(lua_State*, int) = nullptr;
+		const void* (*topointer)(lua_State*, int) = nullptr;
 		std::size_t (*objlen)(lua_State*, int) = nullptr;
 		void (*pushnil)(lua_State*) = nullptr;
 		void (*pushnumber)(lua_State*, double) = nullptr;

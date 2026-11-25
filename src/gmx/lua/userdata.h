@@ -48,6 +48,9 @@ namespace gmx::lua
 		void Set(const math::Vector3d& value) const;
 
 		bool HasDoubles() const { return doubles_ != nullptr; }
+		/// The doubles are there and still the floats' value
+		bool DoublesValid() const;
+		math::Vector3f Floats() const { return {floats_[0], floats_[1], floats_[2]}; }
 
 	private:
 		VectorRef(float* floats, double* doubles) : floats_(floats), doubles_(doubles) {}

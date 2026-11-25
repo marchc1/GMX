@@ -8,7 +8,9 @@
 #include "gmx/platform/rtti.h"
 #include "gmx/server/entities.h"
 #include "gmx/server/server_binary.h"
+#include "gmx/mirror/mirror.h"
 #include "gmx/vphysics/creation_patch.h"
+#include "gmx/vphysics/position_patch.h"
 #include "gmx/vphysics/vphysics_patch.h"
 
 #include <chrono>
@@ -126,6 +128,16 @@ namespace gmx::server
 				objects->SetPosition(object, origin, pose.angles, true);
 		}
 
+		/// A float position vphysics was given for an entity's object: its origin, if that's what it is
+		std::optional<math::Vector3d> GameDataOrigin(void* gameData, const math::Vector3f& position)
+		{
+			auto& entities = *Current().entities;
+			auto entity = static_cast<std::byte*>(gameData);
+			if (!entities.Origins().Tracks(entities.AbsOrigin(entity)) || !mirror::SameBits(*entities.AbsOrigin(entity), position))
+				return std::nullopt;
+			return entities.Origin(entity);
+		}
+
 		void StartMonitor(State& state)
 		{
 			auto watchpoints = platform::WriteWatchpoints::Install();
@@ -237,6 +249,7 @@ namespace gmx::server
 		}
 
 		vphysics::SetObjectCreatedHandler(&ObjectCreated);
+		vphysics::SetGameDataPosition(&GameDataOrigin);
 
 		if (state.tracing)
 			Log::Info("mirror: {} given, tracing writes to m_vecAbsOrigin (+{:#x})", TraceWritesOption, binary->absOriginOffset);

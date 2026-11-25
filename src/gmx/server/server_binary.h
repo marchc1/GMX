@@ -35,6 +35,8 @@ namespace gmx::server
 		std::ptrdiff_t moveTypeOffset = 0;
 		/// CBaseEntity::m_iEFlags
 		std::ptrdiff_t engineFlagsOffset = 0;
+		/// CBaseEntity::m_rgflCoordinateFrame, the entity-to-world matrix3x4_t
+		std::ptrdiff_t coordinateFrameOffset = 0;
 
 		/// Cached per image, several patches use it
 		static std::expected<ServerBinary, std::string> Find(const ModuleImage& image);

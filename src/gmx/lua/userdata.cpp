@@ -63,6 +63,11 @@ namespace gmx::lua
 		return VectorRef(floats, doubles);
 	}
 
+	bool VectorRef::DoublesValid() const
+	{
+		return doubles_ && !mirror::Diverged(math::Vector3d{doubles_[0], doubles_[1], doubles_[2]}, Floats());
+	}
+
 	math::Vector3d VectorRef::Get() const
 	{
 		math::Vector3f floats{floats_[0], floats_[1], floats_[2]};

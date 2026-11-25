@@ -23,6 +23,13 @@ namespace gmx::vphysics
 		// IVP matrix -> QAngle
 		using MatrixToAnglesFn = void (*)(const IvpMatrix* matrix, float* angles);
 
+		// CPhysicsObject::GetPosition and SetPosition, the float ones
+		using GetPositionFn = void (*)(void* object, float* position, float* angles);
+		using SetPositionFn = void (*)(void* object, const float* position, const float* angles, bool teleport);
+
+		GetPositionFn getPosition = nullptr;
+		SetPositionFn setPosition = nullptr;
+
 		GetObjectMatrixFn getObjectMatrix = nullptr;
 		BeamToPositionFn beamToPosition = nullptr;
 		AnglesToQuaternionFn anglesToQuaternion = nullptr;
@@ -30,6 +37,8 @@ namespace gmx::vphysics
 
 		// CPhysicsObject
 		std::ptrdiff_t ivpObjectOffset = 0;
+		/// GetGameData's field: the entity, for game objects
+		std::ptrdiff_t gameDataOffset = 0;
 		std::ptrdiff_t shadowControllerOffset = 0;
 
 		// IVP_Real_Object flags, and the bit that means collisions are on

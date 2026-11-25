@@ -7,6 +7,7 @@ add_library(gmx STATIC
 	gmx/fatal.cpp
 	gmx/log.cpp
 	gmx/lua/lua_api.cpp
+	gmx/lua/precision_tracer.cpp
 	gmx/lua/userdata.cpp
 	gmx/lua/userdata_patch.cpp
 	gmx/lua/vector_library.cpp
@@ -19,6 +20,7 @@ add_library(gmx STATIC
 	gmx/partition/spatial_grid.cpp
 	gmx/patches.cpp
 	gmx/patching/patch_registry.cpp
+	gmx/server/constraint_sources_patch.cpp
 	gmx/server/coord_limit_patch.cpp
 	gmx/server/datadesc.cpp
 	gmx/server/entities.cpp
@@ -26,11 +28,14 @@ add_library(gmx STATIC
 	gmx/server/lua_doubles_patch.cpp
 	gmx/server/lua_entity_functions.cpp
 	gmx/server/server_binary.cpp
+	gmx/vphysics/constraint_frames.cpp
+	gmx/vphysics/constraint_patch.cpp
 	gmx/vphysics/creation_patch.cpp
 	gmx/vphysics/fast_impact.cpp
 	gmx/vphysics/hull_patch.cpp
 	gmx/vphysics/impact_patch.cpp
 	gmx/vphysics/physics_object_double.cpp
+	gmx/vphysics/position_patch.cpp
 	gmx/vphysics/sleep_patch.cpp
 	gmx/vphysics/vphysics_binary.cpp
 	gmx/vphysics/vphysics_patch.cpp

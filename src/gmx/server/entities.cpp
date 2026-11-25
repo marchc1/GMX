@@ -1,6 +1,8 @@
 #include "gmx/server/entities.h"
 
 #include <cmath>
+#include <algorithm>
+#include <cctype>
 #include <cstring>
 
 namespace gmx::server
@@ -27,6 +29,45 @@ namespace gmx::server
 		return SameWithinFloat(game.x, value.x) && SameWithinFloat(game.y, value.y) && SameWithinFloat(game.z, value.z);
 	}
 
+	namespace
+	{
+		/// Keyvalue names are case insensitive
+		std::string Lowercase(std::string_view key)
+		{
+			std::string lower(key);
+			std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			return lower;
+		}
+	}
+
+	void KeyValues::Set(std::string_view key, const math::Vector3d& value)
+	{
+		vectors_[Lowercase(key)] = value;
+	}
+
+	void KeyValues::Set(std::string_view key, double value)
+	{
+		numbers_[Lowercase(key)] = value;
+	}
+
+	std::optional<math::Vector3d> KeyValues::Vector(std::string_view key) const
+	{
+		auto found = vectors_.find(Lowercase(key));
+		return found == vectors_.end() ? std::nullopt : std::optional(found->second);
+	}
+
+	std::optional<double> KeyValues::Number(std::string_view key) const
+	{
+		auto found = numbers_.find(Lowercase(key));
+		return found == numbers_.end() ? std::nullopt : std::optional(found->second);
+	}
+
+	const KeyValues* Entities::KeyValuesOf(std::byte* entity) const
+	{
+		auto found = keyValues_.find(entity);
+		return found == keyValues_.end() ? nullptr : &found->second;
+	}
+
 	void Entities::Added(std::byte* entity, std::uint32_t handle)
 	{
 		origins_.Track(AbsOrigin(entity), AbsOriginField, entity);
@@ -37,6 +78,7 @@ namespace gmx::server
 	{
 		origins_.ForgetOwner(entity);
 		byHandle_.erase(handle);
+		keyValues_.erase(entity);
 	}
 
 	std::byte* Entities::FromHandle(std::uint32_t handle) const
@@ -72,6 +114,15 @@ namespace gmx::server
 	math::Vector3d Entities::Origin(std::byte* entity)
 	{
 		return origins_.Read(AbsOrigin(entity));
+	}
+
+	math::Matrix3x4d Entities::ToWorld(std::byte* entity)
+	{
+		math::Matrix3x4f frame;
+		std::memcpy(&frame, entity + binary_.coordinateFrameOffset, sizeof(frame));
+		auto matrix = math::Matrix3x4d::FromFloat(frame);
+		matrix.SetOrigin(Origin(entity));
+		return matrix;
 	}
 
 	void Entities::AcceptOrigin(std::byte* entity, const math::Vector3d& origin)

@@ -3,9 +3,11 @@
 #include "gmx/fatal.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
+#include "gmx/lua/precision_tracer.h"
 #include "gmx/lua/userdata_patch.h"
 #include "gmx/lua/vector_library.h"
 #include "gmx/memory/code.h"
+#include "gmx/platform/process.h"
 #include "gmx/server/lua_entity_functions.h"
 #include "gmx/server/server_binary.h"
 
@@ -46,6 +48,15 @@ namespace gmx::server
 				return std::unexpected(std::format("Vector: {}", vectors.error()));
 			if (auto entities = InstallEntityFunctions(*api, L); !entities)
 				return std::unexpected(std::format("entity functions: {}", entities.error()));
+
+			if (platform::HasLaunchOption(lua::TraceLuaOption))
+			{
+				auto own = platform::ModuleContaining(reinterpret_cast<const void*>(&Install));
+				auto traced = lua::InstallPrecisionTracer(*api, L, own ? own->code : std::span<const std::byte>{});
+				if (!traced)
+					return std::unexpected(std::format("precision tracer: {}", traced.error()));
+				Log::Info("lua precision: tracing {} C functions", *traced);
+			}
 			return {};
 		}
 

@@ -1,4 +1,5 @@
 #include "gmx/platform/windows/pe_image.h"
+#include "gmx/vphysics/constraint_patch.h"
 #include "gmx/vphysics/creation_patch.h"
 #include "gmx/vphysics/hull_patch.h"
 #include "gmx/vphysics/impact_patch.h"
@@ -104,4 +105,23 @@ TEST_F(ShippedVPhysics, FindsObjectCreation)
 	ASSERT_TRUE(sites) << sites.error();
 	EXPECT_EQ(sites->createPolyObject - image_.base, 0x1B340u);
 	EXPECT_EQ(sites->createSphereObject - image_.base, 0x1B6F0u);
+}
+
+TEST_F(ShippedVPhysics, FindsConstraintCreationAndTheFloatPositionCalls)
+{
+	auto sites = gmx::vphysics::ConstraintSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->ballsocket - image_.base, 0xCEA0u);
+	EXPECT_EQ(sites->fixed - image_.base, 0xD060u);
+	EXPECT_EQ(sites->hinge - image_.base, 0xD150u);
+	EXPECT_EQ(sites->length - image_.base, 0xD240u);
+	EXPECT_EQ(sites->ragdoll - image_.base, 0xD510u);
+	EXPECT_EQ(sites->sliding - image_.base, 0xD600u);
+	EXPECT_EQ(sites->spring - image_.base, 0x216D0u);
+	EXPECT_EQ(sites->hingeAnchor - image_.base, 0x3B9A0u);
+
+	auto binary = gmx::vphysics::VPhysicsBinary::Find(image_);
+	ASSERT_TRUE(binary) << binary.error();
+	EXPECT_EQ(binary->gameDataOffset, 8);
+	EXPECT_TRUE(InCode(reinterpret_cast<const void*>(binary->setPosition)));
 }

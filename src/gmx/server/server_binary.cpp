@@ -163,6 +163,11 @@ namespace gmx::server
 			return std::unexpected(std::format("CBaseEntity::m_iEFlags: {}", engineFlags.error()));
 		binary.engineFlagsOffset = *engineFlags;
 
+		auto coordinateFrame = FindDataDescOffset(image, "m_rgflCoordinateFrame", FieldType::Unchecked);
+		if (!coordinateFrame)
+			return std::unexpected(std::format("CBaseEntity::m_rgflCoordinateFrame: {}", coordinateFrame.error()));
+		binary.coordinateFrameOffset = *coordinateFrame;
+
 		auto initLuaClasses = FindUniqueIn(image.code, InitLuaClassesPattern, "InitLuaClasses");
 		if (!initLuaClasses)
 			return std::unexpected(initLuaClasses.error());

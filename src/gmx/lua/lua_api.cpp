@@ -38,6 +38,9 @@ namespace gmx::lua
 		Resolve(luaShared, "lua_toboolean", api.toboolean, missing);
 		Resolve(luaShared, "lua_tolstring", api.tolstring, missing);
 		Resolve(luaShared, "lua_touserdata", api.touserdata, missing);
+		Resolve(luaShared, "lua_iscfunction", api.iscfunction, missing);
+		Resolve(luaShared, "lua_tocfunction", api.tocfunction, missing);
+		Resolve(luaShared, "lua_topointer", api.topointer, missing);
 		Resolve(luaShared, "lua_objlen", api.objlen, missing);
 		Resolve(luaShared, "lua_pushnil", api.pushnil, missing);
 		Resolve(luaShared, "lua_pushnumber", api.pushnumber, missing);

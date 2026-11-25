@@ -1,11 +1,14 @@
 #include "gmx/platform/windows/pe_image.h"
+#include "gmx/server/constraint_sources_patch.h"
 #include "gmx/server/coord_limit_patch.h"
 #include "gmx/server/datadesc.h"
 #include "gmx/server/server_binary.h"
 
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <filesystem>
+#include <string>
 #include <windows.h>
 
 // Maps the game's own server.dll without running it, then finds everything the origin mirror needs
@@ -53,6 +56,7 @@ TEST_F(ShippedServer, FindsEverythingTheOriginMirrorNeeds)
 	EXPECT_EQ(binary->physicsObjectOffset, 0x290);
 	EXPECT_EQ(binary->moveTypeOffset, 0x1D6);
 	EXPECT_EQ(binary->engineFlagsOffset, 0x190);
+	EXPECT_EQ(binary->coordinateFrameOffset, 0x2EC);
 	EXPECT_EQ(Rva(binary->vphysicsUpdate), 0x2F2660u);
 	EXPECT_EQ(Rva(binary->initLuaClasses), 0x13B160u);
 	EXPECT_EQ(Rva(binary->luaInterfaceGlobal), 0xD98BD8u);
@@ -78,4 +82,12 @@ TEST_F(ShippedServer, DataDescChecksTheFieldType)
 {
 	EXPECT_FALSE(gmx::server::FindDataDescOffset(image_, "m_vecAbsOrigin", gmx::server::FieldType::Vector));
 	EXPECT_FALSE(gmx::server::FindDataDescOffset(image_, "m_gmxNoSuchField", gmx::server::FieldType::Vector));
+}
+
+
+TEST_F(ShippedServer, FindsWhereConstraintsAreMade)
+{
+	auto sites = gmx::server::ConstraintSourceSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->entries.size(), 7u);
 }
