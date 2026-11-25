@@ -8,6 +8,7 @@
 #include "gmx/server/player_physics_patch.h"
 #include "gmx/server/explosions_patch.h"
 #include "gmx/server/simulation_patch.h"
+#include "gmx/server/transmit_patch.h"
 #include "gmx/server/weapons_patch.h"
 
 #include <gtest/gtest.h>
@@ -143,6 +144,14 @@ TEST_F(ShippedServer, FindsRadiusDamage)
 	EXPECT_EQ(sites->radiusDamage - image_.base, 0x2C37D0u);
 	EXPECT_EQ(sites->insertSound - image_.base, 0x455E20u);
 	EXPECT_EQ(sites->worldSpaceCenter - image_.base, 0x2F2A50u);
+}
+
+TEST_F(ShippedServer, FindsTheTransmitChecks)
+{
+	auto sites = gmx::server::TransmitSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->checkTransmit - image_.base, 0x36C730u);
+	EXPECT_EQ(sites->isInPvs - image_.base, 0x44CD90u);
 }
 
 TEST_F(ShippedServer, FindsWhereEntitiesSimulate)
