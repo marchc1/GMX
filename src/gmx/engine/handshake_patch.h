@@ -10,7 +10,9 @@
 // - A GMX server remembers who probed lately, and tags its S2C_CONNECTION to them. A stock client never probes, so it
 //   never sees a tag.
 // - The client takes the tag off and knows the server runs GMX, and which protocol. No tag: a stock server.
-// A GMX server turns clients that didn't probe away with a message, unless started with -gmx_allow_stock.
+// A GMX server turns clients that didn't probe away with a message, unless started with -gmx_allow_stock. The
+// rejection carries GMX's tag too: a GMX client whose probes were lost on the way lets the engine connect again (with
+// a probe) instead of showing it.
 // GMod drops a C2S_CONNECT with anything after its Steam ticket, so the connect itself is left as it is
 
 namespace gmx::engine

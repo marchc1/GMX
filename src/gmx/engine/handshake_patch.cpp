@@ -11,6 +11,7 @@
 #include <format>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include <winsock2.h>
@@ -34,6 +35,11 @@ namespace gmx::engine
 
 		constexpr auto ProbeLifetime = std::chrono::seconds(60);
 		constexpr auto RejectInterval = std::chrono::seconds(1);
+		/// A GMX client turned away as if it hadn't probed (its probes were lost) lets the engine send its connect again
+		/// this many times before it shows the rejection
+		constexpr int RejectRetries = 3;
+		/// Test aid: the client drops its first two probes, as a lossy network might
+		constexpr std::string_view LoseProbesOption = "-gmx_test_lose_probes";
 
 #pragma pack(push, 1)
 		struct Tag
@@ -59,6 +65,8 @@ namespace gmx::engine
 
 			std::atomic<ServerKind> kind = ServerKind::Local;
 			std::atomic<int> protocol = 0;
+			std::atomic<int> rejectRetries = 0;
+			std::atomic<int> probesToLose = 0;
 
 			std::mutex mutex;
 			// server: who probed lately, and who was turned away lately
@@ -111,6 +119,11 @@ namespace gmx::engine
 
 		void SendProbe(SOCKET socket, const sockaddr* to, int toLength)
 		{
+			if (Current().probesToLose > 0)
+			{
+				--Current().probesToLose;
+				return;
+			}
 			char packet[5 + sizeof(Tag)];
 			std::memcpy(packet, &Connectionless, 4);
 			packet[4] = Probe;
@@ -142,11 +155,14 @@ namespace gmx::engine
 			std::int32_t challenge = 0;
 			if (length >= ClientChallengeOffset + 4)
 				std::memcpy(&challenge, connect + ClientChallengeOffset, 4);
-			char packet[9 + sizeof(RejectMessage)];
+			// tagged after the message's end, which a stock client never reads, so a GMX client knows it's GMX's
+			char packet[9 + sizeof(RejectMessage) + sizeof(Tag)];
 			std::memcpy(packet, &Connectionless, 4);
 			packet[4] = Reject;
 			std::memcpy(packet + 5, &challenge, 4);
 			std::memcpy(packet + 9, RejectMessage, sizeof(RejectMessage));
+			auto tag = OurTag();
+			std::memcpy(packet + 9 + sizeof(RejectMessage), &tag, sizeof(tag));
 			state.sendTo(socket, packet, static_cast<int>(sizeof(packet)), 0, to, toLength);
 		}
 
@@ -158,6 +174,7 @@ namespace gmx::engine
 				SendProbe(socket, to, toLength);
 			if (challenge)
 			{
+				state.rejectRetries = 0;
 				state.kind = ServerKind::Checking;
 				state.protocol = 0;
 				SetWideOrigins(false);
@@ -208,6 +225,20 @@ namespace gmx::engine
 				return Swallow();
 			}
 
+			// a GMX server that didn't see this client's probes: the engine sends its connect again, with a probe
+			if (IsConnectionless(buffer, got, Reject))
+			{
+				auto stripped = WithoutTag(buffer, got, tag);
+				if (!stripped)
+					return got;
+				if (state.rejectRetries++ < RejectRetries)
+				{
+					Log::Info("handshake: a GMX server didn't see our probe, connecting again");
+					return Swallow();
+				}
+				return *stripped;
+			}
+
 			if (IsConnectionless(buffer, got, Connection))
 			{
 				auto stripped = WithoutTag(buffer, got, tag);
@@ -236,6 +267,8 @@ namespace gmx::engine
 			return std::unexpected("ws2_32.dll isn't there");
 		auto& state = Current();
 		state.allowStock = platform::HasLaunchOption(AllowStockOption);
+		if (platform::HasLaunchOption(LoseProbesOption))
+			state.probesToLose = 2;
 		// every client of a server that turns stock away can take doubles
 		if (platform::IsDedicatedServer())
 			SetWideOrigins(!state.allowStock);
