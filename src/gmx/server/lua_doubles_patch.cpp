@@ -3,6 +3,8 @@
 #include "gmx/fatal.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
+#include "gmx/engine/origin_encoding_patch.h"
+#include "gmx/lua/net_vectors.h"
 #include "gmx/lua/precision_tracer.h"
 #include "gmx/lua/userdata_patch.h"
 #include "gmx/lua/vector_library.h"
@@ -60,6 +62,11 @@ namespace gmx::server
 				Log::Warning("lua: not wrapped: {}", matrices.error());
 			if (auto stored = InstallStoredVectors(*api, L); !stored)
 				Log::Warning("lua: not wrapped: {}", stored.error());
+			if (engine::WideOrigins())
+			{
+				if (auto net = lua::InstallWideNetVectors(*api, L); !net)
+					Log::Warning("lua: not wrapped: {}", net.error());
+			}
 
 			if (platform::HasLaunchOption(lua::TraceLuaOption))
 			{

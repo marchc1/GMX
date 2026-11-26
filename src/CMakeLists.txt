@@ -20,6 +20,7 @@ add_library(gmx STATIC
 	gmx/lua/lua_api.cpp
 	gmx/lua/lua_calls_patch.cpp
 	gmx/lua/menu_status_patch.cpp
+	gmx/lua/net_vectors.cpp
 	gmx/lua/precision_tracer.cpp
 	gmx/lua/userdata.cpp
 	gmx/lua/userdata_patch.cpp

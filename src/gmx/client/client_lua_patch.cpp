@@ -6,6 +6,7 @@
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
 #include "gmx/lua/lua_calls_patch.h"
+#include "gmx/lua/net_vectors.h"
 #include "gmx/lua/userdata.h"
 #include "gmx/lua/userdata_patch.h"
 #include "gmx/lua/vector_library.h"
@@ -355,6 +356,11 @@ namespace gmx::client
 					Log::Warning("client lua: not wrapped: {}", wrapped.error());
 					++missing;
 				}
+			}
+			if (auto net = lua::InstallWideNetVectors(*api, L); !net)
+			{
+				Log::Warning("client lua: not wrapped: {}", net.error());
+				++missing;
 			}
 			Log::Info("client lua: world space, {} functions not found", missing);
 			return {};
