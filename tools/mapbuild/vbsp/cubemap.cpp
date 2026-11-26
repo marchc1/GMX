@@ -47,7 +47,7 @@
 struct PatchInfo_t
 {
 	char *m_pMapName;
-	int m_pOrigin[3];
+	long long m_pOrigin[3];
 };
 
 struct CubemapInfo_t
@@ -87,6 +87,17 @@ inline bool SideHasCubemapAndWasntManuallyReferenced( int iSide )
 
 // GMX: the sample origins in double, truncated to integers as stock does
 DVector s_CubemapOriginsD[MAX_MAP_CUBEMAPSAMPLES];
+
+// The origin a cubemap's textures and patched materials are named by. With -gmx it's the double
+// origin rounded half away from zero (gmxbsp.CUBEMAP_NAMING), past +-2^31 too. Stock's ints otherwise
+static void CubemapNameOrigin( int cubemapID, long long origin[3] )
+{
+	for ( int k = 0; k < 3; k++ )
+	{
+		double v = s_CubemapOriginsD[cubemapID][k];
+		origin[k] = g_bGMX ? ( v < 0 ? -(long long)floor( -v + 0.5 ) : (long long)floor( v + 0.5 ) ) : g_CubemapSamples[cubemapID].origin[k];
+	}
+}
 
 static int NarrowCubemapCoord( double v )
 {
@@ -519,7 +530,7 @@ void Cubemap_SaveBrushSides( const char *pSideListStr )
 static void GeneratePatchedName( const char *pMaterialName, const PatchInfo_t &info, bool bMaterialName, char *pBuffer, int nMaxLen )
 {
 	const char *pSeparator = bMaterialName ? "_" : "";
-	int nLen = Q_snprintf( pBuffer, nMaxLen, "maps/%s/%s%s%d_%d_%d", info.m_pMapName, 
+	int nLen = Q_snprintf( pBuffer, nMaxLen, "maps/%s/%s%s%lld_%lld_%lld", info.m_pMapName,  
 		pMaterialName, pSeparator, info.m_pOrigin[0], info.m_pOrigin[1], info.m_pOrigin[2] ); 
 
 	if ( bMaterialName )
@@ -608,8 +619,10 @@ static bool PatchEnvmapForMaterialAndDependents( const char *pMaterialName, cons
 // default (skybox) cubemap into this file so the cubemap doesn't have the pink checkerboard at
 // runtime before they run buildcubemaps.
 //-----------------------------------------------------------------------------
-static int Cubemap_CreateTexInfo( int originalTexInfo, int origin[3] )
+static int Cubemap_CreateTexInfo( int originalTexInfo, int cubemapID )
 {
+	long long origin[3];
+	CubemapNameOrigin( cubemapID, origin );
 	// Don't make cubemap tex infos for nodes
 	if ( originalTexInfo == TEXINFO_NODE )
 		return originalTexInfo;
@@ -625,7 +638,7 @@ static int Cubemap_CreateTexInfo( int originalTexInfo, int origin[3] )
 
 	// Get out of here if the originalTexInfo is already a generated material for this position.
 	char pStringToSearchFor[512];
-	Q_snprintf( pStringToSearchFor, 512, "_%d_%d_%d", origin[0], origin[1], origin[2] );
+	Q_snprintf( pStringToSearchFor, 512, "_%lld_%lld_%lld", origin[0], origin[1], origin[2] );
 	if ( Q_stristr( pMaterialName, pStringToSearchFor ) )
 		return originalTexInfo;
 
@@ -745,7 +758,7 @@ void Cubemap_FixupBrushSidesMaterials( void )
 			}
 #endif
 			
-			pSide->texinfo = Cubemap_CreateTexInfo( pSide->texinfo, g_CubemapSamples[cubemapID].origin );
+			pSide->texinfo = Cubemap_CreateTexInfo( pSide->texinfo, cubemapID );
 			if ( pSide->pMapDisp )
 			{
 				pSide->pMapDisp->face.texinfo = pSide->texinfo;
@@ -955,7 +968,7 @@ void Cubemap_AttachDefaultCubemapToSpecularSides( void )
 			Assert( pSide->texinfo == pSide->pMapDisp->face.texinfo );
 		}
 #endif				
-		pSide->texinfo = Cubemap_CreateTexInfo( pSide->texinfo, g_CubemapSamples[iCubemap].origin );
+		pSide->texinfo = Cubemap_CreateTexInfo( pSide->texinfo, iCubemap );
 		if ( pSide->pMapDisp )
 		{
 			pSide->pMapDisp->face.texinfo = pSide->texinfo;
@@ -978,9 +991,7 @@ void Cubemap_AddUnreferencedCubemaps()
 
 		// generate the formatted texture name based on cubemap origin
 		info.m_pMapName   = mapbase;
-		info.m_pOrigin[0] = pSample->origin[0];
-		info.m_pOrigin[1] = pSample->origin[1];
-		info.m_pOrigin[2] = pSample->origin[2];
+		CubemapNameOrigin( i, info.m_pOrigin );
 		GeneratePatchedName( "c", info, false, pTextureName, 1024 );
 		
 		// find or add

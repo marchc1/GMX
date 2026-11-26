@@ -86,6 +86,7 @@ int	hashverts[HASH_SIZE*HASH_SIZE];	// a vertex number, or 0 for no verts
 
 // GMX: the vertexes in double. dvertexes gets them narrowed
 DVector	g_DVertexes[MAX_MAP_VERTS];
+DVector	g_PrimVertsD[MAX_MAP_PRIMVERTS];
 
 // GMX: cells past the stock world. Same cells as stock, keyed in 64 bits
 static std::unordered_map<long long, int> s_FarHashVerts;
@@ -1539,7 +1540,8 @@ int AddWindingToPrimverts( const winding_t *w, unsigned short *pIndices, int ver
 		int j;
 		for( j = vertStart; j < vertStart + vertCount; j++ )
 		{
-			DVector tmp = ToDVector( g_primverts[j].pos ) - w->p[i];
+			// GMX: past the stock world against the doubles
+			DVector tmp = ( IsInStockWorld( w->p[i] ) ? ToDVector( g_primverts[j].pos ) : g_PrimVertsD[j] ) - w->p[i];
 
 			if( tmp.LengthSqr() < POINT_EPSILON*POINT_EPSILON )
 			{
@@ -1551,6 +1553,7 @@ int AddWindingToPrimverts( const winding_t *w, unsigned short *pIndices, int ver
 		{
 			pIndices[i] = j;
 			g_primverts[j].pos = ToVector( w->p[i] );
+			g_PrimVertsD[j] = w->p[i];
 			vertCount++;
 			g_numprimverts++;
 			if ( g_numprimverts > MAX_MAP_PRIMVERTS )

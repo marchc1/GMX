@@ -45,6 +45,13 @@ extern IPhysicsSurfaceProps *physprops;
 // a list of all of the materials in the world model
 static CUtlVector<int> s_WorldPropList;
 
+// GMX: the collision piece being built. Brush planes are relative to its origin, and only its
+// brushes are referenced
+static bool s_bPieceMode = false;
+static DVector s_PieceOrigin( 0, 0, 0 );
+static const bool *s_pPieceBrushes = NULL;
+static GMXCollisionPiece_t *s_pPieceRecord = NULL;
+
 //-----------------------------------------------------------------------------
 // Purpose: Write key/value pairs out to a memory buffer
 //-----------------------------------------------------------------------------
@@ -478,6 +485,8 @@ void CPlaneList::ReferenceBrush( int brushnumber )
 {
 	if ( !(dbrushes[brushnumber].contents & m_contentsMask) )
 		return;
+	if ( s_pPieceBrushes && !s_pPieceBrushes[brushnumber] )
+		return;
 
 	m_brushAdded[brushnumber] = true;
 
@@ -526,7 +535,26 @@ CPhysConvex *CPlaneList::BuildConvexForBrush( int brushnumber, float shrink, CPh
 				shrinkThisPlane = 0;
 			}
 		}
-		AddListPlane( &temp, pplane->normal[0], pplane->normal[1], pplane->normal[2], pplane->dist - shrinkThisPlane );
+		if ( s_bPieceMode )
+		{
+			const plane_t *pmp = &g_MainMap->mapplanes[pside->planenum];
+			AddListPlane( &temp, pplane->normal[0], pplane->normal[1], pplane->normal[2], (float)( pmp->dist - pmp->normal.Dot( s_PieceOrigin ) ) - shrinkThisPlane );
+		}
+		else
+		{
+			AddListPlane( &temp, pplane->normal[0], pplane->normal[1], pplane->normal[2], pplane->dist - shrinkThisPlane );
+		}
+	}
+	if ( s_pPieceRecord )
+	{
+		s_pPieceRecord->brushes.AddToTail( brushnumber );
+		s_pPieceRecord->localPlanes.AddToTail( temp.Count() );
+		for ( int q = 0; q < temp.Count(); q++ )
+		{
+			for ( int c = 0; c < 3; c++ )
+				s_pPieceRecord->localPlanes.AddToTail( *(int*)&temp[q].normal[c] );
+			s_pPieceRecord->localPlanes.AddToTail( *(int*)&temp[q].dist );
+		}
 	}
 	return physcollision->ConvexFromPlanes( (float *)temp.Base(), temp.Count(), m_merge );
 }
@@ -921,19 +949,27 @@ static bool PortalCrossesWater( waterleaf_t &baseleaf, portal_t *portal )
 }
 
 
-static int FindOrCreateLeafWaterData( float surfaceZ, float minZ, int surfaceTexInfoID )
+// GMX: the doubles next to dleafwaterdata
+double g_LeafWaterDataD[MAX_MAP_LEAFWATERDATA][2];
+
+static int FindOrCreateLeafWaterData( double surfaceZD, double minZD, int surfaceTexInfoID )
 {
+	float surfaceZ = (float)surfaceZD, minZ = (float)minZD;
 	int i;
 	for( i = 0; i < numleafwaterdata; i++ )
 	{
 		dleafwaterdata_t *pLeafWaterData = &dleafwaterdata[i];
 		if( pLeafWaterData->surfaceZ == surfaceZ &&
 			pLeafWaterData->minZ == minZ &&
-			pLeafWaterData->surfaceTexInfoID == surfaceTexInfoID )
+			pLeafWaterData->surfaceTexInfoID == surfaceTexInfoID &&
+			( ( fabs( surfaceZD ) <= MAX_COORD_INTEGER && fabs( minZD ) <= MAX_COORD_INTEGER ) ||
+			  ( g_LeafWaterDataD[i][0] == surfaceZD && g_LeafWaterDataD[i][1] == minZD ) ) )
 		{
 			return i;
 		}
 	}
+	g_LeafWaterDataD[numleafwaterdata][0] = surfaceZD;
+	g_LeafWaterDataD[numleafwaterdata][1] = minZD;
 	dleafwaterdata_t *pLeafWaterData = &dleafwaterdata[numleafwaterdata];
 	pLeafWaterData->surfaceZ = surfaceZ;
 	pLeafWaterData->minZ = minZ;
@@ -1147,7 +1183,7 @@ void EmitWaterVolumesForBSP( dmodel_t *pModel, node_t *node )
 				tmp.waterLeafData.surfaceTexInfo = FirstWaterTexinfo( list[i].pNode->brushlist, tmp.contents );
 			}
 			tmp.depthTexinfo = FindOrCreateWaterTexInfo( &texinfo[ tmp.waterLeafData.surfaceTexInfo ], waterDepth );
-			tmp.fogVolumeIndex = FindOrCreateLeafWaterData( (float)tmp.waterLeafData.surfaceDist, (float)tmp.waterLeafData.minZ, tmp.waterLeafData.surfaceTexInfo );
+			tmp.fogVolumeIndex = FindOrCreateLeafWaterData( tmp.waterLeafData.surfaceDist, tmp.waterLeafData.minZ, tmp.waterLeafData.surfaceTexInfo );
 
 			for ( int j = 0; j < waterAreaList.Count(); j++ )
 			{
@@ -1220,14 +1256,21 @@ static void ConvertWaterModelToPhysCollide( CUtlVector<CPhysCollisionEntry *> &c
 				pSurfaceProp = physprops->GetPropName( prop );
 			}
 
+			// GMX: a piece's surface plane is relative to its origin
+			float surfaceDist = (float)( waterModel.waterLeafData.surfaceDist - waterModel.waterLeafData.surfaceNormal.Dot( s_PieceOrigin ) );
 			if ( !waterModel.waterLeafData.hasSurface )
 			{
-				waterModel.waterLeafData.surfaceNormal.Init( 0,0,1 );
-				Vector top = physcollision->CollideGetExtent( pCollide, vec3_origin, vec3_angle, ToVector( waterModel.waterLeafData.surfaceNormal ) );
-				waterModel.waterLeafData.surfaceDist = top.z;
+				Vector top = physcollision->CollideGetExtent( pCollide, vec3_origin, vec3_angle, Vector( 0, 0, 1 ) );
+				surfaceDist = top.z;
+				if ( !s_bPieceMode )
+				{
+					waterModel.waterLeafData.surfaceNormal.Init( 0,0,1 );
+					waterModel.waterLeafData.surfaceDist = top.z;
+				}
 			}
+			Vector surfaceNormal = waterModel.waterLeafData.hasSurface ? ToVector( waterModel.waterLeafData.surfaceNormal ) : Vector( 0, 0, 1 );
 			CPhysCollisionEntryFluid *pCollisionEntryFuild = new CPhysCollisionEntryFluid( pCollide,
-				pSurfaceProp, damping, ToVector( waterModel.waterLeafData.surfaceNormal ), (float)waterModel.waterLeafData.surfaceDist, waterModel.contents );
+				pSurfaceProp, damping, surfaceNormal, surfaceDist, waterModel.contents );
 			collisionList.AddToTail( pCollisionEntryFuild );
 		}
 	}
@@ -1311,43 +1354,92 @@ static void ConvertWorldBrushesToPhysCollide( CUtlVector<CPhysCollisionEntry *> 
 }
 
 //-----------------------------------------------------------------------------
-// GMX: world collision in pieces. Each piece is a cell of the model's brushes, built in
-// float relative to its own double origin. The hulls keep their precision anywhere.
-// Kept here for a GMX writer. The stock lump is still the single collide above.
+// GMX: collision in pieces, each relative to its own double origin. A model inside the stock
+// world is one piece at the origin, the stock collide (gmx.cpp takes it from the stock lump).
+// Past it the world model is cut into cells anchored on its whole-unit mins, and a brush
+// entity gets one piece around its local origin. The stock builders run on each piece
 //-----------------------------------------------------------------------------
 CUtlVector<GMXCollisionPiece_t *> g_CollisionPieces;
 
-static CPhysConvex *BuildLocalConvexForBrush( int brushnumber, const DVector &origin, float merge, CUtlVector<listplane_t> &planes )
-{
-	planes.RemoveAll();
-	for ( int i = 0; i < dbrushes[brushnumber].numsides; i++ )
-	{
-		dbrushside_t *pside = dbrushsides + i + dbrushes[brushnumber].firstside;
-		if ( pside->bevel )
-			continue;
+static void ConvertModelToPhysCollide( CUtlVector<CPhysCollisionEntry *> &collisionList, int modelIndex, int contents, float shrinkSize, float mergeTolerance );
 
-		const plane_t *pplane = &g_MainMap->mapplanes[pside->planenum];
-		AddListPlane( &planes, (float)pplane->normal[0], (float)pplane->normal[1], (float)pplane->normal[2],
-			(float)( pplane->dist - pplane->normal.Dot( origin ) ) );
-	}
-	return physcollision->ConvexFromPlanes( (float *)planes.Base(), planes.Count(), merge );
+static void BeginPiece( GMXCollisionPiece_t *pPiece, const bool *pBrushes )
+{
+	s_bPieceMode = true;
+	s_PieceOrigin = pPiece->origin;
+	s_pPieceBrushes = pBrushes;
+	s_pPieceRecord = pPiece;
 }
 
-static void BuildCollisionPieces( int modelIndex, int contentsMask, float mergeTolerance )
+static void EndPiece()
 {
-	CPlaneList planes( NO_SHRINK, mergeTolerance );
-	planes.m_contentsMask = contentsMask;
-	VisitLeaves_r( planes, dmodels[modelIndex].headnode );
+	s_bPieceMode = false;
+	s_PieceOrigin.Init( 0, 0, 0 );
+	s_pPieceBrushes = NULL;
+	s_pPieceRecord = NULL;
+}
 
-	// cells anchored on the model's whole-unit mins. Moving the model by whole units moves
-	// every piece origin by the same amount
-	const DBounds &bounds = g_ModelBoundsD[modelIndex];
+static GMXCollisionPiece_t *NewPiece( int modelIndex, const DVector &origin )
+{
+	GMXCollisionPiece_t *pPiece = new GMXCollisionPiece_t;
+	pPiece->modelIndex = modelIndex;
+	pPiece->origin = origin;
+	pPiece->solidCount = 0;
+	return pPiece;
+}
+
+// The stock dphysmodel_t data and text, for one piece
+static void FinishPiece( GMXCollisionPiece_t *pPiece, CUtlVector<CPhysCollisionEntry *> &list, bool bVirtualTerrain, bool bMaterialTable )
+{
+	CTextBuffer text;
+	pPiece->solidCount = list.Count();
+	for ( int j = 0; j < list.Count(); j++ )
+	{
+		list[j]->WriteToTextBuffer( &text, pPiece->modelIndex, j );
+		int size = list[j]->GetCollisionBinarySize();
+		int at = pPiece->data.Count();
+		pPiece->data.AddMultipleToTail( sizeof( int ) + size );
+		memcpy( pPiece->data.Base() + at, &size, sizeof( int ) );
+		list[j]->WriteCollisionBinary( (char *)pPiece->data.Base() + at + sizeof( int ) );
+		pPiece->solids.AddToTail( list[j]->GetCollide() );
+	}
+	if ( bVirtualTerrain )
+	{
+		text.WriteText( "virtualterrain {}\n" );
+	}
+	if ( bMaterialTable && s_WorldPropList.Count() )
+	{
+		text.WriteText( "materialtable {\n" );
+		for ( int j = 0; j < s_WorldPropList.Count(); j++ )
+		{
+			int propIndex = s_WorldPropList[j];
+			if ( propIndex < 0 )
+				text.WriteIntKey( "default", j+1 );
+			else
+				text.WriteIntKey( physprops->GetPropName( propIndex ), j+1 );
+		}
+		text.WriteText( "}\n" );
+	}
+	text.Terminate();
+	pPiece->keydata.AddMultipleToTail( text.GetSize() );
+	memcpy( pPiece->keydata.Base(), text.GetData(), text.GetSize() );
+}
+
+static void BuildWorldPieces()
+{
+	const DBounds &bounds = g_ModelBoundsD[0];
 	DVector anchor( floor( bounds.mins.x ), floor( bounds.mins.y ), floor( bounds.mins.z ) );
 
+	// the brushes the world's leaves reach, by cell
+	CPlaneList all( NO_SHRINK, VPHYSICS_MERGE );
+	all.m_contentsMask = MASK_SOLID | CONTENTS_PLAYERCLIP | CONTENTS_MONSTERCLIP | MASK_WATER;
+	VisitLeaves_r( all, dmodels[0].headnode );
+
 	CUtlVector<GMXCollisionPiece_t *> pieces;
+	CUtlVector<bool *> filters;
 	for ( int brushnumber = 0; brushnumber < numbrushes; brushnumber++ )
 	{
-		if ( !planes.IsBrushReferenced( brushnumber ) )
+		if ( !all.IsBrushReferenced( brushnumber ) )
 			continue;
 
 		const mapbrush_t *mb = &g_MainMap->mapbrushes[brushnumber];
@@ -1356,51 +1448,93 @@ static void BuildCollisionPieces( int modelIndex, int contentsMask, float mergeT
 		for ( int k = 0; k < 3; k++ )
 			cellOrigin[k] = anchor[k] + floor( ( center[k] - anchor[k] ) / GMX_COLLISION_PIECE_SIZE ) * GMX_COLLISION_PIECE_SIZE;
 
-		GMXCollisionPiece_t *pPiece = NULL;
-		for ( int p = 0; p < pieces.Count(); p++ )
+		int p;
+		for ( p = 0; p < pieces.Count(); p++ )
 		{
 			if ( pieces[p]->origin == cellOrigin )
-			{
-				pPiece = pieces[p];
 				break;
-			}
 		}
-		if ( !pPiece )
+		if ( p == pieces.Count() )
 		{
-			pPiece = new GMXCollisionPiece_t;
-			pPiece->modelIndex = modelIndex;
-			pPiece->contentsMask = contentsMask;
-			pPiece->origin = cellOrigin;
-			pPiece->pCollide = NULL;
-			pieces.AddToTail( pPiece );
+			pieces.AddToTail( NewPiece( 0, cellOrigin ) );
+			bool *pFilter = new bool[numbrushes];
+			memset( pFilter, 0, numbrushes * sizeof( bool ) );
+			filters.AddToTail( pFilter );
 		}
-		pPiece->brushes.AddToTail( brushnumber );
+		filters[p][brushnumber] = true;
 	}
 
-	CUtlVector<listplane_t> temp( 0, 32 );
+	CUtlVector<CPhysCollisionEntry *> *pLists = new CUtlVector<CPhysCollisionEntry *>[pieces.Count() ? pieces.Count() : 1];
 	for ( int p = 0; p < pieces.Count(); p++ )
 	{
-		GMXCollisionPiece_t *pPiece = pieces[p];
-		CUtlVector<CPhysConvex *> convexes;
-		for ( int b = 0; b < pPiece->brushes.Count(); b++ )
+		BeginPiece( pieces[p], filters[p] );
+		ConvertWorldBrushesToPhysCollide( pLists[p], NO_SHRINK, VPHYSICS_MERGE, MASK_SOLID & ~CONTENTS_GRATE );
+		ConvertWorldBrushesToPhysCollide( pLists[p], NO_SHRINK, VPHYSICS_MERGE, CONTENTS_GRATE );
+		ConvertWorldBrushesToPhysCollide( pLists[p], NO_SHRINK, VPHYSICS_MERGE, CONTENTS_PLAYERCLIP );
+		ConvertWorldBrushesToPhysCollide( pLists[p], NO_SHRINK, VPHYSICS_MERGE, CONTENTS_MONSTERCLIP );
+		ConvertWaterModelToPhysCollide( pLists[p], 0, NO_SHRINK, VPHYSICS_MERGE );
+		EndPiece();
+	}
+
+	// the engine builds displacement collision from the displacements when the world says virtualterrain
+	bool bVirtualTerrain = !g_bNoVirtualMesh && physcollision->SupportsVirtualMesh();
+	bool bFirst = true;
+	for ( int p = 0; p < pieces.Count(); p++ )
+	{
+		delete[] filters[p];
+		if ( !pLists[p].Count() )
 		{
-			CPhysConvex *pConvex = BuildLocalConvexForBrush( pPiece->brushes[b], pPiece->origin, mergeTolerance, temp );
-			if ( pConvex )
-			{
-				physcollision->SetConvexGameData( pConvex, pPiece->brushes[b] );
-				convexes.AddToTail( pConvex );
-			}
-			pPiece->localPlanes.AddToTail( temp.Count() );
-			for ( int q = 0; q < temp.Count(); q++ )
-			{
-				for ( int c = 0; c < 3; c++ )
-					pPiece->localPlanes.AddToTail( *(int*)&temp[q].normal[c] );
-				pPiece->localPlanes.AddToTail( *(int*)&temp[q].dist );
-			}
+			delete pieces[p];
+			continue;
 		}
-		if ( convexes.Count() )
-			pPiece->pCollide = physcollision->ConvertConvexToCollide( convexes.Base(), convexes.Count() );
-		g_CollisionPieces.AddToTail( pPiece );
+		FinishPiece( pieces[p], pLists[p], bVirtualTerrain && bFirst, true );
+		g_CollisionPieces.AddToTail( pieces[p] );
+		bFirst = false;
+	}
+	delete[] pLists;
+
+	// meshes for the displacements otherwise, as stock builds them
+	if ( !bVirtualTerrain )
+	{
+		CUtlVector<CPhysCollisionEntry *> list;
+		Disp_AddCollisionModels( list, &dmodels[0], MASK_SOLID );
+		if ( list.Count() )
+		{
+			GMXCollisionPiece_t *pPiece = NewPiece( 0, DVector( 0, 0, 0 ) );
+			FinishPiece( pPiece, list, false, true );
+			g_CollisionPieces.AddToTail( pPiece );
+		}
+	}
+}
+
+static void BuildModelPiece( int modelIndex )
+{
+	const DBounds &bounds = g_ModelBoundsD[modelIndex];
+	GMXCollisionPiece_t *pPiece = NewPiece( modelIndex, GMXLocalOrigin( bounds.mins, bounds.maxs ) );
+	CUtlVector<CPhysCollisionEntry *> list;
+	BeginPiece( pPiece, NULL );
+	ConvertModelToPhysCollide( list, modelIndex, MASK_SOLID|CONTENTS_PLAYERCLIP|CONTENTS_MONSTERCLIP|MASK_WATER, VPHYSICS_SHRINK, VPHYSICS_MERGE );
+	EndPiece();
+	if ( !list.Count() )
+	{
+		delete pPiece;
+		return;
+	}
+	FinishPiece( pPiece, list, false, false );
+	g_CollisionPieces.AddToTail( pPiece );
+}
+
+static void BuildGMXCollision()
+{
+	for ( int i = 0; i < nummodels; i++ )
+	{
+		const DBounds &b = g_ModelBoundsD[i];
+		if ( IsInStockWorld( b.mins ) && IsInStockWorld( b.maxs ) )
+			continue;
+		if ( i == 0 )
+			BuildWorldPieces();
+		else
+			BuildModelPiece( i );
 	}
 }
 
@@ -1750,9 +1884,9 @@ void EmitPhysCollision()
 
 	// UNDONE: Collision models (collisionList) memory leak!
 
-	// GMX: the world's solids again, in pieces
-	BuildCollisionPieces( 0, MASK_SOLID & ~CONTENTS_GRATE, VPHYSICS_MERGE );
-	BuildCollisionPieces( 0, CONTENTS_GRATE, VPHYSICS_MERGE );
-	BuildCollisionPieces( 0, CONTENTS_PLAYERCLIP, VPHYSICS_MERGE );
-	BuildCollisionPieces( 0, CONTENTS_MONSTERCLIP, VPHYSICS_MERGE );
+	// GMX: the models past the stock world again, in pieces
+	if ( g_bGMX || g_szGMXDump[0] )
+	{
+		BuildGMXCollision();
+	}
 }

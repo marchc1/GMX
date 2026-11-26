@@ -40,6 +40,7 @@ static CUtlVector<StaticPropLump_t>		s_StaticPropLump;
 static CUtlVector<StaticPropLeafLump_t>	s_StaticPropLeafLump;
 // GMX: the prop origins in double, one per s_StaticPropLump record
 CUtlVector<DVector>						s_StaticPropOriginsD;
+CUtlVector<DVector>						s_StaticPropLightingOriginsD;
 
 
 //-----------------------------------------------------------------------------
@@ -576,6 +577,7 @@ static bool ComputeLightingOrigin( StaticPropBuild_t const& build, Vector& light
 		if (!Q_strcmp(pTargetName, build.m_pLightingOrigin))
 		{
 			GetVectorForKey( &entities[entIndex], "origin", lightingOrigin );
+			GetDVectorForKey( &entities[entIndex], "origin", s_StaticPropLightingOriginsD.Tail() );
 			return true;
 		}
 	}
@@ -611,6 +613,7 @@ static void AddStaticPropToLump( StaticPropBuild_t const& build )
 	propLump.m_PropType = AddStaticPropDictLump( build.m_pModelName );
 	propLump.m_Origin = ToVector( build.m_Origin );
 	s_StaticPropOriginsD.AddToTail( build.m_Origin );
+	s_StaticPropLightingOriginsD.AddToTail( DVector( 0, 0, 0 ) );
 	VectorCopy( build.m_Angles, propLump.m_Angles );
 	propLump.m_FirstLeaf = s_StaticPropLeafLump.Count();
 	propLump.m_LeafCount = leafList.Count();

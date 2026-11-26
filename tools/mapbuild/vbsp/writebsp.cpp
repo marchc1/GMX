@@ -43,6 +43,9 @@ There is no oportunity to discard planes, because all of the original
 brushes will be saved in the map.
 ============
 */
+// GMX: the face areas in double
+double g_FaceAreaD[MAX_MAP_FACES];
+
 void EmitPlanes (void)
 {
 	int			i;
@@ -490,10 +493,12 @@ void EmitFace( face_t *f, qboolean onNode )
 	if ( f->w )
 	{
 		df->area = WindingArea( f->w );
+		g_FaceAreaD[df - dfaces] = WindingArea( f->w );
 	}
 	else
 	{
 		df->area = 0;
+		g_FaceAreaD[df - dfaces] = 0;
 	}
 
 	df->firstPrimID = f->firstPrimID;
@@ -1304,6 +1309,10 @@ void EndBSPFile (void)
 	V_DefaultExtension( fileName, ".bsp", sizeof( fileName ) );
 	Msg ("Writing %s\n", fileName);
 	WriteBSPFile (fileName);
+	if ( g_bGMX )
+	{
+		WriteGMXBSP( fileName );
+	}
 }
 
 

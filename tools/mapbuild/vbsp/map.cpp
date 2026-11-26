@@ -2504,6 +2504,15 @@ void CMapFile::MergeEntities( entity_t *pInstanceEntity, CMapFile *Instance, DVe
 #ifdef MERGE_INSTANCE_DEBUG_INFO
 						Msg( "   %d. Remapped %s: from %s to %s\n", j, EntVar->GetName(), pValue, temp );
 #endif // #ifdef MERGE_INSTANCE_DEBUG_INFO
+						// GMX: -gmx moves position keys in double, written with 17 digits
+						DVector pos;
+						const char *pName = EntVar->GetName();
+						bool bPosition = !Q_stricmp( pName, "origin" ) || !Q_stricmp( pName, "point0" ) || !Q_stricmp( pName, "point1" );
+						if ( g_bGMX && bPosition && sscanf( pValue, "%lf %lf %lf", &pos.x, &pos.y, &pos.z ) == 3 )
+						{
+							pos = DMatrixTransform( pos, InstanceMatrix );
+							Q_snprintf( temp, sizeof( temp ), "%.17g %.17g %.17g", pos.x, pos.y, pos.z );
+						}
 						SetKeyValue( entity, EntVar->GetName(), temp );
 					}
 					else

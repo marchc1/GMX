@@ -662,16 +662,30 @@ void EmitPhysCollision();
 struct GMXCollisionPiece_t
 {
 	int					modelIndex;
-	int					contentsMask;
 	DVector				origin;
-	CUtlVector<int>		brushes;
-	CUtlVector<int>		localPlanes;	// per brush: count, then the float planes' bits (normal, dist)
-	CPhysCollide		*pCollide;		// hulls in local coordinates
+	CUtlVector<int>		brushes;		// convexes as built, in order
+	CUtlVector<int>		localPlanes;	// per convex: count, then the float planes' bits (normal, dist)
+	CUtlVector<CPhysCollide *> solids;	// in local coordinates
+	// the stock dphysmodel_t data and key text, relative to origin
+	int					solidCount;
+	CUtlVector<byte>	data;
+	CUtlVector<byte>	keydata;
 };
 extern CUtlVector<GMXCollisionPiece_t *> g_CollisionPieces;
 
 // -gmxdump: writes the double internals to this file at the end
 extern char g_szGMXDump[MAX_PATH];
+
+// GMX: -gmx writes GMX BSP revision 1 from the doubles (gmx.cpp). -gmxcheck reads it back and compares
+extern bool g_bGMX;
+extern bool g_bGMXCheck;
+void WriteGMXBSP( const char *pFileName );
+// doubles the stock lumps narrow
+extern double g_FaceAreaD[MAX_MAP_FACES];
+extern DVector g_OverlayOriginsD[MAX_MAP_OVERLAYS];
+extern DVector g_WaterOverlayOriginsD[MAX_MAP_WATEROVERLAYS];
+extern double g_LeafWaterDataD[MAX_MAP_LEAFWATERDATA][2];
+extern DVector g_PrimVertsD[MAX_MAP_PRIMVERTS];
 void WriteGMXDump();
 void DumpCollideToGlView( CPhysCollide *pCollide, const char *pFilename );
 void EmitWaterVolumesForBSP( dmodel_t *pModel, node_t *headnode );

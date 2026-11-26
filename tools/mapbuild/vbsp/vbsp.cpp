@@ -1309,6 +1309,15 @@ int RunVBSP( int argc, char **argv )
 		{
 			g_bAllowDetailCracks = true;
 		}
+		else if ( !Q_stricmp( argv[i], "-gmx" ) )
+		{
+			g_bGMX = true;
+		}
+		else if ( !Q_stricmp( argv[i], "-gmxcheck" ) )
+		{
+			g_bGMX = true;
+			g_bGMXCheck = true;
+		}
 		else if ( !Q_stricmp( argv[i], "-gmxfarpaths" ) )
 		{
 			g_bGMXFarPaths = true;
@@ -1445,6 +1454,8 @@ int RunVBSP( int argc, char **argv )
 				"  -gmxdump <file> : GMX: write the double internals (planes, vertexes, texinfo, bounds,\n"
 				"                    collision pieces) to a text file.\n"
 				"  -gmxfarpaths    : GMX: build with the code paths used past the stock world, for testing.\n"
+				"  -gmx            : GMX: write GMX BSP revision 1, from the doubles.\n"
+				"  -gmxcheck       : GMX: -gmx, then read the file back and compare it.\n"
 				);
 			}
 

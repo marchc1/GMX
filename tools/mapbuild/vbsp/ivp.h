@@ -30,6 +30,7 @@ public:
 	
 	unsigned int GetCollisionBinarySize();
 	unsigned int WriteCollisionBinary( char *pDest );
+	CPhysCollide *GetCollide() { return m_pCollide; }
 
 protected:
 	void DumpCollideFileName( const char *pName, int modelIndex, CTextBuffer *pTextBuffer );

@@ -19,6 +19,7 @@
 #include "tools_minidump.h"
 #include "loadcmdline.h"
 #include "byteswap.h"
+#include "gmxbsplib.h"
 
 
 int			g_numportals;
@@ -986,6 +987,62 @@ void PrintUsage( int argc, char **argv )
 }
 
 
+//-----------------------------------------------------------------------------
+// GMX: a GMX map goes through gmxbsplib. It's narrowed, rounding, to a stock file vvis loads as
+// always, and only vvis's lumps go back into the GMX map: VISIBILITY, the leafs' contents and
+// flags, and LEAFMINDISTTOWATER
+//-----------------------------------------------------------------------------
+static gmxbsp::Map *s_pGMXMap = NULL;
+static char s_szGMXStockFile[1024];
+
+static void LoadMapFile( const char *pMapFile )
+{
+	if ( gmxbsp::DetectFile( pMapFile ) != gmxbsp::Format::Gmx )
+	{
+		LoadBSPFile( pMapFile );
+		return;
+	}
+
+	std::string error;
+	s_pGMXMap = new gmxbsp::Map;
+	if ( !gmxbsp::Load( pMapFile, *s_pGMXMap, &error ) )
+		Error( "GMX: %s: %s\n", pMapFile, error.c_str() );
+	V_snprintf( s_szGMXStockFile, sizeof( s_szGMXStockFile ), "%s.vvis_stock.bsp", pMapFile );
+	if ( !gmxbsp::WriteStock( s_szGMXStockFile, *s_pGMXMap, true, &error ) )
+		Error( "GMX: %s doesn't narrow for vvis: %s\n", pMapFile, error.c_str() );
+	Msg( "GMX: read %s through gmxbsplib\n", pMapFile );
+	LoadBSPFile( s_szGMXStockFile );
+}
+
+static void WriteMapFile( const char *pMapFile )
+{
+	if ( !s_pGMXMap )
+	{
+		WriteBSPFile( pMapFile );
+		return;
+	}
+
+	WriteBSPFile( s_szGMXStockFile );
+	std::string error;
+	gmxbsp::Map vis;
+	if ( !gmxbsp::Load( s_szGMXStockFile, vis, &error ) )
+		Error( "GMX: %s: %s\n", s_szGMXStockFile, error.c_str() );
+	if ( vis.leafs.size() != s_pGMXMap->leafs.size() )
+		Error( "GMX: vvis wrote %d leafs for %d\n", (int)vis.leafs.size(), (int)s_pGMXMap->leafs.size() );
+
+	s_pGMXMap->stock[LUMP_VISIBILITY] = vis.stock[LUMP_VISIBILITY];
+	for ( size_t i = 0; i < vis.leafs.size(); i++ )
+	{
+		s_pGMXMap->leafs[i].contents = vis.leafs[i].contents;
+		s_pGMXMap->leafs[i].flags = vis.leafs[i].flags;
+	}
+	s_pGMXMap->leafMinDistToWater = vis.leafMinDistToWater;
+	if ( !gmxbsp::Write( pMapFile, *s_pGMXMap, &error ) )
+		Error( "GMX: %s\n", error.c_str() );
+	remove( s_szGMXStockFile );
+	Msg( "GMX: wrote %s\n", pMapFile );
+}
+
 int RunVVis( int argc, char **argv )
 {
 	char	portalfile[1024];
@@ -1043,7 +1100,7 @@ int RunVVis( int argc, char **argv )
 	ThreadSetDefault ();
 
 	Msg ("reading %s\n", mapFile);
-	LoadBSPFile (mapFile);
+	LoadMapFile (mapFile);
 	if (numnodes == 0 || numfaces == 0)
 		Error ("Empty map");
 	ParseEntities ();
@@ -1095,7 +1152,7 @@ int RunVVis( int argc, char **argv )
 		Msg ("visdatasize:%i  compressed from %i\n", visdatasize, originalvismapsize*2);
 
 		Msg ("writing %s\n", mapFile);
-		WriteBSPFile (mapFile);
+		WriteMapFile (mapFile);
 	}
 	else
 	{

@@ -4,6 +4,7 @@ add_executable(vbsp
 	nodraw.cpp normals.cpp overlay.cpp portals.cpp prtfile.cpp staticprop.cpp textures.cpp tree.cpp
 	vbsp.cpp worldvertextransitionfixup.cpp writebsp.cpp
 	${MB_COMMON_SOURCES}
+	${MB}/common/gmxbsplib.cpp
 	${MB}/common/map_shared.cpp
 	${MB}/common/mstristrip.cpp
 	${MB}/common/physdll.cpp

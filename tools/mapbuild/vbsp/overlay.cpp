@@ -16,6 +16,20 @@ void Overlay_BuildBasisOrigin( doverlay_t *pOverlay );
 CUtlVector<mapoverlay_t> g_aMapOverlays;
 CUtlVector<mapoverlay_t> g_aMapWaterOverlays;
 
+// GMX: the lump overlays' origins in double
+DVector g_OverlayOriginsD[MAX_MAP_OVERLAYS];
+DVector g_WaterOverlayOriginsD[MAX_MAP_WATEROVERLAYS];
+
+static void RecordOverlayOriginD( doverlay_t *pOverlay, const DVector &origin )
+{
+	g_OverlayOriginsD[pOverlay - g_Overlays] = origin;
+}
+
+static void RecordOverlayOriginD( dwateroverlay_t *pOverlay, const DVector &origin )
+{
+	g_WaterOverlayOriginsD[pOverlay - g_WaterOverlays] = origin;
+}
+
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
 int Overlay_GetFromEntity( entity_t *pMapEnt )
@@ -235,6 +249,7 @@ void Overlay_EmitOverlayFace( mapoverlay_t *pMapOverlay )
 		VectorCopy( pMapOverlay->vecUVPoints[3], pOverlay->vecUVPoints[3] );
 
 		pOverlay->vecOrigin = ToVector( pMapOverlay->vecOrigin );
+		RecordOverlayOriginD( pOverlay, pMapOverlay->vecOrigin );
 
 		VectorCopy( pMapOverlay->vecBasis[2], pOverlay->vecBasisNormal );
 
@@ -324,6 +339,7 @@ void OverlayTransition_EmitOverlayFace( mapoverlay_t *pMapOverlay )
 		VectorCopy( pMapOverlay->vecUVPoints[3], pOverlay->vecUVPoints[3] );
 
 		pOverlay->vecOrigin = ToVector( pMapOverlay->vecOrigin );
+		RecordOverlayOriginD( pOverlay, pMapOverlay->vecOrigin );
 
 		VectorCopy( pMapOverlay->vecBasis[2], pOverlay->vecBasisNormal );
 
