@@ -311,8 +311,20 @@ void CTraceWorld::TraceSingleRay( const DVector &frame, const Vector &start, con
 	FourRays rays;
 	rays.origin.DuplicateVector( start );
 	Vector dir = end - start;
-	float len = VectorNormalize( dir );
-	rays.direction.DuplicateVector( dir );
+	float len;
+	if ( g_bEmbree )
+	{
+		// as the KD ray stream does it (FlushStreamEntry)
+		rays.direction.DuplicateVector( dir );
+		fltx4 len4 = rays.direction.length();
+		rays.direction *= ReciprocalSaturateSIMD( len4 );
+		len = SubFloat( len4, 0 );
+	}
+	else
+	{
+		len = VectorNormalize( dir );
+		rays.direction.DuplicateVector( dir );
+	}
 	TraceWorldResult r;
 	if ( g_bGmxStats )
 		Stats_Count( STATS_RAYS, 1 );

@@ -1,5 +1,6 @@
 // -embree: Intel Embree 4 traces the rays instead of the KD trees. One Embree scene per frame cell, built from
 // the same cell-local float triangles as the cell's KD scene, so hit ids are the same triangle indices.
+// Embree only finds candidates, the KD tracer's own triangle test decides what's a hit
 #pragma once
 
 #include "raytrace.h"
