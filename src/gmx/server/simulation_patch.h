@@ -10,7 +10,9 @@
 // detonates them from a trace (server/entity_frame.h).
 // NPCs and nextbots think in one too, with the players, NPCs and nextbots they could see placed, and what they keep
 // for later (their route, where they saw their enemy) relative to it (server/stored_positions.h).
-// Damage taken inside a frame places the victim first, so what it does about it (breaking, exploding) is relative too
+// Damage taken inside a frame places the victim first, so what it does about it (breaking, exploding) is relative too.
+// Inputs go the same way: inside a frame the entity is placed in it, and a far entity's input outside one runs in a
+// frame at it (an env_explosion's Explode)
 
 namespace gmx::server
 {
@@ -20,6 +22,8 @@ namespace gmx::server
 		std::uintptr_t physicsSimulate = 0;
 		/// CBaseEntity::TakeDamage(const CTakeDamageInfo&)
 		std::uintptr_t takeDamage = 0;
+		/// CBaseEntity::AcceptInput
+		std::uintptr_t acceptInput = 0;
 		/// CAI_BaseNPC::m_pEnemies
 		std::ptrdiff_t enemiesOffset = 0;
 

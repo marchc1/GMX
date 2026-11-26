@@ -110,6 +110,7 @@ namespace gmx::engine
 			std::unordered_map<const std::byte*, Kind> props;
 			std::unordered_map<int, ReceivedOrigin> received;
 			std::array<std::pair<math::Vector3f, math::Vector3d>, RecentDoubles> recent{};
+			std::atomic<FieldProvider> fieldProvider = nullptr;
 			std::size_t nextRecent = 0;
 		};
 
@@ -288,6 +289,16 @@ namespace gmx::engine
 			return Sent(floats)[axis];
 		}
 
+		/// What the server module has the double of for a position prop
+		std::optional<math::Vector3d> FieldDouble(const std::byte* object, const std::byte* prop, const math::Vector3f& floats)
+		{
+			auto provider = Current().fieldProvider.load();
+			auto* name = At<const char*>(prop, PropName);
+			if (!provider || !object || !name)
+				return std::nullopt;
+			return provider(object, name, floats);
+		}
+
 		template <Row R>
 		void EncodeHook(const std::byte* object, const float* value, const std::byte* prop, std::byte* out, int objectId)
 		{
@@ -305,6 +316,11 @@ namespace gmx::engine
 			std::optional<SentOrigin> sent;
 			if (auto provider = state.provider.load(); provider && kind == Kind::EntityOrigin && objectId >= 0)
 				sent = provider(objectId, floats);
+			if (!sent && kind == Kind::Position && !FrameOrigin())
+			{
+				if (auto field = FieldDouble(object, prop, floats))
+					sent = SentOrigin{.value = *field};
+			}
 			if (!sent)
 				sent = SentOrigin{.value = Sent(floats)};
 			WriteBits(out, sent->world ? 1 : 0, 1);
@@ -506,6 +522,11 @@ namespace gmx::engine
 		auto& state = Current();
 		std::scoped_lock lock(state.mutex);
 		state.recent[state.nextRecent++ % RecentDoubles] = {mirror::Narrow(value), value};
+	}
+
+	void SetFieldProvider(FieldProvider provider)
+	{
+		Current().fieldProvider = provider;
 	}
 
 	std::expected<void, std::string> OriginEncodingPatch::Apply(const ModuleImage& image)

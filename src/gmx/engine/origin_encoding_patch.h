@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 // Entity origins go to clients as the m_vecOrigin send prop, in Source's coord encoding: clamped to +-16384, and
 // from the entity's float anyway. Between GMX peers each axis goes as a raw double instead (wide origins).
@@ -54,6 +55,9 @@ namespace gmx::engine
 	/// Server: a position Lua or game code has the double of, for the effects and temp entities that send its floats
 	/// soon after
 	void NoteSentDouble(const math::Vector3d& value);
+	/// Server: the double behind a position prop's floats, from the struct it's sent from (a ragdoll's bones)
+	using FieldProvider = std::optional<math::Vector3d> (*)(const std::byte* object, std::string_view prop, const math::Vector3f& floats);
+	void SetFieldProvider(FieldProvider provider);
 
 	class OriginEncodingPatch final : public Patch
 	{

@@ -17,8 +17,10 @@
 #include "gmx/vphysics/position_patch.h"
 #include "gmx/vphysics/vphysics_patch.h"
 
+#include <charconv>
 #include <chrono>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace gmx::server
@@ -193,6 +195,37 @@ namespace gmx::server
 			return sent;
 		}
 
+		/// CBaseEntity::VPhysicsGetObjectList: a ragdoll's bones in its m_ragPos order
+		constexpr int ObjectListSlot = 169;
+		constexpr int MaxRagdollBones = 32;
+		constexpr std::string_view RagdollBones = "m_ragPos[";
+
+		/// A ragdoll bone's double, while its floats are still what vphysics gave
+		std::optional<math::Vector3d> NetworkedField(const std::byte* object, std::string_view prop, const math::Vector3f& floats)
+		{
+			if (!prop.starts_with(RagdollBones))
+				return std::nullopt;
+			auto digits = prop.substr(RagdollBones.size());
+			while (!digits.empty() && digits.front() == ' ')
+				digits.remove_prefix(1);
+			int index = -1;
+			std::from_chars(digits.data(), digits.data() + digits.size(), index);
+			auto objects = vphysics::DoublePhysicsObjects();
+			if (index < 0 || index >= MaxRagdollBones || !objects)
+				return std::nullopt;
+
+			using ObjectListFn = int (*)(void* entity, void** list, int max);
+			auto* entity = const_cast<std::byte*>(object);
+			void* list[MaxRagdollBones] = {};
+			int count = (*reinterpret_cast<ObjectListFn**>(entity))[ObjectListSlot](entity, list, MaxRagdollBones);
+			if (index >= count || !list[index])
+				return std::nullopt;
+			auto value = objects->GetPosition(static_cast<vphysics::GamePhysicsObject*>(list[index])).position;
+			if (!mirror::SameBits(mirror::Narrow(value), floats))
+				return std::nullopt;
+			return value;
+		}
+
 		void StartMonitor(State& state)
 		{
 			auto watchpoints = platform::WriteWatchpoints::Install();
@@ -307,6 +340,7 @@ namespace gmx::server
 		ConnectEntityFrames();
 		vphysics::SetGameDataPosition(&GameDataOrigin);
 		engine::SetOriginProvider(&NetworkedOrigin);
+		engine::SetFieldProvider(&NetworkedField);
 
 		if (state.tracing)
 			Log::Info("mirror: {} given, tracing writes to m_vecAbsOrigin (+{:#x})", TraceWritesOption, binary->absOriginOffset);

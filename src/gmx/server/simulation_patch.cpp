@@ -21,6 +21,10 @@ namespace gmx::server
 	{
 		// CBaseEntity's vtable: PhysicsSimulate
 		constexpr int PhysicsSimulateSlot = 0x350 / 8;
+		// CBaseEntity::AcceptInput, which runs an input from the entity's datadesc
+		constexpr int AcceptInputSlot = 36;
+		constexpr const char* AcceptInputPattern =
+			"48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 20 4C 89 44 24 18 55 41 54 41 55 41 56 41 57 48 8D AC 24 70 FF FF FF";
 		// skips an entity already simulated this tick, then its move parent first
 		constexpr const char* PhysicsSimulatePattern =
 			"4C 8B DC 49 89 5B 20 55 48 8B EC 48 81 EC 80 00 00 00 48 8B 05 ?? ?? ?? ?? 48 8B D9 8B 48 20 39 8B 88 01 00 00";
@@ -56,6 +60,8 @@ namespace gmx::server
 
 		using PhysicsSimulateFn = void (*)(std::byte* entity);
 		using TakeDamageFn = int (*)(std::byte* entity, const void* info);
+		/// variant_t goes by address
+		using AcceptInputFn = bool (*)(std::byte* entity, const char* input, void* activator, void* caller, void* value, int outputId);
 
 		struct State
 		{
@@ -64,6 +70,8 @@ namespace gmx::server
 			std::optional<Detour> damageDetour;
 			PhysicsSimulateFn originalSimulate = nullptr;
 			TakeDamageFn originalDamage = nullptr;
+			std::optional<Detour> inputDetour;
+			AcceptInputFn originalInput = nullptr;
 			// by vtable
 			std::unordered_map<const void*, bool> moves;
 			std::unordered_map<const void*, bool> grenades;
@@ -155,6 +163,28 @@ namespace gmx::server
 			state.originalSimulate(entity);
 		}
 
+		/// What an input does (an env_explosion's blast, a spark) is worked out from the entity's floats too
+		bool AcceptInputHook(std::byte* entity, const char* input, void* activator, void* caller, void* value, int outputId)
+		{
+			auto& state = Current();
+			auto call = [&] { return state.originalInput(entity, input, activator, caller, value, outputId); };
+			auto* active = EntityFrame::Active();
+			if (active && !active->Suspended())
+			{
+				active->Place(entity);
+				return call();
+			}
+			auto entities = TrackedEntities();
+			if (!entities || active || entities->HasParent(entity) || !entities->Origins().Tracks(entities->AbsOrigin(entity)))
+				return call();
+			auto origin = entities->Origin(entity);
+			if (!vphysics::IsFar(origin))
+				return call();
+			EntityFrame frame(*entities, origin);
+			frame.Place(entity);
+			return call();
+		}
+
 		int TakeDamageHook(std::byte* entity, const void* info)
 		{
 			auto& state = Current();
@@ -199,8 +229,12 @@ namespace gmx::server
 		auto damage = damagePattern->FindUnique(image.code);
 		if (!damage)
 			return std::unexpected(std::format("CBaseEntity::TakeDamage: {}", damage.error()));
+		auto acceptInput = (*baseEntity)[AcceptInputSlot];
+		auto inputPattern = Signature::Parse(AcceptInputPattern);
+		if (!inputPattern || !inputPattern->MatchesStartOf({reinterpret_cast<const std::byte*>(acceptInput), 0x40}))
+			return std::unexpected("CBaseEntity::AcceptInput doesn't look as expected");
 		return SimulationSites{.physicsSimulate = simulate, .takeDamage = reinterpret_cast<std::uintptr_t>(image.code.data()) + *damage,
-			.enemiesOffset = enemies};
+			.acceptInput = acceptInput, .enemiesOffset = enemies};
 	}
 
 	std::expected<void, std::string> SimulationPatch::Apply(const ModuleImage& image)
@@ -225,6 +259,13 @@ namespace gmx::server
 		if (auto enabled = damage->Enable(); !enabled)
 			return enabled;
 		state.damageDetour.emplace(std::move(*damage));
+		auto input = Detour::Create(reinterpret_cast<void*>(sites->acceptInput), reinterpret_cast<void*>(&AcceptInputHook));
+		if (!input)
+			return std::unexpected(input.error());
+		state.originalInput = input->Original<AcceptInputFn>();
+		if (auto enabled = input->Enable(); !enabled)
+			return enabled;
+		state.inputDetour.emplace(std::move(*input));
 		if (auto enabled = simulate->Enable(); !enabled)
 			return enabled;
 		state.simulateDetour.emplace(std::move(*simulate));
