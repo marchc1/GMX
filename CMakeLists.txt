@@ -16,6 +16,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(GMX_BUILD_TESTS "Build the test suite" ON)
 option(GMX_AVX2 "Build the GMX library with AVX2 and FMA" ON)
+option(GMX_BUILD_MAP_TOOLS "Build vbsp, vvis and vrad from tools/mapbuild" OFF)
 set(GMX_DEDICATED_DIR "" CACHE PATH "Dedicated server root, used by the deploy-dedicated target")
 set(GMX_CLIENT_DIR "" CACHE PATH "Game client root, used by the deploy-client target")
 
@@ -23,6 +24,10 @@ include(cmake/GmxTargets.cmake)
 
 add_subdirectory(third_party)
 add_subdirectory(src)
+
+if(GMX_BUILD_MAP_TOOLS)
+	add_subdirectory(tools/mapbuild)
+endif()
 
 if(GMX_BUILD_TESTS)
 	enable_testing()

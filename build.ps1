@@ -4,7 +4,9 @@ param(
 	[switch]$Test,
 	[switch]$Deploy,
 	# the game client: launcher.dll and gmx.dll, after the stock launcher.dll is kept as launcher_stock.dll
-	[switch]$DeployClient
+	[switch]$DeployClient,
+	# vbsp, vvis and vrad from tools/mapbuild
+	[switch]$MapTools
 )
 
 $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
@@ -20,7 +22,7 @@ $env:PATH = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin;$vs\Comm
 
 Push-Location $PSScriptRoot
 try {
-	cmake --preset windows
+	cmake --preset windows "-DGMX_BUILD_MAP_TOOLS=$(if ($MapTools) { 'ON' } else { 'OFF' })"
 	if ($LASTEXITCODE) { throw "configure failed" }
 
 	cmake --build --preset "windows-$Config"
