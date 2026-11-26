@@ -6,6 +6,8 @@
 #include "raytrace.h"
 #include "frames.h"
 
+struct EmbreeCell;
+
 struct TraceWorldResult
 {
 	RayTracingResult m_Result;
@@ -22,10 +24,11 @@ public:
 	void AddAxisAlignedRectangularSolid( int32 id, const DVector &mins, const DVector &maxs, const Vector &color );
 	void SetupAccelerationStructure();
 
-	// rays are in frame coordinates
+	// rays are in frame coordinates. With bAnyHit a lane only needs to know if something is hit before TMax
+	// (-embree answers it with occlusion queries, then HitIds is 0 and HitDistance 0)
 	void Trace4Rays( const DVector &frame, const FourRays &rays, fltx4 TMin, fltx4 TMax, TraceWorldResult *out,
-		int32 skip_id = -1, ITransparentTriangleCallback *pCallback = NULL );
-	void TraceSingleRay( const DVector &frame, const Vector &start, const Vector &end, RayTracingSingleResult *out );
+		int32 skip_id = -1, ITransparentTriangleCallback *pCallback = NULL, bool bAnyHit = false );
+	void TraceSingleRay( const DVector &frame, const Vector &start, const Vector &end, RayTracingSingleResult *out, bool bAnyHit = false );
 
 	int CellCount() const { return m_Cells.Count(); }
 	RayTracingEnvironment *CellEnv( int i ) { return m_Cells[i].m_pEnv; }
@@ -42,7 +45,13 @@ private:
 		RayTracingEnvironment *m_pEnv;
 		// per triangle in m_pEnv: the same number in every cell the triangle went into
 		CUtlVector<int32> m_WorldTriIds;
+		EmbreeCell *m_pEmbree = NULL;
 	};
+
+	void TraceCell( Cell &cell, const FourRays &rays, fltx4 TMin, fltx4 TMax, RayTracingResult *out,
+		int32 skip_id, ITransparentTriangleCallback *pCallback, bool bAnyHit );
+	void Trace4RaysCounted( const DVector &frame, const FourRays &rays, fltx4 TMin, fltx4 TMax, TraceWorldResult *out,
+		int32 skip_id, ITransparentTriangleCallback *pCallback, bool bAnyHit );
 
 	int FindOrAddCell( int x, int y, int z );
 	void CellRange( const DVector &mins, const DVector &maxs, int lo[3], int hi[3] );
@@ -52,3 +61,7 @@ private:
 };
 
 extern CTraceWorld g_TraceWorld;
+
+// -embree, -embree1 (trace_embree.h)
+extern bool g_bEmbree;
+extern bool g_bEmbreeSingle;

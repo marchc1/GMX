@@ -2031,7 +2031,9 @@ bool RadWorld_Go()
 
 	// build initial facelights
 	{
+		Stats_Phase( "direct" );
 		RunThreadsOnIndividual (numfaces, true, BuildFacelights);
+		Stats_Phase( "other" );
 	}
 
 	// Was the process interrupted?
@@ -2069,10 +2071,13 @@ bool RadWorld_Go()
 			addlight.SetSize( g_Patches.Size() );
 			memset( addlight.Base(), 0, g_Patches.Size() * sizeof( bumplights_t ) );
 
+			Stats_Phase( "vismatrix" );
 			MakeAllScales ();
 
 			// spread light around
+			Stats_Phase( "bounce" );
 			BounceLight ();
+			Stats_Phase( "other" );
 		}
 
 		//
@@ -2084,7 +2089,9 @@ bool RadWorld_Go()
 		StaticDispMgr()->EndTimer();
 
 		{
+			Stats_Phase( "final light" );
 			RunThreadsOnIndividual (numfaces, true, FinalLightFace);
+			Stats_Phase( "other" );
 		}
 		
 		// Distribute the lighting data to workers.
@@ -2264,10 +2271,12 @@ void VRAD_LoadBSP( char const *pFilename )
 
 	// Build acceleration structure
 	printf ( "Setting up ray-trace acceleration structure... ");
+	Stats_Phase( "trace setup" );
 	float start = Plat_FloatTime();
 	g_TraceWorld.SetupAccelerationStructure();
 	float end = Plat_FloatTime();
-	printf ( "Done (%.2f seconds)\n", end-start );
+	printf ( "Done (%.2f seconds)%s\n", end-start, g_bEmbree ? ", Embree" : "" );
+	Stats_Phase( "load" );
 
 #if 0  // To test only k-d build
 	exit(0);
@@ -2292,16 +2301,20 @@ void VRAD_ComputeOtherLighting()
 	// Compute lighting for the bsp file
 	if ( !g_bNoDetailLighting )
 	{
+		Stats_Phase( "detail props" );
 		ComputeDetailPropLighting( THREADINDEX_MAIN );
 	}
 
+	Stats_Phase( "leaf ambient" );
 	ComputePerLeafAmbientLighting();
 
 	// bake the static props high quality vertex lighting into the bsp
 	if ( !do_fast && g_bStaticPropLighting )
 	{
+		Stats_Phase( "static props" );
 		StaticPropMgr()->ComputeLighting( THREADINDEX_MAIN );
 	}
+	Stats_Phase( "write" );
 }
 
 extern void CloseDispLuxels();
@@ -2341,6 +2354,7 @@ void VRAD_Finish()
 	Msg( "%s elapsed\n", str );
 
 	ReleasePakFileLumps();
+	Stats_Print();
 }
 
 
@@ -2392,6 +2406,20 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 		else if ( !Q_stricmp( argv[i], "-textureshadows" ) )
 		{
 			g_bTextureShadows = true;
+		}
+		else if ( !Q_stricmp( argv[i], "-embree" ) || !Q_stricmp( argv[i], "-embree1" ) )
+		{
+#ifdef VRAD_EMBREE
+			g_bEmbree = true;
+			g_bEmbreeSingle = !Q_stricmp( argv[i], "-embree1" );
+#else
+			Warning( "Error: this vrad is built without Embree (GMX_MAPTOOLS_EMBREE)\n" );
+			return -1;
+#endif
+		}
+		else if ( !Q_stricmp( argv[i], "-gmx_stats" ) )
+		{
+			g_bGmxStats = true;
 		}
 		else if ( !strcmp(argv[i], "-dump") )
 		{
@@ -2893,6 +2921,7 @@ void PrintUsage( int argc, char **argv )
         "  -OnlyStaticProps   : Only perform direct static prop lighting (vrad debug option)\n"
 		"  -StaticPropNormals : when lighting static props, just show their normal vector\n"
 		"  -textureshadows : Allows texture alpha channels to block light - rays intersecting alpha surfaces will sample the texture\n"
+		"  -embree         : Trace rays with Intel Embree instead of the KD trees (-embree1: one ray per call)\n"
 		"  -noskyboxrecurse : Turn off recursion into 3d skybox (skybox shadows on world)\n"
 		"  -nossprops      : Globally disable self-shadowing on static props\n"
 		"  -softenCosine   : If applied, makes the lighting more soft.\n"
@@ -2932,6 +2961,7 @@ int RunVRAD( int argc, char **argv )
 	// GMod (vrad_dll 0x18003585a)
 	Msg( g_bHDR ? "Compiling High Dynamic Range (HDR) lighting\n" : "Compiling Standard Dynamic Range (SDR) lighting\n" );
 
+	Stats_Phase( "load" );
 	VRAD_LoadBSP( argv[i] );
 
 	if ( (! onlydetail) && (! g_bOnlyStaticProps ) )

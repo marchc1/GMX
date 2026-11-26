@@ -163,7 +163,7 @@ void TestLine( const DVector &frame, const FourVectors& start, const FourVectors
 	RayTracingResult &rt_result = traceResult.m_Result;
 	CCoverageCountTexture coverageCallback;
 
-	g_TraceWorld.Trace4Rays( frame, myrays, Four_Zeros, len, &traceResult, TRACE_ID_STATICPROP | static_prop_index_to_ignore, g_bTextureShadows ? &coverageCallback : 0 );
+	g_TraceWorld.Trace4Rays( frame, myrays, Four_Zeros, len, &traceResult, TRACE_ID_STATICPROP | static_prop_index_to_ignore, g_bTextureShadows ? &coverageCallback : 0, true );
 
 	// Assume we can see the targets unless we get hits
 	float visibility[4];

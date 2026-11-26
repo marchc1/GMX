@@ -32,6 +32,7 @@
 #include "raytrace.h"
 #include "frames.h"
 #include "trace_world.h"
+#include "gmx_stats.h"
 
 
 #ifdef _WIN32

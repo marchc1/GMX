@@ -1,7 +1,11 @@
 #include "vrad.h"
 #include "trace_world.h"
+#include "trace_embree.h"
+#include "gmx_stats.h"
 
 CTraceWorld g_TraceWorld;
+bool g_bEmbree = false;
+bool g_bEmbreeSingle = false;
 
 static thread_local RayTracingEnvironment *t_pCurrentEnv = NULL;
 
@@ -13,7 +17,12 @@ RayTracingEnvironment *CTraceWorld::CurrentEnv()
 CTraceWorld::~CTraceWorld()
 {
 	for ( int i = 0; i < m_Cells.Count(); i++ )
+	{
+#ifdef VRAD_EMBREE
+		Embree_FreeCell( m_Cells[i].m_pEmbree );
+#endif
 		delete m_Cells[i].m_pEnv;
+	}
 }
 
 int CTraceWorld::FindOrAddCell( int x, int y, int z )
@@ -84,6 +93,14 @@ void CTraceWorld::AddAxisAlignedRectangularSolid( int32 id, const DVector &mins,
 
 void CTraceWorld::SetupAccelerationStructure()
 {
+#ifdef VRAD_EMBREE
+	// from the vertices, which the KD setup replaces with its intersection data
+	if ( g_bEmbree )
+	{
+		for ( int i = 0; i < m_Cells.Count(); i++ )
+			m_Cells[i].m_pEmbree = Embree_BuildCell( m_Cells[i].m_pEnv );
+	}
+#endif
 	for ( int i = 0; i < m_Cells.Count(); i++ )
 		m_Cells[i].m_pEnv->SetupAccelerationStructure();
 	if ( m_Cells.Count() > 1 )
@@ -122,8 +139,32 @@ public:
 	CUtlVector<int32> m_Seen[4];
 };
 
+void CTraceWorld::TraceCell( Cell &cell, const FourRays &rays, fltx4 TMin, fltx4 TMax, RayTracingResult *out,
+	int32 skip_id, ITransparentTriangleCallback *pCallback, bool bAnyHit )
+{
+#ifdef VRAD_EMBREE
+	if ( cell.m_pEmbree )
+	{
+		Embree_Trace4Rays( cell.m_pEmbree, rays, TMin, TMax, out, skip_id, pCallback, bAnyHit );
+		return;
+	}
+#endif
+	cell.m_pEnv->Trace4Rays( rays, TMin, TMax, out, skip_id, pCallback );
+}
+
 void CTraceWorld::Trace4Rays( const DVector &frame, const FourRays &rays, fltx4 TMin, fltx4 TMax, TraceWorldResult *out,
-	int32 skip_id, ITransparentTriangleCallback *pCallback )
+	int32 skip_id, ITransparentTriangleCallback *pCallback, bool bAnyHit )
+{
+	if ( g_bGmxStats )
+	{
+		int active = TestSignSIMD( CmpLeSIMD( TMin, TMax ) );
+		Stats_Count( STATS_RAYS, ( active & 1 ) + ( ( active >> 1 ) & 1 ) + ( ( active >> 2 ) & 1 ) + ( ( active >> 3 ) & 1 ) );
+	}
+	Trace4RaysCounted( frame, rays, TMin, TMax, out, skip_id, pCallback, bAnyHit );
+}
+
+void CTraceWorld::Trace4RaysCounted( const DVector &frame, const FourRays &rays, fltx4 TMin, fltx4 TMax, TraceWorldResult *out,
+	int32 skip_id, ITransparentTriangleCallback *pCallback, bool bAnyHit )
 {
 	if ( m_Cells.Count() == 0 )
 	{
@@ -140,7 +181,15 @@ void CTraceWorld::Trace4Rays( const DVector &frame, const FourRays &rays, fltx4 
 	{
 		RayTracingEnvironment *pEnv = m_Cells[0].m_pEnv;
 		t_pCurrentEnv = pEnv;
-		pEnv->Trace4Rays( rays, TMin, TMax, &out->m_Result, skip_id, pCallback );
+		if ( m_Cells[0].m_pEmbree )
+		{
+			// Embree can offer a triangle more than once, the callback sees it once per ray
+			CCellTriangleCallback cellCallback( pCallback );
+			cellCallback.m_pIds = &m_Cells[0].m_WorldTriIds;
+			TraceCell( m_Cells[0], rays, TMin, TMax, &out->m_Result, skip_id, pCallback ? &cellCallback : NULL, bAnyHit );
+		}
+		else
+			pEnv->Trace4Rays( rays, TMin, TMax, &out->m_Result, skip_id, pCallback );
 		for ( int i = 0; i < 4; i++ )
 			out->m_pEnv[i] = pEnv;
 		return;
@@ -241,7 +290,7 @@ void CTraceWorld::Trace4Rays( const DVector &frame, const FourRays &rays, fltx4 
 		RayTracingResult r;
 		t_pCurrentEnv = pEnv;
 		cellCallback.m_pIds = &cell.m_WorldTriIds;
-		pEnv->Trace4Rays( local, TMin, cellTMax, &r, skip_id, pCallback ? &cellCallback : NULL );
+		TraceCell( cell, local, TMin, cellTMax, &r, skip_id, pCallback ? &cellCallback : NULL, bAnyHit );
 		for ( int i = 0; i < 4; i++ )
 		{
 			if ( r.HitIds[i] != -1 && SubFloat( r.HitDistance, i ) < bestDist[i] )
@@ -257,7 +306,7 @@ void CTraceWorld::Trace4Rays( const DVector &frame, const FourRays &rays, fltx4 
 	out->m_Result.surface_normal.LoadAndSwizzle( bestNormal[0], bestNormal[1], bestNormal[2], bestNormal[3] );
 }
 
-void CTraceWorld::TraceSingleRay( const DVector &frame, const Vector &start, const Vector &end, RayTracingSingleResult *out )
+void CTraceWorld::TraceSingleRay( const DVector &frame, const Vector &start, const Vector &end, RayTracingSingleResult *out, bool bAnyHit )
 {
 	FourRays rays;
 	rays.origin.DuplicateVector( start );
@@ -265,7 +314,12 @@ void CTraceWorld::TraceSingleRay( const DVector &frame, const Vector &start, con
 	float len = VectorNormalize( dir );
 	rays.direction.DuplicateVector( dir );
 	TraceWorldResult r;
-	Trace4Rays( frame, rays, Four_Zeros, ReplicateX4( len ), &r );
+	if ( g_bGmxStats )
+		Stats_Count( STATS_RAYS, 1 );
+	// the KD tracer gets four copies, as it always has. Embree only the first
+	float tmax[4] = { len, -1.0f, -1.0f, -1.0f };
+	fltx4 TMax = g_bEmbree ? LoadUnalignedSIMD( tmax ) : ReplicateX4( len );
+	Trace4RaysCounted( frame, rays, Four_Zeros, TMax, &r, -1, NULL, bAnyHit );
 	out->HitID = r.m_Result.HitIds[0];
 	out->HitDistance = SubFloat( r.m_Result.HitDistance, 0 );
 	out->ray_length = len;

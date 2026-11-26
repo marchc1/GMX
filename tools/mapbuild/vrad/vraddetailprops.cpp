@@ -21,6 +21,7 @@
 #include "mathlib/halton.h"
 #include "byteswap.h"
 #include "frame_bsp.h"
+#include "gmx_stats.h"
 
 bool LoadStudioModel( char const* pModelName, CUtlBuffer& buf );
 
@@ -491,6 +492,8 @@ public:
 	bool FindIntersection( Ray_t const& ray )
 	{
 		StaticDispMgr()->StartRayTest( s_DispTested[m_iThread] );
+		if ( g_bGmxStats )
+			Stats_Count( STATS_BSP_RAYS, 1 );
 		return !m_Tree.EnumerateNodesAlongRay( ray, this, 0 );
 	}
 
@@ -558,6 +561,8 @@ public:
 bool CastRayInLeaf( int iThread, const DVector &frame, const Vector &start, const Vector &end, int leafIndex, float *pFraction, Vector *pNormal )
 {
 	pFraction[0] = 1.0f;
+	if ( g_bGmxStats )
+		Stats_Count( STATS_BSP_RAYS, 1 );
 
 	Ray_t ray;
 	ray.Init( start, end, vec3_origin, vec3_origin );

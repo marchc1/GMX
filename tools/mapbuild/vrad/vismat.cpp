@@ -41,10 +41,14 @@ public:
 	// start and stop in frame coordinates
 	FORCEINLINE void TestMakeTransfer( const DVector &frame, Vector start, Vector stop, int ndxShooter, int ndxReciever )
 	{
-		if ( g_TraceWorld.CellCount() == 1 && g_TraceWorld.CellOrigin( 0 ) == frame )
+		if ( !g_bEmbree && g_TraceWorld.CellCount() == 1 && g_TraceWorld.CellOrigin( 0 ) == frame )
+		{
+			if ( g_bGmxStats )
+				Stats_Count( STATS_RAYS, 1 );
 			g_TraceWorld.CellEnv( 0 )->AddToRayStream( m_RayStream, start, stop, &m_pResults[m_nTests] );
+		}
 		else
-			g_TraceWorld.TraceSingleRay( frame, start, stop, &m_pResults[m_nTests] );
+			g_TraceWorld.TraceSingleRay( frame, start, stop, &m_pResults[m_nTests], true );
 		m_pShooterPatches[m_nTests] = ndxShooter;
 		m_pRecieverPatches[m_nTests] = ndxReciever;
 		++m_nTests;
