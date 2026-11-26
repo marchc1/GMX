@@ -34,6 +34,9 @@ namespace gmx::client
 		std::ptrdiff_t originalData = 0;
 		std::ptrdiff_t intermediateData = 0;
 
+		/// The global holding the client's IPhysicsEnvironment
+		std::uintptr_t physicsEnvironmentGlobal = 0;
+
 		/// CInterpolatedVar<Vector>'s vtable, as m_iv_vecOrigin has it
 		const void* vectorHistoryVTable = nullptr;
 
@@ -54,6 +57,10 @@ namespace gmx::client
 	/// IClientEntityList: GetClientEntity(index), GetClientEntityFromHandle(handle)
 	inline constexpr int GetClientEntitySlot = 3;
 	inline constexpr int GetClientEntityFromHandleSlot = 4;
+	/// IPhysicsEnvironment::GetObjectList, IPhysicsObject::SetPosition and GetPosition
+	inline constexpr int GetObjectListSlot = 47;
+	inline constexpr int SetPositionSlot = 45;
+	inline constexpr int GetPositionSlot = 47;
 	/// NUM_ENT_ENTRIES: networked entities first, then client-only ones
 	inline constexpr int EntityEntries = 1 << 14;
 	inline constexpr std::uint32_t InvalidHandle = 0xFFFFFFFF;

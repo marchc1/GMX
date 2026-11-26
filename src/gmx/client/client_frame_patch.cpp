@@ -49,6 +49,9 @@ namespace gmx::client
 
 		using FrameStageFn = void (*)(void* self, int stage);
 		using GetMapFn = std::byte* (*)(void* entity);
+		using GetObjectListFn = void* const* (*)(void* environment, int* count);
+		using GetPositionFn = void (*)(void* object, math::Vector3f* position, float* angles);
+		using SetPositionFn = void (*)(void* object, const math::Vector3f* position, const float* angles, bool teleport);
 		using SetLocalOriginFn = void (*)(void* entity, const math::Vector3f* origin);
 		using GetLocalPlayerFn = void* (*)();
 		using GetAbsOriginFn = const math::Vector3f* (*)(void* entity);
@@ -220,6 +223,26 @@ namespace gmx::client
 			reinterpret_cast<SetLocalOriginFn>(b.setLocalOrigin)(entity, &local);
 		}
 
+		/// Client physics (ragdolls, gibs, client props) and the map's own collision all move with the frame
+		int ShiftPhysics(State& state, const math::Vector3d& delta)
+		{
+			auto* environment = *reinterpret_cast<void**>(state.binary.physicsEnvironmentGlobal);
+			if (!environment)
+				return 0;
+			int count = 0;
+			auto* const* objects = Virtual<GetObjectListFn>(environment, GetObjectListSlot)(environment, &count);
+			for (int i = 0; objects && i < count; ++i)
+			{
+				auto* object = objects[i];
+				math::Vector3f position;
+				float angles[3];
+				Virtual<GetPositionFn>(object, GetPositionSlot)(object, &position, angles);
+				auto moved = Shifted(position, delta);
+				Virtual<SetPositionFn>(object, SetPositionSlot)(object, &moved, angles, true);
+			}
+			return count;
+		}
+
 		void MoveFrame(State& state, const math::Vector3d& from, const math::Vector3d& to)
 		{
 			auto delta = to - from;
@@ -235,6 +258,7 @@ namespace gmx::client
 				ShiftEntity(state, entity, index, to, delta);
 				++shifted;
 			}
+			int objects = ShiftPhysics(state, delta);
 			engine::RenarrowReceived();
 			std::vector<FrameMoved> listeners;
 			{
@@ -243,7 +267,8 @@ namespace gmx::client
 			}
 			for (auto listener : listeners)
 				listener(delta);
-			Log::Info("client frame: moved to {:.0f} {:.0f} {:.0f}, {} entities shifted", to.x, to.y, to.z, shifted);
+			Log::Info("client frame: moved to {:.0f} {:.0f} {:.0f}, {} entities and {} physics objects shifted", to.x, to.y, to.z, shifted,
+				objects);
 		}
 
 		void Update(State& state)

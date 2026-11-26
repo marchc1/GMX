@@ -43,6 +43,11 @@ namespace gmx::client
 			"48 83 BB ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? 48 8B 03 B2 01 48 8B CB FF 90 ?? ?? ?? ?? 33 FF 48 39 BB";
 		constexpr std::size_t OriginalDataDisplacement = 3;
 		constexpr const char* IntermediateDataPattern = "48 8D B3";
+		// physenv.GetGravity: the client's physenv, then its GetGravity
+		constexpr const char* PhysicsGravityPattern =
+			"48 83 EC 38 48 8B D1 48 8B 49 78 48 8B 01 FF 90 90 01 00 00 48 8B 0D ?? ?? ?? ?? 48 85 C9 75 ?? 33 C0";
+		constexpr std::size_t PhysicsGlobalDisplacement = 23;
+
 		// the same as the server's
 		constexpr const char* InitLuaClassesPattern =
 			"48 83 EC 28 48 8B 05 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? 48 89 5C 24 30 48 89 6C 24 38 33 ED "
@@ -249,6 +254,14 @@ namespace gmx::client
 			return std::unexpected(init.error());
 		binary.initLuaClasses = code + *init;
 		binary.luaInterfaceGlobal = RelativeTarget(binary.initLuaClasses + Signature::Parse(InitLuaClassesPattern)->Size());
+
+		for (auto function : BindingsNamed(image, "GetGravity"))
+		{
+			if (InCode(image, function) && StartsWith(function, PhysicsGravityPattern))
+				binary.physicsEnvironmentGlobal = RelativeTarget(function + PhysicsGlobalDisplacement);
+		}
+		if (!binary.physicsEnvironmentGlobal)
+			return std::unexpected("no physenv behind physenv.GetGravity");
 
 		auto history = platform::FindVTable(image, "?$CInterpolatedVar@VVector@@");
 		if (!history)
