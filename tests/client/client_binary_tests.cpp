@@ -51,6 +51,7 @@ TEST_F(ShippedClient, FindsTheEntityLayout)
 	EXPECT_EQ(binary->renderOriginSet, 0x980);
 	EXPECT_EQ(binary->renderOrigin, 0x984);
 	EXPECT_EQ(binary->originalData, 0x728);
+	EXPECT_EQ(Rva(binary->initLuaClasses), 0xAAFB0u);
 	EXPECT_EQ(binary->intermediateData, 0x458);
 	EXPECT_EQ(Rva(reinterpret_cast<std::uintptr_t>(binary->vectorHistoryVTable)), 0x695FF0u);
 }

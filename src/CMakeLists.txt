@@ -4,6 +4,7 @@ add_library(gmx STATIC
 	gmx/boot.cpp
 	gmx/client/client_binary.cpp
 	gmx/client/client_frame_patch.cpp
+	gmx/client/client_lua_patch.cpp
 	gmx/client/showpos_patch.cpp
 	gmx/engine/partition_binary.cpp
 	gmx/engine/client_view_patch.cpp

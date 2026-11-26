@@ -324,7 +324,7 @@ namespace gmx::client
 
 	std::expected<void, std::string> ClientFramePatch::Apply(const ModuleImage& image)
 	{
-		auto binary = ClientBinary::Find(image);
+		auto binary = ClientBinary::Shared(image);
 		if (!binary)
 			return std::unexpected(binary.error());
 		auto& state = Current();

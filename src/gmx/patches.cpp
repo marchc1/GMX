@@ -1,6 +1,7 @@
 #include "gmx/patches.h"
 
 #include "gmx/client/client_frame_patch.h"
+#include "gmx/client/client_lua_patch.h"
 #include "gmx/client/showpos_patch.h"
 #include "gmx/engine/client_view_patch.h"
 #include "gmx/engine/handshake_patch.h"
@@ -54,6 +55,9 @@ namespace gmx
 			registry.Add(std::make_unique<engine::TracePatch>(true));
 			registry.Add(std::make_unique<client::ClientFramePatch>());
 			registry.Add(std::make_unique<client::ShowPosPatch>());
+			registry.Add(std::make_unique<client::ClientLuaPatch>());
+			registry.Add(std::make_unique<lua::UserdataPatch>());
+			registry.Add(std::make_unique<lua::LuaCallsPatch>());
 			registry.Add(std::make_unique<lua::MenuStatusPatch>());
 			if (platform::HasLaunchOption(platform::BackgroundOption))
 				registry.Add(std::make_unique<platform::FrameCapturePatch>());

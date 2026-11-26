@@ -173,6 +173,15 @@ namespace gmx::server::wrapping
 		return wrapped;
 	}
 
+	std::expected<void, std::string> WrapGlobalWith(const lua::Api& api, lua::lua_State* L, const char* name, lua::CFunction wrapper,
+		const void* data)
+	{
+		int top = api.gettop(L);
+		auto wrapped = WrapField(api, L, lua::GlobalsIndex, name, wrapper, std::format("global {}", name), data);
+		api.settop(L, top);
+		return wrapped;
+	}
+
 	std::expected<void, std::string> WrapLibrary(const lua::Api& api, lua::lua_State* L, const char* library, const char* field,
 		lua::CFunction wrapper)
 	{

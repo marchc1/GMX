@@ -18,6 +18,10 @@ namespace gmx::client
 		std::uintptr_t setLocalOrigin = 0;
 		/// C_BasePlayer::GetLocalPlayer
 		std::uintptr_t getLocalPlayer = 0;
+		/// InitLuaClasses, and the global holding the client's ILuaInterface
+		std::uintptr_t initLuaClasses = 0;
+		std::uintptr_t luaInterfaceGlobal = 0;
+
 		/// C_BaseEntity: m_vecOrigin, m_vecAbsOrigin, the move parent's handle
 		std::ptrdiff_t localOrigin = 0;
 		std::ptrdiff_t absOrigin = 0;
@@ -34,6 +38,8 @@ namespace gmx::client
 		const void* vectorHistoryVTable = nullptr;
 
 		static std::expected<ClientBinary, std::string> Find(const ModuleImage& image);
+		/// Find once per process, before any patch has hooked what it checks
+		static std::expected<ClientBinary, std::string> Shared(const ModuleImage& image);
 	};
 
 	/// IClientEntityList, from the loaded and started client.dll

@@ -1,0 +1,389 @@
+#include "gmx/client/client_lua_patch.h"
+
+#include "gmx/client/client_binary.h"
+#include "gmx/engine/double_queries.h"
+#include "gmx/engine/origin_encoding_patch.h"
+#include "gmx/hooking/detour.h"
+#include "gmx/log.h"
+#include "gmx/lua/lua_calls_patch.h"
+#include "gmx/lua/userdata.h"
+#include "gmx/lua/userdata_patch.h"
+#include "gmx/lua/vector_library.h"
+#include "gmx/memory/code.h"
+#include "gmx/mirror/mirror.h"
+#include "gmx/server/lua_wrapping.h"
+
+#include <array>
+#include <atomic>
+#include <cstring>
+#include <format>
+#include <optional>
+#include <string_view>
+#include <vector>
+
+namespace gmx::client
+{
+	namespace
+	{
+		namespace wrapping = server::wrapping;
+
+		/// Which of a function's arguments and results are positions (bit i is index i + 1), and the position fields
+		/// of a table given as its first argument or got back as its first result
+		struct Spec
+		{
+			std::uint8_t arguments = 0;
+			std::uint8_t results = 0;
+			std::array<const char*, 2> argumentFields{};
+			std::array<const char*, 3> resultFields{};
+		};
+
+		constexpr std::uint8_t At(int index)
+		{
+			return static_cast<std::uint8_t>(1u << (index - 1));
+		}
+
+		constexpr Spec Takes(std::uint8_t arguments) { return {.arguments = arguments}; }
+		constexpr Spec Gives(std::uint8_t results) { return {.results = results}; }
+
+		constexpr Spec Trace{.argumentFields = {"start", "endpos"}, .resultFields = {"HitPos", "StartPos"}};
+		/// cam.Start3D and the like are Lua, over cam.Start
+		constexpr Spec View{.argumentFields = {"origin"}};
+		constexpr Spec Attachment{.resultFields = {"Pos"}};
+
+		struct Wrapped
+		{
+			const char* table;
+			const char* field;
+			Spec spec;
+		};
+
+		/// Metatables
+		constexpr Wrapped Methods[] = {
+			{"Entity", "SetPos", Takes(At(2))},
+			{"Entity", "EyePos", Gives(At(1))},
+			{"Entity", "LocalToWorld", Gives(At(1))},
+			{"Entity", "WorldToLocal", Takes(At(2))},
+			{"Entity", "NearestPoint", {.arguments = At(2), .results = At(1)}},
+			{"Entity", "WorldSpaceCenter", Gives(At(1))},
+			{"Entity", "WorldSpaceAABB", Gives(At(1) | At(2))},
+			{"Entity", "GetBonePosition", Gives(At(1))},
+			{"Entity", "GetNetworkOrigin", Gives(At(1))},
+			{"Entity", "SetNetworkOrigin", Takes(At(2))},
+			{"Entity", "GetAttachment", Attachment},
+			{"Player", "GetShootPos", Gives(At(1))},
+			{"Vector", "ToScreen", Takes(At(1))},
+			{"CLuaEmitter", "Add", Takes(At(3))},
+			{"CLuaEmitter", "SetPos", Takes(At(2))},
+			{"CLuaEmitter", "GetPos", Gives(At(1))},
+			{"CLuaParticle", "SetPos", Takes(At(2))},
+			{"CLuaParticle", "GetPos", Gives(At(1))},
+			{"ProjectedTexture", "SetPos", Takes(At(2))},
+			{"ProjectedTexture", "GetPos", Gives(At(1))},
+			{"CEffectData", "SetOrigin", Takes(At(2))},
+			{"CEffectData", "GetOrigin", Gives(At(1))},
+			{"CEffectData", "SetStart", Takes(At(2))},
+			{"CEffectData", "GetStart", Gives(At(1))},
+		};
+
+		/// Libraries, then globals (no table)
+		constexpr Wrapped Functions[] = {
+			{"util", "TraceLine", Trace},
+			{"util", "TraceHull", Trace},
+			{"util", "TraceEntity", Trace},
+			{"util", "PointContents", Takes(At(1))},
+			{"render", "DrawLine", Takes(At(1) | At(2))},
+			{"render", "DrawBox", Takes(At(1))},
+			{"render", "DrawWireframeBox", Takes(At(1))},
+			{"render", "DrawSphere", Takes(At(1))},
+			{"render", "DrawWireframeSphere", Takes(At(1))},
+			{"render", "DrawBeam", Takes(At(1) | At(2))},
+			{"render", "AddBeam", Takes(At(1))},
+			{"render", "DrawSprite", Takes(At(1))},
+			{"render", "DrawQuad", Takes(At(1) | At(2) | At(3) | At(4))},
+			{"render", "DrawQuadEasy", Takes(At(1))},
+			{"render", "SetLightingOrigin", Takes(At(1))},
+			{"render", "ComputeLighting", Takes(At(1))},
+			{"render", "ComputeDynamicLighting", Takes(At(1))},
+			{"render", "GetLightColor", Takes(At(1))},
+			{"cam", "Start", View},
+			{"render", "RenderView", View},
+			{"ents", "FindInSphere", Takes(At(1))},
+			{"ents", "FindInBox", Takes(At(1) | At(2))},
+			{"ents", "FindInCone", Takes(At(1))},
+			{"ents", "FindAlongRay", Takes(At(1) | At(2))},
+			{"sound", "Play", Takes(At(2))},
+			{nullptr, "EyePos", Gives(At(1))},
+			{nullptr, "ParticleEmitter", Takes(At(1))},
+			{nullptr, "EmitSound", Takes(At(2))},
+		};
+
+		/// Hooks C++ runs with positions: which of their arguments are, a table argument with an origin, and whether
+		/// the table they give back has one
+		struct HookSpec
+		{
+			std::string_view name;
+			std::uint8_t arguments = 0;
+			int tableArgument = 0;
+			bool resultOrigin = false;
+		};
+
+		constexpr HookSpec Hooks[] = {
+			{"CalcView", At(2), 0, true},
+			{"CalcVehicleView", 0, 3, true},
+			{"RenderScene", At(1), 0, false},
+			{"PlayerFootstep", At(2), 0, false},
+			{"DrawPhysgunBeam", At(6), 0, false},
+		};
+
+		struct State
+		{
+			ClientBinary binary;
+			std::optional<Detour> detour;
+			using InitLuaClassesFn = void (*)(void* luaInterface);
+			InitLuaClassesFn original = nullptr;
+			std::atomic<lua::lua_State*> client = nullptr;
+		};
+
+		State& Current()
+		{
+			static State state;
+			return state;
+		}
+
+		/// The frame, when it's away from the origin
+		std::optional<math::Vector3d> Moved()
+		{
+			auto frame = engine::ClientFrame();
+			if (!frame || (frame->x == 0.0 && frame->y == 0.0 && frame->z == 0.0))
+				return std::nullopt;
+			return frame;
+		}
+
+		/// Pushes a Vector from outside a wrapper, where its metatable isn't an upvalue
+		void PushVector(const lua::Api& api, lua::lua_State* L, const math::Vector3d& value)
+		{
+			api.getfield(L, lua::RegistryIndex, "Vector");
+			lua::PushVector(api, L, value, api.gettop(L));
+			api.remove(L, -2);
+		}
+
+		/// table[field] += shift, for a Vector field of the table at an absolute index
+		void ShiftField(const lua::Api& api, lua::lua_State* L, int table, const char* field, const math::Vector3d& shift)
+		{
+			if (!field || api.type(L, table) != lua::Table)
+				return;
+			api.getfield(L, table, field);
+			auto vector = lua::VectorRef::At(api, L, -1);
+			api.settop(L, -2);
+			if (!vector)
+				return;
+			PushVector(api, L, vector->Get() + shift);
+			api.setfield(L, table, field);
+		}
+
+		/// Replaces the table at an absolute index with a shallow copy, so the caller's own table isn't changed
+		void CopyTable(const lua::Api& api, lua::lua_State* L, int index)
+		{
+			api.createtable(L, 0, 8);
+			int copy = api.gettop(L);
+			api.pushnil(L);
+			while (api.next(L, index))
+			{
+				api.pushvalue(L, -2);
+				api.insert(L, -2);
+				api.rawset(L, copy);
+			}
+			api.insert(L, index);
+			api.remove(L, index + 1);
+		}
+
+		int PositionsWrapper(lua::lua_State* L)
+		{
+			const auto& api = wrapping::Lua();
+			auto frame = Moved();
+			if (!frame)
+				return wrapping::CallOriginal(L);
+			const auto& spec = *static_cast<const Spec*>(api.touserdata(L, wrapping::Data));
+
+			int arguments = api.gettop(L);
+			for (int i = 1; i <= arguments && i <= 8; ++i)
+			{
+				if (!(spec.arguments & At(i)))
+					continue;
+				if (auto vector = wrapping::VectorArgument(L, i))
+					wrapping::ReplaceVector(L, i, *vector - *frame);
+			}
+			if (spec.argumentFields[0] && arguments >= 1 && api.type(L, 1) == lua::Table)
+			{
+				CopyTable(api, L, 1);
+				for (const auto* field : spec.argumentFields)
+					ShiftField(api, L, 1, field, -*frame);
+			}
+
+			int results = wrapping::CallOriginal(L);
+			for (int i = 1; i <= results && i <= 8; ++i)
+			{
+				if (!(spec.results & At(i)))
+					continue;
+				if (auto vector = wrapping::VectorArgument(L, i))
+					wrapping::ReplaceVector(L, i, *vector + *frame);
+			}
+			if (results >= 1)
+			{
+				for (const auto* field : spec.resultFields)
+					ShiftField(api, L, 1, field, *frame);
+			}
+			return results;
+		}
+
+		/// The double the server sent, while the entity is still there, else where the client has it
+		int GetPosWrapper(lua::lua_State* L)
+		{
+			const auto& api = wrapping::Lua();
+			auto frame = engine::ClientFrame();
+			if (!frame)
+				return wrapping::CallOriginal(L);
+			auto handle = lua::EntityHandleAt(api, L, 1);
+			int results = wrapping::CallOriginal(L);
+			auto vector = results >= 1 ? lua::VectorRef::At(api, L, 1) : std::nullopt;
+			if (!vector)
+				return results;
+			auto position = vector->Get() + *frame;
+			if (handle)
+			{
+				auto received = engine::LastReceivedOrigin(static_cast<int>(*handle & 0x3FFF));
+				if (received && received->world && mirror::SameBits(mirror::Narrow(received->value - *frame), vector->Floats()))
+					position = received->value;
+			}
+			wrapping::ReplaceVector(L, 1, position);
+			return results;
+		}
+
+		/// Per thread, what each call into Lua still has to convert on its way out
+		thread_local std::vector<const HookSpec*> calls;
+
+		const HookSpec* HookNamed(std::string_view name)
+		{
+			for (const auto& hook : Hooks)
+			{
+				if (hook.name == name)
+					return &hook;
+			}
+			return nullptr;
+		}
+
+		/// hook.Call(name, gamemode, ...) from C++
+		void ObserveCall(bool entering, lua::lua_State* L, int arguments)
+		{
+			if (L != Current().client.load())
+				return;
+			const auto* api = lua::LoadedApi();
+			if (!entering)
+			{
+				if (calls.empty())
+					return;
+				const auto* hook = calls.back();
+				calls.pop_back();
+				auto frame = Moved();
+				if (hook && hook->resultOrigin && frame)
+					ShiftField(*api, L, api->gettop(L), "origin", -*frame);
+				return;
+			}
+
+			const HookSpec* hook = nullptr;
+			auto frame = Moved();
+			int name = api->gettop(L) - arguments + 1;
+			if (frame && arguments >= 2 && api->type(L, name) == lua::String && api->type(L, name + 1) == lua::Table)
+			{
+				std::size_t length = 0;
+				const char* text = api->tolstring(L, name, &length);
+				hook = HookNamed({text, length});
+			}
+			calls.push_back(hook);
+			if (!hook)
+				return;
+			// the hook's own arguments come after its name and the gamemode
+			int first = name + 2;
+			for (int i = 1; i <= 8 && first + i - 1 <= api->gettop(L); ++i)
+			{
+				if (!(hook->arguments & At(i)))
+					continue;
+				int index = first + i - 1;
+				if (auto vector = lua::VectorRef::At(*api, L, index))
+				{
+					PushVector(*api, L, vector->Get() + *frame);
+					api->insert(L, index);
+					api->remove(L, index + 1);
+				}
+			}
+			if (hook->tableArgument)
+				ShiftField(*api, L, first + hook->tableArgument - 1, "origin", *frame);
+		}
+
+		std::expected<void, std::string> Install(lua::lua_State* L)
+		{
+			const auto* api = lua::LoadedApi();
+			if (!api)
+				return std::unexpected("lua_shared.dll's API isn't loaded");
+			if (auto vectors = lua::InstallVectorLibrary(*api, L); !vectors)
+				return std::unexpected(std::format("Vector: {}", vectors.error()));
+			if (auto wrapped = wrapping::Wrap(*api, L, "Entity", "GetPos", &GetPosWrapper); !wrapped)
+				return wrapped;
+			int missing = 0;
+			for (const auto& method : Methods)
+			{
+				if (auto wrapped = wrapping::WrapWith(*api, L, method.table, method.field, &PositionsWrapper, &method.spec); !wrapped)
+				{
+					Log::Warning("client lua: not wrapped: {}", wrapped.error());
+					++missing;
+				}
+			}
+			for (const auto& function : Functions)
+			{
+				auto wrapped = function.table
+					? wrapping::WrapLibraryWith(*api, L, function.table, function.field, &PositionsWrapper, &function.spec)
+					: wrapping::WrapGlobalWith(*api, L, function.field, &PositionsWrapper, &function.spec);
+				if (!wrapped)
+				{
+					Log::Warning("client lua: not wrapped: {}", wrapped.error());
+					++missing;
+				}
+			}
+			Log::Info("client lua: world space, {} functions not found", missing);
+			return {};
+		}
+
+		void InitLuaClassesHook(void* luaInterface)
+		{
+			auto& state = Current();
+			state.original(luaInterface);
+			state.client = nullptr;
+			if (!engine::WideOrigins())
+				return;
+			auto* L = lua::StateOf(ReadAt<void*>(state.binary.luaInterfaceGlobal));
+			if (!L)
+				return Log::Warning("client lua: no client lua_State");
+			if (auto installed = Install(L); !installed)
+				return Log::Warning("client lua: {}", installed.error());
+			state.client = L;
+		}
+	}
+
+	std::expected<void, std::string> ClientLuaPatch::Apply(const ModuleImage& image)
+	{
+		auto binary = ClientBinary::Shared(image);
+		if (!binary)
+			return std::unexpected(binary.error());
+		auto& state = Current();
+		state.binary = *binary;
+		auto detour = Detour::Create(reinterpret_cast<void*>(binary->initLuaClasses), reinterpret_cast<void*>(&InitLuaClassesHook));
+		if (!detour)
+			return std::unexpected(detour.error());
+		state.original = detour->Original<State::InitLuaClassesFn>();
+		if (auto enabled = detour->Enable(); !enabled)
+			return enabled;
+		state.detour.emplace(std::move(*detour));
+		lua::SetCallObserver(&ObserveCall);
+		return {};
+	}
+}

@@ -46,6 +46,8 @@ namespace gmx::server::wrapping
 	std::expected<void, std::string> WrapLibraryWith(const lua::Api& api, lua::lua_State* L, const char* library, const char* field,
 		lua::CFunction wrapper, const void* data);
 	std::expected<void, std::string> WrapGlobal(const lua::Api& api, lua::lua_State* L, const char* name, lua::CFunction wrapper);
+	std::expected<void, std::string> WrapGlobalWith(const lua::Api& api, lua::lua_State* L, const char* name, lua::CFunction wrapper,
+		const void* data);
 	/// library.field, as in util.TraceLine
 	std::expected<void, std::string> WrapLibrary(const lua::Api& api, lua::lua_State* L, const char* library, const char* field,
 		lua::CFunction wrapper);

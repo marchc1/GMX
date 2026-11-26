@@ -1,0 +1,22 @@
+#pragma once
+
+#include "gmx/patching/patch.h"
+
+// Client Lua speaks world space, as server Lua does, while the client's C++ works in its frame
+// (client/client_frame_patch.h). On a GMX server the client's Lua state gets GMX's double Vector, and the position
+// functions and hooks it has are wrapped: positions going in have the frame taken off, positions coming out have it
+// put on. A networked entity's position is the double the server sent, while the client still has it there.
+// Hooks are converted where C++ calls them (CalcView, CalcVehicleView, RenderScene, PlayerFootstep,
+// DrawPhysgunBeam), not when Lua runs them itself.
+// Off GMX servers nothing is installed
+
+namespace gmx::client
+{
+	class ClientLuaPatch final : public Patch
+	{
+	public:
+		std::string_view Name() const override { return "client lua world space"; }
+		std::string_view Module() const override { return "client.dll"; }
+		std::expected<void, std::string> Apply(const ModuleImage& image) override;
+	};
+}
