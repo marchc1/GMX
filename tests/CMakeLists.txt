@@ -17,6 +17,7 @@ add_executable(gmx_tests
 	detour_tests.cpp
 	patch_registry_tests.cpp
 	signature_tests.cpp
+	mapbuild/gmxbsp_layout_tests.cpp
 	math/agreement_tests.cpp
 	math/convention_tests.cpp
 	math/precision_tests.cpp
