@@ -23,6 +23,10 @@ namespace gmx::client
 		// ClientFrameStage_t
 		constexpr int FrameStart = 0;
 
+		/// Positions are measured from the frame, so far is only far from the player: the checks for a reasonable
+		/// position (Lua's SetPos, removing "crazy" physics) allow this much from it instead of 16384
+		constexpr float FrameCoordinateLimit = 1 << 20;
+
 		// CInterpolatedVar<Vector>: the value it watches, its ring of { double time, Vector value }, the last networked
 		// value
 		constexpr std::ptrdiff_t HistoryValue = 0x08;
@@ -68,6 +72,7 @@ namespace gmx::client
 			std::optional<Detour> detour;
 			FrameStageFn frameStage = nullptr;
 			std::ptrdiff_t history = -1;
+			float stockCoordinateLimit = 0.0f;
 			/// Where each prediction map's positions are in its packed copies
 			std::unordered_map<const std::byte*, std::vector<std::ptrdiff_t>> predicted;
 			std::mutex mutex;
@@ -278,6 +283,7 @@ namespace gmx::client
 				if (engine::ClientFrame())
 				{
 					engine::SetClientFrame(std::nullopt);
+					*reinterpret_cast<float*>(state.binary.coordinateLimit) = state.stockCoordinateLimit;
 					Log::Info("client frame: off");
 				}
 				return;
@@ -286,6 +292,9 @@ namespace gmx::client
 			if (!frame)
 			{
 				engine::SetClientFrame(math::Vector3d{});
+				auto& limit = *reinterpret_cast<float*>(state.binary.coordinateLimit);
+				state.stockCoordinateLimit = limit;
+				limit = FrameCoordinateLimit;
 				Log::Info("client frame: on, at the origin");
 				return;
 			}

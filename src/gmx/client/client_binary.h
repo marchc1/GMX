@@ -34,6 +34,8 @@ namespace gmx::client
 		std::ptrdiff_t originalData = 0;
 		std::ptrdiff_t intermediateData = 0;
 
+		/// GMod's coordinate limit (16384), which "is this position reasonable" checks scale
+		std::uintptr_t coordinateLimit = 0;
 		/// The global holding the client's IPhysicsEnvironment
 		std::uintptr_t physicsEnvironmentGlobal = 0;
 

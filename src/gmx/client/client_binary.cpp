@@ -43,6 +43,10 @@ namespace gmx::client
 			"48 83 BB ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? 48 8B 03 B2 01 48 8B CB FF 90 ?? ?? ?? ?? 33 FF 48 39 BB";
 		constexpr std::size_t OriginalDataDisplacement = 3;
 		constexpr const char* IntermediateDataPattern = "48 8D B3";
+		// Entity:SetPos: GetVector(2), then the vector against the coordinate limit times 8
+		constexpr const char* CoordinateLimitPattern = "E8 ?? ?? ?? ?? F3 0F 10 05 ?? ?? ?? ?? 48 8B D8 F3 0F 59 05";
+		constexpr std::size_t CoordinateLimitDisplacement = 9;
+
 		// physenv.GetGravity: the client's physenv, then its GetGravity
 		constexpr const char* PhysicsGravityPattern =
 			"48 83 EC 38 48 8B D1 48 8B 49 78 48 8B 01 FF 90 90 01 00 00 48 8B 0D ?? ?? ?? ?? 48 85 C9 75 ?? 33 C0";
@@ -254,6 +258,21 @@ namespace gmx::client
 			return std::unexpected(init.error());
 		binary.initLuaClasses = code + *init;
 		binary.luaInterfaceGlobal = RelativeTarget(binary.initLuaClasses + Signature::Parse(InitLuaClassesPattern)->Size());
+
+		for (auto function : BindingsNamed(image, "SetPos"))
+		{
+			if (!InCode(image, function))
+				continue;
+			auto signature = Signature::Parse(CoordinateLimitPattern);
+			auto found = signature->FindAll({reinterpret_cast<const std::byte*>(function), 0x100});
+			if (found.size() == 1)
+			{
+				binary.coordinateLimit = RelativeTarget(function + found.front() + CoordinateLimitDisplacement);
+				break;
+			}
+		}
+		if (!binary.coordinateLimit)
+			return std::unexpected("no coordinate limit behind Entity:SetPos");
 
 		for (auto function : BindingsNamed(image, "GetGravity"))
 		{
