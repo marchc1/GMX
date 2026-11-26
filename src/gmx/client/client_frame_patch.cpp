@@ -40,6 +40,15 @@ namespace gmx::client
 		/// How far into an entity to look for its origin's history
 		constexpr std::ptrdiff_t HistorySearch = 0x2000;
 
+		// C_RopeKeyframe's rope physics (CBaseRopePhysics): its nodes, how many, its springs, the first two pointing
+		// into the rope itself. A node is { position, previous position, predicted }
+		constexpr std::ptrdiff_t RopeSearchFrom = 0x900;
+		constexpr std::ptrdiff_t RopeSearchTo = 0x3000;
+		constexpr std::ptrdiff_t RopeNodeCount = 0x8;
+		constexpr std::ptrdiff_t RopeSprings = 0x10;
+		constexpr int RopeMaxNodes = 64;
+		constexpr std::size_t RopeNodeSize = 3 * sizeof(math::Vector3f);
+
 		// datamap_t: its fields, how many, its base map. typedescription_t: type, name, offsets (in the entity, packed)
 		constexpr std::ptrdiff_t MapFields = 0x0;
 		constexpr std::ptrdiff_t MapFieldCount = 0x8;
@@ -72,6 +81,7 @@ namespace gmx::client
 			std::optional<Detour> detour;
 			FrameStageFn frameStage = nullptr;
 			std::ptrdiff_t history = -1;
+			std::ptrdiff_t ropeNodes = -1;
 			float stockCoordinateLimit = 0.0f;
 			/// Where each prediction map's positions are in its packed copies
 			std::unordered_map<const std::byte*, std::vector<std::ptrdiff_t>> predicted;
@@ -203,6 +213,47 @@ namespace gmx::client
 			}
 		}
 
+		/// Where a rope keeps its node pointer: a pointer into the rope, a small count, then another pointer into it
+		std::ptrdiff_t RopeNodesOffset(State& state, void* rope)
+		{
+			if (state.ropeNodes >= 0)
+				return state.ropeNodes;
+			auto* base = static_cast<std::byte*>(rope);
+			auto inside = [&](const std::byte* pointer, std::ptrdiff_t after) {
+				return pointer > base + after && pointer < base + RopeSearchTo;
+			};
+			for (std::ptrdiff_t at = RopeSearchFrom; at + RopeSprings + 8 <= RopeSearchTo; at += 8)
+			{
+				auto* nodes = Field<std::byte*>(rope, at);
+				int count = Field<int>(rope, at + RopeNodeCount);
+				auto* springs = Field<std::byte*>(rope, at + RopeSprings);
+				if (inside(nodes, at) && count >= 2 && count <= RopeMaxNodes && inside(springs, at) &&
+					springs >= nodes + count * static_cast<std::ptrdiff_t>(RopeNodeSize))
+				{
+					state.ropeNodes = at;
+					Log::Info("client frame: rope nodes at +{:#x}", at);
+					return at;
+				}
+			}
+			return -1;
+		}
+
+		/// A rope's simulated nodes, which are world points and not its entity's
+		void ShiftRope(State& state, void* rope, const math::Vector3d& delta)
+		{
+			auto at = RopeNodesOffset(state, rope);
+			if (at < 0)
+				return;
+			auto* nodes = Field<std::byte*>(rope, at);
+			int count = Field<int>(rope, at + RopeNodeCount);
+			for (int i = 0; nodes && i < count && i < RopeMaxNodes; ++i)
+			{
+				auto* node = reinterpret_cast<math::Vector3f*>(nodes + i * RopeNodeSize);
+				for (int vector = 0; vector < 3; ++vector)
+					node[vector] = Shifted(node[vector], delta);
+			}
+		}
+
 		bool HasParent(State& state, void* entity)
 		{
 			auto handle = Field<std::uint32_t>(entity, state.binary.moveParent);
@@ -217,14 +268,22 @@ namespace gmx::client
 			const auto& b = state.binary;
 			if (HasParent(state, entity))
 				return;
-			if (auto history = HistoryOffset(state, entity); history >= 0)
-				ShiftHistory(static_cast<std::byte*>(entity) + history, delta);
-			ShiftPrediction(state, entity, delta);
+			// What the client has may be the float of a far world position, from before the frame came out to it. The
+			// server's double puts the network origin exactly in the new frame, and the rest moves with it
+			auto shift = delta;
 			if (auto received = engine::LastReceivedOrigin(index); received && received->world && received->field > 0)
-				Field<math::Vector3f>(entity, received->field) = mirror::Narrow(received->value - frame);
+			{
+				auto& network = Field<math::Vector3f>(entity, received->field);
+				auto exact = mirror::Narrow(received->value - frame);
+				shift = delta - (math::Vector3d(exact) - math::Vector3d(Shifted(network, delta)));
+				network = exact;
+			}
+			if (auto history = HistoryOffset(state, entity); history >= 0)
+				ShiftHistory(static_cast<std::byte*>(entity) + history, shift);
+			ShiftPrediction(state, entity, shift);
 			if (Field<bool>(entity, b.renderOriginSet))
 				Field<math::Vector3f>(entity, b.renderOrigin) = Shifted(Field<math::Vector3f>(entity, b.renderOrigin), delta);
-			auto local = Shifted(Field<math::Vector3f>(entity, b.localOrigin), delta);
+			auto local = Shifted(Field<math::Vector3f>(entity, b.localOrigin), shift);
 			reinterpret_cast<SetLocalOriginFn>(b.setLocalOrigin)(entity, &local);
 		}
 
@@ -261,6 +320,8 @@ namespace gmx::client
 				if (!entity || !platform::DerivesFrom(entity, "C_BaseEntity"))
 					continue;
 				ShiftEntity(state, entity, index, to, delta);
+				if (platform::DerivesFrom(entity, "C_RopeKeyframe"))
+					ShiftRope(state, entity, delta);
 				++shifted;
 			}
 			int objects = ShiftPhysics(state, delta);
