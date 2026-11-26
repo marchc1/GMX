@@ -18,7 +18,9 @@
 #include "gmx/vphysics/vphysics_patch.h"
 
 #include <charconv>
+#include <cmath>
 #include <chrono>
+#include <limits>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -174,6 +176,46 @@ namespace gmx::server
 			return std::nullopt;
 		}
 
+		/// CBaseEntity::VPhysicsGetObjectList: a ragdoll's bones in its m_ragPos order
+		constexpr int ObjectListSlot = 169;
+		constexpr int MaxRagdollBones = 32;
+		constexpr std::string_view RagdollBones = "m_ragPos[";
+
+		/// The double on the axes where the float is a coarse step of it, the float where it's finer than the difference
+		std::optional<math::Vector3d> Merged(const math::Vector3d& value, const math::Vector3f& floats)
+		{
+			const float axes[3] = {floats.x, floats.y, floats.z};
+			math::Vector3d merged;
+			for (int axis = 0; axis < 3; ++axis)
+			{
+				double step = std::nextafter(axes[axis], std::numeric_limits<float>::infinity()) - axes[axis];
+				bool coarse = std::abs(value[axis] - axes[axis]) <= 2.0 * step;
+				merged[axis] = coarse ? value[axis] : axes[axis];
+			}
+			return merged;
+		}
+
+		/// The double of an entity's physics object, while the floats are what vphysics gave for it. A ragdoll's other
+		/// bones are worked out from their parent's float matrix: they get the double where the float is too coarse
+		/// to tell them from it
+		std::optional<math::Vector3d> PhysicsDouble(std::byte* entity, int index, const math::Vector3f& floats, bool derived = false)
+		{
+			auto objects = vphysics::DoublePhysicsObjects();
+			if (index < 0 || index >= MaxRagdollBones || !objects)
+				return std::nullopt;
+			using ObjectListFn = int (*)(void* entity, void** list, int max);
+			void* list[MaxRagdollBones] = {};
+			int count = (*reinterpret_cast<ObjectListFn**>(entity))[ObjectListSlot](entity, list, MaxRagdollBones);
+			if (index >= count || !list[index])
+				return std::nullopt;
+			auto value = objects->GetPosition(static_cast<vphysics::GamePhysicsObject*>(list[index])).position;
+			if (derived)
+				return Merged(value, floats);
+			if (!mirror::SameBits(mirror::Narrow(value), floats))
+				return std::nullopt;
+			return value;
+		}
+
 		/// What a wide m_vecOrigin sends for an entity: its double, where the floats are its unparented origin
 		std::optional<engine::SentOrigin> NetworkedOrigin(int index, const math::Vector3f& floats)
 		{
@@ -190,17 +232,21 @@ namespace gmx::server
 				sent.world = false;
 				return sent;
 			}
+			std::optional<math::Vector3d> tracked;
 			if (entities.Origins().Tracks(entities.AbsOrigin(entity)) && mirror::SameBits(*entities.AbsOrigin(entity), floats))
-				sent.value = entities.Origin(entity);
+				tracked = entities.Origin(entity);
+			// a double that's only the float is one game code wrote: a moving ragdoll sets its origin to its first
+			// bone's float, and its physics object has the double
+			if (tracked && *tracked != math::Vector3d(floats))
+				sent.value = *tracked;
+			else if (auto physics = PhysicsDouble(entity, 0, floats))
+				sent.value = *physics;
+			else if (tracked)
+				sent.value = *tracked;
 			return sent;
 		}
 
-		/// CBaseEntity::VPhysicsGetObjectList: a ragdoll's bones in its m_ragPos order
-		constexpr int ObjectListSlot = 169;
-		constexpr int MaxRagdollBones = 32;
-		constexpr std::string_view RagdollBones = "m_ragPos[";
-
-		/// A ragdoll bone's double, while its floats are still what vphysics gave
+		/// A ragdoll bone's double
 		std::optional<math::Vector3d> NetworkedField(const std::byte* object, std::string_view prop, const math::Vector3f& floats)
 		{
 			if (!prop.starts_with(RagdollBones))
@@ -210,21 +256,9 @@ namespace gmx::server
 				digits.remove_prefix(1);
 			int index = -1;
 			std::from_chars(digits.data(), digits.data() + digits.size(), index);
-			auto objects = vphysics::DoublePhysicsObjects();
-			if (index < 0 || index >= MaxRagdollBones || !objects)
-				return std::nullopt;
-
-			using ObjectListFn = int (*)(void* entity, void** list, int max);
-			auto* entity = const_cast<std::byte*>(object);
-			void* list[MaxRagdollBones] = {};
-			int count = (*reinterpret_cast<ObjectListFn**>(entity))[ObjectListSlot](entity, list, MaxRagdollBones);
-			if (index >= count || !list[index])
-				return std::nullopt;
-			auto value = objects->GetPosition(static_cast<vphysics::GamePhysicsObject*>(list[index])).position;
-			if (!mirror::SameBits(mirror::Narrow(value), floats))
-				return std::nullopt;
-			return value;
+			return PhysicsDouble(const_cast<std::byte*>(object), index, floats, true);
 		}
+
 
 		void StartMonitor(State& state)
 		{
