@@ -1,5 +1,6 @@
 #include "gmx/server/lua_stored_vectors.h"
 
+#include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/lua/userdata.h"
 #include "gmx/mirror/mirror.h"
 #include "gmx/server/entities.h"
@@ -11,6 +12,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 
 namespace gmx::server
@@ -122,6 +124,9 @@ namespace gmx::server
 			if (kept.size() >= MaxKept)
 				kept.clear();
 			kept[*slot] = {floats, *value};
+			// what an effect is played with goes out as its floats
+			if (std::string_view(store.meta) == "CEffectData")
+				engine::NoteSentDouble(*value);
 			return results;
 		}
 

@@ -66,6 +66,7 @@ TEST_F(ShippedEngine, FindsThePvsChecks)
 	ASSERT_TRUE(sites) << sites.error();
 	EXPECT_EQ(sites->originInPvs - image_.base, 0x173D10u);
 	EXPECT_EQ(sites->boxInPvs - image_.base, 0x173D80u);
+	EXPECT_EQ(sites->recipients - image_.base, 0x165590u);
 }
 
 TEST_F(ShippedEngine, FindsTheTraceClipAndWorldTrace)

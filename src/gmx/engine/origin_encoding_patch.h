@@ -8,8 +8,11 @@
 
 // Entity origins go to clients as the m_vecOrigin send prop, in Source's coord encoding: clamped to +-16384, and
 // from the entity's float anyway. Between GMX peers each axis goes as a raw double instead (wide origins).
-// - The engine's DPT_Vector encoder, decoder, delta compare, zero test and skip are replaced, for props named
-//   m_vecOrigin only and only while wide. Send table definitions and their CRC stay stock.
+// - The engine's DPT_Vector and DPT_Float encoders, decoders, delta compares, zero tests and skips are replaced for
+//   position props only, by name, and only while wide: m_vecOrigin, effect data's m_vOrigin[i] and m_vStart, temp
+//   entities' points, ragdoll bones. Send table definitions and their CRC stay stock.
+// - Temp entities are encoded as they're played, in whatever entity frame the server is in: their floats are
+//   relative to it. Outside frames a position Lua kept the double of is sent as that double.
 // - The server sends an entity's double where the prop holds its unparented origin, and the prop's floats otherwise,
 //   with a bit for whether it's a world position (not relative to a parent).
 // - The client narrows world positions into its frame (engine/double_queries.h) and keeps the double it got for
@@ -26,8 +29,8 @@ namespace gmx::engine
 		bool world = true;
 	};
 
-	/// What goes out for an entity's origin floats, by entity index. Set by the server module
-	using OriginProvider = SentOrigin (*)(int entityIndex, const math::Vector3f& floats);
+	/// What goes out for an entity's origin floats, by entity index, if it's an entity's. Set by the server module
+	using OriginProvider = std::optional<SentOrigin> (*)(int entityIndex, const math::Vector3f& floats);
 	void SetOriginProvider(OriginProvider provider);
 
 	void SetWideOrigins(bool wide);
@@ -47,6 +50,10 @@ namespace gmx::engine
 	std::optional<ReceivedOrigin> LastReceivedOrigin(int entityIndex);
 	/// Client: the floats again, for a new client frame
 	void RenarrowReceived();
+
+	/// Server: a position Lua or game code has the double of, for the effects and temp entities that send its floats
+	/// soon after
+	void NoteSentDouble(const math::Vector3d& value);
 
 	class OriginEncodingPatch final : public Patch
 	{

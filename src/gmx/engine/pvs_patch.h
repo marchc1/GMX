@@ -10,7 +10,8 @@
 // Outside the map's bounds is open space: in the world, a point or box there in every PVS, and a cluster asked for
 // from out there sees everything.
 // In a query frame the points given are relative to it, and go to the BSP as world.
-// NOTE: what the engine sends to clients uses PVS on its own path, left for the client step
+// Sounds and temp entities go to whoever's PAS or PVS holds where they're played: from outside the map, everyone.
+// Which entities go to which client is server/transmit_patch.h
 
 namespace gmx::engine
 {
@@ -21,6 +22,8 @@ namespace gmx::engine
 		std::uintptr_t pvsForCluster = 0;
 		std::uintptr_t originInPvs = 0;
 		std::uintptr_t boxInPvs = 0;
+		/// SV_DetermineMulticastRecipients, behind CVEngineServer::Message_DetermineMulticastRecipients
+		std::uintptr_t recipients = 0;
 
 		static std::expected<PvsSites, std::string> Locate(const ModuleImage& image);
 	};
