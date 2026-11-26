@@ -586,9 +586,108 @@ void CalcPAS (void)
 
 
 
+//-----------------------------------------------------------------------------
+// GMX: the BSP data vvis works on besides the portals: the leafs, and the water faces' bounds for
+// the distances to water. A stock map fills it from bsplib's arrays, a GMX map from gmxbsplib's
+// records, positions in double
+//-----------------------------------------------------------------------------
+struct visleaf_t
+{
+	int				contents;
+	int				cluster;
+	int				flags;
+	int				leafWaterDataID;
+	unsigned int	firstleafface;
+	unsigned int	numleaffaces;
+	DVector			mins, maxs;
+};
+
+static CUtlVector<visleaf_t> s_VisLeafs;
+static gmxbsp::Map *s_pGMXMap = NULL;
+static CUtlVector<int> s_GMXSurfEdges;
+
+static int VisNumLeafs()
+{
+	return s_VisLeafs.Count();
+}
+
+static void LoadVisLeafsFromStock()
+{
+	s_VisLeafs.SetCount( numleafs );
+	for ( int i = 0; i < numleafs; i++ )
+	{
+		const dleaf_t &d = dleafs[i];
+		visleaf_t &l = s_VisLeafs[i];
+		l.contents = d.contents;
+		l.cluster = d.cluster;
+		l.flags = d.flags;
+		l.leafWaterDataID = d.leafWaterDataID;
+		l.firstleafface = d.firstleafface;
+		l.numleaffaces = d.numleaffaces;
+		l.mins.Init( d.mins[0], d.mins[1], d.mins[2] );
+		l.maxs.Init( d.maxs[0], d.maxs[1], d.maxs[2] );
+	}
+}
+
+static void LoadVisLeafsFromGMX( const gmxbsp::Map &map )
+{
+	s_VisLeafs.SetCount( (int)map.leafs.size() );
+	for ( int i = 0; i < s_VisLeafs.Count(); i++ )
+	{
+		const gmxbsp::Leaf &g = map.leafs[i];
+		visleaf_t &l = s_VisLeafs[i];
+		l.contents = g.contents;
+		l.cluster = g.cluster;
+		l.flags = g.flags;
+		l.leafWaterDataID = g.leafWaterDataID;
+		l.firstleafface = g.firstleafface;
+		l.numleaffaces = g.numleaffaces;
+		l.mins.Init( g.mins[0], g.mins[1], g.mins[2] );
+		l.maxs.Init( g.maxs[0], g.maxs[1], g.maxs[2] );
+	}
+	const gmxbsp::Bytes &surfedges = map.stock[LUMP_SURFEDGES].data;
+	s_GMXSurfEdges.SetCount( (int)( surfedges.size() / sizeof( int ) ) );
+	if ( s_GMXSurfEdges.Count() )
+		memcpy( s_GMXSurfEdges.Base(), surfedges.data(), s_GMXSurfEdges.Count() * sizeof( int ) );
+}
+
+static int VisLeafFace( unsigned int i )
+{
+	return s_pGMXMap ? (int)s_pGMXMap->leafFaces[i] : dleaffaces[i];
+}
+
+static bool VisFaceIsWater( int faceID )
+{
+	int texinfoID = s_pGMXMap ? s_pGMXMap->faces[faceID].texinfo : dfaces[faceID].texinfo;
+	if ( texinfoID == -1 )
+		return false;
+	int flags = s_pGMXMap ? s_pGMXMap->texinfo[texinfoID].flags : texinfo[texinfoID].flags;
+	return ( flags & SURF_WARP ) != 0;
+}
+
 static void GetBoundsForFace( int faceID, DVector &faceMin, DVector &faceMax )
 {
 	ClearBounds( faceMin, faceMax );
+	if ( s_pGMXMap )
+	{
+		const gmxbsp::Face &f = s_pGMXMap->faces[faceID];
+		for( int i = f.firstedge; i < f.firstedge + f.numedges; i++ )
+		{
+			int edgeID = s_GMXSurfEdges[i];
+			if( edgeID < 0 )
+			{
+				edgeID = -edgeID;
+			}
+			const gmxbsp::Edge &e = s_pGMXMap->edges[edgeID];
+			for ( int k = 0; k < 2; k++ )
+			{
+				const double *p = s_pGMXMap->vertexes[e.v[k]].point;
+				AddPointToBounds( DVector( p[0], p[1], p[2] ), faceMin, faceMax );
+			}
+		}
+		return;
+	}
+
 	dface_t *pFace = &dfaces[faceID];
 	int i;
 	for( i = pFace->firstedge; i < pFace->firstedge + pFace->numedges; i++ )
@@ -603,6 +702,31 @@ static void GetBoundsForFace( int faceID, DVector &faceMin, DVector &faceMax )
 		dvertex_t *pVert1 = &dvertexes[pEdge->v[1]];
 		AddPointToBounds( ToDVector( pVert0->point ), faceMin, faceMax );
 		AddPointToBounds( ToDVector( pVert1->point ), faceMin, faceMax );
+	}
+}
+
+// bsplib's BuildClusterTable, from the leaf view
+static void BuildVisClusterTable()
+{
+	if ( !s_pGMXMap )
+	{
+		BuildClusterTable();
+		return;
+	}
+	g_ClusterLeaves.SetCount( dvis->numclusters );
+	CUtlVector<int> leafList;
+	for ( int i = 0; i < dvis->numclusters; i++ )
+	{
+		leafList.RemoveAll();
+		for ( int j = 0; j < VisNumLeafs(); j++ )
+		{
+			if ( s_VisLeafs[j].cluster == i )
+				leafList.AddToTail( j );
+		}
+		g_ClusterLeaves[i].leafCount = leafList.Count();
+		g_ClusterLeaves[i].leafs.RemoveAll();
+		if ( leafList.Count() )
+			g_ClusterLeaves[i].leafs.CopyArray( leafList.Base(), leafList.Count() );
 	}
 }
 
@@ -647,11 +771,11 @@ static double CalcDistanceFromLeafToWater( int leafNum )
 	int j, k;
 
 	// If we know that this one doesn't see a water surface then don't bother doing anything.
-	if( ((dleafs[leafNum].contents & CONTENTS_TESTFOGVOLUME) == 0) && ( dleafs[leafNum].leafWaterDataID == -1 ) )
+	if( ((s_VisLeafs[leafNum].contents & CONTENTS_TESTFOGVOLUME) == 0) && ( s_VisLeafs[leafNum].leafWaterDataID == -1 ) )
 		return 65535; // FIXME: make a define for this.
-	
+
 	// First get the vis data..
-	int cluster = dleafs[leafNum].cluster;
+	int cluster = s_VisLeafs[leafNum].cluster;
 	if (cluster < 0)
 		return 65535; // FIXME: make a define for this.
 	
@@ -659,14 +783,8 @@ static double CalcDistanceFromLeafToWater( int leafNum )
 	
 	double minDist = 65535.0; // FIXME: make a define for this.
 
-	DVector leafMin, leafMax;
-
-	leafMin[0] = ( double )dleafs[leafNum].mins[0];
-	leafMin[1] = ( double )dleafs[leafNum].mins[1];
-	leafMin[2] = ( double )dleafs[leafNum].mins[2];
-	leafMax[0] = ( double )dleafs[leafNum].maxs[0];
-	leafMax[1] = ( double )dleafs[leafNum].maxs[1];
-	leafMax[2] = ( double )dleafs[leafNum].maxs[2];
+	DVector leafMin = s_VisLeafs[leafNum].mins;
+	DVector leafMax = s_VisLeafs[leafNum].maxs;
 
 /*
 	CUtlVector<listplane_t> temp;
@@ -705,21 +823,16 @@ static double CalcDistanceFromLeafToWater( int leafNum )
 			int nClusterLeaf = g_ClusterLeaves[j].leafs[k];
 			
 			// Don't bother testing the ones that don't see a water boundary.
-			if( ((dleafs[nClusterLeaf].contents & CONTENTS_TESTFOGVOLUME) == 0) && ( dleafs[nClusterLeaf].leafWaterDataID == -1 ) )
-				continue;	
+			if( ((s_VisLeafs[nClusterLeaf].contents & CONTENTS_TESTFOGVOLUME) == 0) && ( s_VisLeafs[nClusterLeaf].leafWaterDataID == -1 ) )
+				continue;
 
-			// Find the minimum distance between each surface on the boundary of the leaf 
+			// Find the minimum distance between each surface on the boundary of the leaf
 			// that we have the pvs for and each water surface in the leaf that we are testing.
-			int nFirstFaceID = dleafs[nClusterLeaf].firstleafface;
-			for( int leafFaceID = 0; leafFaceID < dleafs[nClusterLeaf].numleaffaces; ++leafFaceID )
+			unsigned int nFirstFaceID = s_VisLeafs[nClusterLeaf].firstleafface;
+			for( unsigned int leafFaceID = 0; leafFaceID < s_VisLeafs[nClusterLeaf].numleaffaces; ++leafFaceID )
 			{
-				int faceID = dleaffaces[nFirstFaceID + leafFaceID];
-				dface_t *pFace = &dfaces[faceID];
-				if( pFace->texinfo == -1 )
-					continue;
-
-				texinfo_t *pTexInfo = &texinfo[pFace->texinfo];
-				if( pTexInfo->flags & SURF_WARP )
+				int faceID = VisLeafFace( nFirstFaceID + leafFaceID );
+				if( VisFaceIsWater( faceID ) )
 				{
 					// Woo hoo!!!  We found a water face.
 					// compare the bounding box of the face with the bounding
@@ -746,7 +859,7 @@ static double CalcDistanceFromLeafToWater( int leafNum )
 static void CalcDistanceFromLeavesToWater( void )
 {
 	int i;
-	for( i = 0; i < numleafs; i++ )
+	for( i = 0; i < VisNumLeafs(); i++ )
 	{
 		g_LeafMinDistToWater[i] = ( unsigned short )CalcDistanceFromLeafToWater( i );
 	}
@@ -762,37 +875,37 @@ static void CalcVisibleFogVolumes()
 	int i, j, k;
 
 	// Clear the contents flags for water testing
-	for (i = 0; i < numleafs; ++i)
+	for (i = 0; i < VisNumLeafs(); ++i)
 	{
-		dleafs[i].contents &= ~CONTENTS_TESTFOGVOLUME;
+		s_VisLeafs[i].contents &= ~CONTENTS_TESTFOGVOLUME;
 		g_LeafMinDistToWater[i] = 65535;
 	}
 
-	for (i = 0; i < numleafs; ++i)
+	for (i = 0; i < VisNumLeafs(); ++i)
 	{
 		// If we've already discovered that this leaf needs testing,
 		// no need to go through the work again...
-		if (dleafs[i].contents & CONTENTS_TESTFOGVOLUME)
+		if (s_VisLeafs[i].contents & CONTENTS_TESTFOGVOLUME)
 		{
-			Assert((dleafs[i].contents & (CONTENTS_SLIME | CONTENTS_WATER)) == 0);
+			Assert((s_VisLeafs[i].contents & (CONTENTS_SLIME | CONTENTS_WATER)) == 0);
 			continue;
 		}
 
 		// Don't bother checking fog volumes from solid leaves
-		if (dleafs[i].contents & CONTENTS_SOLID)
+		if (s_VisLeafs[i].contents & CONTENTS_SOLID)
 			continue;
 
 		// Look only for leaves which are visible from leaves that have fluid in them.
-		if ( dleafs[i].leafWaterDataID == -1 )
+		if ( s_VisLeafs[i].leafWaterDataID == -1 )
 			continue;
 
 		// Don't bother about looking from CONTENTS_SLIME; we're not going to treat that as interesting.
 		// because slime is opaque
-		if ( dleafs[i].contents & CONTENTS_SLIME )
+		if ( s_VisLeafs[i].contents & CONTENTS_SLIME )
 			continue;
 
 		// First get the vis data..
-		int cluster = dleafs[i].cluster;
+		int cluster = s_VisLeafs[i].cluster;
 		if (cluster < 0)
 			continue;
 
@@ -815,16 +928,16 @@ static void CalcVisibleFogVolumes()
 				int nClusterLeaf = g_ClusterLeaves[j].leafs[k];
 
 				// Don't bother checking fog volumes from solid leaves
-				if ( dleafs[nClusterLeaf].contents & CONTENTS_SOLID )
+				if ( s_VisLeafs[nClusterLeaf].contents & CONTENTS_SOLID )
 					continue;
 
 				// Don't bother checking from any leaf that's got fluid in it
-				if ( dleafs[nClusterLeaf].leafWaterDataID != -1 )
+				if ( s_VisLeafs[nClusterLeaf].leafWaterDataID != -1 )
 					continue;
 
 				// Here, we've found a case where a non-liquid leaf is visible from a liquid leaf
 				// So, in this case, we have to do the expensive test during rendering.
-				dleafs[nClusterLeaf].contents |= CONTENTS_TESTFOGVOLUME;
+				s_VisLeafs[nClusterLeaf].contents |= CONTENTS_TESTFOGVOLUME;
 			}
 		}
 	}
@@ -856,9 +969,9 @@ double DetermineVisRadius( )
 
 void MarkLeavesAsRadial()
 {
-	for ( int i = 0; i < numleafs; i++ )
+	for ( int i = 0; i < VisNumLeafs(); i++ )
 	{
-		dleafs[i].flags |= LEAF_FLAGS_RADIAL;
+		s_VisLeafs[i].flags |= LEAF_FLAGS_RADIAL;
 	}
 }
 
@@ -988,18 +1101,15 @@ void PrintUsage( int argc, char **argv )
 
 
 //-----------------------------------------------------------------------------
-// GMX: a GMX map goes through gmxbsplib. It's narrowed, rounding, to a stock file vvis loads as
-// always, and only vvis's lumps go back into the GMX map: VISIBILITY, the leafs' contents and
-// flags, and LEAFMINDISTTOWATER
+// GMX: a GMX map is read through gmxbsplib into the leaf view, and only vvis's lumps go back:
+// VISIBILITY, the leafs' contents and flags, and LEAFMINDISTTOWATER
 //-----------------------------------------------------------------------------
-static gmxbsp::Map *s_pGMXMap = NULL;
-static char s_szGMXStockFile[1024];
-
 static void LoadMapFile( const char *pMapFile )
 {
 	if ( gmxbsp::DetectFile( pMapFile ) != gmxbsp::Format::Gmx )
 	{
 		LoadBSPFile( pMapFile );
+		LoadVisLeafsFromStock();
 		return;
 	}
 
@@ -1007,39 +1117,50 @@ static void LoadMapFile( const char *pMapFile )
 	s_pGMXMap = new gmxbsp::Map;
 	if ( !gmxbsp::Load( pMapFile, *s_pGMXMap, &error ) )
 		Error( "GMX: %s: %s\n", pMapFile, error.c_str() );
-	V_snprintf( s_szGMXStockFile, sizeof( s_szGMXStockFile ), "%s.vvis_stock.bsp", pMapFile );
-	if ( !gmxbsp::WriteStock( s_szGMXStockFile, *s_pGMXMap, true, &error ) )
-		Error( "GMX: %s doesn't narrow for vvis: %s\n", pMapFile, error.c_str() );
+	if ( s_pGMXMap->leafs.size() > MAX_MAP_LEAFS )
+		Error( "GMX: %d leafs, vvis holds %d\n", (int)s_pGMXMap->leafs.size(), MAX_MAP_LEAFS );
+	LoadVisLeafsFromGMX( *s_pGMXMap );
+
+	const gmxbsp::Bytes &ents = s_pGMXMap->stock[LUMP_ENTITIES].data;
+	dentdata.SetCount( (int)ents.size() );
+	if ( !ents.empty() )
+		memcpy( dentdata.Base(), ents.data(), ents.size() );
 	Msg( "GMX: read %s through gmxbsplib\n", pMapFile );
-	LoadBSPFile( s_szGMXStockFile );
+}
+
+static bool IsMapEmpty()
+{
+	if ( s_pGMXMap )
+		return s_pGMXMap->nodes.empty() || s_pGMXMap->faces.empty();
+	return numnodes == 0 || numfaces == 0;
 }
 
 static void WriteMapFile( const char *pMapFile )
 {
 	if ( !s_pGMXMap )
 	{
+		for ( int i = 0; i < VisNumLeafs(); i++ )
+		{
+			dleafs[i].contents = s_VisLeafs[i].contents;
+			dleafs[i].flags = s_VisLeafs[i].flags;
+		}
 		WriteBSPFile( pMapFile );
 		return;
 	}
 
-	WriteBSPFile( s_szGMXStockFile );
-	std::string error;
-	gmxbsp::Map vis;
-	if ( !gmxbsp::Load( s_szGMXStockFile, vis, &error ) )
-		Error( "GMX: %s: %s\n", s_szGMXStockFile, error.c_str() );
-	if ( vis.leafs.size() != s_pGMXMap->leafs.size() )
-		Error( "GMX: vvis wrote %d leafs for %d\n", (int)vis.leafs.size(), (int)s_pGMXMap->leafs.size() );
-
-	s_pGMXMap->stock[LUMP_VISIBILITY] = vis.stock[LUMP_VISIBILITY];
-	for ( size_t i = 0; i < vis.leafs.size(); i++ )
+	s_pGMXMap->stock[LUMP_VISIBILITY].data.assign( dvisdata, dvisdata + visdatasize );
+	for ( int i = 0; i < VisNumLeafs(); i++ )
 	{
-		s_pGMXMap->leafs[i].contents = vis.leafs[i].contents;
-		s_pGMXMap->leafs[i].flags = vis.leafs[i].flags;
+		s_pGMXMap->leafs[i].contents = s_VisLeafs[i].contents;
+		s_pGMXMap->leafs[i].flags = (short)s_VisLeafs[i].flags;
 	}
-	s_pGMXMap->leafMinDistToWater = vis.leafMinDistToWater;
+	s_pGMXMap->leafMinDistToWater.resize( VisNumLeafs() );
+	for ( int i = 0; i < VisNumLeafs(); i++ )
+		s_pGMXMap->leafMinDistToWater[i] = g_LeafMinDistToWater[i];
+
+	std::string error;
 	if ( !gmxbsp::Write( pMapFile, *s_pGMXMap, &error ) )
 		Error( "GMX: %s\n", error.c_str() );
-	remove( s_szGMXStockFile );
 	Msg( "GMX: wrote %s\n", pMapFile );
 }
 
@@ -1101,7 +1222,7 @@ int RunVVis( int argc, char **argv )
 
 	Msg ("reading %s\n", mapFile);
 	LoadMapFile (mapFile);
-	if (numnodes == 0 || numfaces == 0)
+	if (IsMapEmpty())
 		Error ("Empty map");
 	ParseEntities ();
 
@@ -1143,7 +1264,7 @@ int RunVVis( int argc, char **argv )
 
 		// We need a mapping from cluster to leaves, since the PVS
 		// deals with clusters for both CalcVisibleFogVolumes and
-		BuildClusterTable();
+		BuildVisClusterTable();
 
 		CalcVisibleFogVolumes();
 		CalcDistanceFromLeavesToWater();
