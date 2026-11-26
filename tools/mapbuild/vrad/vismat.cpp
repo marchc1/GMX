@@ -38,9 +38,13 @@ public:
 	CTransferMaker( transfer_t *all_transfers );
 	~CTransferMaker();
 
-	FORCEINLINE void TestMakeTransfer( Vector start, Vector stop, int ndxShooter, int ndxReciever )
+	// start and stop in frame coordinates
+	FORCEINLINE void TestMakeTransfer( const DVector &frame, Vector start, Vector stop, int ndxShooter, int ndxReciever )
 	{
-		g_RtEnv.AddToRayStream( m_RayStream, start, stop, &m_pResults[m_nTests] );
+		if ( g_TraceWorld.CellCount() == 1 && g_TraceWorld.CellOrigin( 0 ) == frame )
+			g_TraceWorld.CellEnv( 0 )->AddToRayStream( m_RayStream, start, stop, &m_pResults[m_nTests] );
+		else
+			g_TraceWorld.TraceSingleRay( frame, start, stop, &m_pResults[m_nTests] );
 		m_pShooterPatches[m_nTests] = ndxShooter;
 		m_pRecieverPatches[m_nTests] = ndxReciever;
 		++m_nTests;
@@ -75,7 +79,8 @@ CTransferMaker::~CTransferMaker()
 
 void CTransferMaker::Finish()
 {
-	g_RtEnv.FinishRayStream( m_RayStream );
+	if ( g_TraceWorld.CellCount() )
+		g_TraceWorld.CellEnv( 0 )->FinishRayStream( m_RayStream );
 	for ( int i = 0; i < m_nTests; ++i )
 	{
 		if ( m_pResults[i].HitID == -1 || m_pResults[i].HitDistance >= m_pResults[i].ray_length )
@@ -87,7 +92,7 @@ void CTransferMaker::Finish()
 }
 
 
-dleaf_t* PointInLeaf (int iNode, Vector const& point)
+static dleaf_t* PointInLeaf (int iNode, const DVector &frame, bool bLocal, Vector const& point)
 {
 	if ( iNode < 0 )
 		return &dleafs[ (-1-iNode) ];
@@ -95,34 +100,35 @@ dleaf_t* PointInLeaf (int iNode, Vector const& point)
 	dnode_t *node = &dnodes[iNode];
 	dplane_t *plane = &dplanes[ node->planenum ];
 
-	float dist = DotProduct (point, plane->normal) - plane->dist;
+	float planeDist = bLocal ? LocalPlaneDist( node->planenum, frame ) : plane->dist;
+	float dist = DotProduct (point, plane->normal) - planeDist;
 	if ( dist > TEST_EPSILON )
 	{
-		return PointInLeaf( node->children[0], point );
+		return PointInLeaf( node->children[0], frame, bLocal, point );
 	}
 	else if ( dist < -TEST_EPSILON )
 	{
-		return PointInLeaf( node->children[1], point );
+		return PointInLeaf( node->children[1], frame, bLocal, point );
 	}
 	else
 	{
-		dleaf_t *pTest = PointInLeaf( node->children[0], point );
+		dleaf_t *pTest = PointInLeaf( node->children[0], frame, bLocal, point );
 		if ( pTest->cluster != -1 )
 			return pTest;
 
-		return PointInLeaf( node->children[1], point );
+		return PointInLeaf( node->children[1], frame, bLocal, point );
 	}
 }
 
 
-int ClusterFromPoint( Vector const& point )
+int ClusterFromPoint( const DVector &frame, Vector const& point )
 {
-	dleaf_t *leaf = PointInLeaf( 0, point );
+	dleaf_t *leaf = PointInLeaf( 0, frame, g_bWorldOffset || frame != DVector( 0, 0, 0 ), point );
 	
 	return leaf->cluster;
 }
 
-void PvsForOrigin (Vector& org, byte *pvs)
+void PvsForOrigin (const DVector &frame, Vector& org, byte *pvs)
 {
 	int visofs;
 	int cluster;
@@ -133,7 +139,7 @@ void PvsForOrigin (Vector& org, byte *pvs)
 		return;
 	}
 
-	cluster = ClusterFromPoint( org );
+	cluster = ClusterFromPoint( frame, org );
 	if ( cluster < 0 )
 	{
 		visofs = -1;
@@ -167,7 +173,7 @@ void TestPatchToPatch( int ndxPatch1, int ndxPatch2, int head, transfer_t *trans
 	{
 		// check to see if we should use a child node instead
 
-		VectorSubtract( patch->origin, patch2->origin, tmp );
+		VectorSubtract( patch->origin, PatchOrigin( patch2, PatchFrame( patch ) ), tmp );
 		// SQRT( 1/4 )
 		// FIXME: should be based on form-factor (ie. include visible angle, etc)
 		if ( DotProduct(tmp, tmp) * 0.0625 < patch2->area )
@@ -182,13 +188,15 @@ void TestPatchToPatch( int ndxPatch1, int ndxPatch2, int head, transfer_t *trans
 	// if bit has not already been set
 	//  && v2 is not behind light plane
 	//  && v2 is visible from v1
-	if ( DotProduct( patch2->origin, patch->normal ) > patch->planeDist + PLANE_TEST_EPSILON )
+	const DVector &frame = PatchFrame( patch );
+	Vector origin2 = PatchOrigin( patch2, frame );
+	if ( DotProduct( origin2, patch->normal ) > patch->planeDist + PLANE_TEST_EPSILON )
 	{
 		// push out origins from face so that don't intersect their owners
 		Vector p1, p2;
 		VectorAdd( patch->origin, patch->normal, p1 );
-		VectorAdd( patch2->origin, patch2->normal, p2 );
-		transferMaker.TestMakeTransfer( p1, p2, ndxPatch1, ndxPatch2 );
+		VectorAdd( origin2, patch2->normal, p2 );
+		transferMaker.TestMakeTransfer( frame, p1, p2, ndxPatch1, ndxPatch2 );
 	}
 }
 
@@ -212,7 +220,7 @@ void TestPatchToFace (unsigned patchnum, int facenum, int head, transfer_t *tran
 
 	CPatch *pNextPatch;
 
-	if ( patch2 && DotProduct(patch->origin, patch2->normal) > patch2->planeDist + PLANE_TEST_EPSILON )
+	if ( patch2 && DotProduct(PatchOrigin( patch, PatchFrame( patch2 ) ), patch2->normal) > patch2->planeDist + PLANE_TEST_EPSILON )
 	{
 		// we need to do a real test
 		for( ; patch2; patch2 = pNextPatch )

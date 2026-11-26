@@ -227,7 +227,7 @@ IPhysicsCollision *s_pPhysCollision = NULL;
 static void ConvertTexelDataToTexture(unsigned int _resX, unsigned int _resY, ImageFormat _destFmt, const CUtlVector<colorTexel_t>& _srcTexels, CUtlMemory<byte>* _outTexture);
 
 // Such a monstrosity. :(
-static void GenerateLightmapSamplesForMesh( const matrix3x4_t& _matPos, const matrix3x4_t& _matNormal, int _iThread, int _skipProp, int _nFlags, int _lightmapResX, int _lightmapResY, 
+static void GenerateLightmapSamplesForMesh( const DVector &_frame, const matrix3x4_t& _matPos, const matrix3x4_t& _matNormal, int _iThread, int _skipProp, int _nFlags, int _lightmapResX, int _lightmapResY, 
 											studiohdr_t* _pStudioHdr, mstudiomodel_t* _pStudioModel, OptimizedModel::ModelHeader_t* _pVtxModel, int _meshID, 
 											CComputeStaticPropLightingResults *_pResults );
 
@@ -881,7 +881,7 @@ float ComputeCoverageFromTexture( float b0, float b1, float b2, int32 hitID )
 	//Vector normal( tri.m_flNx, tri.m_flNy, tri.m_flNz );
 	//bool bBackface = DotProduct(delta, tri.N) > 0 ? true : false;
 	Vector coords(b0,b1,b2);
-	return alphaScale * g_ShadowTextureList.SampleMaterial( g_RtEnv.GetTriangleMaterial(hitID), coords, false );
+	return alphaScale * g_ShadowTextureList.SampleMaterial( CTraceWorld::CurrentEnv()->GetTriangleMaterial(hitID), coords, false );
 }
 
 // this is here to strip models/ or .mdl or whatnot
@@ -1123,9 +1123,9 @@ void ComputeLightmapColor( dface_t* pFace, Vector &color )
 	}
 }
 
-bool PositionInSolid( Vector &position )
+bool PositionInSolid( const DVector &frame, Vector &position )
 {
-	int ndxLeaf = PointLeafnum( position );
+	int ndxLeaf = PointLeafnum( frame, position );
 	if ( dleafs[ndxLeaf].contents & CONTENTS_SOLID )
 	{
 		// position embedded in solid
@@ -1138,15 +1138,18 @@ bool PositionInSolid( Vector &position )
 //-----------------------------------------------------------------------------
 // Trace from a vertex to each direct light source, accumulating its contribution.
 //-----------------------------------------------------------------------------
-void ComputeDirectLightingAtPoint( Vector &position, Vector &normal, Vector &outColor, int iThread,
+// position is in frame coordinates
+void ComputeDirectLightingAtPoint( const DVector &frame, Vector &position, Vector &normal, Vector &outColor, int iThread,
 								   int static_prop_id_to_skip=-1, int nLFlags = 0)
 {
 	SSE_sampleLightOutput_t	sampleOutput;
 
 	outColor.Init();
 
+	const Vector &localPos = position;
+
 	// Iterate over all direct lights and accumulate their contribution
-	int cluster = ClusterFromPoint( position );
+	int cluster = ClusterFromPoint( frame, localPos );
 	for ( directlight_t *dl = activelights; dl != NULL; dl = dl->next )
 	{
 		if ( dl->light.style )
@@ -1160,7 +1163,7 @@ void ComputeDirectLightingAtPoint( Vector &position, Vector &normal, Vector &out
 			continue;
 
 		// push the vertex towards the light to avoid surface acne
-		Vector adjusted_pos = position;
+		Vector adjusted_pos = localPos;
 		float flEpsilon = 0.0;
 
 		if  (dl->light.type != emit_skyambient)
@@ -1171,7 +1174,7 @@ void ComputeDirectLightingAtPoint( Vector &position, Vector &normal, Vector &out
 				fudge = -( dl->light.normal);
 			else
 			{
-				fudge = dl->light.origin-position;
+				fudge = ToLocal( dl->m_vWorldOrigin, frame ) - localPos;
 				VectorNormalize( fudge );
 			}
 			fudge *= 4.0;
@@ -1189,7 +1192,7 @@ void ComputeDirectLightingAtPoint( Vector &position, Vector &normal, Vector &out
 		adjusted_pos4.DuplicateVector( adjusted_pos );
 		normal4.DuplicateVector( normal );
 
-		GatherSampleLightSSE( sampleOutput, dl, -1, adjusted_pos4, &normal4, 1, iThread, nLFlags | GATHERLFLAGS_FORCE_FAST,
+		GatherSampleLightSSE( frame, sampleOutput, dl, -1, adjusted_pos4, &normal4, 1, iThread, nLFlags | GATHERLFLAGS_FORCE_FAST,
 		                      static_prop_id_to_skip, flEpsilon );
 		
 		VectorMA( outColor, sampleOutput.m_flFalloff.m128_f32[0] * sampleOutput.m_flDot[0].m128_f32[0], dl->light.intensity, outColor );
@@ -1321,8 +1324,13 @@ void CVradStaticPropMgr::ComputeLighting( CStaticProp &prop, int iThread, int pr
 	const int nFlags = ( prop.m_Flags & STATIC_PROP_IGNORE_NORMALS ) ? GATHERLFLAGS_IGNORE_NORMALS : 0;
 
 
+	// lit in the frame of the prop's origin
+	DVector worldOrigin = AddFrame( ToDVector( prop.m_Origin ), g_vWorldOffset );
+	DVector frame = FrameOrigin( worldOrigin );
+	Vector localOrigin = ToLocal( worldOrigin, frame );
+
 	matrix3x4_t	matPos, matNormal;
-	AngleMatrix(prop.m_Angles, prop.m_Origin, matPos);
+	AngleMatrix(prop.m_Angles, localOrigin, matPos);
 	AngleMatrix(prop.m_Angles, matNormal);
 	
 	for ( int bodyID = 0; bodyID < pStudioHdr->numbodyparts; ++bodyID )
@@ -1360,7 +1368,7 @@ void CVradStaticPropMgr::ComputeLighting( CStaticProp &prop, int iThread, int pr
 				// TODO: Move this into its own function. In fact, refactor this whole function.
 				if (withTexelLighting)
 				{
-					GenerateLightmapSamplesForMesh( matPos, matNormal, iThread, skip_prop, nFlags, prop.m_LightmapImageWidth, prop.m_LightmapImageHeight, pStudioHdr, pStudioModel, pVtxModel, meshID, pResults );
+					GenerateLightmapSamplesForMesh( frame, matPos, matNormal, iThread, skip_prop, nFlags, prop.m_LightmapImageWidth, prop.m_LightmapImageHeight, pStudioHdr, pStudioModel, pVtxModel, meshID, pResults );
 				}
 
 				// If we do lightmapping, we also do vertex lighting as a potential fallback. This may change.
@@ -1372,7 +1380,7 @@ void CVradStaticPropMgr::ComputeLighting( CStaticProp &prop, int iThread, int pr
 					VectorTransform(*vertData->Position(vertexID), matPos, samplePosition);
 					VectorTransform(*vertData->Normal(vertexID), matNormal, sampleNormal);
 
-					if ( PositionInSolid( samplePosition ) )
+					if ( PositionInSolid( frame, samplePosition ) )
 					{
 						// vertex is in solid, add to the bad list, and recover later
 						badVertex_t badVertex;
@@ -1388,7 +1396,7 @@ void CVradStaticPropMgr::ComputeLighting( CStaticProp &prop, int iThread, int pr
 						
 
 						Vector directColor(0,0,0);
-						ComputeDirectLightingAtPoint( direct_pos,
+						ComputeDirectLightingAtPoint( frame, direct_pos,
 														sampleNormal, directColor, iThread,
 														skip_prop, nFlags );
 						Vector indirectColor(0,0,0);
@@ -1403,7 +1411,7 @@ void CVradStaticPropMgr::ComputeLighting( CStaticProp &prop, int iThread, int pr
 						{
 							if (numbounce >= 1)
 								ComputeIndirectLightingAtPoint( 
-									samplePosition, sampleNormal, 
+									frame, samplePosition, sampleNormal, 
 									indirectColor, iThread, true,
 									( prop.m_Flags & STATIC_PROP_IGNORE_NORMALS) != 0 );
 						}
@@ -1428,7 +1436,7 @@ void CVradStaticPropMgr::ComputeLighting( CStaticProp &prop, int iThread, int pr
 					if ( prop.m_bLightingOriginValid )
 					{
 						// use the specified lighting origin
-						VectorCopy( prop.m_LightingOrigin, bestPosition );
+						bestPosition = ToLocal( AddFrame( ToDVector( prop.m_LightingOrigin ), g_vWorldOffset ), frame );
 					}
 					else
 					{
@@ -1464,17 +1472,17 @@ void CVradStaticPropMgr::ComputeLighting( CStaticProp &prop, int iThread, int pr
 					{
 						VectorAdd( bestPosition, badVerts[nBadVertex].m_Position, midPosition );
 						VectorScale( midPosition, 0.5f, midPosition );
-						if ( PositionInSolid( midPosition ) )
+						if ( PositionInSolid( frame, midPosition ) )
 							break;
 						bestPosition = midPosition;
 					}
 
 					// re-light from better position
 					Vector directColor;
-					ComputeDirectLightingAtPoint( bestPosition, badVerts[nBadVertex].m_Normal, directColor, iThread );
+					ComputeDirectLightingAtPoint( frame, bestPosition, badVerts[nBadVertex].m_Normal, directColor, iThread );
 
 					Vector indirectColor;
-					ComputeIndirectLightingAtPoint( bestPosition, badVerts[nBadVertex].m_Normal,
+					ComputeIndirectLightingAtPoint( frame, bestPosition, badVerts[nBadVertex].m_Normal,
 													indirectColor, iThread, true );
 
 					// save results, not changing valid status
@@ -1727,18 +1735,32 @@ void CVradStaticPropMgr::AddPolysForRayTrace( void )
 		{
 			if ( dict.m_pModel )
 			{
+				// placed in double, or as stock when everything is in cell 0
 				VMatrix xform;
 				xform.SetupMatrixOrgAngles ( prop.m_Origin, prop.m_Angles );
+				DVector origin = AddFrame( ToDVector( prop.m_Origin ), g_vWorldOffset );
+				bool bStock = !g_bWorldOffset && FrameOrigin( origin ) == DVector( 0, 0, 0 );
 				ICollisionQuery *queryModel = s_pPhysCollision->CreateQueryModel( dict.m_pModel );
 				for ( int nConvex = 0; nConvex < queryModel->ConvexCount(); ++nConvex )
 				{
 					for ( int nTri = 0; nTri < queryModel->TriangleCount( nConvex ); ++nTri )
 					{
 						Vector verts[3];
+						DVector world[3];
 						queryModel->GetTriangleVerts( nConvex, nTri, verts );
 						for ( int nVert = 0; nVert < 3; ++nVert )
-							verts[nVert] = xform.VMul4x3(verts[nVert]);
-						g_RtEnv.AddTriangle ( TRACE_ID_STATICPROP | nProp, verts[0], verts[1], verts[2], fullCoverage );
+						{
+							if ( bStock )
+							{
+								world[nVert] = ToDVector( xform.VMul4x3( verts[nVert] ) );
+							}
+							else
+							{
+								for ( int r = 0; r < 3; r++ )
+									world[nVert][r] = xform.m[r][0] * verts[nVert].x + xform.m[r][1] * verts[nVert].y + xform.m[r][2] * verts[nVert].z + origin[r];
+							}
+						}
+						g_TraceWorld.AddTriangle ( TRACE_ID_STATICPROP | nProp, world[0], world[1], world[2], fullCoverage );
 					}
 				}
 				s_pPhysCollision->DestroyQueryModel( queryModel );
@@ -1747,7 +1769,8 @@ void CVradStaticPropMgr::AddPolysForRayTrace( void )
 			{
 				VectorAdd ( dict.m_Mins, prop.m_Origin, prop.m_mins );
 				VectorAdd ( dict.m_Maxs, prop.m_Origin, prop.m_maxs );
-				g_RtEnv.AddAxisAlignedRectangularSolid ( TRACE_ID_STATICPROP | nProp, prop.m_mins, prop.m_maxs, fullCoverage );
+				DVector origin = AddFrame( ToDVector( prop.m_Origin ), g_vWorldOffset );
+				g_TraceWorld.AddAxisAlignedRectangularSolid ( TRACE_ID_STATICPROP | nProp, ToDVector( dict.m_Mins ) + origin, ToDVector( dict.m_Maxs ) + origin, fullCoverage );
 			}
 			
 			continue;
@@ -1835,9 +1858,11 @@ void CVradStaticPropMgr::AddPolysForRayTrace( void )
 									int vertex2 = pStripGroup->pVertex( i2 )->origMeshVertID;
 									int vertex3 = pStripGroup->pVertex( i3 )->origMeshVertID;
 
-									// transform position into world coordinate system
+									// transform position into world coordinate system, from the frame of the prop's origin
+									DVector worldOrigin = AddFrame( ToDVector( prop.m_Origin ), g_vWorldOffset );
+									DVector frame = FrameOrigin( worldOrigin );
 									matrix3x4_t	matrix;
-									AngleMatrix( prop.m_Angles, prop.m_Origin, matrix );
+									AngleMatrix( prop.m_Angles, ToLocal( worldOrigin, frame ), matrix );
 
 									Vector position1;
 									Vector position2;
@@ -1880,8 +1905,8 @@ void CVradStaticPropMgr::AddPolysForRayTrace( void )
 // 		printf( "gl %6.3f %6.3f %6.3f 1 0 0\n", XYZ(position1));
 // 		printf( "gl %6.3f %6.3f %6.3f 0 1 0\n", XYZ(position2));
 // 		printf( "gl %6.3f %6.3f %6.3f 0 0 1\n", XYZ(position3));
-									g_RtEnv.AddTriangle( TRACE_ID_STATICPROP | nProp,
-														 position1, position2, position3,
+									g_TraceWorld.AddTriangle( TRACE_ID_STATICPROP | nProp,
+														 ToWorld( position1, frame ), ToWorld( position2, frame ), ToWorld( position3, frame ),
 														 color, flags, materialIndex);
 								}
 							}
@@ -2167,7 +2192,7 @@ inline float ComputeBarycentricDistanceToTri( Vector _barycentricCoord, Vector2D
 }
 
 // ------------------------------------------------------------------------------------------------
-static void GenerateLightmapSamplesForMesh( const matrix3x4_t& _matPos, const matrix3x4_t& _matNormal, int _iThread, int _skipProp, int _flags, int _lightmapResX, int _lightmapResY, studiohdr_t* _pStudioHdr, mstudiomodel_t* _pStudioModel, OptimizedModel::ModelHeader_t* _pVtxModel, int _meshID, CComputeStaticPropLightingResults *_outResults )
+static void GenerateLightmapSamplesForMesh( const DVector &_frame, const matrix3x4_t& _matPos, const matrix3x4_t& _matNormal, int _iThread, int _skipProp, int _flags, int _lightmapResX, int _lightmapResY, studiohdr_t* _pStudioHdr, mstudiomodel_t* _pStudioModel, OptimizedModel::ModelHeader_t* _pVtxModel, int _meshID, CComputeStaticPropLightingResults *_outResults )
 {
 	// Could iterate and gen this if needed.
 	int nLod = 0;
@@ -2320,10 +2345,10 @@ static void GenerateLightmapSamplesForMesh( const matrix3x4_t& _matPos, const ma
 					   indirectColor(0, 0, 0);
 
 
-				ComputeDirectLightingAtPoint( colorTexels[linearPos].m_WorldPosition, colorTexels[linearPos].m_WorldNormal, directColor, _iThread, _skipProp, _flags);
+				ComputeDirectLightingAtPoint( _frame, colorTexels[linearPos].m_WorldPosition, colorTexels[linearPos].m_WorldNormal, directColor, _iThread, _skipProp, _flags);
 
 				if (numbounce >= 1) {
-					ComputeIndirectLightingAtPoint( colorTexels[linearPos].m_WorldPosition, colorTexels[linearPos].m_WorldNormal, indirectColor, _iThread, true, (_flags & GATHERLFLAGS_IGNORE_NORMALS) != 0 );
+					ComputeIndirectLightingAtPoint( _frame, colorTexels[linearPos].m_WorldPosition, colorTexels[linearPos].m_WorldNormal, indirectColor, _iThread, true, (_flags & GATHERLFLAGS_IGNORE_NORMALS) != 0 );
 				}
 
 				VectorAdd(directColor, indirectColor, colorTexels[linearPos].m_Color);

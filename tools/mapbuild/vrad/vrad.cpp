@@ -127,7 +127,7 @@ bool        g_bDisablePropSelfShadowing = false;
 
 CUtlVector<byte> g_FacesVisibleToLights;
 
-RayTracingEnvironment g_RtEnv;
+
 
 dface_t *g_pFaces=0;
 
@@ -386,8 +386,8 @@ winding_t	*WindingFromFace (dface_t *f, Vector& origin )
 		else
 			v = dedges[se].v[0];
 
-		dv = &dvertexes[v];
-		w->p[i] = ToDVector( dv->point + origin );
+		// world space, double
+		w->p[i] = WorldVertex( v ) + ToDVector( origin );
 	}
 
 	RemoveColinearPoints (w);
@@ -473,7 +473,8 @@ void ProcessSkyCameras()
 
 		Vector origin;
 		GetVectorForKey( e, "origin", origin );
-		int node = PointLeafnum( origin );
+		DVector worldOrigin = EntityWorldOrigin( e );
+		int node = PointLeafnumWorld( worldOrigin );
 		int area = -1;
 		if (node >= 0 && node < numleafs) area = dleafs[node].area;
 		float scale = FloatForKey( e, "scale" );
@@ -481,6 +482,7 @@ void ProcessSkyCameras()
 		if (scale > 0.0f)
 		{
 			sky_cameras[num_sky_cameras].origin = origin;
+			sky_cameras[num_sky_cameras].m_vWorldOrigin = worldOrigin;
 			sky_cameras[num_sky_cameras].sky_to_world = scale;
 			sky_cameras[num_sky_cameras].world_to_sky = 1.0f / scale;
 			sky_cameras[num_sky_cameras].area = area;
@@ -525,7 +527,7 @@ void MakePatchForFace (int fn, winding_t *w)
 	// if (IsSky( f ) )
 	// 	return;
 
-	area = GModWindingArea (w);
+	area = GModWindingArea (w, FaceFrame( fn ));
 	if (area <= 0)
 	{
 		num_degenerate_faces++;
@@ -618,14 +620,15 @@ void MakePatchForFace (int fn, winding_t *w)
 	}
 
 	patch->faceNumber = fn;
-	GModWindingCenter (w, patch->origin);
+	// patch positions are in the face's frame
+	GModWindingCenter (w, patch->origin, FaceFrame( fn ));
 
 	// Save "center" for generating the face normals later.
 	VectorSubtract( patch->origin, face_offset[fn], face_centroids[fn] ); 
 
 	VectorCopy( patch->plane->normal, patch->normal );
 
-	WindingBounds (w, patch->face_mins, patch->face_maxs);
+	LocalWindingBounds (w, FaceFrame( fn ), patch->face_mins, patch->face_maxs);
 	VectorCopy( patch->face_mins, patch->mins );
 	VectorCopy( patch->face_maxs, patch->maxs );
 
@@ -803,8 +806,8 @@ int CreateChildPatch( int nParentIndex, winding_t *pWinding, float flArea, const
 		GetPhongNormal( child->faceNumber, child->origin, child->normal );
 	}
 
-	child->planeDist = child->plane->dist;
-	WindingBounds(child->winding, child->mins, child->maxs);
+	child->planeDist = PatchPlaneDist( child );
+	LocalWindingBounds(child->winding, FaceFrame( child->faceNumber ), child->mins, child->maxs);
 
 	if ( !VectorCompare( child->baselight, vec3_origin ) )
 	{
@@ -895,12 +898,12 @@ void SubdividePatch( int ndxPatch )
 	VectorCopy (vec3_origin, split);
 	split[widest_axis] = 1;
 	dist = (patch->mins[widest_axis] + patch->maxs[widest_axis])*0.5f;
-	GModClipWindingEpsilon (w, split, dist, ON_EPSILON, &o1, &o2);
+	GModClipWindingEpsilon (w, split, dist, ON_EPSILON, &o1, &o2, FaceFrame( patch->faceNumber ));
 
 	// calculate the area of the patches to see if they are "significant"
 	Vector center1, center2;
-	float area1 = GModWindingAreaAndBalancePoint( o1, center1 );
-	float area2 = GModWindingAreaAndBalancePoint( o2, center2 );
+	float area1 = GModWindingAreaAndBalancePoint( o1, center1, FaceFrame( patch->faceNumber ) );
+	float area2 = GModWindingAreaAndBalancePoint( o2, center2, FaceFrame( patch->faceNumber ) );
 
 	if( area1 == 0 || area2 == 0 )
 	{
@@ -940,7 +943,7 @@ void SubdividePatches (void)
 	for (i = 0; i < uiPatchCount; i++)
 	{
 		CPatch *pCur = &g_Patches.Element( i );
-		pCur->planeDist = pCur->plane->dist;
+		pCur->planeDist = PatchPlaneDist( pCur );
 
 		pCur->ndxNextParent = faceParents.Element( pCur->faceNumber );
 		faceParents[pCur->faceNumber] = pCur - g_Patches.Base();
@@ -997,7 +1000,7 @@ void SubdividePatches (void)
 	// to sort per polygon.
 	for ( i = 0; i < uiPatchCount; i++ )
 	{
-		g_Patches[i].clusterNumber = ClusterFromPoint( g_Patches[i].origin );
+		g_Patches[i].clusterNumber = ClusterFromPoint( PatchFrame( &g_Patches[i] ), g_Patches[i].origin );
 
 		//
 		// test for point in solid space (can happen with detail and displacement surfaces)
@@ -1006,7 +1009,7 @@ void SubdividePatches (void)
 		{
 			for( int j = 0; j < g_Patches[i].winding->numpoints; j++ )
 			{
-				int clusterNumber = ClusterFromPoint( ToVector( g_Patches[i].winding->p[j] ) );
+				int clusterNumber = ClusterFromPoint( PatchFrame( &g_Patches[i] ), PatchWindingPoint( &g_Patches[i], j, PatchFrame( &g_Patches[i] ) ) );
 				if( clusterNumber != -1 )
 				{
 					g_Patches[i].clusterNumber = clusterNumber;
@@ -1079,8 +1082,8 @@ float FormFactorPolyToDiff ( CPatch *pPolygon, CPatch* pDifferential )
 		int iNextPoint = ( iPoint < pWinding->numpoints - 1 ) ? iPoint + 1 : 0;
 
 		Vector vGammaVector, vVector1, vVector2;
-		VectorSubtract( ToVector( pWinding->p[ iPoint ] ),		pDifferential->origin, vVector1 );
-		VectorSubtract( ToVector( pWinding->p[ iNextPoint ] ),	pDifferential->origin, vVector2 );
+		VectorSubtract( PatchWindingPoint( pPolygon, iPoint, PatchFrame( pDifferential ) ),		pDifferential->origin, vVector1 );
+		VectorSubtract( PatchWindingPoint( pPolygon, iNextPoint, PatchFrame( pDifferential ) ),	pDifferential->origin, vVector2 );
 		VectorNormalize( vVector1 );
 		VectorNormalize( vVector2 );
 		CrossProduct( vVector1, vVector2, vGammaVector );
@@ -1107,7 +1110,7 @@ float FormFactorPolyToDiff ( CPatch *pPolygon, CPatch* pDifferential )
 float FormFactorDiffToDiff ( CPatch *pDiff1, CPatch* pDiff2 )
 {
 	Vector vDelta;
-	VectorSubtract( pDiff1->origin, pDiff2->origin, vDelta );
+	VectorSubtract( PatchOrigin( pDiff1, PatchFrame( pDiff2 ) ), pDiff2->origin, vDelta );
 	float flLength = VectorNormalize( vDelta );
 
 	return -DotProduct( vDelta, pDiff1->normal ) * DotProduct( vDelta, pDiff2->normal ) / ( flLength * flLength );
@@ -1160,7 +1163,7 @@ void MakeTransfer( int ndxPatch1, int ndxPatch2, transfer_t *all_transfers )
 
 	// Test 5 times rule
 	Vector vDelta;
-	VectorSubtract( pPatch1->origin, pPatch2->origin, vDelta );
+	VectorSubtract( pPatch1->origin, PatchOrigin( pPatch2, PatchFrame( pPatch1 ) ), vDelta );
 	float flThreshold = ( M_PI * 0.04 ) * DotProduct( vDelta, vDelta );
 
 	if (flThreshold < pPatch2->area)
@@ -1321,12 +1324,15 @@ void WriteRTEnv (char *name)
 	winding_t *triw = AllocWinding( 3 );
 	triw->numpoints = 3;
 
-	for( int i = 0; i < g_RtEnv.OptimizedTriangleList.Size(); i++ )
+	for( int c = 0; c < g_TraceWorld.CellCount(); c++ )
+	for( int i = 0; i < g_TraceWorld.CellEnv( c )->OptimizedTriangleList.Size(); i++ )
 	{
-		triw->p[0] = ToDVector( g_RtEnv.OptimizedTriangleList[i].Vertex( 0) );
-		triw->p[1] = ToDVector( g_RtEnv.OptimizedTriangleList[i].Vertex( 1) );
-		triw->p[2] = ToDVector( g_RtEnv.OptimizedTriangleList[i].Vertex( 2) );
-		int id = g_RtEnv.OptimizedTriangleList[i].m_Data.m_GeometryData.m_nTriangleID;
+		RayTracingEnvironment *pEnv = g_TraceWorld.CellEnv( c );
+		const DVector &cell = g_TraceWorld.CellOrigin( c );
+		triw->p[0] = ToWorld( pEnv->OptimizedTriangleList[i].Vertex( 0), cell );
+		triw->p[1] = ToWorld( pEnv->OptimizedTriangleList[i].Vertex( 1), cell );
+		triw->p[2] = ToWorld( pEnv->OptimizedTriangleList[i].Vertex( 2), cell );
+		int id = pEnv->OptimizedTriangleList[i].m_Data.m_GeometryData.m_nTriangleID;
 		Vector color(0, 0, 0);
 		if (id & TRACE_ID_OPAQUE) color.Init(0, 255, 0);
 		if (id & TRACE_ID_SKY) color.Init(0, 0, 255);
@@ -1598,7 +1604,7 @@ void GatherLight (int threadnum, void *pUserData)
 				CPatch *patch2 = &g_Patches[trans->patch];
 
 				// get vector to other patch
-				VectorSubtract (patch2->origin, patch->origin, delta);
+				VectorSubtract (PatchOrigin( patch2, PatchFrame( patch ) ), patch->origin, delta);
 				VectorNormalize (delta);
 				// find light emitted from other patch
 				for(i=0; i<3; i++)
@@ -2209,6 +2215,8 @@ void VRAD_LoadBSP( char const *pFilename )
 	}
 
 
+	ComputeFaceFrames();
+
 	ParseEntities ();
 	ExtractBrushEntityShadowCasters();
 
@@ -2258,7 +2266,7 @@ void VRAD_LoadBSP( char const *pFilename )
 	// Build acceleration structure
 	printf ( "Setting up ray-trace acceleration structure... ");
 	float start = Plat_FloatTime();
-	g_RtEnv.SetupAccelerationStructure();
+	g_TraceWorld.SetupAccelerationStructure();
 	float end = Plat_FloatTime();
 	printf ( "Done (%.2f seconds)\n", end-start );
 
@@ -2425,6 +2433,21 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 		else if (!Q_stricmp( argv[i], "-dumppropmaps"))
 		{
 			g_bDumpPropLightmaps = true;
+		}
+		else if ( !Q_stricmp( argv[i], "-gmx_offset" ) )
+		{
+			// test harness, not in the usage: lights the BSP moved by this, in double. Output is in BSP coordinates
+			if ( i + 3 < argc )
+			{
+				g_vWorldOffset.Init( atof( argv[i+1] ), atof( argv[i+2] ), atof( argv[i+3] ) );
+				g_bWorldOffset = !g_vWorldOffset.IsZero( 0.0 );
+				i += 3;
+			}
+			else
+			{
+				Warning( "Error: expected x y z after '-gmx_offset'\n" );
+				return -1;
+			}
 		}
 		else if ( !Q_stricmp( argv[i], "-softencosine" ) )
 		{

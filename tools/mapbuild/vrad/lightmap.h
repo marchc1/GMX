@@ -90,8 +90,10 @@ extern int				numdlights;
 
 //==============================================
 
+// everything in here is in the face's frame (frames.h)
 struct lightinfo_t
 {
+	DVector	frame;
 	vec_t	facedist;
 	Vector	facenormal;
 
@@ -112,6 +114,7 @@ struct lightinfo_t
 
 struct SSE_SampleInfo_t
 {
+	DVector	m_Frame;
 	int		m_FaceNum;
 	int		m_WarnFace;
 	dface_t	*m_pFace;

@@ -13,6 +13,7 @@
 #include "coordsize.h"
 #include "vstdlib/random.h"
 #include "bsptreedata.h"
+#include "frame_bsp.h"
 
 static TableVector g_BoxDirections[6] = 
 {
@@ -86,7 +87,8 @@ float Engine_WorldLightDistanceFalloff( const dworldlight_t *wl, const Vector& d
 }
 
 
-void AddEmitSurfaceLights( const Vector &vStart, Vector lightBoxColor[6] )
+// vStart is in frame coordinates
+void AddEmitSurfaceLights( const DVector &frame, const Vector &vStart, Vector lightBoxColor[6] )
 {
 	fltx4 fractionVisible;
 
@@ -104,13 +106,14 @@ void AddEmitSurfaceLights( const Vector &vStart, Vector lightBoxColor[6] )
 		Assert( wl->type == emit_surface );
 
 		// Can this light see the point?
-		wlOrigin4.DuplicateVector ( wl->origin );
-		TestLine ( vStart4, wlOrigin4, &fractionVisible );
+		Vector wlLocal = ToLocal( WorldLightOrigin( iLight ), frame );
+		wlOrigin4.DuplicateVector ( wlLocal );
+		TestLine ( frame, vStart4, wlOrigin4, &fractionVisible );
 		if ( !TestSignSIMD ( CmpGtSIMD ( fractionVisible, Four_Zeros ) ) )
 			continue;
 
 		// Add this light's contribution.
-		Vector vDelta = wl->origin - vStart;
+		Vector vDelta = wlLocal - vStart;
 		float flDistanceScale = Engine_WorldLightDistanceFalloff( wl, vDelta );
 
 		Vector vDeltaNorm = vDelta;
@@ -133,7 +136,7 @@ void AddEmitSurfaceLights( const Vector &vStart, Vector lightBoxColor[6] )
 }
 
 
-void ComputeAmbientFromSphericalSamples( int iThread, const Vector &vStart, Vector lightBoxColor[6] )
+void ComputeAmbientFromSphericalSamples( int iThread, const DVector &frame, const Vector &vStart, Vector lightBoxColor[6] )
 {
 	// Figure out the color that rays hit when shot out from this position.
 	Vector radcolor[NUMVERTEXNORMALS];
@@ -146,7 +149,7 @@ void ComputeAmbientFromSphericalSamples( int iThread, const Vector &vStart, Vect
 		// Now that we've got a ray, see what surface we've hit
 		Vector lightStyleColors[MAX_LIGHTSTYLES];
 		lightStyleColors[0].Init();	// We only care about light style 0 here.
-		CalcRayAmbientLighting( iThread, vStart, vEnd, tanTheta, lightStyleColors );
+		CalcRayAmbientLighting( iThread, frame, vStart, vEnd, tanTheta, lightStyleColors );
 	
 		radcolor[i] = lightStyleColors[0];
 	}
@@ -173,7 +176,7 @@ void ComputeAmbientFromSphericalSamples( int iThread, const Vector &vStart, Vect
 
 	// Now add direct light from the emit_surface lights. These go in the ambient cube because
 	// there are a ton of them and they are often so dim that they get filtered out by r_worldlightmin.
-	AddEmitSurfaceLights( vStart, lightBoxColor );
+	AddEmitSurfaceLights( frame, vStart, lightBoxColor );
 }
 
 
@@ -205,9 +208,12 @@ public:
 	// do a couple of tracing heuristics to eliminate points that are inside detail brushes 
 	// or underneath displacement surfaces in the leaf
 	// return once we have a valid point, use the center if one can't be computed quickly
-	void GenerateLeafSamplePosition( int leafIndex, const CUtlVector<dplane_t> &leafPlanes, Vector &samplePosition )
+	// leafPlanes and samplePosition are in frame coordinates
+	void GenerateLeafSamplePosition( int leafIndex, const DVector &frame, const CUtlVector<dplane_t> &leafPlanes, Vector &samplePosition )
 	{
 		dleaf_t *pLeaf = dleafs + leafIndex;
+		Vector leafMins, leafMaxs;
+		LocalLeafBounds( leafIndex, frame, leafMins, leafMaxs );
 
 		float dx = pLeaf->maxs[0] - pLeaf->mins[0];
 		float dy = pLeaf->maxs[1] - pLeaf->mins[1];
@@ -215,9 +221,9 @@ public:
 		bool bValid = false;
 		for ( int i = 0; i < 1000 && !bValid; i++ )
 		{
-			samplePosition.x = pLeaf->mins[0] + m_random.RandomFloat(0, dx);
-			samplePosition.y = pLeaf->mins[1] + m_random.RandomFloat(0, dy);
-			samplePosition.z = pLeaf->mins[2] + m_random.RandomFloat(0, dz);
+			samplePosition.x = leafMins[0] + m_random.RandomFloat(0, dx);
+			samplePosition.y = leafMins[1] + m_random.RandomFloat(0, dy);
+			samplePosition.z = leafMins[2] + m_random.RandomFloat(0, dz);
 			bValid = true;
 
 			for ( int j = leafPlanes.Count(); --j >= 0 && bValid; )
@@ -237,10 +243,10 @@ public:
 			{
 				Vector start = samplePosition;
 				int axis = j%3;
-				start[axis] = (j<3) ? pLeaf->mins[axis] : pLeaf->maxs[axis];
+				start[axis] = (j<3) ? leafMins[axis] : leafMaxs[axis];
 				float t;
 				Vector normal;
-				CastRayInLeaf( m_iThread, samplePosition, start, leafIndex, &t, &normal );
+				CastRayInLeaf( m_iThread, frame, samplePosition, start, leafIndex, &t, &normal );
 				if ( t == 0.0f )
 				{
 					// inside a func_detail, try again.
@@ -262,7 +268,7 @@ public:
 		if ( !bValid )
 		{
 			// didn't generate a valid sample point, just use the center of the leaf bbox
-			samplePosition = ( Vector( pLeaf->mins[0], pLeaf->mins[1], pLeaf->mins[2] ) + Vector( pLeaf->maxs[0], pLeaf->maxs[1], pLeaf->maxs[2] ) ) * 0.5f;
+			samplePosition = ( leafMins + leafMaxs ) * 0.5f;
 		}
 	}
 
@@ -271,9 +277,10 @@ private:
 	CUniformRandomStream m_random;
 };
 
-// gets a list of the planes pointing into a leaf
-void GetLeafBoundaryPlanes( CUtlVector<dplane_t> &list, int leafIndex )
+// gets a list of the planes pointing into a leaf, in frame coordinates
+void GetLeafBoundaryPlanes( CUtlVector<dplane_t> &list, int leafIndex, const DVector &frame )
 {
+	CFrameBSPTree tree( frame );
 	list.RemoveAll();
 	int nodeIndex = leafparents[leafIndex];
 	int child = -(leafIndex + 1);
@@ -284,13 +291,14 @@ void GetLeafBoundaryPlanes( CUtlVector<dplane_t> &list, int leafIndex )
 		if ( pNode->children[0] == child )
 		{
 			// front side
-			list.AddToTail( *pNodePlane );
+			int plane = list.AddToTail( *pNodePlane );
+			list[plane].dist = tree.PlaneDist( pNode->planenum );
 		}
 		else
 		{
 			// back side
 			int plane = list.AddToTail();
-			list[plane].dist = -pNodePlane->dist;
+			list[plane].dist = -tree.PlaneDist( pNode->planenum );
 			list[plane].normal = -pNodePlane->normal;
 			list[plane].type = pNodePlane->type;
 		}
@@ -470,24 +478,16 @@ public:
 	CUtlVector<int> m_list;
 };
 
-// conver short[3] to vector
-static void LeafBounds( int leafIndex, Vector &mins, Vector &maxs )
-{
-	for ( int i = 0; i < 3; i++ )
-	{
-		mins[i] = dleafs[leafIndex].mins[i];
-		maxs[i] = dleafs[leafIndex].maxs[i];
-	}
-}
-
 // returns the index of the nearest leaf with ambient samples
 int NearestNeighborWithLight(int leafID)
 {
+	DVector frame = LeafFrame( leafID );
 	Vector mins, maxs;
-	LeafBounds( leafID, mins, maxs );
+	LocalLeafBounds( leafID, frame, mins, maxs );
 	Vector size = maxs - mins;
 	CLeafList leafList;
-	ToolBSPTree()->EnumerateLeavesInBox( mins-size, maxs+size, &leafList, 0 );
+	CFrameBSPTree tree( frame );
+	tree.EnumerateLeavesInBox( mins-size, maxs+size, &leafList, 0 );
 	float bestDist = FLT_MAX;
 	int bestIndex = leafID;
 	for ( int i = 0; i < leafList.m_list.Count(); i++ )
@@ -497,7 +497,7 @@ int NearestNeighborWithLight(int leafID)
 			continue;
 
 		Vector testMins, testMaxs;
-		LeafBounds( testIndex, testMins, testMaxs );
+		LocalLeafBounds( testIndex, frame, testMins, testMaxs );
 		float dist = AABBDistance( mins, maxs, testMins, testMaxs );
 		if ( dist < bestDist )
 		{
@@ -520,12 +520,14 @@ static byte Fixed8Fraction( float t, float tMin, float tMax )
 
 CUtlVector< CUtlVector<ambientsample_t> > g_LeafAmbientSamples;
 
+// samples are in the leaf's frame
 void ComputeAmbientForLeaf( int iThread, int leafID, CUtlVector<ambientsample_t> &list )
 {
 	CUtlVector<dplane_t> leafPlanes;
 	CLeafSampler sampler( iThread );
 
-	GetLeafBoundaryPlanes( leafPlanes, leafID );
+	DVector frame = LeafFrame( leafID );
+	GetLeafBoundaryPlanes( leafPlanes, leafID, frame );
 	list.RemoveAll();
 	// this heuristic tries to generate at least one sample per volume (chosen to be similar to the size of a player) in the space
 	int xSize = (dleafs[leafID].maxs[0] - dleafs[leafID].mins[0]) / 32;
@@ -556,14 +558,16 @@ void ComputeAmbientForLeaf( int iThread, int leafID, CUtlVector<ambientsample_t>
 		if ( g_bAmbientFromLeafCenters )
 		{
 			// GMod -AmbientFromLeafCenters (vrad_dll 0x180017040)
+			Vector leafMins, leafMaxs;
+			LocalLeafBounds( leafID, frame, leafMins, leafMaxs );
 			for ( int j = 0; j < 3; j++ )
-				samplePosition[j] = ( (float)dleafs[leafID].mins[j] + (float)dleafs[leafID].maxs[j] ) * 0.5f;
+				samplePosition[j] = ( leafMins[j] + leafMaxs[j] ) * 0.5f;
 		}
 		else
 		{
-			sampler.GenerateLeafSamplePosition( leafID, leafPlanes, samplePosition );
+			sampler.GenerateLeafSamplePosition( leafID, frame, leafPlanes, samplePosition );
 		}
-		ComputeAmbientFromSphericalSamples( iThread, samplePosition, cube );
+		ComputeAmbientFromSphericalSamples( iThread, frame, samplePosition, cube );
 		// note this will remove the least valuable sample once the limit is reached
 		AddSampleToList( list, samplePosition, cube );
 	}
@@ -653,15 +657,17 @@ void ComputePerLeafAmbientLighting()
 		else
 		{
 			g_pLeafAmbientIndex->Element(leafID).firstAmbientSample = g_pLeafAmbientLighting->Count();
+			Vector leafMins, leafMaxs;
+			LocalLeafBounds( leafID, LeafFrame( leafID ), leafMins, leafMaxs );
 			// compute the samples in disk format.  Encode the positions in 8-bits using leaf bounds fractions
 			for ( int i = 0; i < list.Count(); i++ )
 			{
 				int outIndex = g_pLeafAmbientLighting->AddToTail();
 				dleafambientlighting_t &light = g_pLeafAmbientLighting->Element(outIndex);
 
-				light.x = Fixed8Fraction( list[i].pos.x, dleafs[leafID].mins[0], dleafs[leafID].maxs[0] );
-				light.y = Fixed8Fraction( list[i].pos.y, dleafs[leafID].mins[1], dleafs[leafID].maxs[1] );
-				light.z = Fixed8Fraction( list[i].pos.z, dleafs[leafID].mins[2], dleafs[leafID].maxs[2] );
+				light.x = Fixed8Fraction( list[i].pos.x, leafMins[0], leafMaxs[0] );
+				light.y = Fixed8Fraction( list[i].pos.y, leafMins[1], leafMaxs[1] );
+				light.z = Fixed8Fraction( list[i].pos.z, leafMins[2], leafMaxs[2] );
 				light.pad = 0;
 				for ( int side = 0; side < 6; side++ )
 				{

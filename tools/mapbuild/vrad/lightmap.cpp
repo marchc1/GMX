@@ -471,8 +471,8 @@ void CalcFaceVectors(lightinfo_t *l)
 		l->luxelOrigin[2]			= l->facedist * luxelSpaceCross[2] * negInvDet;
 
 		// adjust for luxel offset
-		VectorMA( l->luxelOrigin, -tex->lightmapVecsLuxelsPerWorldUnits[0][3], l->luxelToWorldSpace[0], l->luxelOrigin );
-		VectorMA( l->luxelOrigin, -tex->lightmapVecsLuxelsPerWorldUnits[1][3], l->luxelToWorldSpace[1], l->luxelOrigin );
+		VectorMA( l->luxelOrigin, -LocalTexShift( tex->lightmapVecsLuxelsPerWorldUnits[0], l->frame ), l->luxelToWorldSpace[0], l->luxelOrigin );
+		VectorMA( l->luxelOrigin, -LocalTexShift( tex->lightmapVecsLuxelsPerWorldUnits[1], l->frame ), l->luxelToWorldSpace[1], l->luxelOrigin );
 	}
 	// compensate for org'd bmodels
 	VectorAdd (l->luxelOrigin, l->modelorg, l->luxelOrigin);
@@ -490,7 +490,7 @@ winding_t *LightmapCoordWindingForFace( lightinfo_t *l )
 	for (i = 0; i < w->numpoints; i++)
 	{
 		Vector2D coord;
-		WorldToLuxelSpace( l, ToVector( w->p[i] ), coord );
+		WorldToLuxelSpace( l, ToLocal( w->p[i], l->frame ), coord );
 		w->p[i].x = coord.x;
 		w->p[i].y = coord.y;
 		w->p[i].z = 0;
@@ -972,16 +972,18 @@ int GetVisCache( int lastoffset, int cluster, byte *pvs );
 void SetDLightVis( directlight_t *dl, int cluster );
 void MergeDLightVis( directlight_t *dl, int cluster );
 
-directlight_t *AllocDLight( Vector& origin, bool bAddToList )
+directlight_t *AllocDLight( const DVector &worldOrigin, bool bAddToList )
 {
 	directlight_t *dl;
 
 	dl = ( directlight_t* )calloc(1, sizeof(directlight_t));
 	dl->index = numdlights++;
 
-	VectorCopy( origin, dl->light.origin );
+	// light.origin is for messages, in BSP coordinates. Lighting uses m_vWorldOrigin
+	dl->m_vWorldOrigin = worldOrigin;
+	dl->light.origin = ToVector( worldOrigin - g_vWorldOffset );
 
-	dl->light.cluster = ClusterFromPoint(dl->light.origin);
+	dl->light.cluster = ClusterFromWorldPoint( dl->m_vWorldOrigin );
 	SetDLightVis( dl, dl->light.cluster );
 
 	dl->facenum = -1;
@@ -1155,8 +1157,7 @@ static void ParseLightGeneric( entity_t *e, directlight_t *dl )
 					(int)dl->light.origin[0], (int)dl->light.origin[1], (int)dl->light.origin[2]);
 		else
 		{
-			GetVectorForKey (e2, "origin", dest);
-			VectorSubtract (dest, dl->light.origin, dl->light.normal);
+			dl->light.normal = ToVector( EntityWorldOrigin( e2 ) - dl->m_vWorldOrigin );
 			VectorNormalize (dl->light.normal);
 		}
 	}
@@ -1267,9 +1268,7 @@ static void SetLightFalloffParams( entity_t * e, directlight_t * dl )
 
 static void ParseLightSpot( entity_t* e, directlight_t* dl )
 {
-	Vector dest;
-	GetVectorForKey (e, "origin", dest );
-	dl = AllocDLight( dest, true );
+	dl = AllocDLight( EntityWorldOrigin( e ), true );
 
 	ParseLightGeneric( e, dl );
 
@@ -1329,7 +1328,14 @@ bool CanLeafTraceToSky( int iLeaf )
 		center[i] = ( (float)(dleafs[iLeaf].mins[i] + dleafs[iLeaf].maxs[i]) ) * 0.5f;
 	}
 
+	DVector leafMins, leafMaxs;
+	WorldLeafBounds( iLeaf, leafMins, leafMaxs );
+	DVector leafFrame = FrameOrigin( ( leafMins + leafMaxs ) * 0.5 );
+
+	// stock and GMod never set center4, so these rays start from stack garbage and the result changes
+	// with the build. It starts at the leaf center here
 	FourVectors center4, delta;
+	center4.DuplicateVector( ToLocal( ( leafMins + leafMaxs ) * 0.5, leafFrame ) );
 	fltx4 fractionVisible;
 	for ( int j = 0; j < NUMVERTEXNORMALS; j+=4 )
 	{
@@ -1340,7 +1346,7 @@ bool CanLeafTraceToSky( int iLeaf )
 		delta += center4;
 
 		// return true if any hits sky
-		TestLine_DoesHitSky ( center4, delta, &fractionVisible );
+		TestLine_DoesHitSky ( leafFrame, center4, delta, &fractionVisible );
 		if ( TestSignSIMD ( CmpGtSIMD ( fractionVisible, Four_Zeros ) ) )
 			return true;
 	}
@@ -1482,9 +1488,7 @@ static char *ValueForKeyWithDefault (entity_t *ent, char *key, char *default_val
 
 static void ParseLightEnvironment( entity_t* e, directlight_t* dl )
 {
-	Vector dest;
-	GetVectorForKey (e, "origin", dest );
-	dl = AllocDLight( dest, false );
+	dl = AllocDLight( EntityWorldOrigin( e ), false );
 
 	ParseLightGeneric( e, dl );
 
@@ -1502,7 +1506,7 @@ static void ParseLightEnvironment( entity_t* e, directlight_t* dl )
 		dl->light.type = emit_skylight;
 
 		// Sky ambient light.
-		gAmbient = AllocDLight( dl->light.origin, false );
+		gAmbient = AllocDLight( dl->m_vWorldOrigin, false );
 		gAmbient->light.type = emit_skyambient;
 		if( g_bHDR && LightForKey( e, "_ambientHDR", gAmbient->light.intensity ) )
 		{
@@ -1531,9 +1535,7 @@ static void ParseLightEnvironment( entity_t* e, directlight_t* dl )
 // GMod light_directional: another sun (CreateDirectLights, vrad_dll 0x18001daf0)
 static void ParseLightDirectional( entity_t* e, directlight_t* dl )
 {
-	Vector dest;
-	GetVectorForKey( e, "origin", dest );
-	dl = AllocDLight( dest, true );
+	dl = AllocDLight( EntityWorldOrigin( e ), true );
 
 	ParseLightGeneric( e, dl );
 
@@ -1550,9 +1552,7 @@ static void ParseLightDirectional( entity_t* e, directlight_t* dl )
 
 static void ParseLightPoint( entity_t* e, directlight_t* dl )
 {
-	Vector dest;
-	GetVectorForKey (e, "origin", dest );
-	dl = AllocDLight( dest, true );
+	dl = AllocDLight( EntityWorldOrigin( e ), true );
 
 	ParseLightGeneric( e, dl );
 
@@ -1597,7 +1597,7 @@ void CreateDirectLights (void)
 
 		if( VectorAvg( p->baselight ) >= dlight_threshold )
 		{
-			dl = AllocDLight( p->origin, true );
+			dl = AllocDLight( ToWorld( p->origin, FaceFrame( p->faceNumber ) ), true );
 
 			dl->light.type = emit_surface;
 			VectorCopy (p->normal, dl->light.normal);
@@ -1662,6 +1662,7 @@ void ExportDirectLightsToWorldLights()
 
 	// In case the level has already been VRADed.
 	*pNumworldlights = 0;
+	g_WorldLightOrigins.RemoveAll();
 
 	for (dl = activelights; dl != NULL; dl = dl->next )
 	{
@@ -1675,7 +1676,10 @@ void ExportDirectLightsToWorldLights()
 		wl->cluster	= dl->light.cluster;
 		wl->type	= dl->light.type;
 		wl->style	= dl->light.style;
-		VectorCopy( dl->light.origin, wl->origin );
+		// the one place a position is narrowed for the stock lumps, back in BSP coordinates.
+		// A GMX writer would take m_vWorldOrigin instead
+		wl->origin = ToVector( dl->m_vWorldOrigin - g_vWorldOffset );
+		g_WorldLightOrigins.AddToTail( dl->m_vWorldOrigin );
 		// FIXME: why does vrad want 0 to 255 and not 0 to 1??
 		VectorScale( dl->light.intensity, (1.0 / 255.0), wl->intensity );
 		VectorCopy( dl->light.normal, wl->normal );
@@ -1703,7 +1707,7 @@ void ExportDirectLightsToWorldLights()
 int g_nSunSamplesAreaLight = 30;
 
 // Helper function - gathers light from sun (emit_skylight)
-void GatherSampleSkyLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
+void GatherSampleSkyLightSSE( const DVector &frame, SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
 							 FourVectors const& pos, FourVectors *pNormals, int normalCount, int iThread,
 							 int nLFlags, int static_prop_index_to_ignore,
 							 float flEpsilon )
@@ -1756,7 +1760,7 @@ void GatherSampleSkyLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, i
 		delta4.DuplicateVector ( delta );
 		delta4 += pos;
 
-		TestLine_DoesHitSky ( pos, delta4, &fractionVisible, true, static_prop_index_to_ignore );
+		TestLine_DoesHitSky ( frame, pos, delta4, &fractionVisible, true, static_prop_index_to_ignore );
 
 		totalFractionVisible = AddSIMD ( totalFractionVisible, fractionVisible );
 	}
@@ -1780,7 +1784,7 @@ void GatherSampleSkyLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, i
 }
 
 // Helper function - gathers light from ambient sky light
-void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
+void GatherSampleAmbientSkySSE( const DVector &frame, SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
 							   FourVectors const& pos, FourVectors *pNormals, int normalCount, int iThread,
 							   int nLFlags, int static_prop_index_to_ignore,
 							   float flEpsilon )
@@ -1852,7 +1856,7 @@ void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl,
 		surfacePos -= offset;
 
 		fltx4 fractionVisible = Four_Ones;
-		TestLine_DoesHitSky( surfacePos, delta, &fractionVisible, true, static_prop_index_to_ignore );
+		TestLine_DoesHitSky( frame, surfacePos, delta, &fractionVisible, true, static_prop_index_to_ignore );
 		for ( int i = 0; i < normalCount; i++ )
 		{
 			fltx4 addedAmount = MulSIMD( fractionVisible, dots[i] );
@@ -1875,7 +1879,7 @@ void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl,
 }
 
 // Helper function - gathers light from area lights, spot lights, and point lights
-void GatherSampleStandardLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
+void GatherSampleStandardLightSSE( const DVector &frame, SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
 								  FourVectors const& pos, FourVectors *pNormals, int normalCount, int iThread,
 								  int nLFlags, int static_prop_index_to_ignore,
 								  float flEpsilon )
@@ -1887,7 +1891,7 @@ void GatherSampleStandardLightSSE( SSE_sampleLightOutput_t &out, directlight_t *
 
 	if (dl->facenum == -1)
 	{
-		src.DuplicateVector( dl->light.origin );
+		src.DuplicateVector( ToLocal( dl->m_vWorldOrigin, frame ) );
 	}
 
 	// Find light vector
@@ -2022,7 +2026,7 @@ void GatherSampleStandardLightSSE( SSE_sampleLightOutput_t &out, directlight_t *
 
 	// Raytrace for visibility function
 	fltx4 fractionVisible = Four_Ones;
-	TestLine( pos, src, &fractionVisible, static_prop_index_to_ignore);
+	TestLine( frame, pos, src, &fractionVisible, static_prop_index_to_ignore);
 	dot = MulSIMD( fractionVisible, dot );
 	out.m_flDot[0] = dot;
 
@@ -2044,7 +2048,7 @@ void GatherSampleStandardLightSSE( SSE_sampleLightOutput_t &out, directlight_t *
 // normal - surface normal of sample
 // out.m_flDot[] - returned dot products with light vector and each normal
 // out.m_flFalloff - amount of light falloff
-void GatherSampleLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
+void GatherSampleLightSSE( const DVector &frame, SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
 					   FourVectors const& pos, FourVectors *pNormals, int normalCount, int iThread,
 					   int nLFlags,
 					   int static_prop_index_to_ignore,
@@ -2060,17 +2064,17 @@ void GatherSampleLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int 
 	switch( dl->light.type )
 	{
 	case emit_skylight:
-		GatherSampleSkyLightSSE( out, dl, facenum, pos, pNormals, normalCount,
+		GatherSampleSkyLightSSE( frame, out, dl, facenum, pos, pNormals, normalCount,
 		                         iThread, nLFlags, static_prop_index_to_ignore, flEpsilon );
 		break;
 	case emit_skyambient:
-		GatherSampleAmbientSkySSE( out, dl, facenum, pos, pNormals, normalCount,
+		GatherSampleAmbientSkySSE( frame, out, dl, facenum, pos, pNormals, normalCount,
 		                           iThread, nLFlags, static_prop_index_to_ignore, flEpsilon );
 		break;
 	case emit_point:
 	case emit_surface:
 	case emit_spotlight:
-		GatherSampleStandardLightSSE( out, dl, facenum, pos, pNormals, normalCount,
+		GatherSampleStandardLightSSE( frame, out, dl, facenum, pos, pNormals, normalCount,
 		                              iThread, nLFlags, static_prop_index_to_ignore, flEpsilon );
 		break;
 	default:
@@ -2139,7 +2143,10 @@ void AddSampleToPatch (sample_t *s, LightingValue_t& light, int facenum)
 		 	continue;
 
 		// see if the point is in this patch (roughly)
-		WindingBounds (patch->winding, mins, maxs);
+		if ( PatchIsDisp( patch ) )
+			WindingBounds (patch->winding, mins, maxs);
+		else
+			LocalWindingBounds (patch->winding, FaceFrame( facenum ), mins, maxs);
 
 		for (i=0 ; i<3 ; i++)
 		{
@@ -2205,8 +2212,8 @@ void GetPhongNormal( int facenum, Vector const& spot, Vector& phongnormal )
 			vert1 = EdgeVertex( f, j );
 			vert2 = EdgeVertex( f, j+1 );
 
-			Vector& p1 = dvertexes[vert1].point;
-			Vector& p2 = dvertexes[vert2].point;
+			Vector p1 = LocalVertex( vert1, FaceFrame( facenum ) );
+			Vector p2 = LocalVertex( vert2, FaceFrame( facenum ) );
 
 			// Build vectors from the middle of the face to the edge vertexes and the sample pos.
 			VectorSubtract( p1, face_centroids[facenum], v1 );
@@ -2295,8 +2302,8 @@ void GetPhongNormal( int facenum, FourVectors const& spot, FourVectors& phongnor
 			vert1 = EdgeVertex( f, j );
 			vert2 = EdgeVertex( f, j+1 );
 
-			Vector& p1 = dvertexes[vert1].point;
-			Vector& p2 = dvertexes[vert2].point;
+			Vector p1 = LocalVertex( vert1, FaceFrame( facenum ) );
+			Vector p2 = LocalVertex( vert2, FaceFrame( facenum ) );
 
 			// Build vectors from the middle of the face to the edge vertexes and the sample pos.
 			VectorSubtract( p1, face_centroids[facenum], v1 );
@@ -2526,7 +2533,7 @@ static void ComputeIlluminationPointAndNormalsSSE( lightinfo_t const& l, FourVec
 
 	// TODO: this may slow things down a bit ( using Vec )
 	for ( int i = 0; i < 4; ++i )
-		pInfo->m_Clusters[i] = ClusterFromPoint( pos.Vec( i ) );
+		pInfo->m_Clusters[i] = ClusterFromPoint( pInfo->m_Frame, pos.Vec( i ) );
 }
 
 // GMod's version for displacement supersamples: points move off the surface along their own normal (vrad_dll 0x18001cd40)
@@ -2552,7 +2559,7 @@ static void ComputeDispIlluminationPointAndNormalsSSE( lightinfo_t const& l, Fou
 	pInfo->m_Points += norm;
 
 	for ( int i = 0; i < 4; ++i )
-		pInfo->m_Clusters[i] = ClusterFromPoint( pos.Vec( i ) );
+		pInfo->m_Clusters[i] = ClusterFromPoint( pInfo->m_Frame, pos.Vec( i ) );
 }
 
 // GMod: supersample positions on a displacement come from its uv (vrad_dll 0x1800238d0)
@@ -2605,7 +2612,7 @@ static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, i
 		if ( skipLight )
 			continue;
 
-		GatherSampleLightSSE( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread );
+		GatherSampleLightSSE( info.m_Frame, out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread );
 		
 		// Apply the PVS check filter and compute falloff x dot
 		fltx4 fxdot[NUM_BUMP_VECTS + 1];
@@ -2711,7 +2718,7 @@ static void ResampleLightAt4Points( SSE_SampleInfo_t& info, int lightStyleIndex,
 		// (tested by checking the dot product of the face normal and the light position)
 		// we don't want it to contribute to *any* of the bumped lightmaps. It glows
 		// in disturbing ways if we don't do this.
-		GatherSampleLightSSE( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread );
+		GatherSampleLightSSE( info.m_Frame, out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread );
 
 		// Apply the PVS check filter and compute falloff x dot
 		fltx4 fxdot[NUM_BUMP_VECTS + 1];
@@ -2914,7 +2921,7 @@ static int SupersampleLightAtPoint( lightinfo_t& l, SSE_SampleInfo_t& info,
 // Compute gradients of a lightmap
 //-----------------------------------------------------------------------------
 static void ComputeLightmapGradients( SSE_SampleInfo_t& info, bool const* pHasProcessedSample, 
-									  float* pIntensity, float* gradient )
+									  float* pIntensity, float* gradient, bool const* pHasSample )
 {
 	int w = info.m_LightmapWidth;
 	int h = info.m_LightmapHeight;
@@ -2932,22 +2939,33 @@ static void ComputeLightmapGradients( SSE_SampleInfo_t& info, bool const* pHasPr
 		// Choose the maximum gradient of all bumped lightmap intensities
 		for ( int n = 0; n < info.m_NormalCount; ++n )
 		{
-			int j = n * info.m_LightmapSize + sample.s + sample.t * w;
+			int k = sample.s + sample.t * w;
+			int j = n * info.m_LightmapSize + k;
+
+			// next to a luxel with no sample it always supersamples. Stock and GMod read that luxel's
+			// intensity from uninitialized stack, and on GMod's maps that mostly ends up supersampling
+			auto neighbor = [&]( int ofs )
+			{
+				if ( pHasSample[k + ofs] )
+					gradient[i] = max( gradient[i], fabs( pIntensity[j] - pIntensity[j + ofs] ) );
+				else
+					gradient[i] = FLT_MAX;
+			};
 
 			if (sample.t > 0)
 			{
-				if (sample.s > 0)   gradient[i] = max( gradient[i], fabs( pIntensity[j] - pIntensity[j-1-w] ) );
-				gradient[i] = max( gradient[i], fabs( pIntensity[j] - pIntensity[j-w] ) );
-				if (sample.s < w-1) gradient[i] = max( gradient[i], fabs( pIntensity[j] - pIntensity[j+1-w] ) );
+				if (sample.s > 0)   neighbor( -1-w );
+				neighbor( -w );
+				if (sample.s < w-1) neighbor( 1-w );
 			}
 			if (sample.t < h-1)
 			{
-				if (sample.s > 0)   gradient[i] = max( gradient[i], fabs( pIntensity[j] - pIntensity[j-1+w] ) );
-				gradient[i] = max( gradient[i], fabs( pIntensity[j] - pIntensity[j+w] ) );
-				if (sample.s < w-1) gradient[i] = max( gradient[i], fabs( pIntensity[j] - pIntensity[j+1+w] ) );
+				if (sample.s > 0)   neighbor( -1+w );
+				neighbor( w );
+				if (sample.s < w-1) neighbor( 1+w );
 			}
-			if (sample.s > 0)   gradient[i] = max( gradient[i], fabs( pIntensity[j] - pIntensity[j-1] ) );
-			if (sample.s < w-1) gradient[i] = max( gradient[i], fabs( pIntensity[j] - pIntensity[j+1] ) );
+			if (sample.s > 0)   neighbor( -1 );
+			if (sample.s < w-1) neighbor( 1 );
 		}
 	}
 }
@@ -3004,6 +3022,14 @@ static void BuildSupersampleFaceLights( lightinfo_t& l, SSE_SampleInfo_t& info, 
 	LightingValue_t **ppLightSamples = info.m_pFaceLight->light[lightstyleIndex];
 	ComputeSampleIntensities( info, ppLightSamples, pSampleIntensity );
 
+	bool* pHasSample = (bool*)stackalloc( processedSampleSize );
+	memset( pHasSample, 0, processedSampleSize );
+	for ( int i = 0; i < info.m_pFaceLight->numsamples; i++ )
+	{
+		sample_t& sample = info.m_pFaceLight->sample[i];
+		pHasSample[sample.s + sample.t * info.m_LightmapWidth] = true;
+	}
+
 	Vector *pVisualizePass = NULL;
 	if (debug_extra)
 	{
@@ -3023,7 +3049,7 @@ static void BuildSupersampleFaceLights( lightinfo_t& l, SSE_SampleInfo_t& info, 
 	while (do_anotherpass && pass <= extrapasses)
 	{
 		// Look for lighting discontinuities to see what we should be supersampling
-		ComputeLightmapGradients( info, pHasProcessedSample, pSampleIntensity, pGradient );
+		ComputeLightmapGradients( info, pHasProcessedSample, pSampleIntensity, pGradient, pHasSample );
 
 		do_anotherpass = false;
 
@@ -3103,6 +3129,7 @@ void InitLightinfo( lightinfo_t *pl, int facenum )
 
 	memset (pl, 0, sizeof(*pl));
 	pl->facenum = facenum;
+	pl->frame = FaceFrame( facenum );
 
     pl->face = f;
 
@@ -3110,7 +3137,7 @@ void InitLightinfo( lightinfo_t *pl, int facenum )
     // rotate plane 
     //
 	VectorCopy (dplanes[f->planenum].normal, pl->facenormal);
-	pl->facedist = dplanes[f->planenum].dist;
+	pl->facedist = LocalPlaneDist( f->planenum, pl->frame );
 
 	// get the origin offset for rotating bmodels
 	VectorCopy (face_offset[facenum], pl->modelorg);
@@ -3144,6 +3171,7 @@ static void InitSampleInfo( lightinfo_t const& l, int iThread, SSE_SampleInfo_t&
 	// How many lightmaps are we going to need?
 	info.m_pTexInfo = &texinfo[l.face->texinfo];
 	info.m_NormalCount = (info.m_pTexInfo->flags & SURF_BUMPLIGHT) ? NUM_BUMP_VECTS + 1 : 1;
+	info.m_Frame = l.frame;
 	info.m_FaceNum = l.facenum;
 	info.m_pFace = l.face;
 	info.m_pFaceLight = &facelight[info.m_FaceNum];

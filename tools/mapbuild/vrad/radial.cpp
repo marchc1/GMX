@@ -249,7 +249,7 @@ void PatchLightmapCoordRange( radial_t *rad, int ndxPatch, Vector2D &mins, Vecto
 
 	for (i = 0; i < w->numpoints; i++)
 	{
-		WorldToLuxelSpace( &rad->l, ToVector( w->p[i] ), coord );
+		WorldToLuxelSpace( &rad->l, PatchWindingPoint( patch, i, rad->l.frame ), coord );
 		mins[0] = min( mins[0], coord[0] );
 		maxs[0] = max( maxs[0], coord[0] );
 		mins[1] = min( mins[1], coord[1] );
@@ -330,12 +330,13 @@ radial_t *BuildPatchRadial( int facenum )
 			{
 				Vector patchOrigin;
 				GModWindingCenter (patch->winding, patchOrigin );
+				patchOrigin = Reframe( patchOrigin, PatchFrame( patch ), rad->l.frame );
 				AddBouncedToRadial( rad, patchOrigin, mins, maxs, patch->totallight.light,  
 					needsBumpmap, needsBumpmap );			
 			}
 			else
 			{
-				AddBouncedToRadial( rad, patch->origin, mins, maxs, patch->totallight.light, 
+				AddBouncedToRadial( rad, PatchOrigin( patch, rad->l.frame ), mins, maxs, patch->totallight.light, 
 					needsBumpmap, needsBumpmap );
 			}
 		}
@@ -373,12 +374,13 @@ radial_t *BuildPatchRadial( int facenum )
 				{
 					Vector patchOrigin;
 					GModWindingCenter (patch->winding, patchOrigin );
+				patchOrigin = Reframe( patchOrigin, PatchFrame( patch ), rad->l.frame );
 					AddBouncedToRadial( rad, patchOrigin, mins, maxs, patch->totallight.light, 
 						needsBumpmap, needsBumpmap );			
 				}
 				else
 				{
-					AddBouncedToRadial( rad, patch->origin, mins, maxs, patch->totallight.light,
+					AddBouncedToRadial( rad, PatchOrigin( patch, rad->l.frame ), mins, maxs, patch->totallight.light,
 						needsBumpmap, needsBumpmap );
 				}
 			}
@@ -463,12 +465,13 @@ radial_t *BuildLuxelRadial( int facenum, int style )
 			Vector tmp;
 			Vector2D mins, maxs;
 
+			// the neighbor's positions are in its own frame
 			LuxelSpaceToWorld( &l, fl->sample[k].mins[0], fl->sample[k].mins[1], tmp );
-			WorldToLuxelSpace( &rad->l, tmp, mins );
+			WorldToLuxelSpace( &rad->l, Reframe( tmp, l.frame, rad->l.frame ), mins );
 			LuxelSpaceToWorld( &l, fl->sample[k].maxs[0], fl->sample[k].maxs[1], tmp );
-			WorldToLuxelSpace( &rad->l, tmp, maxs );
+			WorldToLuxelSpace( &rad->l, Reframe( tmp, l.frame, rad->l.frame ), maxs );
 
-			AddDirectToRadial( rad, fl->sample[k].pos, mins, maxs, light,
+			AddDirectToRadial( rad, Reframe( fl->sample[k].pos, l.frame, rad->l.frame ), mins, maxs, light,
 				         needsBumpmap, neighborHasBumpmap );
 		}
 	}

@@ -20,6 +20,7 @@
 #include "vraddetailprops.h"
 #include "mathlib/halton.h"
 #include "byteswap.h"
+#include "frame_bsp.h"
 
 bool LoadStudioModel( char const* pModelName, CUtlBuffer& buf );
 
@@ -126,12 +127,14 @@ static directlight_t* FindAmbientSkyLight()
 //-----------------------------------------------------------------------------
 // Compute world center of a prop
 //-----------------------------------------------------------------------------
-static void ComputeWorldCenter( DetailObjectLump_t& prop, Vector& center, Vector& normal )
+static void ComputeWorldCenter( DetailObjectLump_t& prop, DVector& frame, Vector& center, Vector& normal )
 {
 	// Transform the offset into world space
 	Vector forward, right;
 	AngleVectors( prop.m_Angles, &forward, &right, &normal );
-	VectorCopy( prop.m_Origin, center );
+
+	// the lump's origin is float, in BSP coordinates. The center is worked out in the origin's frame
+	BspToFrame( prop.m_Origin, frame, center );
 
 	// FIXME: Take orientation into account?
 	switch (prop.m_Type )
@@ -161,10 +164,11 @@ static void ComputeMaxDirectLighting( DetailObjectLump_t& prop, Vector* maxcolor
 	// The max direct lighting must be along the direction to one
 	// of the static lights....
 
-	Vector origin, normal;
-	ComputeWorldCenter( prop, origin, normal );
+	DVector frame;
+	Vector localOrigin, normal;
+	ComputeWorldCenter( prop, frame, localOrigin, normal );
 
-	if ( !origin.IsValid() || !normal.IsValid() )
+	if ( !localOrigin.IsValid() || !normal.IsValid() )
 	{
 		static bool s_Warned = false;
 		if ( !s_Warned )
@@ -181,7 +185,7 @@ static void ComputeMaxDirectLighting( DetailObjectLump_t& prop, Vector* maxcolor
 		return;
 	}
 
-	int cluster = ClusterFromPoint(origin);
+	int cluster = ClusterFromPoint( frame, localOrigin );
 
 	Vector delta;
 	CUtlVector< directlight_t* >	lights;
@@ -198,7 +202,7 @@ static void ComputeMaxDirectLighting( DetailObjectLump_t& prop, Vector* maxcolor
 		if ( PVSCheck( dl->pvs, cluster ) )
 		{
 			lights.AddToTail(dl);
-			VectorSubtract( dl->light.origin, origin, delta );
+			delta = ToLocal( dl->m_vWorldOrigin, frame ) - localOrigin;
 			VectorNormalize( delta );
 			directions.AddToTail( delta );
 		}
@@ -222,10 +226,10 @@ static void ComputeMaxDirectLighting( DetailObjectLump_t& prop, Vector* maxcolor
 		SSE_sampleLightOutput_t out;
 		FourVectors origin4;
 		FourVectors normal4;
-		origin4.DuplicateVector( origin );
+		origin4.DuplicateVector( localOrigin );
 		normal4.DuplicateVector( normal );
 
-		GatherSampleLightSSE ( out, dl, -1, origin4, &normal4, 1, iThread );
+		GatherSampleLightSSE ( frame, out, dl, -1, origin4, &normal4, 1, iThread );
 		VectorMA( maxcolor[dl->light.style], out.m_flFalloff.m128_f32[0] * out.m_flDot[0].m128_f32[0], dl->light.intensity, maxcolor[dl->light.style] );
 	}
 }
@@ -357,7 +361,8 @@ static void ComputeLightmapColorPointSample( dface_t* pFace, directlight_t* pSky
 class CLightSurface : public IBSPNodeEnumerator
 {
 public:
-	CLightSurface(int iThread) : m_pSurface(0), m_HitFrac(1.0f), m_bHasLuxel(false), m_iThread(iThread) {}
+	// rays are in frame coordinates
+	CLightSurface(int iThread, const DVector &frame) : m_pSurface(0), m_HitFrac(1.0f), m_bHasLuxel(false), m_iThread(iThread), m_Tree(frame) {}
 
 	// call back with a node and a context
 	bool EnumerateNode( int node, Ray_t const& ray, float f, int context )
@@ -439,8 +444,9 @@ public:
 			float startDotN = DotProduct( ray.m_Start, pPlane->normal );
 			float deltaDotN = DotProduct( ray.m_Delta, pPlane->normal );
 
-			float front = startDotN + start * deltaDotN - pPlane->dist;
-			float back = startDotN + end * deltaDotN - pPlane->dist;
+			float planeDist = m_Tree.PlaneDist( pFace->planenum );
+			float front = startDotN + start * deltaDotN - planeDist;
+			float back = startDotN + end * deltaDotN - planeDist;
 			
 			int side = front < 0;
 
@@ -470,7 +476,7 @@ public:
 		float dist;
 		Vector2D luxelCoord;
 		dface_t *pDispFace;
-		StaticDispMgr()->ClipRayToDispInLeaf( s_DispTested[m_iThread], ray, leaf, dist, pDispFace, luxelCoord );
+		StaticDispMgr()->ClipRayToDispInLeaf( s_DispTested[m_iThread], m_Tree.Frame(), ray, leaf, dist, pDispFace, luxelCoord );
 		if (dist < m_HitFrac)
 		{
 			m_HitFrac = dist;
@@ -485,7 +491,7 @@ public:
 	bool FindIntersection( Ray_t const& ray )
 	{
 		StaticDispMgr()->StartRayTest( s_DispTested[m_iThread] );
-		return !EnumerateNodesAlongRay( ray, this, 0 );
+		return !m_Tree.EnumerateNodesAlongRay( ray, this, 0 );
 	}
 
 private:
@@ -499,9 +505,9 @@ private:
 		// See where in lightmap space our intersection point is 
 		float s, t;
 		s = DotProduct (pt.Base(), pTex->lightmapVecsLuxelsPerWorldUnits[0]) + 
-			pTex->lightmapVecsLuxelsPerWorldUnits[0][3];
+			LocalTexShift( pTex->lightmapVecsLuxelsPerWorldUnits[0], m_Tree.Frame() );
 		t = DotProduct (pt.Base(), pTex->lightmapVecsLuxelsPerWorldUnits[1]) + 
-			pTex->lightmapVecsLuxelsPerWorldUnits[1][3];
+			LocalTexShift( pTex->lightmapVecsLuxelsPerWorldUnits[1], m_Tree.Frame() );
 
 		// Not in the bounds of our lightmap? punt...
 		if( s < pFace->m_LightmapTextureMinsInLuxels[0] || t < pFace->m_LightmapTextureMinsInLuxels[1] )
@@ -524,6 +530,12 @@ private:
 	{
 		// Create sky face winding.
 		winding_t *pWinding = WindingFromFace( pFace, Vector( 0.0f, 0.0f, 0.0f ) );
+		// into the ray's frame
+		if ( m_Tree.Frame() != DVector( 0, 0, 0 ) )
+		{
+			for ( int i = 0; i < pWinding->numpoints; i++ )
+				pWinding->p[i] -= m_Tree.Frame();
+		}
 
 		// Test point in winding. (Since it is at the node, it is in the plane.)
 		bool bRet = PointInWinding( pt, pWinding );
@@ -540,16 +552,17 @@ public:
 	float	m_HitFrac;
 	Vector2D	m_LuxelCoord;
 	bool	m_bHasLuxel;
+	CFrameBSPTree m_Tree;
 };
 
-bool CastRayInLeaf( int iThread, const Vector &start, const Vector &end, int leafIndex, float *pFraction, Vector *pNormal )
+bool CastRayInLeaf( int iThread, const DVector &frame, const Vector &start, const Vector &end, int leafIndex, float *pFraction, Vector *pNormal )
 {
 	pFraction[0] = 1.0f;
 
 	Ray_t ray;
 	ray.Init( start, end, vec3_origin, vec3_origin );
 	CBaseTrace trace;
-	if ( TraceLeafBrushes( leafIndex, start, end, trace ) != 1.0f )
+	if ( TraceLeafBrushes( frame, leafIndex, start, end, trace ) != 1.0f )
 	{
 		pFraction[0] = trace.fraction;
 		*pNormal = trace.plane.normal;
@@ -562,7 +575,7 @@ bool CastRayInLeaf( int iThread, const Vector &start, const Vector &end, int lea
 	// Now try to clip against all displacements in the leaf
 	float dist;
 	Vector normal;
-	StaticDispMgr()->ClipRayToDispInLeaf( s_DispTested[iThread], ray, leafIndex, dist, &normal );
+	StaticDispMgr()->ClipRayToDispInLeaf( s_DispTested[iThread], frame, ray, leafIndex, dist, &normal );
 	if ( dist < pFraction[0] )
 	{
 		pFraction[0] = dist;
@@ -575,14 +588,14 @@ bool CastRayInLeaf( int iThread, const Vector &start, const Vector &end, int lea
 // Computes ambient lighting along a specified ray.  
 // Ray represents a cone, tanTheta is the tan of the inner cone angle
 //-----------------------------------------------------------------------------
-void CalcRayAmbientLighting( int iThread, const Vector &vStart, const Vector &vEnd, float tanTheta, Vector color[MAX_LIGHTSTYLES] )
+void CalcRayAmbientLighting( int iThread, const DVector &frame, const Vector &vStart, const Vector &vEnd, float tanTheta, Vector color[MAX_LIGHTSTYLES] )
 {
 	Ray_t ray;
 	ray.Init( vStart, vEnd, vec3_origin, vec3_origin );
 
 	directlight_t *pSkyLight = FindAmbientSkyLight();
 
-	CLightSurface surfEnum(iThread);
+	CLightSurface surfEnum(iThread, frame);
 	if (!surfEnum.FindIntersection( ray ))
 		return;
 
@@ -618,7 +631,7 @@ void CalcRayAmbientLighting( int iThread, const Vector &vStart, const Vector &vE
 //-----------------------------------------------------------------------------
 // Compute ambient lighting component at specified position.
 //-----------------------------------------------------------------------------
-static void ComputeAmbientLightingAtPoint( int iThread, const Vector &origin, Vector radcolor[NUMVERTEXNORMALS], Vector color[MAX_LIGHTSTYLES] )
+static void ComputeAmbientLightingAtPoint( int iThread, const DVector &frame, const Vector &origin, Vector radcolor[NUMVERTEXNORMALS], Vector color[MAX_LIGHTSTYLES] )
 {
 	// NOTE: I'm not dealing with shadow-casting static props here
 	// This is for speed, although we can add it if it turns out to
@@ -639,7 +652,7 @@ static void ComputeAmbientLightingAtPoint( int iThread, const Vector &origin, Ve
 		VectorMA( origin, COORD_EXTENT * 1.74, g_anorms[i], upend );
 
 		// Now that we've got a ray, see what surface we've hit
-		CalcRayAmbientLighting( iThread, origin, upend, tanTheta, color );
+		CalcRayAmbientLighting( iThread, frame, origin, upend, tanTheta, color );
 
 //		DumpRayToGlView( ray, surfEnum.m_HitFrac, &color[0], "test.out" );
 	}
@@ -654,11 +667,11 @@ static void ComputeAmbientLightingAtPoint( int iThread, const Vector &origin, Ve
 // Trace hemispherical rays from a vertex, accumulating indirect
 // sources at each ray termination.
 //-----------------------------------------------------------------------------
-void ComputeIndirectLightingAtPoint( Vector &position, Vector &normal, Vector &outColor,
+void ComputeIndirectLightingAtPoint( const DVector &frame, Vector &position, Vector &normal, Vector &outColor,
 									 int iThread, bool force_fast, bool bIgnoreNormals )
 {
 	Ray_t			ray;
-	CLightSurface	surfEnum(iThread);
+	CLightSurface	surfEnum(iThread, frame);
 
 	outColor.Init();
 
@@ -750,8 +763,9 @@ void ComputeIndirectLightingAtPoint( Vector &position, Vector &normal, Vector &o
 
 static void ComputeAmbientLighting( int iThread, DetailObjectLump_t& prop, Vector color[MAX_LIGHTSTYLES] )
 {
+	DVector frame;
 	Vector origin, normal;
-	ComputeWorldCenter( prop, origin, normal );
+	ComputeWorldCenter( prop, frame, origin, normal );
 
 	if ( !origin.IsValid() || !normal.IsValid() )
 	{
@@ -771,7 +785,7 @@ static void ComputeAmbientLighting( int iThread, DetailObjectLump_t& prop, Vecto
 	}
 
 	Vector radcolor[NUMVERTEXNORMALS];
-	ComputeAmbientLightingAtPoint( iThread, origin, radcolor, color );
+	ComputeAmbientLightingAtPoint( iThread, frame, origin, radcolor, color );
 }
 
 

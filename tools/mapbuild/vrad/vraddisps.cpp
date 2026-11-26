@@ -18,6 +18,10 @@
 #include "utlrbtree.h"
 #include "tier0/fasttimer.h"
 #include "disp_vrad.h"
+#include "frame_bsp.h"
+
+// displacements go into the leaf lists from their face's frame, set before each insert
+static CFrameBSPTree s_DispInsertTree;
 
 class CBSPDispRayDistanceEnumerator;
 
@@ -110,11 +114,11 @@ public:
 	void GetDispSurf( int ndxFace, CVRADDispColl **ppDispTree );
 
 	// bsp tree functions
-	bool ClipRayToDisp( DispTested_t &dispTested, Ray_t const &ray );
-	bool ClipRayToDispInLeaf( DispTested_t &dispTested, Ray_t const &ray, int ndxLeaf );
-	void ClipRayToDispInLeaf( DispTested_t &dispTested, Ray_t const &ray, int ndxLeaf,  
+	bool ClipRayToDisp( DispTested_t &dispTested, const DVector &frame, Ray_t const &ray );
+	bool ClipRayToDispInLeaf( DispTested_t &dispTested, const DVector &frame, Ray_t const &ray, int ndxLeaf );
+	void ClipRayToDispInLeaf( DispTested_t &dispTested, const DVector &frame, Ray_t const &ray, int ndxLeaf,  
 					float& dist, dface_t*& pFace, Vector2D& luxelCoord );
-	void ClipRayToDispInLeaf( DispTested_t &dispTested, Ray_t const &ray, 
+	void ClipRayToDispInLeaf( DispTested_t &dispTested, const DVector &frame, Ray_t const &ray, 
 		int ndxLeaf, float& dist, Vector *pNormal );
 
 	void StartRayTest( DispTested_t &dispTested );
@@ -184,6 +188,7 @@ private:
 	{
 		DispTested_t	*m_pDispTested;
 		Ray_t const		*m_pRay;
+		const DVector	*m_pFrame;
 	};
 
 	CUtlVector<DispCollTree_t>	m_DispTrees;
@@ -262,6 +267,7 @@ public:
 	dface_t* m_pSurface;
 	DispTested_t	*m_pDispTested;
 	Ray_t const		*m_pRay;
+	const DVector	*m_pFrame;
 	Vector2D		m_LuxelCoord;
 	Vector			m_Normal;
 };
@@ -295,6 +301,9 @@ void CVRadDispMgr::InsertDispIntoTree( int ndxDisp )
 	Vector boxMin, boxMax;
 	pDispTree->GetBounds( boxMin, boxMax );
 
+	// bounds are in the face's frame
+	s_DispInsertTree.SetFrame( FaceFrame( dispTree.m_pDispTree->GetParentIndex() ) );
+
 	// add the displacement to the tree so we will collide against it
 	dispTree.m_Handle = m_pBSPTreeData->Insert( ndxDisp, boxMin, boxMax );
 }
@@ -319,7 +328,7 @@ void CVRadDispMgr::RemoveDispFromTree( int ndxDisp )
 void CVRadDispMgr::Init( void )
 {
 	// initialize the bsp tree
-	m_pBSPTreeData->Init( ToolBSPTree() );
+	m_pBSPTreeData->Init( &s_DispInsertTree );
 
 	// read in displacements that have been compiled into the bsp file
 	UnserializeDisps();
@@ -368,11 +377,11 @@ void CVRadDispMgr::DispBuilderInit( CCoreDispInfo *pBuilderDisp, dface_t *pFace,
 		int eIndex = dsurfedges[pFace->firstedge+ndxPt];
 		if( eIndex < 0 )
 		{
-			pSurf->SetPoint( ndxPt, dvertexes[dedges[-eIndex].v[1]].point );
+			pSurf->SetPoint( ndxPt, LocalVertex( dedges[-eIndex].v[1], FaceFrame( ndxFace ) ) );
 		}
 		else
 		{
-			pSurf->SetPoint( ndxPt, dvertexes[dedges[eIndex].v[0]].point );
+			pSurf->SetPoint( ndxPt, LocalVertex( dedges[eIndex].v[0], FaceFrame( ndxFace ) ) );
 		}
 
 		VectorCopy( pSurf->GetPoint(ndxPt), pt[ndxPt] );
@@ -389,7 +398,8 @@ void CVRadDispMgr::DispBuilderInit( CCoreDispInfo *pBuilderDisp, dface_t *pFace,
 	}
 
 	// set the surface initial point info
-	pSurf->SetPointStart( pDisp->startPosition );
+	// the displacement is built in its face's frame
+	pSurf->SetPointStart( ToLocal( AddFrame( ToDVector( pDisp->startPosition ), g_vWorldOffset ), FaceFrame( ndxFace ) ) );
 	pSurf->FindSurfPointStartIndex();
 	pSurf->AdjustSurfPointData();
 
@@ -554,39 +564,43 @@ void CVRadDispMgr::StartRayTest( DispTested_t &dispTested )
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
-bool CVRadDispMgr::ClipRayToDisp( DispTested_t &dispTested, Ray_t const &ray )
+bool CVRadDispMgr::ClipRayToDisp( DispTested_t &dispTested, const DVector &frame, Ray_t const &ray )
 {
 	StartRayTest( dispTested );
 
 	EnumContext_t ctx;
 	ctx.m_pRay = &ray;
 	ctx.m_pDispTested = &dispTested;
+	ctx.m_pFrame = &frame;
 
 	// If it got through without a hit, it returns true
-	return !m_pBSPTreeData->EnumerateLeavesAlongRay( ray, &m_EnumDispRay, ( int )&ctx );
+	CFrameBSPTree tree( frame );
+	return !tree.EnumerateLeavesAlongRay( ray, &m_EnumDispRay, ( intp )&ctx );
 }
 
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
-bool CVRadDispMgr::ClipRayToDispInLeaf( DispTested_t &dispTested, Ray_t const &ray, 
+bool CVRadDispMgr::ClipRayToDispInLeaf( DispTested_t &dispTested, const DVector &frame, Ray_t const &ray, 
 										int ndxLeaf )
 {
 	EnumContext_t ctx;
 	ctx.m_pRay = &ray;
 	ctx.m_pDispTested = &dispTested;
+	ctx.m_pFrame = &frame;
 
 	return !m_pBSPTreeData->EnumerateElementsInLeaf( ndxLeaf, &m_EnumDispRay, ( int )&ctx );
 }
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
-void CVRadDispMgr::ClipRayToDispInLeaf( DispTested_t &dispTested, Ray_t const &ray, 
+void CVRadDispMgr::ClipRayToDispInLeaf( DispTested_t &dispTested, const DVector &frame, Ray_t const &ray, 
 			int ndxLeaf, float& dist, dface_t*& pFace, Vector2D& luxelCoord )
 {
 	CBSPDispRayDistanceEnumerator rayTestEnum;
 	rayTestEnum.m_pRay = &ray;
 	rayTestEnum.m_pDispTested = &dispTested;
+	rayTestEnum.m_pFrame = &frame;
 
 	m_pBSPTreeData->EnumerateElementsInLeaf( ndxLeaf, &rayTestEnum, 0 );
 
@@ -598,12 +612,13 @@ void CVRadDispMgr::ClipRayToDispInLeaf( DispTested_t &dispTested, Ray_t const &r
 	}
 }
 
-void CVRadDispMgr::ClipRayToDispInLeaf( DispTested_t &dispTested, Ray_t const &ray, 
+void CVRadDispMgr::ClipRayToDispInLeaf( DispTested_t &dispTested, const DVector &frame, Ray_t const &ray, 
 						 int ndxLeaf, float& dist, Vector *pNormal )
 {
 	CBSPDispRayDistanceEnumerator rayTestEnum;
 	rayTestEnum.m_pRay = &ray;
 	rayTestEnum.m_pDispTested = &dispTested;
+	rayTestEnum.m_pFrame = &frame;
 
 	m_pBSPTreeData->EnumerateElementsInLeaf( ndxLeaf, &rayTestEnum, 0 );
 	dist = rayTestEnum.m_Distance;
@@ -700,6 +715,17 @@ bool CVRadDispMgr::DispRay_EnumerateLeaf( int ndxLeaf, int context )
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
+// the displacement is in its face's frame
+static Ray_t DispFrameRay( const Ray_t &ray, const DVector &rayFrame, int ndxFace )
+{
+	const DVector &frame = FaceFrame( ndxFace );
+	if ( rayFrame == frame )
+		return ray;
+	Ray_t out = ray;
+	out.m_Start = Reframe( ray.m_Start, rayFrame, frame );
+	return out;
+}
+
 bool CVRadDispMgr::DispRay_EnumerateElement( int userId, int context )
 {
 	DispCollTree_t &dispTree = m_DispTrees[userId];
@@ -716,7 +742,8 @@ bool CVRadDispMgr::DispRay_EnumerateElement( int userId, int context )
 	// result of the collision tree's ray test, thus the !)
 	CBaseTrace trace;
 	trace.fraction = 1.0f;
-	return ( !dispTree.m_pDispTree->AABBTree_Ray( *pCtx->m_pRay, pCtx->m_pRay->InvDelta(), &trace, true ) );
+	Ray_t ray = DispFrameRay( *pCtx->m_pRay, *pCtx->m_pFrame, dispTree.m_pDispTree->GetParentIndex() );
+	return ( !dispTree.m_pDispTree->AABBTree_Ray( ray, ray.InvDelta(), &trace, true ) );
 }
 
 //-----------------------------------------------------------------------------
@@ -743,7 +770,7 @@ bool CVRadDispMgr::DispRayDistance_EnumerateElement( int userId, CBSPDispRayDist
 	output.v = -1.0f;
 	output.dist = FLT_MAX;
 
-	if (dispTree.m_pDispTree->AABBTree_Ray( *pCtx->m_pRay, output ))
+	if (dispTree.m_pDispTree->AABBTree_Ray( DispFrameRay( *pCtx->m_pRay, *pCtx->m_pFrame, dispTree.m_pDispTree->GetParentIndex() ), output ))
 	{
 		if (output.dist < pCtx->m_Distance)
 		{
@@ -1436,9 +1463,9 @@ radial_t *CVRadDispMgr::BuildPatchRadial( int ndxFace, bool bBump )
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
-bool SampleInSolid( sample_t *pSample )
+bool SampleInSolid( int ndxFace, sample_t *pSample )
 {
-	int ndxLeaf = PointLeafnum( pSample->pos );
+	int ndxLeaf = PointLeafnum( FaceFrame( ndxFace ), pSample->pos );
 	return ( dleafs[ndxLeaf].contents == CONTENTS_SOLID );
 }
 
@@ -1477,7 +1504,7 @@ void CVRadDispMgr::InsertSamplesDataIntoHashTable( void )
 				if( bDisp )
 				{
 					// test sample to see if the displacement samples resides in solid
-					if( SampleInSolid( pSample ) )
+					if( SampleInSolid( ndxFace, pSample ) )
 					{
 						totalSamplesInSolid++;
 						continue;

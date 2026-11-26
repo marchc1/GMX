@@ -48,11 +48,11 @@ private:
 //=============================================================================
 
 bool DM_RayDispIntersectTest( CVRADDispColl *pTree, Vector& rayStart, Vector& rayEnd, CToolTrace *pTrace );
-void DM_ClipBoxToBrush( CToolTrace *trace, const Vector & mins, const Vector & maxs, const Vector& p1, const Vector& p2, dbrush_t *brush );
+void DM_ClipBoxToBrush( CToolTrace *trace, const Vector & mins, const Vector & maxs, const Vector& p1, const Vector& p2, dbrush_t *brush, const DVector &frame );
 
 //=============================================================================
 
-float TraceLeafBrushes( int leafIndex, const Vector &start, const Vector &end, CBaseTrace &traceOut )
+float TraceLeafBrushes( const DVector &frame, int leafIndex, const Vector &start, const Vector &end, CBaseTrace &traceOut )
 {
 	dleaf_t *pLeaf = dleafs + leafIndex;
 	CToolTrace trace;
@@ -69,7 +69,7 @@ float TraceLeafBrushes( int leafIndex, const Vector &start, const Vector &end, C
 			continue;
 
 		Vector zeroExtents = vec3_origin;
-		DM_ClipBoxToBrush( &trace, zeroExtents, zeroExtents, start, end, b);
+		DM_ClipBoxToBrush( &trace, zeroExtents, zeroExtents, start, end, b, frame );
 		if ( trace.fraction != 1.0 || trace.startsolid )
 		{
 			if ( trace.startsolid )
@@ -95,7 +95,7 @@ public:
 
 	virtual bool VisitTriangle_ShouldContinue( const TriIntersectData_t &triangle, const FourRays &rays, fltx4 *pHitMask, fltx4 *b0, fltx4 *b1, fltx4 *b2, int32 hitID )
 	{
-		float color = g_RtEnv.GetTriangleColor( hitID ).x;
+		float color = CTraceWorld::CurrentEnv()->GetTriangleColor( hitID ).x;
 		m_coverage = AddSIMD( m_coverage, AndSIMD ( *pHitMask, ReplicateX4 ( color ) ) );
 		m_coverage = MinSIMD( m_coverage, Four_Ones );
 
@@ -149,7 +149,7 @@ public:
 	}
 };
 
-void TestLine( const FourVectors& start, const FourVectors& stop,
+void TestLine( const DVector &frame, const FourVectors& start, const FourVectors& stop,
                fltx4 *pFractionVisible, int static_prop_index_to_ignore )
 {
 	FourRays myrays;
@@ -159,10 +159,11 @@ void TestLine( const FourVectors& start, const FourVectors& stop,
 	fltx4 len = myrays.direction.length();
 	myrays.direction *= ReciprocalSIMD( len );
 
-	RayTracingResult rt_result;
+	TraceWorldResult traceResult;
+	RayTracingResult &rt_result = traceResult.m_Result;
 	CCoverageCountTexture coverageCallback;
 
-	g_RtEnv.Trace4Rays(myrays, Four_Zeros, len, &rt_result, TRACE_ID_STATICPROP | static_prop_index_to_ignore, g_bTextureShadows ? &coverageCallback : 0 );
+	g_TraceWorld.Trace4Rays( frame, myrays, Four_Zeros, len, &traceResult, TRACE_ID_STATICPROP | static_prop_index_to_ignore, g_bTextureShadows ? &coverageCallback : 0 );
 
 	// Assume we can see the targets unless we get hits
 	float visibility[4];
@@ -188,8 +189,11 @@ DM_ClipBoxToBrush
 ================
 */
 void DM_ClipBoxToBrush( CToolTrace *trace, const Vector& mins, const Vector& maxs, const Vector& p1, const Vector& p2,
-						dbrush_t *brush)
+						dbrush_t *brush, const DVector &frame )
 {
+	// p1 and p2 are in frame coordinates
+	bool bLocal = g_bWorldOffset || frame != DVector( 0, 0, 0 );
+
 	dplane_t	*plane, *clipplane;
 	float		dist;
 	Vector		ofs;
@@ -236,7 +240,7 @@ void DM_ClipBoxToBrush( CToolTrace *trace, const Vector& mins, const Vector& max
 				//*(int *)&(ofs[j]) |=   (signmask) & (*(int *)&temp1);
 //			}
 			dist = DotProduct (ofs, plane->normal);
-			dist = plane->dist - dist;
+			dist = ( bLocal ? LocalPlaneDist( side->planenum, frame ) : plane->dist ) - dist;
 
 			d1 = DotProduct (p1, plane->normal) - dist;
 			d2 = DotProduct (p2, plane->normal) - dist;
@@ -286,7 +290,7 @@ void DM_ClipBoxToBrush( CToolTrace *trace, const Vector& mins, const Vector& max
 			if( side->bevel == 1 )
 				continue;
 
-			dist = plane->dist;
+			dist = bLocal ? LocalPlaneDist( side->planenum, frame ) : plane->dist;
 			d1 = DotProduct (p1, plane->normal) - dist;
 			d2 = DotProduct (p2, plane->normal) - dist;
 
@@ -338,7 +342,7 @@ void DM_ClipBoxToBrush( CToolTrace *trace, const Vector& mins, const Vector& max
 			if (enterfrac < 0)
 				enterfrac = 0;
 			trace->fraction = enterfrac;
-			trace->plane.dist = clipplane->dist;
+			trace->plane.dist = bLocal ? LocalPlaneDist( clipplane, frame ) : clipplane->dist;
 			trace->plane.normal = clipplane->normal;
 			trace->plane.type = clipplane->type;
 			if (leadside->texinfo!=-1)
@@ -350,7 +354,7 @@ void DM_ClipBoxToBrush( CToolTrace *trace, const Vector& mins, const Vector& max
 	}
 }
 
-void TestLine_DoesHitSky( FourVectors const& start, FourVectors const& stop,
+void TestLine_DoesHitSky( const DVector &frame, FourVectors const& start, FourVectors const& stop,
 	fltx4 *pFractionVisible, bool canRecurse, int static_prop_to_skip, bool bDoDebug )
 {
 	FourRays myrays;
@@ -359,10 +363,11 @@ void TestLine_DoesHitSky( FourVectors const& start, FourVectors const& stop,
 	myrays.direction -= myrays.origin;
 	fltx4 len = myrays.direction.length();
 	myrays.direction *= ReciprocalSIMD( len );
-	RayTracingResult rt_result;
+	TraceWorldResult traceResult;
+	RayTracingResult &rt_result = traceResult.m_Result;
 	CCoverageCountTexture coverageCallback;
 
-	g_RtEnv.Trace4Rays(myrays, Four_Zeros, len, &rt_result, TRACE_ID_STATICPROP | static_prop_to_skip, g_bTextureShadows? &coverageCallback : 0);
+	g_TraceWorld.Trace4Rays( frame, myrays, Four_Zeros, len, &traceResult, TRACE_ID_STATICPROP | static_prop_to_skip, g_bTextureShadows? &coverageCallback : 0 );
 
 	if ( bDoDebug )
 	{
@@ -376,7 +381,7 @@ void TestLine_DoesHitSky( FourVectors const& start, FourVectors const& stop,
 		if ( ( rt_result.HitIds[i] != -1 ) &&
 		     ( rt_result.HitDistance.m128_f32[i] < len.m128_f32[i] ) )
 		{
-			int id = g_RtEnv.OptimizedTriangleList[rt_result.HitIds[i]].m_Data.m_IntersectData.m_nTriangleID;
+			int id = traceResult.m_pEnv[i]->OptimizedTriangleList[rt_result.HitIds[i]].m_Data.m_IntersectData.m_nTriangleID;
 			if ( !( id & TRACE_ID_SKY ) )
 				aOcclusion[i] = 1.0f;
 		}
@@ -395,7 +400,7 @@ void TestLine_DoesHitSky( FourVectors const& start, FourVectors const& stop,
 		dir.VectorNormalize();
 
 		int leafIndex = -1;
-		leafIndex = PointLeafnum( start.Vec( 0 ) );
+		leafIndex = PointLeafnum( frame, start.Vec( 0 ) );
 		if ( leafIndex >= 0 )
 		{
 			int area = dleafs[leafIndex].area;
@@ -407,15 +412,27 @@ void TestLine_DoesHitSky( FourVectors const& start, FourVectors const& stop,
 					for (cam = 0; cam < num_sky_cameras; ++cam)
 					{
 						FourVectors skystart, skytrans, skystop;
-						skystart.DuplicateVector( sky_cameras[cam].origin );
-						skystop = start;
-						skystop *= sky_cameras[cam].world_to_sky;
-						skystart += skystop;
+						DVector skyFrame = FrameOrigin( sky_cameras[cam].m_vWorldOrigin );
+						if ( skyFrame == frame && frame == DVector( 0, 0, 0 ) )
+						{
+							skystart.DuplicateVector( sky_cameras[cam].origin );
+							skystop = start;
+							skystop *= sky_cameras[cam].world_to_sky;
+							skystart += skystop;
+						}
+						else
+						{
+							// the sky camera can be in another cell: scale in world space
+							Vector v[4];
+							for ( int k = 0; k < 4; k++ )
+								v[k] = ToLocal( sky_cameras[cam].m_vWorldOrigin + ( frame + ToDVector( start.Vec( k ) ) ) * (double)sky_cameras[cam].world_to_sky, skyFrame );
+							skystart.LoadAndSwizzle( v[0], v[1], v[2], v[3] );
+						}
 
 						skystop = dir;
 						skystop *= MAX_TRACE_LENGTH;
 						skystop += skystart;
-						TestLine_DoesHitSky ( skystart, skystop, pFractionVisible, false, static_prop_to_skip, bDoDebug );
+						TestLine_DoesHitSky ( skyFrame, skystart, skystop, pFractionVisible, false, static_prop_to_skip, bDoDebug );
 						occlusion = AddSIMD ( occlusion, Four_Ones );
 						occlusion = SubSIMD ( occlusion, *pFractionVisible );
 					}
@@ -433,22 +450,24 @@ void TestLine_DoesHitSky( FourVectors const& start, FourVectors const& stop,
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
-int PointLeafnum_r( const Vector &point, int ndxNode )
+int PointLeafnum_r( const DVector &frame, const Vector &point, int ndxNode )
 {
+	bool bLocal = g_bWorldOffset || frame != DVector( 0, 0, 0 );
 	// while loop here is to avoid recursion overhead
 	while( ndxNode >= 0 )
 	{
 		dnode_t *pNode = dnodes + ndxNode;
 		dplane_t *pPlane = dplanes + pNode->planenum;
 
+		float planeDist = bLocal ? LocalPlaneDist( pNode->planenum, frame ) : pPlane->dist;
 		float dist;
 		if( pPlane->type < 3 )
 		{
-			dist = point[pPlane->type] - pPlane->dist;
+			dist = point[pPlane->type] - planeDist;
 		}
 		else
 		{
-			dist = DotProduct( pPlane->normal, point ) - pPlane->dist;
+			dist = DotProduct( pPlane->normal, point ) - planeDist;
 		}
 
 		if( dist < 0.0f )
@@ -467,9 +486,9 @@ int PointLeafnum_r( const Vector &point, int ndxNode )
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
-int PointLeafnum( const Vector &point )
+int PointLeafnum( const DVector &frame, const Vector &point )
 {
-	return PointLeafnum_r( point, 0 );
+	return PointLeafnum_r( frame, point, 0 );
 }
 
 // this iterates the list of entities looking for _vradshadows 1
@@ -490,7 +509,49 @@ dmodel_t *BrushmodelForEntity( entity_t *pEntity )
 	return NULL;
 }
 
-void AddBrushToRaytraceEnvironment( dbrush_t *pBrush, const VMatrix &xform )
+// the frame a brush's triangles are built in: the cell of its center, from its axial sides (every brush has
+// them, as bevels if nothing else)
+static DVector BrushFrame( dbrush_t *pBrush )
+{
+	DVector mins( 0, 0, 0 ), maxs( 0, 0, 0 );
+	int found = 0;
+	for ( int i = 0; i < pBrush->numsides; i++ )
+	{
+		int pn = dbrushsides[pBrush->firstside + i].planenum;
+		const dplane_t &p = dplanes[pn];
+		if ( p.type > PLANE_Z )
+			continue;
+		double d = WorldPlaneDist( pn );
+		if ( p.normal[p.type] > 0 )
+		{
+			maxs[p.type] = d;
+			found |= 1 << p.type;
+		}
+		else
+		{
+			mins[p.type] = -d;
+			found |= 8 << p.type;
+		}
+	}
+	if ( found != 0x3f )
+		return DVector( 0, 0, 0 );
+	return FrameOrigin( ( mins + maxs ) * 0.5 );
+}
+
+// the brush's transform, in double unless everything is in cell 0 (then as stock). The rotation is xform's,
+// the translation is given in world space, and p is a BSP point moved by g_vWorldOffset
+static DVector TransformBrushPoint( const VMatrix &xform, const DVector &translation, const DVector &p, bool bStock )
+{
+	if ( bStock )
+		return ToDVector( xform.VMul4x3( ToVector( p ) ) );
+	DVector q = p - g_vWorldOffset;
+	DVector out;
+	for ( int r = 0; r < 3; r++ )
+		out[r] = xform.m[r][0] * q.x + xform.m[r][1] * q.y + xform.m[r][2] * q.z + translation[r];
+	return out;
+}
+
+void AddBrushToRaytraceEnvironment( dbrush_t *pBrush, const VMatrix &xform, const DVector &translation )
 {
 	if ( !( pBrush->contents & MASK_OPAQUE ) )
 		return;
@@ -499,13 +560,17 @@ void AddBrushToRaytraceEnvironment( dbrush_t *pBrush, const VMatrix &xform )
 	if ( pBrush->contents & CONTENTS_LADDER )
 		return;
 
-	Vector v0, v1, v2;
+	// GMod's float windings, in the brush's frame
+	DVector frame = BrushFrame( pBrush );
+	bool bStock = !g_bWorldOffset && frame == DVector( 0, 0, 0 );
+
+	DVector v0, v1, v2;
 	for (int i = 0; i < pBrush->numsides; i++ )
 	{
 		dbrushside_t *side = &dbrushsides[pBrush->firstside + i];
 		dplane_t *plane = &dplanes[side->planenum];
 		texinfo_t *tx = &texinfo[side->texinfo];
-		winding_t *w = GModBaseWindingForPlane (plane->normal, plane->dist);
+		winding_t *w = GModBaseWindingForPlane (plane->normal, LocalPlaneDist( side->planenum, frame ), frame);
 
 		if ( tx->flags & SURF_SKY || side->dispinfo )
 			continue;
@@ -518,18 +583,18 @@ void AddBrushToRaytraceEnvironment( dbrush_t *pBrush, const VMatrix &xform )
 			if (pOtherSide->bevel)
 				continue;
 			plane = &dplanes[pOtherSide->planenum^1];
-			GModChopWindingInPlace (&w, plane->normal, plane->dist, 0);
+			GModChopWindingInPlace (&w, plane->normal, LocalPlaneDist( pOtherSide->planenum^1, frame ), 0, frame);
 		}
 		if ( w )
 		{
 			for ( int j = 2; j < w->numpoints; j++ )
 			{
-				v0 = xform.VMul4x3(ToVector(w->p[0]));
-				v1 = xform.VMul4x3(ToVector(w->p[j-1]));
-				v2 = xform.VMul4x3(ToVector(w->p[j]));
+				v0 = TransformBrushPoint( xform, translation, w->p[0], bStock );
+				v1 = TransformBrushPoint( xform, translation, w->p[j-1], bStock );
+				v2 = TransformBrushPoint( xform, translation, w->p[j], bStock );
 				Vector fullCoverage;
 				fullCoverage.x = 1.0f;
-				g_RtEnv.AddTriangle(TRACE_ID_OPAQUE, v0, v1, v2, fullCoverage);
+				g_TraceWorld.AddTriangle(TRACE_ID_OPAQUE, v0, v1, v2, fullCoverage);
 			}
 			FreeWinding( w );
 		}
@@ -564,7 +629,7 @@ void GetBrushes_r( int node, CUtlVector<int> &list )
 }
 
 
-void AddBrushes( dmodel_t *pModel, const VMatrix &xform )
+void AddBrushes( dmodel_t *pModel, const VMatrix &xform, const DVector &translation )
 {
 	if ( pModel )
 	{
@@ -573,7 +638,7 @@ void AddBrushes( dmodel_t *pModel, const VMatrix &xform )
 		for ( int i = 0; i < brushList.Count(); i++ )
 		{
 			int ndxBrush = brushList[i];
-			AddBrushToRaytraceEnvironment( &dbrushes[ndxBrush], xform );
+			AddBrushToRaytraceEnvironment( &dbrushes[ndxBrush], xform, translation );
 		}
 	}
 }
@@ -592,7 +657,7 @@ void ExtractBrushEntityShadowCasters()
 			GetAnglesForKey( &entities[i], "angles", angles );
 			VMatrix xform;
 			xform.SetupMatrixOrgAngles( origin, angles );
-			AddBrushes( BrushmodelForEntity( &entities[i] ), xform );
+			AddBrushes( BrushmodelForEntity( &entities[i] ), xform, EntityWorldOrigin( &entities[i] ) );
 		}
 	}
 }
@@ -611,7 +676,7 @@ void AddBrushesForRayTrace( void )
 	for ( int i = 0; i < brushList.Size(); i++ )
 	{
 		dbrush_t *brush = &dbrushes[brushList[i]];
-		AddBrushToRaytraceEnvironment ( brush, identity );
+		AddBrushToRaytraceEnvironment ( brush, identity, g_vWorldOffset );
 	}
 
 	for ( int i = 0; i < dmodels[0].numfaces; i++ )
@@ -623,7 +688,7 @@ void AddBrushesForRayTrace( void )
 		if ( !( tx->flags & SURF_SKY ) )
 			continue;
 
-		Vector points[MAX_POINTS_ON_WINDING];
+		DVector points[MAX_POINTS_ON_WINDING];
 
 		for ( int j = 0; j < face->numedges; j++ )
 		{
@@ -645,14 +710,14 @@ void AddBrushesForRayTrace( void )
 				Error( "***** ERROR! v(%u) >= ARRAYSIZE( dvertexes(%d) )!", ( unsigned int )v, ARRAYSIZE( dvertexes ) );
 
 			dvertex_t *dv = &dvertexes[v];
-			points[j] = dv->point;
+			points[j] = WorldVertex( v );
 		}
 
 		for ( int j = 2; j < face->numedges; j++ )
 		{
 			Vector fullCoverage;
 			fullCoverage.x = 1.0f;
-			g_RtEnv.AddTriangle ( TRACE_ID_SKY, points[0], points[j - 1], points[j], fullCoverage );
+			g_TraceWorld.AddTriangle ( TRACE_ID_SKY, points[0], points[j - 1], points[j], fullCoverage );
 		}
 	}
 }

@@ -1080,6 +1080,7 @@ void CVRADDispColl::AddPolysForRayTrace( void )
 
 		Vector fullCoverage;
 		fullCoverage.x = 1.0f;
-		g_RtEnv.AddTriangle( TRACE_ID_OPAQUE, m_aVerts[v[0]], m_aVerts[v[1]], m_aVerts[v[2]], fullCoverage );
+		const DVector &frame = FaceFrame( m_iParent );
+		g_TraceWorld.AddTriangle( TRACE_ID_OPAQUE, ToWorld( m_aVerts[v[0]], frame ), ToWorld( m_aVerts[v[1]], frame ), ToWorld( m_aVerts[v[2]], frame ), fullCoverage );
 	}
 }

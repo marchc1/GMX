@@ -30,6 +30,8 @@
 #include "utlvector.h"
 #include "iincremental.h"
 #include "raytrace.h"
+#include "frames.h"
+#include "trace_world.h"
 
 
 #ifdef _WIN32
@@ -90,6 +92,9 @@ struct directlight_t
 	float m_flStartFadeDistance;
 	float m_flEndFadeDistance;
 	float m_flCapDist;										// max distance to feed in
+
+	// lighting uses this. light.origin is a narrowed copy in BSP coordinates, for messages
+	DVector m_vWorldOrigin;
 
 	// GMod light_directional: its own sun spread instead of g_SunAngularExtent
 	bool m_bHasSunAngularExtent;
@@ -250,6 +255,21 @@ struct CPatch
 
 
 extern CUtlVector<CPatch>	g_Patches;
+
+// patch positions are in their face's frame. This gives the origin in another frame
+inline const DVector &PatchFrame( const CPatch *p ) { return FaceFrame( p->faceNumber ); }
+inline Vector PatchOrigin( const CPatch *p, const DVector &frame ) { return Reframe( p->origin, PatchFrame( p ), frame ); }
+// displacement patch planes are made in the frame already
+float PatchPlaneDist( const CPatch *p );
+extern dface_t *g_pFaces;
+// patch windings are world space, but displacement patch windings are in their face's frame
+inline bool PatchIsDisp( const CPatch *p ) { return g_pFaces[p->faceNumber].dispinfo != -1; }
+inline Vector PatchWindingPoint( const CPatch *p, int i, const DVector &frame )
+{
+	if ( PatchIsDisp( p ) )
+		return Reframe( ToVector( p->winding->p[i] ), PatchFrame( p ), frame );
+	return ToLocal( p->winding->p[i], frame );
+}
 extern CUtlVector<int>		g_FacePatches;		// constains all patches, children first
 extern CUtlVector<int>		faceParents;		// contains only root patches, use next parent to iterate
 extern CUtlVector<int>		clusterChildren;
@@ -258,6 +278,7 @@ extern CUtlVector<int>		clusterChildren;
 struct sky_camera_t
 {
 	Vector origin;
+	DVector m_vWorldOrigin;
 	float world_to_sky;
 	float sky_to_world;
 	int area;
@@ -306,7 +327,7 @@ extern bool IsModelTextureShadowsForced( const char *pModelName );
 #define TRACE_ID_SKY           0x01000000  // sky face ray blocker
 #define TRACE_ID_OPAQUE        0x02000000  // everyday light blocking face
 #define TRACE_ID_STATICPROP    0x04000000  // static prop - lower bits are prop ID
-extern RayTracingEnvironment g_RtEnv;
+
 
 
 void MakeShadowSplits (void);
@@ -400,10 +421,11 @@ inline byte PVSCheck( const byte *pvs, int iCluster )
 }
 
 // outputs 1 in fractionVisible if no occlusion, 0 if full occlusion, and in-between values
-void TestLine( FourVectors const& start, FourVectors const& stop, fltx4 *pFractionVisible, int static_prop_index_to_ignore=-1);
+// start and stop are in frame coordinates
+void TestLine( const DVector &frame, FourVectors const& start, FourVectors const& stop, fltx4 *pFractionVisible, int static_prop_index_to_ignore=-1);
 
 // returns 1 if the ray sees the sky, 0 if it doesn't, and in-between values for partial coverage
-void TestLine_DoesHitSky( FourVectors const& start, FourVectors const& stop,
+void TestLine_DoesHitSky( const DVector &frame, FourVectors const& start, FourVectors const& stop,
                           fltx4 *pFractionVisible, bool canRecurse = true, int static_prop_to_skip=-1, bool bDoDebug = false );
 
 // converts any marked brush entities to triangles for shadow casting
@@ -430,8 +452,8 @@ int VRAD_Main(int argc, char **argv);
 // Returns true if the process was interrupted (with g_bInterrupt).
 bool RadWorld_Go();
 
-dleaf_t		*PointInLeaf (Vector const& point);
-int			ClusterFromPoint( Vector const& point );
+
+int			ClusterFromPoint( const DVector &frame, Vector const& point );
 winding_t	*WindingFromFace (dface_t *f, Vector& origin );
 
 void WriteWinding (FileHandle_t out, winding_t *w, Vector& color );
@@ -452,8 +474,8 @@ qboolean IsFog( dface_t * f );
 // trace.cpp
 
 bool AddDispCollTreesToWorld( void );
-int PointLeafnum( Vector const &point );
-float TraceLeafBrushes( int leafIndex, const Vector &start, const Vector &end, CBaseTrace &traceOut );
+int PointLeafnum( const DVector &frame, Vector const &point );
+float TraceLeafBrushes( const DVector &frame, int leafIndex, const Vector &start, const Vector &end, CBaseTrace &traceOut );
 
 //=============================================================================
 
@@ -470,7 +492,8 @@ struct SSE_sampleLightOutput_t
 #define GATHERLFLAGS_IGNORE_NORMALS 2
 
 // SSE Gather light stuff
-void GatherSampleLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
+// pos is in frame coordinates
+void GatherSampleLightSSE( const DVector &frame, SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
 					   FourVectors const& pos, FourVectors *pNormals, int normalCount, int iThread,
 					   int nLFlags = 0,					// GATHERLFLAGS_xxx
 					   int static_prop_to_skip=-1,
@@ -538,12 +561,12 @@ public:
 	virtual void GetDispSurfPointAndNormalFromUV( int ndxFace, Vector &pt, Vector &ptNormal, Vector2D &uv, bool bInside ) = 0;
 	virtual void GetDispSurf( int ndxFace, CVRADDispColl **ppDispTree ) = 0;
 
-	// bsp tree functions
-	virtual bool ClipRayToDisp( DispTested_t &dispTested, Ray_t const &ray ) = 0;
-	virtual bool ClipRayToDispInLeaf( DispTested_t &dispTested, Ray_t const &ray, int ndxLeaf ) = 0;
-	virtual void ClipRayToDispInLeaf( DispTested_t &dispTested, Ray_t const &ray, 
+	// bsp tree functions. Rays are in frame coordinates
+	virtual bool ClipRayToDisp( DispTested_t &dispTested, const DVector &frame, Ray_t const &ray ) = 0;
+	virtual bool ClipRayToDispInLeaf( DispTested_t &dispTested, const DVector &frame, Ray_t const &ray, int ndxLeaf ) = 0;
+	virtual void ClipRayToDispInLeaf( DispTested_t &dispTested, const DVector &frame, Ray_t const &ray, 
 				int ndxLeaf, float& dist, dface_t*& pFace, Vector2D& luxelCoord ) = 0;
-	virtual void ClipRayToDispInLeaf( DispTested_t &dispTested, Ray_t const &ray, 
+	virtual void ClipRayToDispInLeaf( DispTested_t &dispTested, const DVector &frame, Ray_t const &ray, 
 		int ndxLeaf, float& dist, Vector *pNormal ) = 0;
 	virtual void StartRayTest( DispTested_t &dispTested ) = 0;
 	virtual void AddPolysForRayTrace() = 0;
@@ -598,7 +621,7 @@ extern int patchSamplesAdded;
 //-----------------------------------------------------------------------------
 
 void ComputeDetailPropLighting( int iThread );
-void ComputeIndirectLightingAtPoint( Vector &position, Vector &normal, Vector &outColor, 
+void ComputeIndirectLightingAtPoint( const DVector &frame, Vector &position, Vector &normal, Vector &outColor, 
 									 int iThread, bool force_fast = false, bool bIgnoreNormals = false );
 
 //-----------------------------------------------------------------------------

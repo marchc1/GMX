@@ -5,12 +5,12 @@
 // precise, or /fp:fast reorders the sums and the rounding no longer matches GMod's
 #pragma float_control( precise, on, push )
 
-void GModWindingCenter( winding_t *w, Vector &center )
+void GModWindingCenter( winding_t *w, Vector &center, const DVector &frame )
 {
 	center.Init();
 	for ( int i = 0; i < w->numpoints; i++ )
 	{
-		Vector p = ToVector( w->p[i] );
+		Vector p = ToLocal( w->p[i], frame );
 		center.x = p.x + center.x;
 		center.y = center.y + p.y;
 		center.z = center.z + p.z;
@@ -31,27 +31,27 @@ static float TriangleCross( const Vector &p0, const Vector &pa, const Vector &pb
 	return sqrtf( cy * cy + cx * cx + cz * cz );
 }
 
-float GModWindingArea( winding_t *w )
+float GModWindingArea( winding_t *w, const DVector &frame )
 {
 	float total = 0.0f;
-	Vector p0 = ToVector( w->p[0] );
+	Vector p0 = ToLocal( w->p[0], frame );
 	for ( int i = 2; i < w->numpoints; i++ )
-		total += TriangleCross( p0, ToVector( w->p[i-1] ), ToVector( w->p[i] ) );
+		total += TriangleCross( p0, ToLocal( w->p[i-1], frame ), ToLocal( w->p[i], frame ) );
 	return total * 0.5f;
 }
 
-float GModWindingAreaAndBalancePoint( winding_t *w, Vector &center )
+float GModWindingAreaAndBalancePoint( winding_t *w, Vector &center, const DVector &frame )
 {
 	center.Init();
 	if ( !w )
 		return 0.0f;
 
 	float total = 0.0f;
-	Vector p0 = ToVector( w->p[0] );
+	Vector p0 = ToLocal( w->p[0], frame );
 	for ( int i = 2; i < w->numpoints; i++ )
 	{
-		Vector pa = ToVector( w->p[i-1] );
-		Vector pb = ToVector( w->p[i] );
+		Vector pa = ToLocal( w->p[i-1], frame );
+		Vector pb = ToLocal( w->p[i], frame );
 		float area = TriangleCross( p0, pa, pb );
 		total += area;
 
@@ -76,7 +76,7 @@ float GModWindingAreaAndBalancePoint( winding_t *w, Vector &center )
 	return total * 0.5f;
 }
 
-void GModClipWindingEpsilon( winding_t *in, const Vector &normal, float dist, float epsilon, winding_t **front, winding_t **back )
+void GModClipWindingEpsilon( winding_t *in, const Vector &normal, float dist, float epsilon, winding_t **front, winding_t **back, const DVector &frame )
 {
 	float dists[MAX_POINTS_ON_WINDING+4];
 	int sides[MAX_POINTS_ON_WINDING+4];
@@ -84,7 +84,7 @@ void GModClipWindingEpsilon( winding_t *in, const Vector &normal, float dist, fl
 
 	for ( int i = 0; i < in->numpoints; i++ )
 	{
-		Vector p = ToVector( in->p[i] );
+		Vector p = ToLocal( in->p[i], frame );
 		float dot = ( p.x * normal.x + p.y * normal.y + p.z * normal.z ) - dist;
 		dists[i] = dot;
 		if ( dot > epsilon )
@@ -116,22 +116,22 @@ void GModClipWindingEpsilon( winding_t *in, const Vector &normal, float dist, fl
 
 	for ( int i = 0; i < in->numpoints; i++ )
 	{
-		Vector p1 = ToVector( in->p[i] );
+		Vector p1 = ToLocal( in->p[i], frame );
 		if ( sides[i] == SIDE_ON )
 		{
-			f->p[f->numpoints++] = ToDVector( p1 );
-			b->p[b->numpoints++] = ToDVector( p1 );
+			f->p[f->numpoints++] = ToWorld( p1, frame );
+			b->p[b->numpoints++] = ToWorld( p1, frame );
 			continue;
 		}
 		if ( sides[i] == SIDE_FRONT )
-			f->p[f->numpoints++] = ToDVector( p1 );
+			f->p[f->numpoints++] = ToWorld( p1, frame );
 		if ( sides[i] == SIDE_BACK )
-			b->p[b->numpoints++] = ToDVector( p1 );
+			b->p[b->numpoints++] = ToWorld( p1, frame );
 
 		if ( sides[i+1] == SIDE_ON || sides[i+1] == sides[i] )
 			continue;
 
-		Vector p2 = ToVector( in->p[( i + 1 ) % in->numpoints] );
+		Vector p2 = ToLocal( in->p[( i + 1 ) % in->numpoints], frame );
 		Vector mid;
 		for ( int j = 0; j < 3; j++ )
 		{
@@ -142,8 +142,8 @@ void GModClipWindingEpsilon( winding_t *in, const Vector &normal, float dist, fl
 			else
 				mid[j] = p1[j] + ( dists[i] / ( dists[i] - dists[i+1] ) ) * ( p2[j] - p1[j] );
 		}
-		f->p[f->numpoints++] = ToDVector( mid );
-		b->p[b->numpoints++] = ToDVector( mid );
+		f->p[f->numpoints++] = ToWorld( mid, frame );
+		b->p[b->numpoints++] = ToWorld( mid, frame );
 	}
 
 	if ( f->numpoints > maxpts || b->numpoints > maxpts )
@@ -162,7 +162,7 @@ float GModVectorNormalize( Vector &v )
 	return radius;
 }
 
-winding_t *GModBaseWindingForPlane( const Vector &normal, float dist )
+winding_t *GModBaseWindingForPlane( const Vector &normal, float dist, const DVector &frame )
 {
 	int x = -1;
 	float max = -1.0f;
@@ -198,18 +198,18 @@ winding_t *GModBaseWindingForPlane( const Vector &normal, float dist )
 
 	Vector org = normal * dist;
 	winding_t *w = AllocWinding( 4 );
-	w->p[0] = ToDVector( ( org - vright ) + vup );
-	w->p[1] = ToDVector( ( org + vright ) + vup );
-	w->p[2] = ToDVector( ( org + vright ) - vup );
-	w->p[3] = ToDVector( ( org - vright ) - vup );
+	w->p[0] = ToWorld( ( org - vright ) + vup, frame );
+	w->p[1] = ToWorld( ( org + vright ) + vup, frame );
+	w->p[2] = ToWorld( ( org + vright ) - vup, frame );
+	w->p[3] = ToWorld( ( org - vright ) - vup, frame );
 	w->numpoints = 4;
 	return w;
 }
 
-void GModChopWindingInPlace( winding_t **inout, const Vector &normal, float dist, float epsilon )
+void GModChopWindingInPlace( winding_t **inout, const Vector &normal, float dist, float epsilon, const DVector &frame )
 {
 	winding_t *front, *back;
-	GModClipWindingEpsilon( *inout, normal, dist, epsilon, &front, &back );
+	GModClipWindingEpsilon( *inout, normal, dist, epsilon, &front, &back, frame );
 	if ( back )
 		FreeWinding( back );
 	FreeWinding( *inout );
