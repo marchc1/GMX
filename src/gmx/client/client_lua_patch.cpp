@@ -132,7 +132,10 @@ namespace gmx::client
 			std::string_view name;
 			std::uint8_t arguments = 0;
 			int tableArgument = 0;
+			/// The table it gives back has an origin
 			bool resultOrigin = false;
+			/// It gives back this many results, the first a position
+			int resultPosition = 0;
 		};
 
 		constexpr HookSpec Hooks[] = {
@@ -141,6 +144,7 @@ namespace gmx::client
 			{"RenderScene", At(1), 0, false},
 			{"PlayerFootstep", At(2), 0, false},
 			{"DrawPhysgunBeam", At(6), 0, false},
+			{"CalcViewModelView", At(3) | At(5), 0, false, 2},
 		};
 
 		struct State
@@ -293,8 +297,20 @@ namespace gmx::client
 				const auto* hook = calls.back();
 				calls.pop_back();
 				auto frame = Moved();
-				if (hook && hook->resultOrigin && frame)
+				if (!hook || !frame)
+					return;
+				if (hook->resultOrigin)
 					ShiftField(*api, L, api->gettop(L), "origin", -*frame);
+				int position = api->gettop(L) - hook->resultPosition + 1;
+				if (hook->resultPosition > 0 && position >= 1)
+				{
+					if (auto vector = lua::VectorRef::At(*api, L, position))
+					{
+						PushVector(*api, L, vector->Get() - *frame);
+						api->insert(L, position);
+						api->remove(L, position + 1);
+					}
+				}
 				return;
 			}
 
