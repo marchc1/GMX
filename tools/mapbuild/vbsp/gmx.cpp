@@ -493,13 +493,16 @@ void WriteGMXBSP( const char *pFileName )
 		memcpy( map.texinfo[i].lightmapVecs, t.lightmapVecsLuxelsPerWorldUnits, sizeof( map.texinfo[i].lightmapVecs ) );
 	}
 
+	// on a map past the stock world every face's extents come from the doubles: a brush entity's
+	// faces sit near its origin, but stock's float texinfo holds that far origin in its shifts
+	bool bFarMap = !IsInStockWorld( g_ModelBoundsD[0].mins ) || !IsInStockWorld( g_ModelBoundsD[0].maxs );
 	CheckCount( "faces", map.faces.size(), numfaces );
 	for ( int i = 0; i < numfaces; i++ )
 	{
 		gmxbsp::Face &f = map.faces[i];
 		f.area = g_FaceAreaD[i];
 		bool bLit = !( texinfo[dfaces[i].texinfo].flags & ( SURF_SKY | SURF_NOLIGHT ) );
-		if ( bLit && !FaceInStockWorld( dfaces[i] ) )
+		if ( bLit && ( bFarMap || !FaceInStockWorld( dfaces[i] ) ) )
 			FaceLightmapExtents( dfaces[i], g_TexInfoD[dfaces[i].texinfo], f );
 		// no lightmaps before vrad: stock leaves lightofs 0 there, GMX says none
 		f.lightofs = -1;

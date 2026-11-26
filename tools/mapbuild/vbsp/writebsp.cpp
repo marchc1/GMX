@@ -46,6 +46,32 @@ brushes will be saved in the map.
 // GMX: the face areas in double
 double g_FaceAreaD[MAX_MAP_FACES];
 
+static bool WindingInStockWorld( const winding_t *w )
+{
+	for ( int i = 0; i < w->numpoints; i++ )
+	{
+		if ( !IsInStockWorld( w->p[i] ) )
+			return false;
+	}
+	return true;
+}
+
+// GMX: past the stock world a face's area comes from its emitted vertexes, as differences from
+// the first. The winding's points carry an ulp of rounding out there, the vertexes are what the
+// face is, and a face moved by whole units keeps its area
+static double EmittedFaceArea( const face_t *f )
+{
+	const DVector &p0 = g_DVertexes[f->vertexnums[0]];
+	double total = 0;
+	for ( int i = 2; i < f->numpoints; i++ )
+	{
+		DVector d1 = g_DVertexes[f->vertexnums[i-1]] - p0;
+		DVector d2 = g_DVertexes[f->vertexnums[i]] - p0;
+		total += CrossProduct( d1, d2 ).Length();
+	}
+	return total * 0.5;
+}
+
 void EmitPlanes (void)
 {
 	int			i;
@@ -494,6 +520,12 @@ void EmitFace( face_t *f, qboolean onNode )
 	{
 		df->area = WindingArea( f->w );
 		g_FaceAreaD[df - dfaces] = WindingArea( f->w );
+		if ( !WindingInStockWorld( f->w ) )
+		{
+			double area = EmittedFaceArea( f );
+			df->area = (float)area;
+			g_FaceAreaD[df - dfaces] = area;
+		}
 	}
 	else
 	{
