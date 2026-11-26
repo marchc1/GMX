@@ -16,6 +16,8 @@ namespace gmx::client
 	{
 		constexpr int FrameStageNotifySlot = 35;
 		constexpr const char* FrameStageNotifyPattern = "48 83 EC 28 89 15 ?? ?? ?? ?? 83 FA 06";
+		constexpr int LevelInitPreEntitySlot = 5;
+		constexpr const char* LevelInitPreEntityPattern = "40 53 48 83 EC 40 80 3D ?? ?? ?? ?? 00 48 8B DA";
 
 		// Entity:SetLocalPos: GetEntity(1), GetVector(2), then SetLocalOrigin(entity, vector)
 		constexpr const char* SetLocalPosCallPattern = "B9 02 00 00 00 E8 ?? ?? ?? ?? 48 8B D0 48 8B CB E8";
@@ -242,6 +244,9 @@ namespace gmx::client
 		binary.frameStageNotify = (*client)[FrameStageNotifySlot];
 		if (!StartsWith(binary.frameStageNotify, FrameStageNotifyPattern))
 			return std::unexpected("CHLClient::FrameStageNotify doesn't look as expected");
+		binary.levelInitPreEntity = (*client)[LevelInitPreEntitySlot];
+		if (!StartsWith(binary.levelInitPreEntity, LevelInitPreEntityPattern))
+			return std::unexpected("CHLClient::LevelInitPreEntity doesn't look as expected");
 
 		if (auto found = FindSetLocalOrigin(image, binary); !found)
 			return std::unexpected(found.error());

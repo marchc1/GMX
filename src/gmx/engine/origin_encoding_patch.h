@@ -51,6 +51,8 @@ namespace gmx::engine
 	std::optional<ReceivedOrigin> LastReceivedOrigin(int entityIndex);
 	/// Client: the floats again, for a new client frame
 	void RenarrowReceived();
+	/// Client: a new level, whose entities and send tables come anew
+	void ForgetReceived();
 
 	/// Server: a position Lua or game code has the double of, for the effects and temp entities that send its floats
 	/// soon after

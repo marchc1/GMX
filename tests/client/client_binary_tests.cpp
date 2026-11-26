@@ -43,6 +43,7 @@ TEST_F(ShippedClient, FindsTheEntityLayout)
 	auto binary = gmx::client::ClientBinary::Find(image_);
 	ASSERT_TRUE(binary) << binary.error();
 	EXPECT_EQ(Rva(binary->frameStageNotify), 0x206020u);
+	EXPECT_EQ(Rva(binary->levelInitPreEntity), 0x2079D0u);
 	EXPECT_EQ(Rva(binary->setLocalOrigin), 0x1BA230u);
 	EXPECT_EQ(Rva(binary->getLocalPlayer), 0x1C7E20u);
 	EXPECT_EQ(binary->localOrigin, 0x34C);

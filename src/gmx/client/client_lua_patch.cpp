@@ -134,8 +134,8 @@ namespace gmx::client
 			int tableArgument = 0;
 			/// The table it gives back has an origin
 			bool resultOrigin = false;
-			/// It gives back this many results, the first a position
-			int resultPosition = 0;
+			/// The first thing it gives back is a position
+			bool resultPosition = false;
 		};
 
 		constexpr HookSpec Hooks[] = {
@@ -144,7 +144,7 @@ namespace gmx::client
 			{"RenderScene", At(1), 0, false},
 			{"PlayerFootstep", At(2), 0, false},
 			{"DrawPhysgunBeam", At(6), 0, false},
-			{"CalcViewModelView", At(3) | At(5), 0, false, 2},
+			{"CalcViewModelView", At(3) | At(5), 0, false, true},
 		};
 
 		struct State
@@ -285,7 +285,7 @@ namespace gmx::client
 		}
 
 		/// hook.Call(name, gamemode, ...) from C++
-		void ObserveCall(bool entering, lua::lua_State* L, int arguments)
+		void ObserveCall(bool entering, lua::lua_State* L, int arguments, int results, int status)
 		{
 			if (L != Current().client.load())
 				return;
@@ -297,18 +297,25 @@ namespace gmx::client
 				const auto* hook = calls.back();
 				calls.pop_back();
 				auto frame = Moved();
-				if (!hook || !frame)
+				// on an error there's only the error on top
+				if (!hook || !frame || status != 0 || results < 1)
 					return;
-				if (hook->resultOrigin)
-					ShiftField(*api, L, api->gettop(L), "origin", -*frame);
-				int position = api->gettop(L) - hook->resultPosition + 1;
-				if (hook->resultPosition > 0 && position >= 1)
+				int first = api->gettop(L) - results + 1;
+				if (first < 1)
+					return;
+				if (hook->resultOrigin && api->type(L, first) == lua::Table)
 				{
-					if (auto vector = lua::VectorRef::At(*api, L, position))
+					// the table may be one Lua keeps: the frame's copy goes back to C++
+					CopyTable(*api, L, first);
+					ShiftField(*api, L, first, "origin", -*frame);
+				}
+				if (hook->resultPosition)
+				{
+					if (auto vector = lua::VectorRef::At(*api, L, first))
 					{
 						PushVector(*api, L, vector->Get() - *frame);
-						api->insert(L, position);
-						api->remove(L, position + 1);
+						api->insert(L, first);
+						api->remove(L, first + 1);
 					}
 				}
 				return;

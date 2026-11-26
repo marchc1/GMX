@@ -8,7 +8,7 @@
 // On a GMX server the client keeps what it has relative to its frame, a double origin near its player
 // (engine/double_queries.h): entity origins, their histories, prediction and rendering all stay small floats.
 // Near the map the frame is the origin and the client is stock. Past it the frame follows the local player in steps,
-// and each step shifts what the client holds by the step, at the start of a frame.
+// and each step shifts what the client holds by the step, at the start of a frame. A new level starts at the origin.
 // Off GMX servers there's no frame at all
 
 namespace gmx::client
@@ -22,10 +22,6 @@ namespace gmx::client
 	/// Where the frame should be for a player at position, given where it is now
 	math::Vector3d FrameFor(const math::Vector3d& position, const math::Vector3d& current,
 		const std::optional<std::pair<math::Vector3d, math::Vector3d>>& map);
-
-	/// Told after the frame moved by delta, everything else already shifted
-	using FrameMoved = void (*)(const math::Vector3d& delta);
-	void AddFrameListener(FrameMoved listener);
 
 	class ClientFramePatch final : public Patch
 	{

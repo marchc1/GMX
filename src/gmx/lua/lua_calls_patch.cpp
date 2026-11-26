@@ -36,37 +36,46 @@ namespace gmx::lua
 		class Observed
 		{
 		public:
-			Observed(lua_State* L, int arguments) : observer_(Current().observer.load()), L_(L), arguments_(arguments)
+			Observed(lua_State* L, int arguments, int results)
+				: observer_(Current().observer.load()), L_(L), arguments_(arguments), results_(results)
 			{
 				if (observer_)
-					observer_(true, L_, arguments_);
+					observer_(true, L_, arguments_, results_, 0);
 			}
 			~Observed()
 			{
 				if (observer_)
-					observer_(false, L_, arguments_);
+					observer_(false, L_, arguments_, results_, status_);
 			}
 			Observed(const Observed&) = delete;
 			Observed& operator=(const Observed&) = delete;
+
+			int Finished(int status)
+			{
+				status_ = status;
+				return status;
+			}
 
 		private:
 			CallObserver observer_;
 			lua_State* L_;
 			int arguments_;
+			int results_;
+			int status_ = 0;
 		};
 
 		void CallHook(lua_State* L, int arguments, int results)
 		{
 			engine::AbsoluteQueries absolute;
-			Observed observed(L, arguments);
+			Observed observed(L, arguments, results);
 			Current().call(L, arguments, results);
 		}
 
 		int PCallHook(lua_State* L, int arguments, int results, int handler)
 		{
 			engine::AbsoluteQueries absolute;
-			Observed observed(L, arguments);
-			return Current().pcall(L, arguments, results, handler);
+			Observed observed(L, arguments, results);
+			return observed.Finished(Current().pcall(L, arguments, results, handler));
 		}
 	}
 

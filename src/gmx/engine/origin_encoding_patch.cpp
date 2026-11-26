@@ -487,11 +487,11 @@ namespace gmx::engine
 		auto& state = Current();
 		if (state.wide.exchange(wide) != wide)
 			Log::Info("origins go {}", wide ? "wide, as doubles" : "stock");
+		// a new connection's send props can land where another's were
+		std::scoped_lock lock(state.mutex);
+		state.props.clear();
 		if (!wide)
-		{
-			std::scoped_lock lock(state.mutex);
 			state.received.clear();
-		}
 	}
 
 	bool WideOrigins()
@@ -515,6 +515,14 @@ namespace gmx::engine
 		std::scoped_lock lock(state.mutex);
 		for (auto& [index, received] : state.received)
 			received.floats = InClientFrame({received.value, received.world});
+	}
+
+	void ForgetReceived()
+	{
+		auto& state = Current();
+		std::scoped_lock lock(state.mutex);
+		state.received.clear();
+		state.props.clear();
 	}
 
 	void NoteSentDouble(const math::Vector3d& value)

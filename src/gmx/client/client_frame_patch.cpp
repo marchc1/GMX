@@ -61,6 +61,7 @@ namespace gmx::client
 		constexpr int FieldPositionVector = 15;
 
 		using FrameStageFn = void (*)(void* self, int stage);
+		using LevelInitFn = void (*)(void* self, const char* map);
 		using GetMapFn = std::byte* (*)(void* entity);
 		using GetObjectListFn = void* const* (*)(void* environment, int* count);
 		using GetPositionFn = void (*)(void* object, math::Vector3f* position, float* angles);
@@ -80,13 +81,13 @@ namespace gmx::client
 			void* entityList = nullptr;
 			std::optional<Detour> detour;
 			FrameStageFn frameStage = nullptr;
+			std::optional<Detour> levelDetour;
+			LevelInitFn levelInit = nullptr;
 			std::ptrdiff_t history = -1;
 			std::ptrdiff_t ropeNodes = -1;
 			float stockCoordinateLimit = 0.0f;
 			/// Where each prediction map's positions are in its packed copies
 			std::unordered_map<const std::byte*, std::vector<std::ptrdiff_t>> predicted;
-			std::mutex mutex;
-			std::vector<FrameMoved> listeners;
 		};
 
 		State& Current()
@@ -277,8 +278,12 @@ namespace gmx::client
 				auto& network = Field<math::Vector3f>(entity, received->field);
 				auto exact = mirror::Narrow(received->value - frame);
 				if (mirror::SameBits(network, mirror::Narrow(received->value - (frame - delta))))
+				{
 					shift = delta - (math::Vector3d(exact) - math::Vector3d(Shifted(network, delta)));
-				network = exact;
+					network = exact;
+				}
+				else
+					network = Shifted(network, delta);
 			}
 			if (auto history = HistoryOffset(state, entity); history >= 0)
 				ShiftHistory(static_cast<std::byte*>(entity) + history, shift);
@@ -328,13 +333,6 @@ namespace gmx::client
 			}
 			int objects = ShiftPhysics(state, delta);
 			engine::RenarrowReceived();
-			std::vector<FrameMoved> listeners;
-			{
-				std::scoped_lock lock(state.mutex);
-				listeners = state.listeners;
-			}
-			for (auto listener : listeners)
-				listener(delta);
 			Log::Info("client frame: moved to {:.0f} {:.0f} {:.0f}, {} entities and {} physics objects shifted", to.x, to.y, to.z, shifted,
 				objects);
 		}
@@ -372,6 +370,19 @@ namespace gmx::client
 			auto next = FrameFor(position, *frame, map);
 			if (next != *frame)
 				MoveFrame(state, *frame, next);
+		}
+
+		/// A new level's world, physics and entities are made in world space: the frame goes back to the origin first
+		void LevelInitHook(void* self, const char* map)
+		{
+			auto& state = Current();
+			if (auto frame = engine::ClientFrame(); frame && !IsZero(*frame))
+			{
+				engine::SetClientFrame(math::Vector3d{});
+				Log::Info("client frame: back at the origin for a new level");
+			}
+			engine::ForgetReceived();
+			state.levelInit(self, map);
 		}
 
 		void FrameStageHook(void* self, int stage)
@@ -412,13 +423,6 @@ namespace gmx::client
 		return snapped;
 	}
 
-	void AddFrameListener(FrameMoved listener)
-	{
-		auto& state = Current();
-		std::scoped_lock lock(state.mutex);
-		state.listeners.push_back(listener);
-	}
-
 	std::expected<void, std::string> ClientFramePatch::Apply(const ModuleImage& image)
 	{
 		auto binary = ClientBinary::Shared(image);
@@ -429,6 +433,14 @@ namespace gmx::client
 		state.image = image;
 		Log::Info("client frame: m_vecOrigin +{:#x}, m_vecAbsOrigin +{:#x}, move parent +{:#x}", binary->localOrigin,
 			binary->absOrigin, binary->moveParent);
+
+		auto level = Detour::Create(reinterpret_cast<void*>(binary->levelInitPreEntity), reinterpret_cast<void*>(&LevelInitHook));
+		if (!level)
+			return std::unexpected(level.error());
+		state.levelInit = level->Original<LevelInitFn>();
+		if (auto enabled = level->Enable(); !enabled)
+			return enabled;
+		state.levelDetour = std::move(*level);
 
 		auto detour = Detour::Create(reinterpret_cast<void*>(binary->frameStageNotify), reinterpret_cast<void*>(&FrameStageHook));
 		if (!detour)

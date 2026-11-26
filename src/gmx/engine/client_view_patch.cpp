@@ -18,6 +18,7 @@
 #include <format>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace gmx::engine
@@ -76,14 +77,11 @@ namespace gmx::engine
 		using PointContentsFn = int (*)(const float* point, int headNode);
 		using EnumerateLeafFn = bool (*)(void* enumerator, int leaf, std::intptr_t context);
 
-		/// Where the open leaf's lists live until the client has used them
-		constexpr std::size_t ListSlots = 64;
-
-		struct LeafLists
+		/// The lists handed back for one WorldListInfo_t, which the client reads for as long as it keeps that view
+		struct LeafList
 		{
-			std::array<std::vector<std::uint16_t>, ListSlots> leaves;
-			std::array<std::vector<std::int16_t>, ListSlots> fog;
-			std::size_t next = 0;
+			std::vector<std::uint16_t> leaves;
+			std::vector<std::int16_t> fog;
 		};
 
 		struct State
@@ -104,7 +102,7 @@ namespace gmx::engine
 			std::atomic<int> openLeaf = -1;
 			std::atomic<bool> searched = false;
 			std::mutex mutex;
-			LeafLists lists;
+			std::unordered_map<const std::byte*, LeafList> lists;
 		};
 
 		State& Current()
@@ -324,9 +322,9 @@ namespace gmx::engine
 			}
 
 			std::scoped_lock lock(state.mutex);
-			auto slot = state.lists.next++ % ListSlots;
-			auto& newLeaves = state.lists.leaves[slot];
-			auto& newFog = state.lists.fog[slot];
+			auto& buffers = state.lists[info];
+			auto& newLeaves = buffers.leaves;
+			auto& newFog = buffers.fog;
 			newLeaves.clear();
 			newFog.clear();
 			if (!far)

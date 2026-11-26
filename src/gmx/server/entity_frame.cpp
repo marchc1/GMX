@@ -49,7 +49,7 @@ namespace gmx::server
 			frame[Translation[2]] = origin.z;
 		}
 
-		void OnLuaCall(bool entering, lua::lua_State* L, int arguments)
+		void OnLuaCall(bool entering, lua::lua_State* L, int arguments, int, int)
 		{
 			if (entering)
 			{
