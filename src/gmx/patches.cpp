@@ -5,6 +5,7 @@
 #include "gmx/client/showpos_patch.h"
 #include "gmx/engine/client_view_patch.h"
 #include "gmx/engine/handshake_patch.h"
+#include "gmx/engine/level_switch_patch.h"
 #include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/engine/partition_patch.h"
 #include "gmx/engine/pvs_patch.h"
@@ -64,6 +65,7 @@ namespace gmx
 			return;
 		}
 
+		registry.Add(std::make_unique<engine::LevelSwitchPatch>());
 		registry.Add(std::make_unique<vphysics::DoubleInterfacePatch>());
 		registry.Add(std::make_unique<vphysics::FastImpactPatch>());
 		registry.Add(std::make_unique<vphysics::HullPrecisionPatch>());

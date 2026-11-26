@@ -4,6 +4,7 @@
 
 #include <format>
 #include <mutex>
+#include <unordered_set>
 #include <utility>
 
 namespace gmx
@@ -23,6 +24,28 @@ namespace gmx
 			static MH_STATUS status = MH_OK;
 			std::call_once(once, [] { status = MH_Initialize(); });
 			return Check(status, "MH_Initialize");
+		}
+
+		struct Switched
+		{
+			std::mutex mutex;
+			bool following = false;
+			bool on = true;
+			/// Targets of the enabled detours that follow the switch
+			std::unordered_set<void*> targets;
+		};
+
+		Switched& State()
+		{
+			static Switched switched;
+			return switched;
+		}
+
+		void Forget(void* target)
+		{
+			auto& switched = State();
+			std::scoped_lock lock(switched.mutex);
+			switched.targets.erase(target);
 		}
 	}
 
@@ -45,8 +68,10 @@ namespace gmx
 
 	Detour::~Detour()
 	{
-		if (target_)
-			MH_RemoveHook(target_);
+		if (!target_)
+			return;
+		Forget(target_);
+		MH_RemoveHook(target_);
 	}
 
 	Detour::Detour(Detour&& other) noexcept
@@ -59,7 +84,10 @@ namespace gmx
 		if (this != &other)
 		{
 			if (target_)
+			{
+				Forget(target_);
 				MH_RemoveHook(target_);
+			}
 			target_ = std::exchange(other.target_, nullptr);
 			original_ = std::exchange(other.original_, nullptr);
 		}
@@ -68,11 +96,50 @@ namespace gmx
 
 	std::expected<void, std::string> Detour::Enable()
 	{
+		auto& switched = State();
+		std::scoped_lock lock(switched.mutex);
+		if (switched.following)
+		{
+			switched.targets.insert(target_);
+			if (!switched.on)
+				return {};
+		}
+		return Check(MH_EnableHook(target_), "MH_EnableHook");
+	}
+
+	std::expected<void, std::string> Detour::EnableAlways()
+	{
 		return Check(MH_EnableHook(target_), "MH_EnableHook");
 	}
 
 	std::expected<void, std::string> Detour::Disable()
 	{
-		return Check(MH_DisableHook(target_), "MH_DisableHook");
+		Forget(target_);
+		auto status = MH_DisableHook(target_);
+		return Check(status == MH_ERROR_DISABLED ? MH_OK : status, "MH_DisableHook");
+	}
+
+	void Detour::FollowSwitch(bool on)
+	{
+		auto& switched = State();
+		std::scoped_lock lock(switched.mutex);
+		switched.following = true;
+		switched.on = on;
+	}
+
+	std::expected<void, std::string> Detour::Switch(bool on)
+	{
+		auto& switched = State();
+		std::scoped_lock lock(switched.mutex);
+		if (!switched.following || switched.on == on)
+			return {};
+		switched.on = on;
+		for (auto* target : switched.targets)
+		{
+			auto queued = on ? MH_QueueEnableHook(target) : MH_QueueDisableHook(target);
+			if (auto checked = Check(queued, on ? "MH_QueueEnableHook" : "MH_QueueDisableHook"); !checked)
+				return checked;
+		}
+		return Check(MH_ApplyQueued(), "MH_ApplyQueued");
 	}
 }

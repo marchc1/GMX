@@ -23,6 +23,19 @@ namespace
 	{
 		return a + b;
 	}
+
+	GMX_NOINLINE int Square(int a)
+	{
+		volatile int result = a * a;
+		return result;
+	}
+
+	int (*volatile square)(int) = &Square;
+
+	int Negate(int a)
+	{
+		return -a;
+	}
 }
 
 TEST(Detour, RedirectsAndRestores)
@@ -66,4 +79,38 @@ TEST(Detour, SurvivesMove)
 TEST(Detour, RejectsNullTarget)
 {
 	EXPECT_FALSE(gmx::Detour::Create(nullptr, reinterpret_cast<void*>(&AddInstead)));
+}
+
+TEST(Detour, FollowsTheSwitch)
+{
+	gmx::Detour::FollowSwitch(true);
+	auto followed = gmx::Detour::Create(reinterpret_cast<void*>(&Multiply), reinterpret_cast<void*>(&AddInstead));
+	auto always = gmx::Detour::Create(reinterpret_cast<void*>(&Square), reinterpret_cast<void*>(&Negate));
+	ASSERT_TRUE(followed) << followed.error();
+	ASSERT_TRUE(always) << always.error();
+	ASSERT_TRUE(followed->Enable());
+	ASSERT_TRUE(always->EnableAlways());
+	EXPECT_EQ(multiply(6, 7), 13);
+
+	ASSERT_TRUE(gmx::Detour::Switch(false));
+	EXPECT_EQ(multiply(6, 7), 42);
+	EXPECT_EQ(square(5), -5);
+
+	ASSERT_TRUE(gmx::Detour::Switch(true));
+	EXPECT_EQ(multiply(6, 7), 13);
+
+	// enabled while off: hooked once the switch is on
+	ASSERT_TRUE(followed->Disable());
+	ASSERT_TRUE(gmx::Detour::Switch(false));
+	ASSERT_TRUE(followed->Enable());
+	EXPECT_EQ(multiply(6, 7), 42);
+	ASSERT_TRUE(gmx::Detour::Switch(true));
+	EXPECT_EQ(multiply(6, 7), 13);
+
+	// disabled stays out of it
+	ASSERT_TRUE(followed->Disable());
+	ASSERT_TRUE(gmx::Detour::Switch(false));
+	ASSERT_TRUE(gmx::Detour::Switch(true));
+	EXPECT_EQ(multiply(6, 7), 42);
+	EXPECT_EQ(square(5), -5);
 }

@@ -33,6 +33,13 @@ namespace gmx::engine
 		state.map = bounds;
 	}
 
+	void ForgetMapBounds()
+	{
+		auto& state = Current();
+		std::scoped_lock lock(state.mutex);
+		state.map.reset();
+	}
+
 	bool OutsideMap(const partition::Bounds& box)
 	{
 		auto map = MapBounds();

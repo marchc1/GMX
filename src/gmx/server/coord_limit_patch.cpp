@@ -1,5 +1,6 @@
 #include "gmx/server/coord_limit_patch.h"
 
+#include "gmx/activation.h"
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
 
@@ -52,8 +53,8 @@ namespace gmx::server
 		if (limit != StockMaxEntityPosCoord)
 			return std::unexpected(std::format("k_flMaxEntityPosCoord is {}, expected {}", limit, StockMaxEntityPosCoord));
 
-		// .data, and the module hasn't initialized yet
-		limit = MaxEntityPosCoord;
+		// .data
+		OnGmxSwitch([at = &limit](bool on) { *at = on ? MaxEntityPosCoord : StockMaxEntityPosCoord; });
 		return {};
 	}
 }

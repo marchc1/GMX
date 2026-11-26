@@ -56,4 +56,32 @@ namespace gmx::platform
 		}
 		return false;
 	}
+
+	std::optional<std::string> LaunchOptionValue(std::string_view option)
+	{
+		std::wstring_view line(GetCommandLineW());
+		std::wstring wide(option.begin(), option.end());
+		auto token = [&](std::size_t& at) {
+			while (at < line.size() && std::iswspace(line[at]))
+				++at;
+			auto begin = at;
+			while (at < line.size() && !std::iswspace(line[at]))
+				++at;
+			return line.substr(begin, at - begin);
+		};
+		for (std::size_t at = 0; at < line.size();)
+		{
+			if (token(at) != wide)
+				continue;
+			auto value = token(at);
+			if (value.empty())
+				return std::nullopt;
+			// options are ASCII
+			std::string narrow;
+			for (auto c : value)
+				narrow.push_back(static_cast<char>(c));
+			return narrow;
+		}
+		return std::nullopt;
+	}
 }

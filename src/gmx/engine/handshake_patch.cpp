@@ -1,5 +1,6 @@
 #include "gmx/engine/handshake_patch.h"
 
+#include "gmx/activation.h"
 #include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
@@ -271,7 +272,7 @@ namespace gmx::engine
 			state.probesToLose = 2;
 		// every client of a server that turns stock away can take doubles
 		if (platform::IsDedicatedServer())
-			SetWideOrigins(!state.allowStock);
+			OnGmxSwitch([](bool on) { SetWideOrigins(on && !Current().allowStock); });
 		auto hook = [&](const char* name, void* replacement, void** original) -> std::expected<void, std::string> {
 			auto* target = reinterpret_cast<void*>(GetProcAddress(ws2, name));
 			if (!target)

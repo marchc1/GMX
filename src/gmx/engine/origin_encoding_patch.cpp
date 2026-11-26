@@ -1,5 +1,6 @@
 #include "gmx/engine/origin_encoding_patch.h"
 
+#include "gmx/activation.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/log.h"
 #include "gmx/mirror/mirror.h"
@@ -467,12 +468,14 @@ namespace gmx::engine
 			originals.compare = reinterpret_cast<CompareFn>(functions[CompareDeltas]);
 			originals.isZero = reinterpret_cast<IsZeroFn>(functions[IsEncodedZero]);
 			originals.skip = reinterpret_cast<SkipFn>(functions[SkipProp]);
-			// g_PropTypeFns is in .data: written in place
-			functions[Encode] = reinterpret_cast<void*>(&EncodeHook<R>);
-			functions[Decode] = reinterpret_cast<void*>(&DecodeHook<R>);
-			functions[CompareDeltas] = reinterpret_cast<void*>(&CompareHook<R>);
-			functions[IsEncodedZero] = reinterpret_cast<void*>(&IsEncodedZeroHook<R>);
-			functions[SkipProp] = reinterpret_cast<void*>(&SkipHook<R>);
+			// g_PropTypeFns is in .data: written in place, and put back while GMX is off
+			OnGmxSwitch([functions, originals](bool on) {
+				functions[Encode] = on ? reinterpret_cast<void*>(&EncodeHook<R>) : reinterpret_cast<void*>(originals.encode);
+				functions[Decode] = on ? reinterpret_cast<void*>(&DecodeHook<R>) : reinterpret_cast<void*>(originals.decode);
+				functions[CompareDeltas] = on ? reinterpret_cast<void*>(&CompareHook<R>) : reinterpret_cast<void*>(originals.compare);
+				functions[IsEncodedZero] = on ? reinterpret_cast<void*>(&IsEncodedZeroHook<R>) : reinterpret_cast<void*>(originals.isZero);
+				functions[SkipProp] = on ? reinterpret_cast<void*>(&SkipHook<R>) : reinterpret_cast<void*>(originals.skip);
+			});
 			return {};
 		}
 	}
@@ -548,6 +551,15 @@ namespace gmx::engine
 			return std::unexpected(floats.error());
 		if (auto swapped = Swap<VectorRow>(image); !swapped)
 			return swapped;
-		return Swap<FloatRow>(image);
+		if (auto swapped = Swap<FloatRow>(image); !swapped)
+			return swapped;
+		// a level's doubles aren't the next one's
+		OnGmxSwitch([](bool) {
+			auto& state = Current();
+			std::scoped_lock lock(state.mutex);
+			state.recent = {};
+			state.props.clear();
+		});
+		return {};
 	}
 }

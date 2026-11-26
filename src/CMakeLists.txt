@@ -1,6 +1,7 @@
 configure_file(gmx/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/gmx/version.h @ONLY)
 
 add_library(gmx STATIC
+	gmx/activation.cpp
 	gmx/boot.cpp
 	gmx/client/client_binary.cpp
 	gmx/client/client_frame_patch.cpp
@@ -10,6 +11,7 @@ add_library(gmx STATIC
 	gmx/engine/client_view_patch.cpp
 	gmx/engine/double_queries.cpp
 	gmx/engine/handshake_patch.cpp
+	gmx/engine/level_switch_patch.cpp
 	gmx/engine/map_bounds.cpp
 	gmx/engine/origin_encoding_patch.cpp
 	gmx/engine/partition_patch.cpp

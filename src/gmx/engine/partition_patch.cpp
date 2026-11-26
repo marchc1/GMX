@@ -1,6 +1,8 @@
 #include "gmx/engine/partition_patch.h"
 
+#include "gmx/activation.h"
 #include "gmx/engine/double_queries.h"
+#include "gmx/engine/map_bounds.h"
 #include "gmx/engine/partition_binary.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/partition/spatial_grid.h"
@@ -30,6 +32,7 @@ namespace gmx::engine
 		constexpr std::ptrdiff_t RayDelta = 0x10;
 
 		using InitFn = void (*)(void* self, const float* worldMin, const float* worldMax);
+		using CallbackFn = void (*)(void* self, void* callback);
 
 		struct QueryCallback
 		{
@@ -44,7 +47,12 @@ namespace gmx::engine
 			// not locked, like the stock list: only changed while the game's threads are joined
 			std::vector<QueryCallback> callbacks;
 			std::vector<Detour> detours;
+			/// The query callbacks' hooks, on with GMX off too: the game installs some once, not per level
+			std::vector<Detour> always;
 			InitFn originalInit = nullptr;
+			CallbackFn originalInstallV1 = nullptr;
+			CallbackFn originalInstall = nullptr;
+			CallbackFn originalRemove = nullptr;
 			std::atomic<ElementBoundsProvider> provider = nullptr;
 			std::atomic<FoundInFrame> found = nullptr;
 		};
@@ -232,20 +240,24 @@ namespace gmx::engine
 			Grid().SetHidden(handle, false);
 		}
 
-		void InstallQueryCallbackV1(void*, void* callback)
+		// the stock list is kept as well, for while GMX is off
+		void InstallQueryCallbackV1(void* self, void* callback)
 		{
+			Current().originalInstallV1(self, callback);
 			if (callback)
 				Current().callbacks.push_back({callback, true});
 		}
 
-		void InstallQueryCallback(void*, void* callback)
+		void InstallQueryCallback(void* self, void* callback)
 		{
+			Current().originalInstall(self, callback);
 			if (callback)
 				Current().callbacks.push_back({callback, false});
 		}
 
-		void RemoveQueryCallback(void*, void* callback)
+		void RemoveQueryCallback(void* self, void* callback)
 		{
+			Current().originalRemove(self, callback);
 			// the stock one moves the last callback into the gap
 			auto& callbacks = Current().callbacks;
 			for (auto i = callbacks.size(); i-- > 0;)
@@ -319,14 +331,14 @@ namespace gmx::engine
 		}
 
 		template <class Fn>
-		std::expected<void, std::string> Hook(State& state, std::uintptr_t target, Fn replacement, Fn* original = nullptr)
+		std::expected<void, std::string> Hook(std::vector<Detour>& detours, std::uintptr_t target, Fn replacement, Fn* original = nullptr)
 		{
 			auto detour = Detour::Create(reinterpret_cast<void*>(target), reinterpret_cast<void*>(replacement));
 			if (!detour)
 				return std::unexpected(detour.error());
 			if (original)
 				*original = detour->Original<Fn>();
-			state.detours.push_back(std::move(*detour));
+			detours.push_back(std::move(*detour));
 			return {};
 		}
 	}
@@ -342,30 +354,33 @@ namespace gmx::engine
 		state.grid.emplace(binary->clientLists);
 
 		const auto& b = *binary;
+		auto& d = state.detours;
+		auto& a = state.always;
 		for (auto hooked : {
-				 Hook(state, b.createHandleInserted, &CreateHandleInserted),
-				 Hook(state, b.createHandle, &CreateHandle),
-				 Hook(state, b.destroyHandle, &DestroyHandle),
-				 Hook(state, b.insert, &Insert),
-				 Hook(state, b.removeAll, &RemoveAll),
-				 Hook(state, b.remove, &Remove),
-				 Hook(state, b.removeAndInsert, &RemoveAndInsert),
-				 Hook(state, b.elementMoved, &ElementMoved),
-				 Hook(state, b.hideElement, &HideElement),
-				 Hook(state, b.unhideElement, &UnhideElement),
-				 Hook(state, b.installQueryCallbackV1, &InstallQueryCallbackV1),
-				 Hook(state, b.removeQueryCallback, &RemoveQueryCallback),
-				 Hook(state, b.enumerateInBox, &EnumerateInBox),
-				 Hook(state, b.enumerateInSphere, &EnumerateInSphere),
-				 Hook(state, b.enumerateAlongRay, &EnumerateAlongRay),
-				 Hook(state, b.enumerateAtPoint, &EnumerateAtPoint),
-				 Hook(state, b.installQueryCallback, &InstallQueryCallback),
-				 Hook(state, b.init, &Init, &state.originalInit),
+				 Hook(d, b.createHandleInserted, &CreateHandleInserted),
+				 Hook(d, b.createHandle, &CreateHandle),
+				 Hook(d, b.destroyHandle, &DestroyHandle),
+				 Hook(d, b.insert, &Insert),
+				 Hook(d, b.removeAll, &RemoveAll),
+				 Hook(d, b.remove, &Remove),
+				 Hook(d, b.removeAndInsert, &RemoveAndInsert),
+				 Hook(d, b.elementMoved, &ElementMoved),
+				 Hook(d, b.hideElement, &HideElement),
+				 Hook(d, b.unhideElement, &UnhideElement),
+				 Hook(a, b.installQueryCallbackV1, &InstallQueryCallbackV1, &state.originalInstallV1),
+				 Hook(a, b.removeQueryCallback, &RemoveQueryCallback, &state.originalRemove),
+				 Hook(d, b.enumerateInBox, &EnumerateInBox),
+				 Hook(d, b.enumerateInSphere, &EnumerateInSphere),
+				 Hook(d, b.enumerateAlongRay, &EnumerateAlongRay),
+				 Hook(d, b.enumerateAtPoint, &EnumerateAtPoint),
+				 Hook(a, b.installQueryCallback, &InstallQueryCallback, &state.originalInstall),
+				 Hook(d, b.init, &Init, &state.originalInit),
 			 })
 		{
 			if (!hooked)
 			{
 				state.detours.clear();
+				state.always.clear();
 				return hooked;
 			}
 		}
@@ -375,9 +390,21 @@ namespace gmx::engine
 			if (auto enabled = detour.Enable(); !enabled)
 			{
 				state.detours.clear();
+				state.always.clear();
 				return enabled;
 			}
 		}
+		for (auto& detour : state.always)
+		{
+			if (auto enabled = detour.EnableAlways(); !enabled)
+			{
+				state.detours.clear();
+				state.always.clear();
+				return enabled;
+			}
+		}
+		// set again by the next level's Init with GMX on
+		OnGmxSwitch([](bool) { ForgetMapBounds(); });
 		return {};
 	}
 

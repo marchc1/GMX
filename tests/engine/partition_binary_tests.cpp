@@ -1,4 +1,6 @@
+#include "gmx/engine/bsp_header.h"
 #include "gmx/engine/client_view_patch.h"
+#include "gmx/engine/level_switch_patch.h"
 #include "gmx/engine/partition_binary.h"
 #include "gmx/engine/pvs_patch.h"
 #include "gmx/engine/trace_patch.h"
@@ -7,6 +9,8 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <initializer_list>
+#include <vector>
 #include <windows.h>
 
 // Maps the game's own engine.dll without running it, then finds the spatial partition in it
@@ -90,4 +94,33 @@ TEST_F(ShippedEngine, FindsTheClientView)
 	EXPECT_EQ(Rva(sites->drawWorldLists), 0xEBF20u);
 	EXPECT_EQ(Rva(sites->skyboxVisible), 0x7F690u);
 	EXPECT_EQ(sites->skyVisible, 0x588);
+}
+
+TEST_F(ShippedEngine, FindsWhereLevelsStart)
+{
+	auto sites = gmx::engine::LevelSwitchSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(Rva(sites->spawnServer), 0x166EA0u);
+	EXPECT_EQ(Rva(sites->clients), 0x81D9B8u);
+	EXPECT_EQ(Rva(sites->clientCount), 0x81D9C8u);
+	EXPECT_EQ(Rva(sites->stringCmdVTable), 0x39F848u);
+	EXPECT_EQ(sites->netChannelOffset, 0x198);
+	EXPECT_EQ(sites->clientInterfaceOffset, 0x8);
+	EXPECT_EQ(sites->sendNetMsgOffset, 0xF0);
+}
+
+TEST(BspHeader, TellsGmxMapsFromStockOnes)
+{
+	using gmx::engine::MapFormat;
+	auto format = [](std::initializer_list<unsigned char> bytes) {
+		std::vector<std::byte> start;
+		for (auto b : bytes)
+			start.push_back(static_cast<std::byte>(b));
+		return gmx::engine::MapFormatOf(start);
+	};
+	EXPECT_EQ(format({'V', 'B', 'S', 'P', 21, 0, 0, 0}), MapFormat::Stock);
+	EXPECT_EQ(format({'V', 'B', 'S', 'P', 'G', 'M', 'X', 0}), MapFormat::Gmx);
+	EXPECT_EQ(format({'V', 'B', 'S', 'P', 'G', 'M', 'X', 1}), MapFormat::Stock);
+	EXPECT_EQ(format({'P', 'S', 'B', 'V', 'G', 'M', 'X', 0}), MapFormat::NotBsp);
+	EXPECT_EQ(format({'V', 'B', 'S', 'P'}), MapFormat::NotBsp);
 }

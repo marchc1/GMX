@@ -1,5 +1,6 @@
 #include "gmx/boot.h"
 
+#include "gmx/activation.h"
 #include "gmx/fatal.h"
 #include "gmx/log.h"
 #include "gmx/patches.h"
@@ -81,6 +82,16 @@ namespace gmx
 				Log::Info("{}: windows stay in the background", platform::BackgroundOption);
 			else
 				Log::Error("{}: {}", platform::BackgroundOption, background.error());
+		}
+
+		if (ThisHost() == Host::Dedicated)
+		{
+			bool on = platform::HasLaunchOption(GmxOption);
+			StartSwitch(on);
+			if (on)
+				Log::Info("GMX is on ({})", GmxOption);
+			else
+				Log::Info("GMX is off until a GMX map loads (no {})", GmxOption);
 		}
 
 		try

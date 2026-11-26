@@ -1,0 +1,214 @@
+#include "gmx/engine/level_switch_patch.h"
+
+#include "gmx/activation.h"
+#include "gmx/engine/bsp_header.h"
+#include "gmx/hooking/detour.h"
+#include "gmx/log.h"
+#include "gmx/memory/code.h"
+#include "gmx/memory/signature.h"
+#include "gmx/platform/process.h"
+#include "gmx/platform/rtti.h"
+
+#include <array>
+#include <format>
+#include <optional>
+#include <string>
+#include <windows.h>
+
+namespace gmx::engine
+{
+	namespace
+	{
+		// CGameServer::SpawnServer(mapName, mapFile, startSpot)
+		constexpr const char* SpawnServerPattern =
+			"48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 41 54 41 55 41 56 41 57 48 8D AC 24 90 FD FF FF "
+			"48 81 EC 70 03 00 00 4D 8B F0 4C 8B E2 48 8B F1";
+
+		// CVEngineServer::GetPlayerNetInfo: sv.m_Clients[index - 1]->m_NetChannel
+		constexpr int PlayerNetInfoSlot = 20;
+		constexpr const char* PlayerNetInfoPattern =
+			"83 FA 01 7C ?? 3B 15 ?? ?? ?? ?? 7F ?? 48 8B 05 ?? ?? ?? ?? 8D 4A FF 48 8B 04 C8 48 8B 80 ?? ?? ?? ?? C3";
+		constexpr std::size_t PlayerNetInfoCount = 7;
+		constexpr std::size_t PlayerNetInfoClients = 16;
+		constexpr std::size_t PlayerNetInfoChannel = 30;
+
+		// CVEngineServer::ClientCommand, past its formatting: a NET_StringCmd on the stack, to the client's SendNetMsg
+		constexpr int ClientCommandSlot = 38;
+		constexpr std::size_t ClientCommandSend = 0x52;
+		constexpr const char* ClientCommandPattern =
+			"48 8B CB E8 ?? ?? ?? ?? 83 F8 01 7C ?? 3B 05 ?? ?? ?? ?? 7F ?? 48 8D 0D ?? ?? ?? ?? C6 44 24 28 01 "
+			"48 89 4C 24 20 45 33 C0 8D 48 FF 4C 89 44 24 30 48 8B 05 ?? ?? ?? ?? 48 89 7C 24 40 48 8B 14 C8 "
+			"48 85 D2 48 8D 4A 08 49 0F 44 C8 48 8D 54 24 20 48 8B 01 FF 90";
+		constexpr std::size_t ClientCommandCount = 15;
+		constexpr std::size_t ClientCommandVTable = 24;
+		constexpr std::size_t ClientCommandClients = 52;
+		constexpr std::size_t ClientCommandInterface = 71;
+		constexpr std::size_t ClientCommandSlotOffset = 86;
+
+		// IBaseFileSystem: Read, Write, Open, Close
+		constexpr std::ptrdiff_t ReadSlot = 0;
+		constexpr std::ptrdiff_t OpenSlot = 2;
+		constexpr std::ptrdiff_t CloseSlot = 3;
+		using ReadFn = int (*)(void* self, void* output, int size, void* file);
+		using OpenFn = void* (*)(void* self, const char* name, const char* options, const char* pathId);
+		using CloseFn = void (*)(void* self, void* file);
+		using CreateInterfaceFn = void* (*)(const char* name, int* code);
+
+		using SpawnServerFn = bool (*)(void* self, const char* mapName, const char* mapFile, const char* startSpot);
+		using SendNetMsgFn = bool (*)(void* client, void* message, bool forceReliable);
+
+		/// NET_StringCmd, as ClientCommand lays it out
+		struct StringCmd
+		{
+			const void* vtable;
+			bool reliable;
+			void* netChannel;
+			void* handler;
+			const char* command;
+		};
+
+		struct State
+		{
+			LevelSwitchSites sites;
+			std::optional<Detour> detour;
+			SpawnServerFn original = nullptr;
+			bool option = false;
+			std::optional<std::string> testMap;
+		};
+
+		State& Current()
+		{
+			static State state;
+			return state;
+		}
+
+		template <class Fn>
+		Fn Slot(void* object, std::ptrdiff_t slot)
+		{
+			return reinterpret_cast<Fn>((*static_cast<void***>(object))[slot]);
+		}
+
+		void* FileSystem()
+		{
+			auto module = GetModuleHandleW(L"filesystem_stdio.dll");
+			if (!module)
+				return nullptr;
+			auto create = reinterpret_cast<CreateInterfaceFn>(GetProcAddress(module, "CreateInterface"));
+			return create ? create("VBaseFileSystem011", nullptr) : nullptr;
+		}
+
+		std::optional<MapFormat> FormatOfMap(const char* map)
+		{
+			auto* files = FileSystem();
+			if (!files)
+				return std::nullopt;
+			auto path = std::format("maps/{}.bsp", map);
+			auto* file = Slot<OpenFn>(files, OpenSlot)(files, path.c_str(), "rb", "GAME");
+			if (!file)
+				return std::nullopt;
+			std::array<std::byte, 8> start{};
+			int got = Slot<ReadFn>(files, ReadSlot)(files, start.data(), static_cast<int>(start.size()), file);
+			Slot<CloseFn>(files, CloseSlot)(files, file);
+			if (got != static_cast<int>(start.size()))
+				return MapFormat::NotBsp;
+			return MapFormatOf(start);
+		}
+
+		/// Every client with a connection runs retry
+		int AskToReconnect()
+		{
+			const auto& sites = Current().sites;
+			auto* clients = ReadAt<std::byte**>(sites.clients);
+			int count = ReadAt<int>(sites.clientCount);
+			int asked = 0;
+			for (int i = 0; i < count && clients; ++i)
+			{
+				auto* client = clients[i];
+				if (!client || !ReadAt<void*>(reinterpret_cast<std::uintptr_t>(client) + sites.netChannelOffset))
+					continue;
+				StringCmd retry{reinterpret_cast<const void*>(sites.stringCmdVTable), true, nullptr, nullptr, "retry"};
+				auto* asClient = client + sites.clientInterfaceOffset;
+				auto send = *reinterpret_cast<SendNetMsgFn*>(*reinterpret_cast<std::byte**>(asClient) + sites.sendNetMsgOffset);
+				send(asClient, &retry, false);
+				++asked;
+			}
+			return asked;
+		}
+
+		bool SpawnServerHook(void* self, const char* mapName, const char* mapFile, const char* startSpot)
+		{
+			auto& state = Current();
+			std::string map = mapName ? mapName : "";
+			auto format = mapName ? FormatOfMap(mapName) : std::nullopt;
+			bool gmxMap = format == MapFormat::Gmx || (state.testMap && *state.testMap == map);
+
+			bool on = state.option || gmxMap;
+			std::string why = state.option ? std::string(GmxOption) : gmxMap ? "a GMX map" : "a stock map";
+			Log::Info("level {}: GMX {} ({})", map, on ? "on" : "off", why);
+			if (on != GmxActive())
+			{
+				int asked = AskToReconnect();
+				if (asked)
+					Log::Info("level {}: asked {} client(s) to connect again", map, asked);
+				SetGmxActive(on);
+			}
+			return state.original(self, mapName, mapFile, startSpot);
+		}
+	}
+
+	std::expected<LevelSwitchSites, std::string> LevelSwitchSites::Locate(const ModuleImage& image)
+	{
+		LevelSwitchSites sites;
+		auto spawn = Signature::Parse(SpawnServerPattern);
+		if (!spawn)
+			return std::unexpected(spawn.error());
+		auto found = spawn->FindUnique(image.code);
+		if (!found)
+			return std::unexpected(std::format("CGameServer::SpawnServer: {}", found.error()));
+		sites.spawnServer = reinterpret_cast<std::uintptr_t>(image.code.data()) + *found;
+
+		auto vtable = platform::FindVTable(image, "CVEngineServer");
+		if (!vtable)
+			return std::unexpected(vtable.error());
+
+		auto netInfo = (*vtable)[PlayerNetInfoSlot];
+		auto netInfoPattern = Signature::Parse(PlayerNetInfoPattern);
+		if (!netInfoPattern || !netInfoPattern->MatchesStartOf({reinterpret_cast<const std::byte*>(netInfo), netInfoPattern->Size()}))
+			return std::unexpected("CVEngineServer::GetPlayerNetInfo doesn't look as expected");
+		sites.clientCount = RelativeTarget(netInfo + PlayerNetInfoCount);
+		sites.clients = RelativeTarget(netInfo + PlayerNetInfoClients);
+		sites.netChannelOffset = ReadAt<std::int32_t>(netInfo + PlayerNetInfoChannel);
+
+		auto send = (*vtable)[ClientCommandSlot] + ClientCommandSend;
+		auto sendPattern = Signature::Parse(ClientCommandPattern);
+		if (!sendPattern || !sendPattern->MatchesStartOf({reinterpret_cast<const std::byte*>(send), sendPattern->Size()}))
+			return std::unexpected("CVEngineServer::ClientCommand doesn't look as expected");
+		if (RelativeTarget(send + ClientCommandCount) != sites.clientCount || RelativeTarget(send + ClientCommandClients) != sites.clients)
+			return std::unexpected("ClientCommand and GetPlayerNetInfo don't agree on the clients");
+		sites.stringCmdVTable = RelativeTarget(send + ClientCommandVTable);
+		sites.clientInterfaceOffset = ReadAt<std::int8_t>(send + ClientCommandInterface);
+		sites.sendNetMsgOffset = ReadAt<std::int32_t>(send + ClientCommandSlotOffset);
+		return sites;
+	}
+
+	std::expected<void, std::string> LevelSwitchPatch::Apply(const ModuleImage& image)
+	{
+		auto sites = LevelSwitchSites::Locate(image);
+		if (!sites)
+			return std::unexpected(sites.error());
+		auto& state = Current();
+		state.sites = *sites;
+		state.option = platform::HasLaunchOption(GmxOption);
+		state.testMap = platform::LaunchOptionValue(TestMapOption);
+
+		auto detour = Detour::Create(reinterpret_cast<void*>(sites->spawnServer), reinterpret_cast<void*>(&SpawnServerHook));
+		if (!detour)
+			return std::unexpected(detour.error());
+		state.original = detour->Original<SpawnServerFn>();
+		// the switch itself
+		if (auto enabled = detour->EnableAlways(); !enabled)
+			return enabled;
+		state.detour = std::move(*detour);
+		return {};
+	}
+}

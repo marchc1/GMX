@@ -6,6 +6,8 @@
 namespace gmx
 {
 	/// Redirects a function to a replacement. Removed again when destroyed.
+	/// Once detours follow GMX's switch (the dedicated server, activation.h), an enabled one is only hooked while
+	/// GMX is on
 	class Detour
 	{
 	public:
@@ -18,6 +20,8 @@ namespace gmx
 		Detour& operator=(const Detour&) = delete;
 
 		std::expected<void, std::string> Enable();
+		/// Hooked whether GMX is on or not
+		std::expected<void, std::string> EnableAlways();
 		std::expected<void, std::string> Disable();
 
 		/// Calls through to the function as it was before the detour
@@ -26,6 +30,11 @@ namespace gmx
 		{
 			return reinterpret_cast<Function>(original_);
 		}
+
+		/// From now on enabled detours follow the switch, starting at on. Before any are enabled
+		static void FollowSwitch(bool on);
+		/// Hooks or unhooks every detour that follows the switch, in one go
+		static std::expected<void, std::string> Switch(bool on);
 
 	private:
 		Detour(void* target, void* original);
