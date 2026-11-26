@@ -269,13 +269,15 @@ namespace gmx::client
 			if (HasParent(state, entity))
 				return;
 			// What the client has may be the float of a far world position, from before the frame came out to it. The
-			// server's double puts the network origin exactly in the new frame, and the rest moves with it
+			// server's double puts the network origin exactly in the new frame, and the rest moves with it. Not when
+			// the network origin isn't what was received any more: prediction has written it
 			auto shift = delta;
 			if (auto received = engine::LastReceivedOrigin(index); received && received->world && received->field > 0)
 			{
 				auto& network = Field<math::Vector3f>(entity, received->field);
 				auto exact = mirror::Narrow(received->value - frame);
-				shift = delta - (math::Vector3d(exact) - math::Vector3d(Shifted(network, delta)));
+				if (mirror::SameBits(network, mirror::Narrow(received->value - (frame - delta))))
+					shift = delta - (math::Vector3d(exact) - math::Vector3d(Shifted(network, delta)));
 				network = exact;
 			}
 			if (auto history = HistoryOffset(state, entity); history >= 0)
