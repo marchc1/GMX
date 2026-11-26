@@ -14,6 +14,7 @@
 #include "mstristrip.h"
 #include "tier1/strtools.h"
 #include "materialpatch.h"
+#include <unordered_map>
 /*
 
   some faces will be removed before saving, but still form nodes:
@@ -51,9 +52,9 @@ int		firstmodelface;
 
 int	c_tryedges;
 
-Vector	edge_dir;
-Vector	edge_start;
-vec_t	edge_len;
+DVector	edge_dir;
+DVector	edge_start;
+double	edge_len;
 
 int		num_edge_verts;
 int		edge_verts[MAX_MAP_VERTS];
@@ -83,22 +84,57 @@ typedef struct hashvert_s
 int	vertexchain[MAX_MAP_VERTS];		// the next vertex in a hash chain
 int	hashverts[HASH_SIZE*HASH_SIZE];	// a vertex number, or 0 for no verts
 
+// GMX: the vertexes in double. dvertexes gets them narrowed
+DVector	g_DVertexes[MAX_MAP_VERTS];
+
+// GMX: cells past the stock world. Same cells as stock, keyed in 64 bits
+static std::unordered_map<long long, int> s_FarHashVerts;
+
 //face_t		*edgefaces[MAX_MAP_EDGES][2];
 
 //============================================================================
 
 
-unsigned HashVec (Vector& vec)
+// The stock hash cell, in 64 bits
+static long long HashCell( double v )
 {
-	int			x, y;
+	return ( MAX_COORD_INTEGER + (long long)( v + 0.5 ) ) >> HASH_BITS;
+}
 
-	x = (MAX_COORD_INTEGER + (int)(vec[0]+0.5)) >> HASH_BITS;
-	y = (MAX_COORD_INTEGER + (int)(vec[1]+0.5)) >> HASH_BITS;
+// Head of the vertex chain of a cell. NULL for an empty far cell unless bCreate
+static int *HashChain( long long x, long long y, bool bCreate )
+{
+	if ( x >= 0 && x < HASH_SIZE && y >= 0 && y < HASH_SIZE )
+		return &hashverts[y*HASH_SIZE + x];
 
-	if ( x < 0 || x >= HASH_SIZE || y < 0 || y >= HASH_SIZE )
-		Error ("HashVec: point outside valid range");
-	
-	return y*HASH_SIZE + x;
+	long long key = ( x << 32 ) ^ ( y & 0xffffffffLL );
+	if ( !bCreate )
+	{
+		auto it = s_FarHashVerts.find( key );
+		return it == s_FarHashVerts.end() ? NULL : &it->second;
+	}
+	return &s_FarHashVerts[key];
+}
+
+void SetVertex( int vnum, const DVector &v )
+{
+	g_DVertexes[vnum] = v;
+	dvertexes[vnum].point = ToVector( v );
+}
+
+// Snaps really close values to integers. Inside the stock world this is stock's
+// (int)(v + 0.5). It truncates and leaves negative values alone
+static double SnapIntegral( double v )
+{
+	if ( !g_bGMXFarPaths && fabs( v ) <= MAX_COORD_INTEGER )
+	{
+		if ( fabs(v - (int)(v+0.5)) < INTEGRAL_EPSILON)
+			return (int)(v+0.5);
+		return v;
+	}
+
+	double r = RoundD( v );
+	return fabs( v - r ) < INTEGRAL_EPSILON ? r : v;
 }
 
 #ifdef USE_HASHING
@@ -109,44 +145,38 @@ GetVertex
 Uses hashing
 =============
 */
-int	GetVertexnum (Vector& in)
+int	GetVertexnum (DVector& in)
 {
-	int			h;
 	int			i;
-	Vector		vert;
+	DVector		vert;
 	int			vnum;
 
 	c_totalverts++;
 
 	for (i=0 ; i<3 ; i++)
 	{
-		if ( fabs(in[i] - (int)(in[i]+0.5)) < INTEGRAL_EPSILON)
-			vert[i] = (int)(in[i]+0.5);
-		else
-			vert[i] = in[i];
+		vert[i] = SnapIntegral( in[i] );
 	}
-	
-	h = HashVec (vert);
-	
-	for (vnum=hashverts[h] ; vnum ; vnum=vertexchain[vnum])
+
+	int *pChain = HashChain( HashCell( vert[0] ), HashCell( vert[1] ), true );
+
+	for (vnum=*pChain ; vnum ; vnum=vertexchain[vnum])
 	{
-		Vector& p = dvertexes[vnum].point;
+		const DVector& p = g_DVertexes[vnum];
 		if ( fabs(p[0]-vert[0])<POINT_EPSILON
 		&& fabs(p[1]-vert[1])<POINT_EPSILON
 		&& fabs(p[2]-vert[2])<POINT_EPSILON )
 			return vnum;
 	}
-	
+
 // emit a vertex
 	if (numvertexes == MAX_MAP_VERTS)
 		Error ("Too many unique verts, max = %d (map has too much brush geometry)\n", MAX_MAP_VERTS);
 
-	dvertexes[numvertexes].point[0] = vert[0];
-	dvertexes[numvertexes].point[1] = vert[1];
-	dvertexes[numvertexes].point[2] = vert[2];
+	SetVertex( numvertexes, vert );
 
-	vertexchain[numvertexes] = hashverts[h];
-	hashverts[h] = numvertexes;
+	vertexchain[numvertexes] = *pChain;
+	*pChain = numvertexes;
 
 	c_uniqueverts++;
 
@@ -162,11 +192,11 @@ GetVertexnum
 Dumb linear search
 ==================
 */
-int	GetVertexnum (Vector& v)
+int	GetVertexnum (DVector& v)
 {
 	int			i, j;
 	dvertex_t	*dv;
-	vec_t		d;
+	double		d;
 
 	c_totalverts++;
 
@@ -278,16 +308,14 @@ void EmitFaceVertexes (face_t **pListHead, face_t *f)
 			if (numvertexes == MAX_MAP_VERTS)
 				Error ("Too many unique verts, max = %d (map has too much brush geometry)\n", MAX_MAP_VERTS);
 			superverts[i] = numvertexes;
-			VectorCopy (ToVector( w->p[i] ), dvertexes[numvertexes].point);
+			SetVertex( numvertexes, w->p[i] );
 			numvertexes++;
 			c_uniqueverts++;
 			c_totalverts++;
 		}
 		else
 		{
-			Vector vert = ToVector( w->p[i] );
-			superverts[i] = GetVertexnum (vert);
-			w->p[i] = ToDVector( vert );
+			superverts[i] = GetVertexnum (w->p[i]);
 		}
 	}
 	numsuperverts = w->numpoints;
@@ -343,10 +371,10 @@ FindEdgeVerts
 Uses the hash tables to cut down to a small number
 ==========
 */
-void FindEdgeVerts (Vector& v1, Vector& v2)
+void FindEdgeVerts (DVector& v1, DVector& v2)
 {
-	int		x1, x2, y1, y2, t;
-	int		x, y;
+	long long	x1, x2, y1, y2, t;
+	long long	x, y;
 	int		vnum;
 
 #if 0
@@ -358,10 +386,10 @@ void FindEdgeVerts (Vector& v1, Vector& v2)
 }
 #endif
 
-	x1 = (MAX_COORD_INTEGER + (int)(v1[0]+0.5)) >> HASH_BITS;
-	y1 = (MAX_COORD_INTEGER + (int)(v1[1]+0.5)) >> HASH_BITS;
-	x2 = (MAX_COORD_INTEGER + (int)(v2[0]+0.5)) >> HASH_BITS;
-	y2 = (MAX_COORD_INTEGER + (int)(v2[1]+0.5)) >> HASH_BITS;
+	x1 = HashCell( v1[0] );
+	y1 = HashCell( v1[1] );
+	x2 = HashCell( v2[0] );
+	y2 = HashCell( v2[1] );
 
 	if (x1 > x2)
 	{
@@ -394,7 +422,8 @@ void FindEdgeVerts (Vector& v1, Vector& v2)
 	{
 		for (y=y1 ; y <= y2 ; y++)
 		{
-			for (vnum=hashverts[y*HASH_SIZE+x] ; vnum ; vnum=vertexchain[vnum])
+			int *pChain = HashChain( x, y, false );
+			for (vnum=pChain ? *pChain : 0 ; vnum ; vnum=vertexchain[vnum])
 			{
 				edge_verts[num_edge_verts++] = vnum;
 			}
@@ -410,7 +439,7 @@ FindEdgeVerts
 Forced a dumb check of everything
 ==========
 */
-void FindEdgeVerts (Vector& v1, Vector& v2)
+void FindEdgeVerts (DVector& v1, DVector& v2)
 {
 	int		i;
 
@@ -427,15 +456,15 @@ TestEdge
 Can be recursively reentered
 ==========
 */
-void TestEdge (vec_t start, vec_t end, int p1, int p2, int startvert)
+void TestEdge (double start, double end, int p1, int p2, int startvert)
 {
 	int		j, k;
-	vec_t	dist;
-	Vector	delta;
-	Vector	exact;
-	Vector	off;
-	vec_t	error;
-	Vector	p;
+	double	dist;
+	DVector	delta;
+	DVector	exact;
+	DVector	off;
+	double	error;
+	DVector	p;
 
 	if (p1 == p2)
 	{
@@ -449,7 +478,7 @@ void TestEdge (vec_t start, vec_t end, int p1, int p2, int startvert)
 		if (j==p1 || j == p2)
 			continue;
 
-		VectorCopy (dvertexes[j].point, p);
+		VectorCopy (g_DVertexes[j], p);
 
 		VectorSubtract (p, edge_start, delta);
 		dist = DotProduct (delta, edge_dir);
@@ -592,8 +621,8 @@ void FixFaceEdges (face_t **pList, face_t *f)
 {
 	int		p1, p2;
 	int		i;
-	Vector	e2;
-	vec_t	len;
+	DVector	e2;
+	double	len;
 	int		count[MAX_SUPERVERTS], start[MAX_SUPERVERTS];
 	int		base;
 
@@ -608,8 +637,8 @@ void FixFaceEdges (face_t **pList, face_t *f)
 		p1 = f->vertexnums[i];
 		p2 = f->vertexnums[(i+1)%f->numpoints];
 
-		VectorCopy (dvertexes[p1].point, edge_start);
-		VectorCopy (dvertexes[p2].point, e2);
+		VectorCopy (g_DVertexes[p1], edge_start);
+		VectorCopy (g_DVertexes[p2], e2);
 
 		FindEdgeVerts (edge_start, e2);
 
@@ -747,6 +776,7 @@ face_t *FixTjuncs (node_t *headnode, face_t *pLeafFaceList)
 	qprintf ("---- snap verts ----\n");
 	memset (hashverts, 0, sizeof(hashverts));
 	memset (vertexchain, 0, sizeof(vertexchain));
+	s_FarHashVerts.clear();
 	c_totalverts = 0;
 	c_uniqueverts = 0;
 	c_faceoverflows = 0;
@@ -945,13 +975,13 @@ Returns NULL if the faces couldn't be merged, or the new face.
 The originals will NOT be freed.
 =============
 */
-winding_t *TryMergeWinding (winding_t *f1, winding_t *f2, Vector& planenormal)
+winding_t *TryMergeWinding (winding_t *f1, winding_t *f2, DVector& planenormal)
 {
 	DVector		*p1, *p2, *p3, *p4, *back;
 	winding_t	*newf;
 	int			i, j, k, l;
-	Vector		normal, delta;
-	vec_t		dot;
+	DVector		normal, delta;
+	double		dot;
 	qboolean	keep1, keep2;
 	
 
@@ -991,24 +1021,24 @@ winding_t *TryMergeWinding (winding_t *f1, winding_t *f2, Vector& planenormal)
 	// if the slopes are colinear, the point can be removed
 	//
 	back = &f1->p[(i+f1->numpoints-1)%f1->numpoints];
-	VectorSubtract (ToVector( *p1 ), ToVector( *back ), delta);
+	VectorSubtract (*p1, *back, delta);
 	CrossProduct (planenormal, delta, normal);
 	VectorNormalize (normal);
 	
 	back = &f2->p[(j+2)%f2->numpoints];
-	VectorSubtract (ToVector( *back ), ToVector( *p1 ), delta);
+	VectorSubtract (*back, *p1, delta);
 	dot = DotProduct (delta, normal);
 	if (dot > CONTINUOUS_EPSILON)
 		return NULL;			// not a convex polygon
 	keep1 = (qboolean)(dot < -CONTINUOUS_EPSILON);
 	
 	back = &f1->p[(i+2)%f1->numpoints];
-	VectorSubtract (ToVector( *back ), ToVector( *p2 ), delta);
+	VectorSubtract (*back, *p2, delta);
 	CrossProduct (planenormal, delta, normal);
 	VectorNormalize (normal);
 
 	back = &f2->p[(j+f2->numpoints-1)%f2->numpoints];
-	VectorSubtract (ToVector( *back ), ToVector( *p2 ), delta);
+	VectorSubtract (*back, *p2, delta);
 	dot = DotProduct (delta, normal);
 	if (dot > CONTINUOUS_EPSILON)
 		return NULL;			// not a convex polygon
@@ -1087,7 +1117,7 @@ Returns NULL if the faces couldn't be merged, or the new face.
 The originals will NOT be freed.
 =============
 */
-face_t *TryMerge (face_t *f1, face_t *f2, Vector& planenormal)
+face_t *TryMerge (face_t *f1, face_t *f2, DVector& planenormal)
 {
 	face_t		*newf;
 	winding_t	*nw;
@@ -1170,13 +1200,13 @@ Chop up faces that are larger than we want in the surface cache
 */
 void SubdivideFace (face_t **pFaceList, face_t *f)
 {
-	float		mins, maxs;
-	vec_t		v;
-	vec_t		luxelsPerWorldUnit;
+	double		mins, maxs;
+	double		v;
+	double		luxelsPerWorldUnit;
 	int			axis, i;
 	texinfo_t	*tex;
-	Vector		temp;
-	vec_t		dist;
+	DVector		temp;
+	double		dist;
 	winding_t	*w, *frontw, *backw;
 
 	if ( f->merged || f->split[0] || f->split[1] )
@@ -1194,14 +1224,29 @@ void SubdivideFace (face_t **pFaceList, face_t *f)
 	{
 		while (1)
 		{
-			mins = 999999;
-			maxs = -999999;
-			
+			// the float vecs, as stock
 			VECTOR_COPY (tex->lightmapVecsLuxelsPerWorldUnits[axis], temp);
 			w = f->w;
+
+			// GMX: in float inside the stock world, as stock, for stock's split planes.
+			// Past it the projections need double
+			bool bStock = IsInStockWorld( w->p[0] );
+			mins = bStock ? 999999 : 1e30;
+			maxs = bStock ? -999999 : -1e30;
+			Vector tempF = ToVector( temp );
 			for (i=0 ; i<w->numpoints ; i++)
 			{
-				v = DotProduct (ToVector( w->p[i] ), temp);
+				if ( bStock )
+				{
+					v = DotProduct( ToVector( w->p[i] ), tempF );
+				}
+				else
+				{
+					// the point as it will be emitted. Unsnapped, an ulp of error out here can tip
+					// the extent over the limit
+					DVector p( SnapIntegral( w->p[i].x ), SnapIntegral( w->p[i].y ), SnapIntegral( w->p[i].z ) );
+					v = DotProduct( p, temp );
+				}
 				if (v < mins)
 					mins = v;
 				if (v > maxs)
@@ -1211,15 +1256,25 @@ void SubdivideFace (face_t **pFaceList, face_t *f)
 			if (maxs - mins <= 0)
 				Error ("zero extents");
 #endif
-			if (maxs - mins <= g_maxLightmapDimension)
+			double extent = bStock ? (double)( (float)maxs - (float)mins ) : maxs - mins;
+			if (extent <= g_maxLightmapDimension)
 				break;
 			
 		// split it
 			c_subdivide++;
 			
-			luxelsPerWorldUnit = VectorNormalize (temp);	
-
-			dist = ( mins + g_maxLightmapDimension - 1 ) / luxelsPerWorldUnit;
+			if ( bStock )
+			{
+				float luxelsF = VectorNormalize( tempF );
+				luxelsPerWorldUnit = luxelsF;
+				temp = ToDVector( tempF );
+				dist = (float)( ( (float)mins + g_maxLightmapDimension - 1 ) / luxelsF );
+			}
+			else
+			{
+				luxelsPerWorldUnit = VectorNormalize (temp);
+				dist = ( mins + g_maxLightmapDimension - 1 ) / luxelsPerWorldUnit;
+			}
 
 			ClipWindingEpsilon (w, temp, dist, ON_EPSILON, &frontw, &backw);
 			if (!frontw || !backw)
@@ -1287,7 +1342,10 @@ static bool AssignBottomWaterMaterialToFace( face_t *f )
 		}
 	}
 	newTexInfo.texdata = FindOrCreateTexData( pBottomMatName );
-	f->texinfo = FindOrCreateTexInfo( newTexInfo );
+	SyncTexInfoD();
+	dtexinfo_t newTexInfoD = g_TexInfoD[f->texinfo];
+	newTexInfoD.texdata = newTexInfo.texdata;
+	f->texinfo = FindOrCreateTexInfo( newTexInfo, newTexInfoD );
 
 	return true;
 }
@@ -1306,7 +1364,6 @@ FaceFromPortal
 
 ============
 */
-extern int FindOrCreateTexInfo( const texinfo_t &searchTexInfo );
 
 face_t *FaceFromPortal (portal_t *p, int pside)
 {
@@ -1482,7 +1539,7 @@ int AddWindingToPrimverts( const winding_t *w, unsigned short *pIndices, int ver
 		int j;
 		for( j = vertStart; j < vertStart + vertCount; j++ )
 		{
-			Vector tmp = g_primverts[j].pos - ToVector( w->p[i] );
+			DVector tmp = ToDVector( g_primverts[j].pos ) - w->p[i];
 
 			if( tmp.LengthSqr() < POINT_EPSILON*POINT_EPSILON )
 			{
@@ -1519,8 +1576,8 @@ static void SubdivideFaceBySubdivSize( face_t *f, float subdivsize )
 {
 	// garymcthack - REFACTOR ME!!!
 	
-	vec_t dummy;
-	Vector hackNormal;
+	double dummy;
+	DVector hackNormal;
 	WindingPlane( f->w, hackNormal, &dummy );
 
 	// HACK - only subdivide stuff that is facing up or down (for water)
@@ -1535,7 +1592,7 @@ static void SubdivideFaceBySubdivSize( face_t *f, float subdivsize )
 	winding_t *w;
 	w = CopyWinding( f->w );
 
-	Vector min, max;
+	DVector min, max;
 	WindingBounds( w, min, max );
 
 #if 0
@@ -1559,8 +1616,8 @@ static void SubdivideFaceBySubdivSize( face_t *f, float subdivsize )
 		for( xi = 0, x = xStart; x < xEnd; x += ( int )subdivsize, xi++ )
 		{
 			winding_t *tempWinding, *frontWinding, *backWinding;
-			float planeDist;
-			Vector normal;
+			double planeDist;
+			DVector normal;
 			normal.Init( 1.0f, 0.0f, 0.0f );
 			planeDist = ( float )x;
 			tempWinding = CopyWinding( w );

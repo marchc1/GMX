@@ -144,7 +144,11 @@ int CreateBrushVersionOfWorldVertexTransitionMaterial( int originalTexInfo )
 	// Make a new texinfo if we need to.
 	if( !bHasTexInfo )
 	{
-		nTexInfoID = texinfo.AddToTail( newTexInfo );
+		// GMX: with the source's double record
+		SyncTexInfoD();
+		dtexinfo_t newTexInfoD = g_TexInfoD[pTexInfo - texinfo.Base()];
+		newTexInfoD.texdata = nTexDataID;
+		nTexInfoID = AddTexInfo( newTexInfo, newTexInfoD );
 	}
 
 	Assert( nTexInfoID != -1 );

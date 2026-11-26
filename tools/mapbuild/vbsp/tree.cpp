@@ -11,10 +11,10 @@ extern	int	c_nodes;
 
 void RemovePortalFromNode (portal_t *portal, node_t *l);
 
-node_t *NodeForPoint (node_t *node, Vector& origin)
+node_t *NodeForPoint (node_t *node, const DVector& origin)
 {
 	plane_t	*plane;
-	vec_t	d;
+	double	d;
 
 	while (node->planenum != PLANENUM_LEAF)
 	{

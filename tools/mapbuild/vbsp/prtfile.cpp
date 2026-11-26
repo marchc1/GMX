@@ -30,12 +30,14 @@ int		num_visportals;
 
 int g_SkyCluster = -1;
 
-void WriteFloat (FILE *f, vec_t v)
+// GMX: full precision. Values within 0.001 of an integer are still written as that integer.
+// Inside the stock world the integers come out as stock's %i
+void WriteFloat (FILE *f, double v)
 {
-	if ( fabs(v - RoundInt(v)) < 0.001 )
-		fprintf (f,"%i ",(int)RoundInt(v));
+	if ( fabs(v - RoundD(v)) < 0.001 )
+		fprintf (f,"%lld ",(long long)RoundD(v));
 	else
-		fprintf (f,"%f ",v);
+		fprintf (f,"%.17g ",v);
 }
 
 
@@ -48,8 +50,8 @@ void WritePortalFile(FILE *pFile, const CUtlVector<cluster_portals_t> &list)
 {
 	portal_t	*p;
 	winding_t	*w;
-	Vector		normal;
-	vec_t		dist;
+	DVector		normal;
+	double		dist;
 
 	for ( int clusterIndex = 0; clusterIndex < list.Count(); clusterIndex++ )
 	{
@@ -100,9 +102,24 @@ static CUtlVector<viscluster_t> g_VisClusters;
 void AddVisCluster( entity_t *pFuncVisCluster )
 {
 	viscluster_t tmp;
-	Vector clipMins, clipMaxs;
+	DVector clipMins, clipMaxs;
 	clipMins[0] = clipMins[1] = clipMins[2] = MIN_COORD_INTEGER;
 	clipMaxs[0] = clipMaxs[1] = clipMaxs[2] = MAX_COORD_INTEGER;
+
+	// GMX: the stock box, around the brushes' local origin
+	DVector mins, maxs;
+	ClearBounds( mins, maxs );
+	for ( int i = 0; i < pFuncVisCluster->numbrushes; i++ )
+	{
+		AddPointToBounds( g_MainMap->mapbrushes[pFuncVisCluster->firstbrush + i].mins, mins, maxs );
+		AddPointToBounds( g_MainMap->mapbrushes[pFuncVisCluster->firstbrush + i].maxs, mins, maxs );
+	}
+	if ( pFuncVisCluster->numbrushes )
+	{
+		DVector origin = GMXLocalOrigin( mins, maxs );
+		clipMins += origin;
+		clipMaxs += origin;
+	}
 
 	// build the map brushes out into the minimum non-overlapping set of brushes
 	bspbrush_t *pBSPBrush = MakeBspBrushList( pFuncVisCluster->firstbrush, pFuncVisCluster->firstbrush + pFuncVisCluster->numbrushes, 
@@ -135,7 +152,9 @@ float VolumeOfIntersection( bspbrush_t *pBrushList, node_t *pNode )
 	float volume = 0.0f;
 	for ( bspbrush_t *pBrush = pBrushList; pBrush; pBrush = pBrush->next )
 	{
-		if ( IsBoxIntersectingBox( pNode->mins, pNode->maxs, pBrush->mins, pBrush->maxs ) )
+		if ( pNode->mins.x <= pBrush->maxs.x && pNode->maxs.x >= pBrush->mins.x &&
+			 pNode->mins.y <= pBrush->maxs.y && pNode->maxs.y >= pBrush->mins.y &&
+			 pNode->mins.z <= pBrush->maxs.z && pNode->maxs.z >= pBrush->mins.z )
 		{
 			bspbrush_t *pIntersect = IntersectBrush( pNode->volume, pBrush );
 			if ( pIntersect )

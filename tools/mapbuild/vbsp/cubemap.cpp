@@ -85,12 +85,23 @@ inline bool SideHasCubemapAndWasntManuallyReferenced( int iSide )
 }
 
 
-void Cubemap_InsertSample( const Vector& origin, int size )
+// GMX: the sample origins in double, truncated to integers as stock does
+DVector s_CubemapOriginsD[MAX_MAP_CUBEMAPSAMPLES];
+
+static int NarrowCubemapCoord( double v )
 {
+	return (int)clamp( v, (double)INT_MIN, (double)INT_MAX );
+}
+
+void Cubemap_InsertSample( const DVector& origin, int size )
+{
+	DVector &originD = s_CubemapOriginsD[g_nCubemapSamples];
+	originD.Init( trunc( origin.x ), trunc( origin.y ), trunc( origin.z ) );
+
 	dcubemapsample_t *pSample = &g_CubemapSamples[g_nCubemapSamples];
-	pSample->origin[0] = ( int )origin[0];	
-	pSample->origin[1] = ( int )origin[1];	
-	pSample->origin[2] = ( int )origin[2];	
+	pSample->origin[0] = NarrowCubemapCoord( originD.x );
+	pSample->origin[1] = NarrowCubemapCoord( originD.y );
+	pSample->origin[2] = NarrowCubemapCoord( originD.z );
 	pSample->size = size;
 	g_nCubemapSamples++;
 }
@@ -674,7 +685,11 @@ static int Cubemap_CreateTexInfo( int originalTexInfo, int origin[3] )
 	// Make a new texinfo if we need to.
 	if( !bHasTexInfo )
 	{
-		nTexInfoID = texinfo.AddToTail( newTexInfo );
+		// GMX: with the source's double record
+		SyncTexInfoD();
+		dtexinfo_t newTexInfoD = g_TexInfoD[pTexInfo - texinfo.Base()];
+		newTexInfoD.texdata = nTexDataID;
+		nTexInfoID = AddTexInfo( newTexInfo, newTexInfoD );
 	}
 
 	Assert( nTexInfoID != -1 );
@@ -832,7 +847,7 @@ void Cubemap_InitCubemapSideData( void )
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
-int Cubemap_FindClosestCubemap( const Vector &entityOrigin, side_t *pSide )
+int Cubemap_FindClosestCubemap( const DVector &entityOrigin, side_t *pSide )
 {
 	if ( !pSide )
 		return -1;
@@ -842,32 +857,29 @@ int Cubemap_FindClosestCubemap( const Vector &entityOrigin, side_t *pSide )
 		return 0;
 
 	// Calculate the center point.
-	Vector vecCenter;
+	DVector vecCenter;
 	vecCenter.Init();
 
 	for ( int iPoint = 0; iPoint < pSide->winding->numpoints; ++iPoint )
 	{
-		VectorAdd( vecCenter, ToVector( pSide->winding->p[iPoint] ), vecCenter );
+		VectorAdd( vecCenter, pSide->winding->p[iPoint], vecCenter );
 	}
-	VectorScale( vecCenter, 1.0f / pSide->winding->numpoints, vecCenter );
+	VectorScale( vecCenter, 1.0 / pSide->winding->numpoints, vecCenter );
 	vecCenter += entityOrigin;
 	plane_t *pPlane = &g_MainMap->mapplanes[pSide->planenum];
 
 	// Find the closest cubemap.
 	int iMinCubemap = -1;
-	float flMinDist = FLT_MAX;
+	double flMinDist = DBL_MAX;
 
 	// Look for cubemaps in front of the surface first.
 	for ( int iCubemap = 0; iCubemap < g_nCubemapSamples; ++iCubemap )
 	{	
-		dcubemapsample_t *pSample = &g_CubemapSamples[iCubemap];
-		Vector vecSampleOrigin( static_cast<float>( pSample->origin[0] ),
-								static_cast<float>( pSample->origin[1] ),
-								static_cast<float>( pSample->origin[2] ) );
-		Vector vecDelta;
+		DVector vecSampleOrigin = s_CubemapOriginsD[iCubemap];
+		DVector vecDelta;
 		VectorSubtract( vecSampleOrigin, vecCenter, vecDelta );
-		float flDist = vecDelta.NormalizeInPlace();
-		float flDot = DotProduct( vecDelta, pPlane->normal );
+		double flDist = vecDelta.NormalizeInPlace();
+		double flDot = DotProduct( vecDelta, pPlane->normal );
 		if ( ( flDot >= 0.0f ) && ( flDist < flMinDist ) )
 		{
 			flMinDist = flDist;
@@ -880,13 +892,10 @@ int Cubemap_FindClosestCubemap( const Vector &entityOrigin, side_t *pSide )
 	{
 		for ( int iCubemap = 0; iCubemap < g_nCubemapSamples; ++iCubemap )
 		{	
-			dcubemapsample_t *pSample = &g_CubemapSamples[iCubemap];
-			Vector vecSampleOrigin( static_cast<float>( pSample->origin[0] ),
-				static_cast<float>( pSample->origin[1] ),
-				static_cast<float>( pSample->origin[2] ) );
-			Vector vecDelta;
+			DVector vecSampleOrigin = s_CubemapOriginsD[iCubemap];
+			DVector vecDelta;
 			VectorSubtract( vecSampleOrigin, vecCenter, vecDelta );
-			float flDist = vecDelta.Length();
+			double flDist = vecDelta.Length();
 			if ( flDist < flMinDist )
 			{
 				flMinDist = flDist;
@@ -936,7 +945,7 @@ void Cubemap_AttachDefaultCubemapToSpecularSides( void )
 
 		int currentEntity = sideToEntityIndex[iSide];
 
-		int iCubemap = Cubemap_FindClosestCubemap( g_MainMap->entities[currentEntity].origin, pSide );
+		int iCubemap = Cubemap_FindClosestCubemap( EntityOrigin( &g_MainMap->entities[currentEntity] ), pSide );
 		if ( iCubemap == -1 )
 			continue;
 

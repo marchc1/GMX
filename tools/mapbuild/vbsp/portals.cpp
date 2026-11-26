@@ -279,7 +279,7 @@ The created portals will face the global outside_node
 #define	SIDESPACE	8
 void MakeHeadnodePortals (tree_t *tree)
 {
-	Vector		bounds[2];
+	DVector		bounds[2];
 	int			i, j, n;
 	portal_t	*p, *portals[6];
 	plane_t		bplanes[6], *pl;
@@ -294,6 +294,10 @@ void MakeHeadnodePortals (tree_t *tree)
 		bounds[1][i] = tree->maxs[i] + SIDESPACE;
 	}
 	
+	// GMX: worked on around the box's center past the stock world
+	DVector origin = GMXLocalOrigin( bounds[0], bounds[1] );
+	double halfSize = BoxHalfSize( bounds[0], bounds[1] );
+
 	tree->outside_node.planenum = PLANENUM_LEAF;
 	tree->outside_node.brushlist = NULL;
 	tree->outside_node.portals = NULL;
@@ -320,7 +324,9 @@ void MakeHeadnodePortals (tree_t *tree)
 				pl->dist = bounds[j][i];
 			}
 			p->plane = *pl;
-			p->winding = BaseWindingForPlane (pl->normal, pl->dist);
+			double localDist = pl->dist - pl->normal.Dot( origin );
+			p->winding = BaseWindingForPlane (pl->normal, localDist);
+			GrowBaseWinding( p->winding, pl->normal, localDist, halfSize );
 			AddPortalToNodes (p, node, &tree->outside_node);
 		}
 		
@@ -331,12 +337,14 @@ void MakeHeadnodePortals (tree_t *tree)
 		{
 			if (j == i)
 				continue;
-			ChopWindingInPlace (&portals[i]->winding, bplanes[j].normal, bplanes[j].dist, ON_EPSILON);
+			ChopWindingInPlace (&portals[i]->winding, bplanes[j].normal, bplanes[j].dist - bplanes[j].normal.Dot( origin ), ON_EPSILON);
 			if ( !portals[i]->winding )
 			{
 				Error( "MakeHeadnodePortals winding became null. Cannot conitnue. Malformed VMF?\n" );
 			}
 		}
+		if ( !IsZeroVector( origin ) )
+			TranslateWinding( portals[i]->winding, origin );
 	}
 }
 
@@ -356,10 +364,15 @@ winding_t	*BaseWindingForNode (node_t *node)
 	winding_t	*w;
 	node_t		*n;
 	plane_t		*plane;
-	Vector		normal;
-	vec_t		dist;
+	DVector		normal;
+	double		dist;
 
-	w = BaseWindingForPlane (g_MainMap->mapplanes[node->planenum].normal, g_MainMap->mapplanes[node->planenum].dist);
+	// GMX: worked on around the node's center past the stock world
+	DVector origin = GMXLocalOrigin( node->mins, node->maxs );
+	plane = &g_MainMap->mapplanes[node->planenum];
+	dist = plane->dist - plane->normal.Dot( origin );
+	w = BaseWindingForPlane (plane->normal, dist);
+	GrowBaseWinding( w, plane->normal, dist, BoxHalfSize( node->mins, node->maxs ) );
 
 	// clip by all the parents
 	for (n=node->parent ; n && w ; )
@@ -368,17 +381,20 @@ winding_t	*BaseWindingForNode (node_t *node)
 
 		if (n->children[0] == node)
 		{	// take front
-			ChopWindingInPlace (&w, plane->normal, plane->dist, BASE_WINDING_EPSILON);
+			ChopWindingInPlace (&w, plane->normal, plane->dist - plane->normal.Dot( origin ), BASE_WINDING_EPSILON);
 		}
 		else
 		{	// take back
-			VectorSubtract (vec3_origin, plane->normal, normal);
+			VectorSubtract (DVector( 0, 0, 0 ), plane->normal, normal);
 			dist = -plane->dist;
-			ChopWindingInPlace (&w, normal, dist, BASE_WINDING_EPSILON);
+			ChopWindingInPlace (&w, normal, dist - normal.Dot( origin ), BASE_WINDING_EPSILON);
 		}
 		node = n;
 		n = n->parent;
 	}
+
+	if ( w && !IsZeroVector( origin ) )
+		TranslateWinding( w, origin );
 
 	return w;
 }
@@ -397,8 +413,8 @@ void MakeNodePortal (node_t *node)
 {
 	portal_t	*new_portal, *p;
 	winding_t	*w;
-	Vector		normal;
-	float		dist = 0.0f;
+	DVector		normal;
+	double		dist = 0.0;
 	int			side = 0;
 
 	w = BaseWindingForNode (node);
@@ -415,7 +431,7 @@ void MakeNodePortal (node_t *node)
 		else if (p->nodes[1] == node)
 		{
 			side = 1;
-			VectorSubtract (vec3_origin, p->plane.normal, normal);
+			VectorSubtract (DVector( 0, 0, 0 ), p->plane.normal, normal);
 			dist = -p->plane.dist;
 		}
 		else
@@ -566,7 +582,7 @@ void CalcNodeBounds (node_t *node)
 	{
 		s = (p->nodes[1] == node);
 		for (i=0 ; i<p->winding->numpoints ; i++)
-			AddPointToBounds (ToVector( p->winding->p[i] ), node->mins, node->maxs);
+			AddPointToBounds (p->winding->p[i], node->mins, node->maxs);
 	}
 }
 
@@ -588,7 +604,8 @@ void MakeTreePortals_r (node_t *node)
 
 	for (i=0 ; i<3 ; i++)
 	{
-		if (node->mins[i] < (MIN_COORD_INTEGER-SIDESPACE) || node->maxs[i] > (MAX_COORD_INTEGER+SIDESPACE))
+		if (node->mins[i] < (-GMX_MAX_COORD-SIDESPACE) || node->maxs[i] > (GMX_MAX_COORD+SIDESPACE) ||
+			( IsInStockWorld( ( node->mins + node->maxs ) * 0.5 ) && ( node->mins[i] < (MIN_COORD_INTEGER-SIDESPACE) || node->maxs[i] > (MAX_COORD_INTEGER+SIDESPACE) ) ))
 		{
 			const char *pMatName = "<NO BRUSH>";
 			// split by brush side
@@ -598,7 +615,7 @@ void MakeTreePortals_r (node_t *node)
 				dtexdata_t *pTexData = GetTexData( pTexInfo->texdata );
 				pMatName = TexDataStringTable_GetString( pTexData->nameStringTableID );
 			}
-			Vector point = ToVector( node->portals->winding->p[0] );
+			Vector point = ToVector( node->portals->winding->p[0] );	// a message
 			Warning("WARNING: BSP node with unbounded volume (material: %s, near %s)\n", pMatName, VecToString(point) );
 			break;
 		}
@@ -709,10 +726,10 @@ void FloodAreaLeak( node_t *headnode, node_t *pFirstSide )
 //			occupant - 
 // Output : Returns false if the entity is in solid, true if it is not.
 //-----------------------------------------------------------------------------
-qboolean PlaceOccupant (node_t *headnode, Vector& origin, entity_t *occupant)
+qboolean PlaceOccupant (node_t *headnode, DVector& origin, entity_t *occupant)
 {
 	node_t	*node;
-	vec_t	d;
+	double	d;
 	plane_t	*plane;
 
 	// find the leaf to start in
@@ -748,7 +765,7 @@ Marks all nodes that can be reached by entites
 qboolean FloodEntities (tree_t *tree)
 {
 	int		i;
-	Vector	origin;
+	DVector	origin;
 	char	*cl;
 	qboolean	inside;
 	node_t *headnode;
@@ -760,8 +777,8 @@ qboolean FloodEntities (tree_t *tree)
 
 	for (i=1 ; i<num_entities ; i++)
 	{
-		GetVectorForKey (&entities[i], "origin", origin);
-		if (VectorCompare(origin, vec3_origin))
+		GetDVectorForKey (&entities[i], "origin", origin);
+		if (IsZeroVector(origin))
 			continue;
 
 		cl = ValueForKey (&entities[i], "classname");
@@ -1187,11 +1204,11 @@ void FindPortalsLeadingToArea_R(
 		{
 			// Make sure the plane normals point the same way.
 			plane_t *pMapPlane = &g_MainMap->mapplanes[p->onnode->planenum];
-			float flDot = fabs( pMapPlane->normal.Dot( pPlane->normal ) );
+			double flDot = fabs( pMapPlane->normal.Dot( pPlane->normal ) );
 			if( fabs( 1 - flDot ) < 0.01f )
 			{
-				Vector vPlanePt1 = pPlane->normal * pPlane->dist;
-				Vector vPlanePt2 = pMapPlane->normal * pMapPlane->dist;
+				DVector vPlanePt1 = pPlane->normal * pPlane->dist;
+				DVector vPlanePt2 = pMapPlane->normal * pMapPlane->dist;
 
 				if( vPlanePt1.DistToSqr( vPlanePt2 ) < 0.01f )
 				{
@@ -1202,6 +1219,9 @@ void FindPortalsLeadingToArea_R(
 	}
 }
 
+
+// GMX: the clip portal vertexes in double
+DVector g_ClipPortalVertsD[MAX_MAP_PORTALVERTS];
 
 void EmitClipPortalGeometry( node_t *pHeadNode, portal_t *pPortal, int iSrcArea, dareaportal_t *dp )
 {
@@ -1214,16 +1234,19 @@ void EmitClipPortalGeometry( node_t *pHeadNode, portal_t *pPortal, int iSrcArea,
 		&pPortal->plane,
 		portals );
 
-	CUtlVector<Vector> points;
+	CUtlVector<DVector> points;
 	for( int iPortal=0; iPortal < portals.Size(); iPortal++ )
 	{
 		portal_t *pPointPortal = portals[iPortal];
 		winding_t *pWinding = pPointPortal->winding;
 		for( int i=0; i < pWinding->numpoints; i++ )
 		{
-			points.AddToTail( ToVector( pWinding->p[i] ) );
+			points.AddToTail( pWinding->p[i] );
 		}
 	}
+
+	// GMX: the hull is worked out around the first point past the stock world
+	DVector origin = points.Count() ? GMXLocalOrigin( points[0] ) : DVector( 0, 0, 0 );
 
 	// Get the 2D convex hull.
 
@@ -1231,7 +1254,7 @@ void EmitClipPortalGeometry( node_t *pHeadNode, portal_t *pPortal, int iSrcArea,
 	QAngle vAngles;
 	Vector vecs[3];
 
-	VectorAngles( pPortal->plane.normal, vAngles );
+	VectorAngles( ToVector( pPortal->plane.normal ), vAngles );
 	AngleVectors( vAngles, &vecs[0], &vecs[1], &vecs[2] );
 	VMatrix mTransform;
 	mTransform.Identity();
@@ -1242,7 +1265,7 @@ void EmitClipPortalGeometry( node_t *pHeadNode, portal_t *pPortal, int iSrcArea,
 	CUtlVector<Vector2D> points2D;
 	for( i=0; i < points.Size(); i++ )
 	{
-		Vector vTest = mTransform * points[i];
+		Vector vTest = mTransform * ToVector( points[i] - origin );
 		points2D.AddToTail( Vector2D( vTest.y, vTest.z ) );
 	}
 
@@ -1267,7 +1290,8 @@ void EmitClipPortalGeometry( node_t *pHeadNode, portal_t *pPortal, int iSrcArea,
 	
 	for( i=0; i < nIndices; i++ )
 	{
-		g_ClipPortalVerts[g_nClipPortalVerts] = points[ indices[i] ];
+		g_ClipPortalVerts[g_nClipPortalVerts] = ToVector( points[ indices[i] ] );
+		g_ClipPortalVertsD[g_nClipPortalVerts] = points[ indices[i] ];
 		++g_nClipPortalVerts;
 	}
 }
@@ -1436,12 +1460,12 @@ void FillOutside (node_t *headnode)
 }
 
 
-static float ComputeDistFromPlane( winding_t *pWinding, plane_t *pPlane, float maxdist )
+static double ComputeDistFromPlane( winding_t *pWinding, plane_t *pPlane, double maxdist )
 {
-	float totaldist = 0.0f;
+	double totaldist = 0.0;
 	for (int i = 0; i < pWinding->numpoints; ++i)
 	{
-		totaldist += fabs(DotProduct( pPlane->normal, ToVector( pWinding->p[i] ) ) - pPlane->dist);
+		totaldist += fabs(DotProduct( pPlane->normal, pWinding->p[i] ) - pPlane->dist);
 		if (totaldist > maxdist)
 			return totaldist;
 	}
@@ -1459,7 +1483,7 @@ static void DisplayPortalError( portal_t *p, int viscontents )
 	PrintBrushContentsToString( p->nodes[1]->contents, contents[1], sizeof( contents[1] ) );
 	PrintBrushContentsToString( viscontents, contents[2], sizeof( contents[2] ) );
 
-	Vector center;
+	DVector center;
 	WindingCenter( p->winding, center );
 	Warning( "\nFindPortalSide: Couldn't find a good match for which brush to assign to a portal near (%.1f %.1f %.1f)\n", center.x, center.y, center.z);
 	Warning( "Leaf 0 contents: %s\n", contents[0] );
@@ -1508,7 +1532,7 @@ void FindPortalSide (portal_t *p)
 	int			i,j;
 	int			planenum;
 	side_t		*side, *bestside;
-	float		bestdist;
+	double		bestdist;
 	plane_t		*p1, *p2;
 
 	// decide which content change is strongest
@@ -1551,7 +1575,7 @@ void FindPortalSide (portal_t *p)
 
 				p2 = &g_MainMap->mapplanes[side->planenum&~1];
 
-				float dist = ComputeDistFromPlane( p->winding, p2, bestdist );
+				double dist = ComputeDistFromPlane( p->winding, p2, bestdist );
 				if (dist < bestdist)
 				{
 					bestside = side;

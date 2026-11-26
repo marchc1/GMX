@@ -37,8 +37,56 @@ class CUtlBuffer;
 struct portal_t;
 struct node_t;
 
-struct plane_t : public dplane_t
+// Double 3x4 matrix, for instance transforms
+struct DMatrix3x4
 {
+	double m[3][4];
+};
+void DAngleMatrix( const QAngle &angles, const DVector &origin, DMatrix3x4 &mat );
+DVector DMatrixTransform( const DVector &in, const DMatrix3x4 &mat );
+DVector DMatrixRotate( const DVector &in, const DMatrix3x4 &mat );
+void DTransformAABB( const DMatrix3x4 &mat, const DVector &minsIn, const DVector &maxsIn, DVector &minsOut, DVector &maxsOut );
+
+// RoundInt in double
+inline double RoundD( double in ) { return floor( in + 0.5 ); }
+
+// An entity's "origin" key in double. entity_t::origin is float
+DVector EntityOrigin( entity_t *pEntity );
+
+// GMX: geometry past the stock world is worked on relative to a local origin near it.
+// Inside the stock world the local origin is zero and stock maps build as before.
+// -gmxfarpaths takes the far paths everywhere, for testing them on a near map
+extern bool g_bGMXFarPaths;
+inline bool IsInStockWorld( const DVector &v )
+{
+	return !g_bGMXFarPaths && fabs( v.x ) <= MAX_COORD_INTEGER && fabs( v.y ) <= MAX_COORD_INTEGER && fabs( v.z ) <= MAX_COORD_INTEGER;
+}
+inline bool IsZeroVector( const DVector &v ) { return v.x == 0.0 && v.y == 0.0 && v.z == 0.0; }
+DVector GMXLocalOrigin( const DVector &p );
+DVector GMXLocalOrigin( const DVector &mins, const DVector &maxs );
+
+// How far out GMX geometry goes, +-2^33 and some room
+#define GMX_MAX_COORD	( 8589934592.0 * 1.25 )
+
+struct side_t;
+class CMapFile;
+// A point inside or close to the convex region of the sides' planes
+DVector PointNearSides( CMapFile *pMap, side_t *sides, int numsides );
+
+// Grows a polylib base winding to cover a box of halfSize around the plane's foot point.
+// Only boxes too big for the stock world grow
+void GrowBaseWinding( winding_t *w, const DVector &normal, double dist, double halfSize );
+double BoxHalfSize( const DVector &mins, const DVector &maxs );
+struct mapbrush_t;
+DVector BrushesLocalOrigin( mapbrush_t **ppBrushes, int nCount );
+DVector BrushesLocalOrigin( int start, int end );
+
+// GMX: double precision. dplane_t on disk stays float
+struct plane_t
+{
+	DVector			normal;
+	double			dist;
+	int				type;
 	plane_t			*hash_chain;
 
 	plane_t() { normal.Init(); }
@@ -47,9 +95,9 @@ struct plane_t : public dplane_t
 
 struct brush_texture_t
 {
-	Vector	UAxis;
-	Vector	VAxis;
-	vec_t	shift[2];
+	DVector	UAxis;
+	DVector	VAxis;
+	double	shift[2];
 	vec_t	rotate;
 	vec_t	textureWorldUnitsPerTexel[2];
 	vec_t	lightmapWorldUnitsPerLuxel;
@@ -90,7 +138,7 @@ struct mapbrush_t
 	int		brushnum;
 	int		id;						// The unique ID of this brush in the editor, used for reporting errors.
 	int		contents;
-	Vector	mins, maxs;
+	DVector	mins, maxs;
 	int		numsides;
 	side_t	*original_sides;
 };
@@ -145,6 +193,8 @@ struct mapdispinfo_t
     Vector			uAxis;
     Vector			vAxis;
 	Vector			startPosition;
+	DVector			startPositionD;		// GMX: startPosition in double
+	DVector			localOrigin;		// GMX: CCoreDispInfo is built relative to this. Zero in the stock world
 	float			alphaValues[MAX_DISPVERTS];
     float			maxDispDist;
     float			dispDists[MAX_DISPVERTS];
@@ -178,7 +228,7 @@ struct bspbrush_t
 {
 	int					id;
 	bspbrush_t			*next;
-	Vector	            mins, maxs;
+	DVector	            mins, maxs;
 	int		            side, testside;		// side of node during construction
 	mapbrush_t	        *original;
 	int		            numsides;
@@ -201,7 +251,7 @@ struct node_t
 	// both leafs and nodes
 	int				planenum;	// -1 = leaf node
 	node_t			*parent;
-	Vector			mins, maxs;	// valid after portalization
+	DVector			mins, maxs;	// valid after portalization
 	bspbrush_t		*volume;	// one for each leaf/node
 
 	// nodes only
@@ -240,7 +290,7 @@ struct tree_t
 {
 	node_t		*headnode;
 	node_t		outside_node;
-	Vector		mins, maxs;
+	DVector		mins, maxs;
 	bool		leaked;
 };
 
@@ -259,9 +309,10 @@ public:
 	void	Init( void );
 
 	void				AddPlaneToHash (plane_t *p);
-	int					CreateNewFloatPlane (Vector& normal, vec_t dist);
-	int					FindFloatPlane (Vector& normal, vec_t dist);
-	int					PlaneFromPoints(const Vector &p0, const Vector &p1, const Vector &p2);
+	int					CreateNewFloatPlane (DVector& normal, double dist);
+	int					FindFloatPlane (DVector& normal, double dist);
+	int					FindFloatPlane (DVector& normal, double dist, const DVector &ref);
+	int					PlaneFromPoints(const DVector &p0, const DVector &p1, const DVector &p2);
 	void				AddBrushBevels (mapbrush_t *b);
 	qboolean			MakeBrushWindings (mapbrush_t *ob);
 	void				MoveBrushesToWorld( entity_t *mapent );
@@ -283,12 +334,12 @@ public:
 
 	void				CheckForInstances( const char *pszFileName );
 	void				MergeInstance( entity_t *pInstanceEntity, CMapFile *Instance );
-	void				MergePlanes( entity_t *pInstanceEntity, CMapFile *Instance, Vector &InstanceOrigin, QAngle &InstanceAngle, matrix3x4_t &InstanceMatrix );
-	void				MergeBrushes( entity_t *pInstanceEntity, CMapFile *Instance, Vector &InstanceOrigin, QAngle &InstanceAngle, matrix3x4_t &InstanceMatrix );
-	void				MergeBrushSides( entity_t *pInstanceEntity, CMapFile *Instance, Vector &InstanceOrigin, QAngle &InstanceAngle, matrix3x4_t &InstanceMatrix );
+	void				MergePlanes( entity_t *pInstanceEntity, CMapFile *Instance, DVector &InstanceOrigin, QAngle &InstanceAngle, DMatrix3x4 &InstanceMatrix );
+	void				MergeBrushes( entity_t *pInstanceEntity, CMapFile *Instance, DVector &InstanceOrigin, QAngle &InstanceAngle, DMatrix3x4 &InstanceMatrix );
+	void				MergeBrushSides( entity_t *pInstanceEntity, CMapFile *Instance, DVector &InstanceOrigin, QAngle &InstanceAngle, DMatrix3x4 &InstanceMatrix );
 	void				ReplaceInstancePair( epair_t *pPair, entity_t *pInstanceEntity );
-	void				MergeEntities( entity_t *pInstanceEntity, CMapFile *Instance, Vector &InstanceOrigin, QAngle &InstanceAngle, matrix3x4_t &InstanceMatrix );
-	void				MergeOverlays( entity_t *pInstanceEntity, CMapFile *Instance, Vector &InstanceOrigin, QAngle &InstanceAngle, matrix3x4_t &InstanceMatrix );
+	void				MergeEntities( entity_t *pInstanceEntity, CMapFile *Instance, DVector &InstanceOrigin, QAngle &InstanceAngle, DMatrix3x4 &InstanceMatrix );
+	void				MergeOverlays( entity_t *pInstanceEntity, CMapFile *Instance, DVector &InstanceOrigin, QAngle &InstanceAngle, DMatrix3x4 &InstanceMatrix );
 
 	static int	m_InstanceCount;
 	static int	c_areaportals;
@@ -302,7 +353,7 @@ public:
 	int			nummapbrushes;
 	mapbrush_t	mapbrushes[MAX_MAP_BRUSHES];
 
-	Vector		map_mins, map_maxs;
+	DVector		map_mins, map_maxs;
 
 	int			nummapbrushsides;
 	side_t		brushsides[MAX_MAP_BRUSHSIDES];
@@ -373,7 +424,11 @@ extern char		mapbase[ 64 ];
 extern CUtlVector<int> g_SkyAreas;
 
 bool 	LoadMapFile( const char *pszFileName );
-int		GetVertexnum( Vector& v );
+int		GetVertexnum( DVector& v );
+
+// GMX: the vertexes in double. SetVertex narrows into dvertexes
+extern DVector g_DVertexes[MAX_MAP_VERTS];
+void SetVertex( int vnum, const DVector &v );
 bool Is3DSkyboxArea( int area );
 
 //=============================================================================
@@ -392,20 +447,31 @@ extern	textureref_t	textureref[MAX_MAP_TEXTURES];
 
 int	FindMiptex (const char *name);
 
-int TexinfoForBrushTexture (plane_t *plane, brush_texture_t *bt, const Vector& origin);
+int TexinfoForBrushTexture (plane_t *plane, brush_texture_t *bt, const DVector& origin);
 int GetSurfaceProperties2( MaterialSystemMaterial_t matID, const char *pMatName );
 
 extern int g_SurfaceProperties[MAX_MAP_TEXDATA];
 void LoadSurfaceProperties( void );
 
-int PointLeafnum ( dmodel_t* pModel, const Vector& p );
+int PointLeafnum ( dmodel_t* pModel, const DVector& p );
+
+// GMX: the stock lump writers narrow through these (gmx.cpp)
+struct DBounds
+{
+	DVector mins, maxs;
+};
+extern CUtlVector<DBounds> g_NodeBoundsD;		// per dnodes entry
+extern CUtlVector<DBounds> g_LeafBoundsD;		// per dleafs entry
+extern CUtlVector<DBounds> g_ModelBoundsD;		// per dmodels entry
+dplane_t NarrowPlane( const plane_t &plane );
+void NarrowShortBounds( const DVector &mins, const DVector &maxs, short *outMins, short *outMaxs );
 
 //=============================================================================
 
 void FindGCD (int *v);
 
 mapbrush_t *Brush_LoadEntity (entity_t *ent);
-int	PlaneTypeForNormal (Vector& normal);
+int	PlaneTypeForNormal (DVector& normal);
 qboolean MakeBrushPlanes (mapbrush_t *b);
 int		FindIntPlane (int *inormal, int *iorigin);
 void	CreateBrush (int brushnum);
@@ -476,20 +542,20 @@ node_t *AllocNode (void);
 bspbrush_t *AllocBrush (int numsides);
 int	CountBrushList (bspbrush_t *brushes);
 void FreeBrush (bspbrush_t *brushes);
-vec_t BrushVolume (bspbrush_t *brush);
-node_t *NodeForPoint (node_t *node, Vector& origin);
+double BrushVolume (bspbrush_t *brush);
+node_t *NodeForPoint (node_t *node, const DVector& origin);
 
 void BoundBrush (bspbrush_t *brush);
 void FreeBrushList (bspbrush_t *brushes);
-node_t	*PointInLeaf (node_t *node, Vector& point);
+node_t	*PointInLeaf (node_t *node, const DVector& point);
 
-tree_t *BrushBSP (bspbrush_t *brushlist, Vector& mins, Vector& maxs);
+tree_t *BrushBSP (bspbrush_t *brushlist, DVector& mins, DVector& maxs);
 
 #define	PSIDE_FRONT			1
 #define	PSIDE_BACK			2
 #define	PSIDE_BOTH			(PSIDE_FRONT|PSIDE_BACK)
 #define	PSIDE_FACING		4
-int BrushBspBoxOnPlaneSide (const Vector& mins, const Vector& maxs, dplane_t *plane);
+int BrushBspBoxOnPlaneSide (const DVector& mins, const DVector& maxs, plane_t *plane);
 extern qboolean WindingIsTiny (winding_t *w);
 
 //=============================================================================
@@ -590,6 +656,23 @@ bool IsFuncOccluder( int entity_num );
 // ivp.cpp
 class CPhysCollide;
 void EmitPhysCollision();
+
+// GMX: world collision pieces (ivp.cpp), each relative to its own double origin
+#define GMX_COLLISION_PIECE_SIZE	16384.0
+struct GMXCollisionPiece_t
+{
+	int					modelIndex;
+	int					contentsMask;
+	DVector				origin;
+	CUtlVector<int>		brushes;
+	CUtlVector<int>		localPlanes;	// per brush: count, then the float planes' bits (normal, dist)
+	CPhysCollide		*pCollide;		// hulls in local coordinates
+};
+extern CUtlVector<GMXCollisionPiece_t *> g_CollisionPieces;
+
+// -gmxdump: writes the double internals to this file at the end
+extern char g_szGMXDump[MAX_PATH];
+void WriteGMXDump();
 void DumpCollideToGlView( CPhysCollide *pCollide, const char *pFilename );
 void EmitWaterVolumesForBSP( dmodel_t *pModel, node_t *headnode );
 
@@ -600,6 +683,21 @@ int FindOrCreateTexData( const char *pName );
 // Add a clone of an existing texdata with a new name
 int AddCloneTexData( dtexdata_t *pExistingTexData, char const *cloneTexDataName );
 int FindOrCreateTexInfo( const texinfo_t &searchTexInfo );
+
+// GMX: texinfo_t in double, one per texinfo
+struct dtexinfo_t
+{
+	double	textureVecsTexelsPerWorldUnits[2][4];
+	double	lightmapVecsLuxelsPerWorldUnits[2][4];
+	int		flags;
+	int		texdata;
+};
+extern CUtlVector<dtexinfo_t> g_TexInfoD;
+dtexinfo_t WidenTexInfo( const texinfo_t &tx );
+void SyncTexInfoD();
+int AddTexInfo( const texinfo_t &tx, const dtexinfo_t &dtx );
+int CloneTexInfo( int src, int texdata );
+int FindOrCreateTexInfo( const texinfo_t &searchTexInfo, const dtexinfo_t &searchTexInfoD );
 int FindAliasedTexData( const char *pName, dtexdata_t *sourceTexture );
 int FindTexInfo( const texinfo_t &searchTexInfo );
 
@@ -609,7 +707,7 @@ void SaveVertexNormals( void );
 
 //=============================================================================
 // cubemap.cpp
-void Cubemap_InsertSample( const Vector& origin, int size );
+void Cubemap_InsertSample( const DVector& origin, int size );
 void Cubemap_CreateDefaultCubemaps( void );
 void Cubemap_SaveBrushSides( const char *pSideListStr );
 void Cubemap_FixupBrushSidesMaterials( void );
@@ -631,7 +729,7 @@ struct mapoverlay_t
 	float				flFadeDistMinSq;
 	float				flFadeDistMaxSq;
 	Vector				vecUVPoints[4];
-	Vector				vecOrigin;
+	DVector				vecOrigin;
 	Vector				vecBasis[3];
 	CUtlVector<int>		aSideList;
 	CUtlVector<int>		aFaceList;
@@ -648,7 +746,7 @@ void Overlay_EmitOverlayFaces( void );
 void OverlayTransition_UpdateSideLists( int StartIndex );
 void OverlayTransition_AddFaceToLists( int iFace, side_t *pSide );
 void OverlayTransition_EmitOverlayFaces( void );
-void Overlay_Translate( mapoverlay_t *pOverlay, Vector &OriginOffset, QAngle &AngleOffset, matrix3x4_t &Matrix );
+void Overlay_Translate( mapoverlay_t *pOverlay, DVector &OriginOffset, QAngle &AngleOffset, DMatrix3x4 &Matrix );
 
 //=============================================================================
 

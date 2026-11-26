@@ -55,9 +55,7 @@ void EmitPlanes (void)
 	{
 		dp = &dplanes[numplanes];
 		planetranslate[i] = numplanes;
-		VectorCopy ( mp->normal, dp->normal);
-		dp->dist = mp->dist;
-		dp->type = mp->type;
+		*dp = NarrowPlane( *mp );
 		numplanes++;
 	}
 }
@@ -148,8 +146,8 @@ void EmitLeaf (node_t *node)
 	//
 	// write bounding box info
 	//	
-	VECTOR_COPY (node->mins, leaf_p->mins);
-	VECTOR_COPY (node->maxs, leaf_p->maxs);
+	NarrowShortBounds( node->mins, node->maxs, leaf_p->mins, leaf_p->maxs );
+	g_LeafBoundsD.AddToTail( { node->mins, node->maxs } );
 	
 	//
 	// write the leafbrushes
@@ -280,9 +278,7 @@ int CreateOrigFace( face_t *f )
         //
         // compare vertices
         //
-		Vector vert = ToVector( pWinding->p[i] );
-		vIndices[i] = GetVertexnum( vert );
-		pWinding->p[i] = ToDVector( vert );
+		vIndices[i] = GetVertexnum( pWinding->p[i] );
     }
 
     //
@@ -594,8 +590,8 @@ int EmitDrawNode_r (node_t *node)
 	n = &dnodes[numnodes];
 	numnodes++;
 
-	VECTOR_COPY (node->mins, n->mins);
-	VECTOR_COPY (node->maxs, n->maxs);
+	NarrowShortBounds( node->mins, node->maxs, n->mins, n->maxs );
+	g_NodeBoundsD.AddToTail( { node->mins, node->maxs } );
 
 	if (node->planenum & 1)
 		Error ("WriteDrawNodes_r: odd planenum");
@@ -703,9 +699,14 @@ int FindMatchingBrushSideTexinfo( int sideIndex, const texinfomap_t *pMap )
 // Remove all unused texinfos and rebuild array
 void ComapctTexinfoArray( texinfomap_t *pMap )
 {
+	// GMX: the double records go the same way
+	SyncTexInfoD();
 	CUtlVector<texinfo_t> old;
 	old.CopyArray( texinfo.Base(), texinfo.Count() );
 	texinfo.RemoveAll();
+	CUtlVector<dtexinfo_t> oldD;
+	oldD.CopyArray( g_TexInfoD.Base(), g_TexInfoD.Count() );
+	g_TexInfoD.RemoveAll();
 	int firstSky = -1;
 	int first2DSky = -1;
 	for ( int i = 0; i < old.Count(); i++ )
@@ -720,7 +721,7 @@ void ComapctTexinfoArray( texinfomap_t *pMap )
 		{
 			if ( first2DSky < 0 )
 			{
-				first2DSky = texinfo.AddToTail( old[i] );
+				first2DSky = AddTexInfo( old[i], oldD[i] );
 			}
 			pMap[i].outputIndex = first2DSky;
 			continue;
@@ -729,12 +730,12 @@ void ComapctTexinfoArray( texinfomap_t *pMap )
 		{
 			if ( firstSky < 0 )
 			{
-				firstSky = texinfo.AddToTail( old[i] );
+				firstSky = AddTexInfo( old[i], oldD[i] );
 			}
 			pMap[i].outputIndex = firstSky;
 			continue;
 		}
-		pMap[i].outputIndex = texinfo.AddToTail( old[i] );
+		pMap[i].outputIndex = AddTexInfo( old[i], oldD[i] );
 	}
 }
 
@@ -843,6 +844,7 @@ void CompactTexinfos()
 		int mapIndex = texdataMap[texinfo[i].texdata].outputIndex;
 		Assert( mapIndex >= 0 );
 		texinfo[i].texdata = mapIndex;
+		g_TexInfoD[i].texdata = mapIndex;
 		//const char *pName = TexDataStringTable_GetString( dtexdata[texinfo[i].texdata].nameStringTableID );
 	}
 	// remap texinfos on faces
@@ -1053,8 +1055,8 @@ void EmitBrushes (void)
 	dbrush_t	    *db;
 	mapbrush_t		*b;
 	dbrushside_t	*cp;
-	Vector		    normal;
-	vec_t		    dist;
+	DVector		    normal;
+	double		    dist;
 	int			    planenum;
 
 	numbrushsides = 0;
@@ -1088,7 +1090,7 @@ void EmitBrushes (void)
 			for (s=-1 ; s<=1 ; s+=2)
 			{
 			// add the plane
-				VectorCopy (vec3_origin, normal);
+				normal.Init( 0, 0, 0 );
 				normal[x] = s;
 				if (s == -1)
 					dist = -b->mins[x];
@@ -1142,6 +1144,11 @@ void BeginBSPFile (void)
 	// leave leaf 0 as an error
 	numleafs = 1;
 	dleafs[0].contents = CONTENTS_SOLID;
+
+	g_NodeBoundsD.RemoveAll();
+	g_LeafBoundsD.RemoveAll();
+	g_ModelBoundsD.RemoveAll();
+	g_LeafBoundsD.AddToTail( { DVector( 0, 0, 0 ), DVector( 0, 0, 0 ) } );
 
 	// BUGBUG: This doesn't work!
 #if 0
@@ -1313,7 +1320,7 @@ void BeginModel (void)
 	mapbrush_t	*b;
 	int			j;
 	entity_t	*e;
-	Vector		mins, maxs;
+	DVector		mins, maxs;
 
 	if (nummodels == MAX_MAP_MODELS)
 		Error ("Too many brush models in map, max = %d", MAX_MAP_MODELS);
@@ -1343,8 +1350,9 @@ void BeginModel (void)
 		AddPointToBounds (b->maxs, mins, maxs);
 	}
 
-	VectorCopy (mins, mod->mins);
-	VectorCopy (maxs, mod->maxs);
+	mod->mins = ToVector( mins );
+	mod->maxs = ToVector( maxs );
+	g_ModelBoundsD.AddToTail( { mins, maxs } );
 }
 
 
@@ -1369,13 +1377,13 @@ void EndModel (void)
 //-----------------------------------------------------------------------------
 // figure out which leaf a point is in
 //-----------------------------------------------------------------------------
-static int PointLeafnum_r (const Vector& p, int num)
+static int PointLeafnum_r (const DVector& p, int num)
 {
-	float		d;
+	double		d;
 	while (num >= 0)
 	{
 		dnode_t* node = dnodes + num;
-		dplane_t* plane = dplanes + node->planenum;
+		plane_t* plane = &g_MainMap->mapplanes[node->planenum];
 		
 		if (plane->type < 3)
 			d = p[plane->type] - plane->dist;
@@ -1390,7 +1398,7 @@ static int PointLeafnum_r (const Vector& p, int num)
 	return -1 - num;
 }
 
-int PointLeafnum ( dmodel_t* pModel, const Vector& p )
+int PointLeafnum ( dmodel_t* pModel, const DVector& p )
 {
 	return PointLeafnum_r (p, pModel->headnode);
 }
@@ -1399,13 +1407,13 @@ int PointLeafnum ( dmodel_t* pModel, const Vector& p )
 //-----------------------------------------------------------------------------
 // Adds a noew to the bounding box
 //-----------------------------------------------------------------------------
-static void AddNodeToBounds(int node, CUtlVector<int>& skipAreas, Vector& mins, Vector& maxs)
+static void AddNodeToBounds(int node, CUtlVector<int>& skipAreas, Vector& mins, Vector& maxs, DVector& minsD, DVector& maxsD)
 {
 	// not a leaf
 	if (node >= 0)
 	{
-		AddNodeToBounds( dnodes[node].children[0], skipAreas, mins, maxs );
-		AddNodeToBounds( dnodes[node].children[1], skipAreas, mins, maxs );
+		AddNodeToBounds( dnodes[node].children[0], skipAreas, mins, maxs, minsD, maxsD );
+		AddNodeToBounds( dnodes[node].children[1], skipAreas, mins, maxs, minsD, maxsD );
 	}
 	else
 	{
@@ -1445,6 +1453,8 @@ static void AddNodeToBounds(int node, CUtlVector<int>& skipAreas, Vector& mins, 
 				Assert( pEdge->v[1] >= 0 );
 				AddPointToBounds (dvertexes[pEdge->v[0]].point, mins, maxs);
 				AddPointToBounds (dvertexes[pEdge->v[1]].point, mins, maxs);
+				AddPointToBounds (g_DVertexes[pEdge->v[0]], minsD, maxsD);
+				AddPointToBounds (g_DVertexes[pEdge->v[1]], minsD, maxsD);
 			}
 		}
 	}
@@ -1484,9 +1494,9 @@ bool IsBoxInsideWorld( int node, CUtlVector<int> &skipAreas, const Vector &vecMi
 		// get displacement bounding box position relative to the node plane
 		//
 		dnode_t *pNode = &dnodes[ node ];
-		dplane_t *pPlane = &dplanes[ pNode->planenum ];
+		plane_t *pPlane = &g_MainMap->mapplanes[ pNode->planenum ];
 
-        int sideResult = BrushBspBoxOnPlaneSide( vecMins, vecMaxs, pPlane );
+        int sideResult = BrushBspBoxOnPlaneSide( ToDVector( vecMins ), ToDVector( vecMaxs ), pPlane );
 
         // front side
         if( sideResult == 1 )
@@ -1538,9 +1548,28 @@ void ComputeBoundsNoSkybox( )
 {
 	// Iterate over all world leaves, skip those which are part of skybox
 	Vector mins, maxs;
+	DVector minsD, maxsD;
 	ClearBounds (mins, maxs);
-	AddNodeToBounds( dmodels[0].headnode, g_SkyAreas, mins, maxs );
+	ClearBounds (minsD, maxsD);
+	AddNodeToBounds( dmodels[0].headnode, g_SkyAreas, mins, maxs, minsD, maxsD );
 	AddDispsToBounds( dmodels[0].headnode, g_SkyAreas, mins, maxs );
+	// GMX: past the stock world the keys come from the doubles, with the disps' float bounds added
+	if ( !IsInStockWorld( minsD ) || !IsInStockWorld( maxsD ) )
+	{
+		Vector dispMins, dispMaxs;
+		ClearBounds( dispMins, dispMaxs );
+		AddDispsToBounds( dmodels[0].headnode, g_SkyAreas, dispMins, dispMaxs );
+		if ( dispMins.x <= dispMaxs.x )
+		{
+			AddPointToBounds( ToDVector( dispMins ), minsD, maxsD );
+			AddPointToBounds( ToDVector( dispMaxs ), minsD, maxsD );
+		}
+	}
+	else
+	{
+		minsD = ToDVector( mins );
+		maxsD = ToDVector( maxs );
+	}
 
 	// Add the bounds to the worldspawn data
 	for (int i = 0; i < num_entities; ++i)
@@ -1548,10 +1577,10 @@ void ComputeBoundsNoSkybox( )
 		char* pEntity = ValueForKey(&entities[i], "classname");
 		if (!strcmp(pEntity, "worldspawn"))
 		{
-			char	string[32];
-			sprintf (string, "%i %i %i", (int)mins[0], (int)mins[1], (int)mins[2]);
+			char	string[80];
+			sprintf (string, "%lld %lld %lld", (long long)minsD[0], (long long)minsD[1], (long long)minsD[2]);
 			SetKeyValue (&entities[i], "world_mins", string);
-			sprintf (string, "%i %i %i", (int)maxs[0], (int)maxs[1], (int)maxs[2]);
+			sprintf (string, "%lld %lld %lld", (long long)maxsD[0], (long long)maxsD[1], (long long)maxsD[2]);
 			SetKeyValue (&entities[i], "world_maxs", string);
 			break;
 		}

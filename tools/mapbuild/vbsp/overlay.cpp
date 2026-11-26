@@ -52,7 +52,7 @@ int Overlay_GetFromEntity( entity_t *pMapEnt )
 		pMapOverlay->flFadeDistMaxSq *= pMapOverlay->flFadeDistMaxSq;
 	}
 
-	GetVectorForKey( pMapEnt, "BasisOrigin", pMapOverlay->vecOrigin );
+	GetDVectorForKey( pMapEnt, "BasisOrigin", pMapOverlay->vecOrigin );
 
 	pMapOverlay->m_nRenderOrder = IntForKey( pMapEnt, "RenderOrder" );
 	if ( pMapOverlay->m_nRenderOrder < 0 || pMapOverlay->m_nRenderOrder >= OVERLAY_NUM_RENDER_ORDERS )
@@ -234,7 +234,7 @@ void Overlay_EmitOverlayFace( mapoverlay_t *pMapOverlay )
 		VectorCopy( pMapOverlay->vecUVPoints[2], pOverlay->vecUVPoints[2] );
 		VectorCopy( pMapOverlay->vecUVPoints[3], pOverlay->vecUVPoints[3] );
 
-		VectorCopy( pMapOverlay->vecOrigin, pOverlay->vecOrigin );
+		pOverlay->vecOrigin = ToVector( pMapOverlay->vecOrigin );
 
 		VectorCopy( pMapOverlay->vecBasis[2], pOverlay->vecBasisNormal );
 
@@ -323,7 +323,7 @@ void OverlayTransition_EmitOverlayFace( mapoverlay_t *pMapOverlay )
 		VectorCopy( pMapOverlay->vecUVPoints[2], pOverlay->vecUVPoints[2] );
 		VectorCopy( pMapOverlay->vecUVPoints[3], pOverlay->vecUVPoints[3] );
 
-		VectorCopy( pMapOverlay->vecOrigin, pOverlay->vecOrigin );
+		pOverlay->vecOrigin = ToVector( pMapOverlay->vecOrigin );
 
 		VectorCopy( pMapOverlay->vecBasis[2], pOverlay->vecBasisNormal );
 
@@ -429,12 +429,16 @@ inline bool fequal( float value, float target, float delta) { return ( (value<(t
 //			Matrix - the translation / rotation matrix
 // Output : none
 //-----------------------------------------------------------------------------
-void Overlay_Translate( mapoverlay_t *pOverlay, Vector &OriginOffset, QAngle &AngleOffset, matrix3x4_t &Matrix )
+void Overlay_Translate( mapoverlay_t *pOverlay, DVector &OriginOffset, QAngle &AngleOffset, DMatrix3x4 &Matrix )
 {
-	VMatrix tmpMatrix( Matrix );
+	// GMX: the rotation in float, the origin in double
+	matrix3x4_t matrixF;
+	for ( int i = 0; i < 3; i++ )
+		for ( int j = 0; j < 4; j++ )
+			matrixF[i][j] = (float)Matrix.m[i][j];
+	VMatrix tmpMatrix( matrixF );
 
-	Vector	temp = pOverlay->vecOrigin;
-	VectorTransform( temp, Matrix, pOverlay->vecOrigin );
+	pOverlay->vecOrigin = DMatrixTransform( pOverlay->vecOrigin, Matrix );
 
 	// erase move component
 	tmpMatrix.SetTranslation( vec3_origin );

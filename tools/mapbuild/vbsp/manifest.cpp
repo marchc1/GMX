@@ -497,7 +497,7 @@ void CManifest::CordonWorld( )
 
 					for( int nBox = 0; nBox < m_Cordons[ nCordon ].m_Boxes.Count(); nBox++ )
 					{
-						if ( m_Cordons[ nCordon ].m_Boxes[ nBox ].IsIntersectingBox( g_MainMap->mapbrushes[ nIndex ].mins, g_MainMap->mapbrushes[ nIndex ].maxs ) == true )
+						if ( m_Cordons[ nCordon ].m_Boxes[ nBox ].IsIntersectingBox( ToVector( g_MainMap->mapbrushes[ nIndex ].mins ), ToVector( g_MainMap->mapbrushes[ nIndex ].maxs ) ) == true )
 						{
 							bRemove = false;
 							break;

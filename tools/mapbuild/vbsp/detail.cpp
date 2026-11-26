@@ -106,7 +106,7 @@ bool MergeFace_r( node_t *node, face_t *face, face_t *original )
 		plane_t *plane = &g_MainMap->mapplanes[node->planenum];
 		winding_t *frontwinding, *backwinding, *onwinding;
 
-		Vector offset;
+		DVector offset;
 		WindingCenter( face->w, offset );
 
 		// UNDONE: Export epsilon from original face clipping code
@@ -358,7 +358,7 @@ bool ClipFaceToBrush( face_t *pFace, bspbrush_t *pbrush, face_t **pOutputList )
 			foundSide = i;
 	}
 
-	Vector offset = -0.5f * (pbrush->maxs + pbrush->mins);
+	DVector offset = -0.5 * (pbrush->maxs + pbrush->mins);
 	face_t *currentface = CopyFace( pFace );
 
 	if ( foundSide >= 0 )
@@ -467,7 +467,7 @@ face_t *MakeBrushFace( side_t *originalSide, winding_t *winding )
 side_t *FindOriginalSide( mapbrush_t *mb, side_t *pBspSide )
 {
 	side_t *bestside = NULL;
-	float bestdot = 0;
+	double bestdot = 0;
 
 	plane_t *p1 = g_MainMap->mapplanes + pBspSide->planenum;
 
@@ -484,7 +484,7 @@ side_t *FindOriginalSide( mapbrush_t *mb, side_t *pBspSide )
 		}
 		// see how close the match is
 		plane_t *p2 = &g_MainMap->mapplanes[side->planenum&~1];
-		float dot = DotProduct (p1->normal, p2->normal);
+		double dot = DotProduct (p1->normal, p2->normal);
 		if (dot > bestdot)
 		{
 			bestdot = dot;

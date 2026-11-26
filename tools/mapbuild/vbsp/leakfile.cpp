@@ -30,7 +30,7 @@ occupied leaf
 */
 void LeakFile (tree_t *tree)
 {
-	Vector	mid;
+	DVector	mid;
 	FILE	*linefile;
 	char	filename[1024];
 	node_t	*node;
@@ -78,8 +78,8 @@ void LeakFile (tree_t *tree)
 	}
 
 	// Add the occupant's origin to the leakfile.
-	Vector origin;
-	GetVectorForKey (node->occupant, "origin", origin);
+	DVector origin;
+	GetDVectorForKey (node->occupant, "origin", origin);
 
 	fprintf (linefile, "%f %f %f\n", origin[0], origin[1], origin[2]);
 	qprintf ("%5i point linefile\n", count+1);
@@ -94,7 +94,7 @@ void LeakFile (tree_t *tree)
 
 void AreaportalLeakFile( tree_t *tree, portal_t *pStartPortal, portal_t *pEndPortal, node_t *pStart )
 {
-	Vector	mid;
+	DVector	mid;
 	FILE	*linefile;
 	char	filename[1024];
 	node_t	*node;

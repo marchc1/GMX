@@ -38,6 +38,8 @@ IPhysicsCollision *s_pPhysCollision = NULL;
 static CUtlVector<StaticPropDictLump_t>	s_StaticPropDictLump;
 static CUtlVector<StaticPropLump_t>		s_StaticPropLump;
 static CUtlVector<StaticPropLeafLump_t>	s_StaticPropLeafLump;
+// GMX: the prop origins in double, one per s_StaticPropLump record
+CUtlVector<DVector>						s_StaticPropOriginsD;
 
 
 //-----------------------------------------------------------------------------
@@ -47,7 +49,7 @@ struct StaticPropBuild_t
 {
 	char const* m_pModelName;
 	char const* m_pLightingOrigin;
-	Vector	m_Origin;
+	DVector	m_Origin;
 	QAngle	m_Angles;
 	int		m_Solid;
 	int		m_Skin;
@@ -436,12 +438,119 @@ static void ComputeConvexHullLeaves_R( int node, int depth, int* pNodeList,
 }
 
 //-----------------------------------------------------------------------------
+// GMX: the leaf search for props past the stock world. The planes and the prop are put
+// relative to a local origin near the prop. vphysics works on small floats
+//-----------------------------------------------------------------------------
+static bool TestLeafAgainstCollideFar( int depth, int* pNodeList, DVector const& localOrigin,
+	Vector const& origin, QAngle const& angles, CPhysCollide* pCollide )
+{
+	float* pPlanes = (float*)_alloca(depth * 4 * sizeof(float) );
+	int idx = 0;
+	for (int i = depth; --i >= 0; ++idx )
+	{
+		int sign = (pNodeList[i] < 0) ? -1 : 1;
+		int node = (sign < 0) ? - pNodeList[i] - 1 : pNodeList[i];
+		const plane_t *pPlane = &g_MainMap->mapplanes[dnodes[node].planenum];
+		double localDist = pPlane->dist - pPlane->normal.Dot( localOrigin );
+
+		pPlanes[idx*4] = (float)( sign * pPlane->normal[0] );
+		pPlanes[idx*4+1] = (float)( sign * pPlane->normal[1] );
+		pPlanes[idx*4+2] = (float)( sign * pPlane->normal[2] );
+		pPlanes[idx*4+3] = (float)( sign * localDist );
+	}
+
+	CPhysConvex* pPhysConvex = s_pPhysCollision->ConvexFromPlanes( pPlanes, depth, 0.0f );
+	if (!pPhysConvex)
+		return false;
+
+	CPhysCollide* pLeafCollide = s_pPhysCollision->ConvertConvexToCollide( &pPhysConvex, 1 );
+	trace_t	tr;
+	s_pPhysCollision->TraceCollide( vec3_origin, vec3_origin, pLeafCollide, vec3_angle,
+		pCollide, origin, angles, &tr );
+	s_pPhysCollision->DestroyCollide( pLeafCollide );
+
+	return (tr.startsolid != 0);
+}
+
+static void ComputeConvexHullLeavesFar_R( int node, int depth, int* pNodeList,
+	DVector const& mins, DVector const& maxs, DVector const& localOrigin,
+	Vector const& origin, QAngle const& angles, CPhysCollide* pCollide,
+	CUtlVector<unsigned short>& leafList )
+{
+	DVector cornermin, cornermax;
+
+	while( node >= 0 )
+	{
+		dnode_t* pNode = &dnodes[node];
+		const plane_t* pPlane = &g_MainMap->mapplanes[pNode->planenum];
+
+		for (int i = 0; i < 3; ++i)
+		{
+			if (pPlane->normal[i] >= 0)
+			{
+				cornermin[i] = mins[i];
+				cornermax[i] = maxs[i];
+			}
+			else
+			{
+				cornermin[i] = maxs[i];
+				cornermax[i] = mins[i];
+			}
+		}
+
+		if (DotProduct( pPlane->normal, cornermax ) <= pPlane->dist)
+		{
+			pNodeList[depth] = node;
+			++depth;
+			node = pNode->children[1];
+		}
+		else if (DotProduct( pPlane->normal, cornermin ) >= pPlane->dist)
+		{
+			pNodeList[depth] = - node - 1;
+			++depth;
+			node = pNode->children[0];
+		}
+		else
+		{
+			pNodeList[depth] = node;
+			++depth;
+			ComputeConvexHullLeavesFar_R( pNode->children[1], depth, pNodeList, mins, maxs, localOrigin, origin, angles, pCollide, leafList );
+			pNodeList[depth - 1] = - node - 1;
+			ComputeConvexHullLeavesFar_R( pNode->children[0], depth, pNodeList, mins, maxs, localOrigin, origin, angles, pCollide, leafList );
+			return;
+		}
+	}
+
+	if ( (dleafs[-node-1].contents & CONTENTS_SOLID) == 0 )
+	{
+		if (TestLeafAgainstCollideFar( depth, pNodeList, localOrigin, origin, angles, pCollide ))
+		{
+			leafList.AddToTail( -node - 1 );
+		}
+	}
+}
+
+//-----------------------------------------------------------------------------
 // Places Static Props in the level
 //-----------------------------------------------------------------------------
 
-static void ComputeStaticPropLeaves( CPhysCollide* pCollide, Vector const& origin, 
+static void ComputeStaticPropLeaves( CPhysCollide* pCollide, DVector const& originD,
 				QAngle const& angles, CUtlVector<unsigned short>& leafList )
 {
+	if ( !IsInStockWorld( originD ) )
+	{
+		DVector localOrigin = GMXLocalOrigin( originD );
+		Vector localPropOrigin = ToVector( originD - localOrigin );
+		Vector mins, maxs;
+		s_pPhysCollision->CollideGetAABB( &mins, &maxs, pCollide, localPropOrigin, angles );
+		int tempNodeList[1024];
+		ComputeConvexHullLeavesFar_R( 0, 0, tempNodeList, ToDVector( mins ) + localOrigin, ToDVector( maxs ) + localOrigin,
+			localOrigin, localPropOrigin, angles, pCollide, leafList );
+		return;
+	}
+
+	Vector origin = ToVector( originD );
+
 	// Compute an axis-aligned bounding box for the collide
 	Vector mins, maxs;
 	s_pPhysCollision->CollideGetAABB( &mins, &maxs, pCollide, origin, angles );
@@ -500,7 +609,8 @@ static void AddStaticPropToLump( StaticPropBuild_t const& build )
 	// GMod writes zeros where stock leaves the lighting origin uninitialized
 	memset( &propLump, 0, sizeof( propLump ) );
 	propLump.m_PropType = AddStaticPropDictLump( build.m_pModelName );
-	VectorCopy( build.m_Origin, propLump.m_Origin );
+	propLump.m_Origin = ToVector( build.m_Origin );
+	s_StaticPropOriginsD.AddToTail( build.m_Origin );
 	VectorCopy( build.m_Angles, propLump.m_Angles );
 	propLump.m_FirstLeaf = s_StaticPropLeafLump.Count();
 	propLump.m_LeafCount = leafList.Count();
@@ -606,7 +716,7 @@ void EmitStaticProps()
 		{
 			StaticPropBuild_t build;
 
-			GetVectorForKey( &entities[i], "origin", build.m_Origin );
+			GetDVectorForKey( &entities[i], "origin", build.m_Origin );
 			GetAnglesForKey( &entities[i], "angles", build.m_Angles );
 			build.m_pModelName = ValueForKey( &entities[i], "model" );
 			build.m_Solid = IntForKey( &entities[i], "solid" );

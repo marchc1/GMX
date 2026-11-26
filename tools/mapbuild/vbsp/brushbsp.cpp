@@ -125,13 +125,13 @@ void BoundBrush (bspbrush_t *brush)
 		if (!w)
 			continue;
 		for (j=0 ; j<w->numpoints ; j++)
-			AddPointToBounds (ToVector( w->p[j] ), brush->mins, brush->maxs);
+			AddPointToBounds (w->p[j], brush->mins, brush->maxs);
 	}
 }
 
-Vector PointInsideBrush( bspbrush_t *brush )
+DVector PointInsideBrush( bspbrush_t *brush )
 {
-	Vector insidePoint = vec3_origin;
+	DVector insidePoint( 0, 0, 0 );
 
 	bool bInside = false;
 	for ( int k = 0; k < 4 && !bInside; k++ )
@@ -141,7 +141,7 @@ Vector PointInsideBrush( bspbrush_t *brush )
 		{
 			side_t *side = &brush->sides[i];
 			plane_t *plane = &g_MainMap->mapplanes[side->planenum];
-			float d = DotProduct( plane->normal, insidePoint ) - plane->dist;
+			double d = DotProduct( plane->normal, insidePoint ) - plane->dist;
 			if ( d < 0 )
 			{
 				bInside = false;
@@ -166,8 +166,8 @@ void CreateBrushWindings (bspbrush_t *brush)
 	plane_t		*plane;
 
 	// translate the CSG problem to improve precision
-	Vector insidePoint = PointInsideBrush( brush );
-	Vector offset = -insidePoint;
+	DVector insidePoint = PointInsideBrush( brush );
+	DVector offset = -insidePoint;
 
 	for (i=0 ; i<brush->numsides ; i++)
 	{
@@ -198,12 +198,12 @@ BrushFromBounds
 Creates a new axial brush
 ==================
 */
-bspbrush_t	*BrushFromBounds (Vector& mins, Vector& maxs)
+bspbrush_t	*BrushFromBounds (DVector& mins, DVector& maxs)
 {
 	bspbrush_t	*b;
 	int			i;
-	Vector		normal;
-	vec_t		dist;
+	DVector		normal;
+	double		dist;
 
 	b = AllocBrush (6);
 	b->numsides = 6;
@@ -230,12 +230,12 @@ BrushVolume
 
 ==================
 */
-vec_t BrushVolume (bspbrush_t *brush)
+double BrushVolume (bspbrush_t *brush)
 {
 	int			i;
 	winding_t	*w;
-	Vector		corner;
-	vec_t		d, area, volume;
+	DVector		corner;
+	double		d, area, volume;
 	plane_t		*plane;
 
 	if (!brush)
@@ -252,7 +252,7 @@ vec_t BrushVolume (bspbrush_t *brush)
 	}
 	if (!w)
 		return 0;
-	VectorCopy (ToVector( w->p[0] ), corner);
+	VectorCopy (w->p[0], corner);
 
 	// make tetrahedrons to all other faces
 
@@ -415,9 +415,9 @@ PointInLeaf
 
 ==================
 */
-node_t	*PointInLeaf (node_t *node, Vector& point)
+node_t	*PointInLeaf (node_t *node, const DVector& point)
 {
-	vec_t		d;
+	double		d;
 	plane_t		*plane;
 
 	while (node->planenum != PLANENUM_LEAF)
@@ -450,12 +450,12 @@ BoxOnPlaneSide
 Returns PSIDE_FRONT, PSIDE_BACK, or PSIDE_BOTH
 ==============
 */
-int BrushBspBoxOnPlaneSide (const Vector& mins, const Vector& maxs, dplane_t *plane)
+int BrushBspBoxOnPlaneSide (const DVector& mins, const DVector& maxs, plane_t *plane)
 {
 	int		side;
 	int		i;
-	Vector	corners[2];
-	vec_t	dist1, dist2;
+	DVector	corners[2];
+	double	dist1, dist2;
 
 	// axial planes are easy
 	if (plane->type < 3)
@@ -548,7 +548,7 @@ int	TestBrushToPlanenum (bspbrush_t *brush, int planenum,
 	plane_t		*plane;
 	int			s;
 	winding_t	*w;
-	vec_t		d, d_front, d_back;
+	double		d, d_front, d_back;
 	int			front, back;
 
 	*numsplits = 0;
@@ -590,7 +590,7 @@ int	TestBrushToPlanenum (bspbrush_t *brush, int planenum,
 		front = back = 0;
 		for (j=0 ; j<w->numpoints; j++)
 		{
-			d = DotProduct (ToVector( w->p[j] ), plane->normal) - plane->dist;
+			d = DotProduct (w->p[j], plane->normal) - plane->dist;
 
 			if (d > d_front)
 				d_front = d;
@@ -647,15 +647,15 @@ existance by the vertex snapping.
 qboolean WindingIsTiny (winding_t *w)
 {
 	int		i, j;
-	vec_t	len;
-	Vector	delta;
+	double	len;
+	DVector	delta;
 	int		edges;
 
 	edges = 0;
 	for (i=0 ; i<w->numpoints ; i++)
 	{
 		j = i == w->numpoints - 1 ? 0 : i+1;
-		VectorSubtract (ToVector( w->p[j] ), ToVector( w->p[i] ), delta);
+		VectorSubtract (w->p[j], w->p[i], delta);
 		len = VectorLength (delta);
 		if (len > EDGE_LENGTH)
 		{
@@ -687,7 +687,7 @@ qboolean WindingIsTiny2 (winding_t *w)
 	for (i=0 ; i<w->numpoints ; i++)
 	{
 		j = i == w->numpoints - 1 ? 0 : i+1;
-		VectorSubtract (ToVector( w->p[j] ), ToVector( w->p[i] ), delta);
+		VectorSubtract (w->p[j], w->p[i], delta);
 		len = VectorLength (delta);
 		if (len > maxLen)
 		{
@@ -732,14 +732,14 @@ Returns true if the winding still has one of the points
 from basewinding for plane
 ================
 */
-qboolean WindingIsHuge (winding_t *w)
+qboolean WindingIsHuge (winding_t *w, const DVector &origin)
 {
 	int		i, j;
 
 	for (i=0 ; i<w->numpoints ; i++)
 	{
 		for (j=0 ; j<3 ; j++)
-			if (w->p[i][j] < MIN_COORD_INTEGER || w->p[i][j] > MAX_COORD_INTEGER)
+			if (w->p[i][j] < origin[j] + MIN_COORD_INTEGER || w->p[i][j] > origin[j] + MAX_COORD_INTEGER)
 				return true;
 	}
 	return false;
@@ -1007,7 +1007,7 @@ int BrushMostlyOnSide (bspbrush_t *brush, plane_t *plane)
 {
 	int			i, j;
 	winding_t	*w;
-	vec_t		d, max;
+	double		d, max;
 	int			side;
 
 	max = 0;
@@ -1019,7 +1019,7 @@ int BrushMostlyOnSide (bspbrush_t *brush, plane_t *plane)
 			continue;
 		for (j=0 ; j<w->numpoints ; j++)
 		{
-			d = DotProduct (ToVector( w->p[j] ), plane->normal) - plane->dist;
+			d = DotProduct (w->p[j], plane->normal) - plane->dist;
 			if (d > max)
 			{
 				max = d;
@@ -1052,7 +1052,7 @@ void SplitBrush( bspbrush_t *brush, int planenum, bspbrush_t **front, bspbrush_t
 	winding_t	*w, *cw[2], *midwinding;
 	plane_t		*plane, *plane2;
 	side_t		*s, *cs;
-	float		d, d_front, d_back;
+	double		d, d_front, d_back;
 
 	*front = *back = NULL;
 	plane = &g_MainMap->mapplanes[planenum];
@@ -1066,7 +1066,7 @@ void SplitBrush( bspbrush_t *brush, int planenum, bspbrush_t **front, bspbrush_t
 			continue;
 		for (j=0 ; j<w->numpoints ; j++)
 		{
-			d = DotProduct (ToVector( w->p[j] ), plane->normal) - plane->dist;
+			d = DotProduct (w->p[j], plane->normal) - plane->dist;
 			if (d > 0 && d > d_front)
 				d_front = d;
 			if (d < 0 && d < d_back)
@@ -1088,7 +1088,10 @@ void SplitBrush( bspbrush_t *brush, int planenum, bspbrush_t **front, bspbrush_t
 
 	// Move the CSG problem so that offset is at the origin
 	// This gives us much better floating point precision in the clipping operations
-	Vector offset = -0.5f * (brush->mins + brush->maxs);
+	DVector offset = -0.5 * (brush->mins + brush->maxs);
+
+	// GMX: the stock world box below, around the original brush's local origin
+	DVector localOrigin = brush->original ? GMXLocalOrigin( brush->original->mins, brush->original->maxs ) : GMXLocalOrigin( brush->mins, brush->maxs );
 	// create a new winding from the split plane
 
 	w = BaseWindingForPlane (plane->normal, plane->dist + DotProduct(plane->normal,offset));
@@ -1110,7 +1113,7 @@ void SplitBrush( bspbrush_t *brush, int planenum, bspbrush_t **front, bspbrush_t
 		return;
 	}
 
-	if (WindingIsHuge (w))
+	if (WindingIsHuge (w, localOrigin))
 	{
 		qprintf ("WARNING: huge winding\n");
 	}
@@ -1183,7 +1186,7 @@ void SplitBrush( bspbrush_t *brush, int planenum, bspbrush_t **front, bspbrush_t
 		BoundBrush (b[i]);
 		for (j=0 ; j<3 ; j++)
 		{
-			if (b[i]->mins[j] < MIN_COORD_INTEGER || b[i]->maxs[j] > MAX_COORD_INTEGER)
+			if (b[i]->mins[j] < localOrigin[j] + MIN_COORD_INTEGER || b[i]->maxs[j] > localOrigin[j] + MAX_COORD_INTEGER)
 			{
 				qprintf ("bogus brush after clip\n");
 				break;
@@ -1237,7 +1240,7 @@ void SplitBrush( bspbrush_t *brush, int planenum, bspbrush_t **front, bspbrush_t
 	}
 
 {
-	vec_t	v1;
+	double	v1;
 	int		i;
 
 	for (i=0 ; i<2 ; i++)
@@ -1390,7 +1393,7 @@ BrushBSP
 The incoming list will be freed before exiting
 =================
 */
-tree_t *BrushBSP (bspbrush_t *brushlist, Vector& mins, Vector& maxs)
+tree_t *BrushBSP (bspbrush_t *brushlist, DVector& mins, DVector& maxs)
 {
 	node_t		*node;
 	bspbrush_t	*b;
@@ -1398,7 +1401,7 @@ tree_t *BrushBSP (bspbrush_t *brushlist, Vector& mins, Vector& maxs)
 	int			c_brushes;
 	tree_t		*tree;
 	int			i;
-	vec_t		volume;
+	double		volume;
 
 	qprintf ("--- BrushBSP ---\n");
 
@@ -1454,7 +1457,7 @@ tree_t *BrushBSP (bspbrush_t *brushlist, Vector& mins, Vector& maxs)
 #if 0
 {	// debug code
 static node_t	*tnode;
-Vector	p;
+DVector	p;
 
 p[0] = -1469;
 p[1] = -118;

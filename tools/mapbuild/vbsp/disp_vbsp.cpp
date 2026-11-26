@@ -148,6 +148,10 @@ void DispMapToCoreDispInfo( mapdispinfo_t *pMapDisp, CCoreDispInfo *pCoreDispInf
 {
 	winding_t *pWinding = pMapDisp->face.originalface->winding;
 
+	// GMX: CCoreDispInfo is float. Past the stock world it's built relative to a local origin
+	DVector origin = GMXLocalOrigin( pMapDisp->startPositionD );
+	pMapDisp->localOrigin = origin;
+
 	Assert( pWinding->numpoints == 4 );
 
 	//
@@ -175,11 +179,24 @@ void DispMapToCoreDispInfo( mapdispinfo_t *pMapDisp, CCoreDispInfo *pCoreDispInf
 
 		Vector pt[4];
 		for( int i=0; i < 4; i++ )
-			pt[i] = ToVector( pWinding->p[i] );
+			pt[i] = ToVector( pWinding->p[i] - origin );
+
+		// the texture shifts moved to the local origin, from the double texinfo
+		float texVecs[2][4];
+		SyncTexInfoD();
+		const dtexinfo_t &texD = g_TexInfoD[pMapDisp->face.texinfo];
+		for ( int i = 0; i < 2; i++ )
+		{
+			for ( int j = 0; j < 4; j++ )
+				texVecs[i][j] = pTexInfo->textureVecsTexelsPerWorldUnits[i][j];
+			if ( !IsZeroVector( origin ) )
+				texVecs[i][3] = (float)( texD.textureVecsTexelsPerWorldUnits[i][3] + texD.textureVecsTexelsPerWorldUnits[i][0] * origin.x +
+					texD.textureVecsTexelsPerWorldUnits[i][1] * origin.y + texD.textureVecsTexelsPerWorldUnits[i][2] * origin.z );
+		}
 
 		int zeroOffset[2] = {0,0};
-		CalcTextureCoordsAtPoints( 
-			pTexInfo->textureVecsTexelsPerWorldUnits,
+		CalcTextureCoordsAtPoints(
+			texVecs,
 			zeroOffset,
 			pt,
 			4,
@@ -193,12 +210,12 @@ void DispMapToCoreDispInfo( mapdispinfo_t *pMapDisp, CCoreDispInfo *pCoreDispInf
 	for( int i = 0; i < 4; i++ )
 	{
 		// position
-		pSurf->SetPoint( i, ToVector( pWinding->p[i] ) );
+		pSurf->SetPoint( i, ToVector( pWinding->p[i] - origin ) );
 		pSurf->SetTexCoord( i, tCoords[i] );
 	}
 	
 	// reset surface given start info
-	pSurf->SetPointStart( pMapDisp->startPosition );
+	pSurf->SetPointStart( ToVector( pMapDisp->startPositionD - origin ) );
 	pSurf->FindSurfPointStartIndex();
 	pSurf->AdjustSurfPointData();
 
@@ -237,7 +254,15 @@ void DispMapToCoreDispInfo( mapdispinfo_t *pMapDisp, CCoreDispInfo *pCoreDispInf
 				temp.lightmapVecsLuxelsPerWorldUnits[1][1] *= -1.0f;
 				temp.lightmapVecsLuxelsPerWorldUnits[1][2] *= -1.0f;
 				temp.lightmapVecsLuxelsPerWorldUnits[1][3] *= -1.0f;
-				pSwappedTexInfos[ pMapDisp->face.texinfo ] = texinfo.AddToTail( temp );
+				// GMX: the double record swapped the same way
+				SyncTexInfoD();
+				dtexinfo_t tempD = g_TexInfoD[pMapDisp->face.texinfo];
+				for ( int k = 0; k < 4; k++ )
+				{
+					tempD.lightmapVecsLuxelsPerWorldUnits[0][k] = g_TexInfoD[pMapDisp->face.texinfo].lightmapVecsLuxelsPerWorldUnits[1][k];
+					tempD.lightmapVecsLuxelsPerWorldUnits[1][k] = -g_TexInfoD[pMapDisp->face.texinfo].lightmapVecsLuxelsPerWorldUnits[0][k];
+				}
+				pSwappedTexInfos[ pMapDisp->face.texinfo ] = AddTexInfo( temp, tempD );
 			}
 			pMapDisp->face.texinfo = pSwappedTexInfos[ pMapDisp->face.texinfo ];
 		}
@@ -332,7 +357,7 @@ void EmitInitialDispInfos( void )
 		// get surface contents
 		pDisp->contents = pMapDisp->face.contents;
 		
-		pDisp->startPosition = pMapDisp->startPosition;
+		pDisp->startPosition = ToVector( pMapDisp->startPositionD );
 		//
 		// add up the vectorOffsets and displacements, save alphas (per vertex)
 		//

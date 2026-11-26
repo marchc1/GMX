@@ -166,7 +166,7 @@ ClipBrushToBox
 Any planes shared with the box edge will be set to no texinfo
 ===============
 */
-bspbrush_t	*ClipBrushToBox (bspbrush_t *brush, const Vector& clipmins, const Vector& clipmaxs)
+bspbrush_t	*ClipBrushToBox (bspbrush_t *brush, const DVector& clipmins, const DVector& clipmaxs)
 {
 	int		i, j;
 	bspbrush_t	*front,	*back;
@@ -213,7 +213,7 @@ bspbrush_t	*ClipBrushToBox (bspbrush_t *brush, const Vector& clipmins, const Vec
 //-----------------------------------------------------------------------------
 // Creates a clipped brush from a map brush
 //-----------------------------------------------------------------------------
-static bspbrush_t *CreateClippedBrush( mapbrush_t *mb, const Vector& clipmins, const Vector& clipmaxs )
+static bspbrush_t *CreateClippedBrush( mapbrush_t *mb, const DVector& clipmins, const DVector& clipmaxs )
 {
 	int nNumSides = mb->numsides;
 	if (!nNumSides)
@@ -262,10 +262,10 @@ static bspbrush_t *CreateClippedBrush( mapbrush_t *mb, const Vector& clipmins, c
 //-----------------------------------------------------------------------------
 // Creates a clipped brush from a map brush
 //-----------------------------------------------------------------------------
-static void ComputeBoundingPlanes( const Vector& clipmins, const Vector& clipmaxs )
+static void ComputeBoundingPlanes( const DVector& clipmins, const DVector& clipmaxs )
 {
-	Vector normal;
-	float dist;
+	DVector normal;
+	double dist;
 	for (int i=0 ; i<2 ; i++)
 	{
 		VectorClear (normal);
@@ -299,14 +299,14 @@ void CopyMatchingTexinfos( side_t *pDestSides, int numDestSides, const bspbrush_
 
 		const side_t *pSourceSide = pSourceBrush->original_sides;	
 		const side_t *pBestSide = NULL;
-		float flBestDot = -1.0f;
+		double flBestDot = -1.0;
 		for ( int j = 0; j < pSourceBrush->numsides; ++j, ++pSourceSide )
 		{
 			if ( pSourceSide->texinfo == TEXINFO_NODE )
 				continue;
 
 			plane_t *pSourcePlane = &g_MainMap->mapplanes[pSourceSide->planenum];
-			float flDot = DotProduct( pPlane->normal, pSourcePlane->normal );
+			double flDot = DotProduct( pPlane->normal, pSourcePlane->normal );
 			if ( flDot == 1.0f || pSide->planenum == pSourceSide->planenum )
 			{
 				pBestSide = pSourceSide;
@@ -381,7 +381,7 @@ void FixupAreaportalWaterBrushes( bspbrush_t *pList )
 // MakeBspBrushList 
 //-----------------------------------------------------------------------------
 // UNDONE: Put detail brushes in a separate brush array and pass that instead of "onlyDetail" ?
-bspbrush_t *MakeBspBrushList (int startbrush, int endbrush, const Vector& clipmins, const Vector& clipmaxs, int detailScreen)
+bspbrush_t *MakeBspBrushList (int startbrush, int endbrush, const DVector& clipmins, const DVector& clipmaxs, int detailScreen)
 {
 	ComputeBoundingPlanes( clipmins, clipmaxs );
 
@@ -417,7 +417,7 @@ bspbrush_t *MakeBspBrushList (int startbrush, int endbrush, const Vector& clipmi
 //-----------------------------------------------------------------------------
 // A version which uses a passed-in list of brushes 
 //-----------------------------------------------------------------------------
-bspbrush_t *MakeBspBrushList (mapbrush_t **pBrushes, int nBrushCount, const Vector& clipmins, const Vector& clipmaxs)
+bspbrush_t *MakeBspBrushList (mapbrush_t **pBrushes, int nBrushCount, const DVector& clipmins, const DVector& clipmaxs)
 {
 	ComputeBoundingPlanes( clipmins, clipmaxs );
 

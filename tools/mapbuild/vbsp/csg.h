@@ -20,8 +20,8 @@ void PrintBrushContents( int contents );
 void FixupAreaportalWaterBrushes( bspbrush_t *pList );
 
 bspbrush_t *MakeBspBrushList (int startbrush, int endbrush,
-		const Vector& clipmins, const Vector& clipmaxs, int detailScreen);
-bspbrush_t *MakeBspBrushList (mapbrush_t **pBrushes, int nBrushCount, const Vector& clipmins, const Vector& clipmaxs);
+		const DVector& clipmins, const DVector& clipmaxs, int detailScreen);
+bspbrush_t *MakeBspBrushList (mapbrush_t **pBrushes, int nBrushCount, const DVector& clipmins, const DVector& clipmaxs);
 
 void WriteBrushMap (char *name, bspbrush_t *list);
 

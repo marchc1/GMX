@@ -19,6 +19,7 @@
 #include "loadcmdline.h"
 #include "byteswap.h"
 #include "worldvertextransitionfixup.h"
+#include <unordered_map>
 
 extern float		g_maxLightmapDimension;
 
@@ -86,9 +87,40 @@ int			entity_num;
 
 
 static node_t	**s_pBlockNodes = NULL;
+
+// GMX: a world past the stock one has too many blocks for the grid. Only the blocks with
+// brushes in them are built, on a grid anchored at the map's integer mins. Gaps inside the
+// map are solid like empty stock blocks, gaps outside it empty
+static bool s_bSparseBlocks = false;
+static double s_BlockAnchor[2] = { 0, 0 };
+static std::unordered_map<long long, node_t*> s_SparseBlockNodes;
+static CUtlVector<int> s_SparseBlocksX, s_SparseBlocksY;
+
+static long long BlockKey( int x, int y )
+{
+	return ( (long long)x << 32 ) ^ ( y & 0xffffffffLL );
+}
+
 static node_t *&BlockNode( int x, int y )
 {
+	if ( s_bSparseBlocks )
+		return s_SparseBlockNodes[ BlockKey( x, y ) ];
 	return s_pBlockNodes[ (y + BLOCKY_OFFSET) * (BLOCKS_SPACE + 2) + (x + BLOCKX_OFFSET) ];
+}
+
+static double BlockCoord( int i, int axis )
+{
+	return s_BlockAnchor[axis] + (double)i*BLOCKS_SIZE;
+}
+
+static bool AnySparseBlockIn( int xl, int yl, int xh, int yh )
+{
+	for ( int i = 0; i < s_SparseBlocksX.Count(); i++ )
+	{
+		if ( s_SparseBlocksX[i] >= xl && s_SparseBlocksX[i] <= xh && s_SparseBlocksY[i] >= yl && s_SparseBlocksY[i] <= yh )
+			return true;
+	}
+	return false;
 }
 
 
@@ -108,9 +140,22 @@ BlockTree
 node_t	*BlockTree (int xl, int yl, int xh, int yh)
 {
 	node_t	*node;
-	Vector	normal;
-	float	dist;
+	DVector	normal;
+	double	dist;
 	int		mid;
+
+	if ( s_bSparseBlocks && !AnySparseBlockIn( xl, yl, xh, yh ) )
+	{
+		bool inside = xl >= block_xl && xh <= block_xh && yl >= block_yl && yh <= block_yh;
+		bool outside = xh < block_xl || xl > block_xh || yh < block_yl || yl > block_yh;
+		if ( inside || outside )
+		{
+			node = AllocNode ();
+			node->planenum = PLANENUM_LEAF;
+			node->contents = inside ? CONTENTS_SOLID : 0;
+			return node;
+		}
+	}
 
 	if (xl == xh && yl == yh)
 	{
@@ -134,7 +179,7 @@ node_t	*BlockTree (int xl, int yl, int xh, int yh)
 		normal[0] = 1;
 		normal[1] = 0;
 		normal[2] = 0;
-		dist = mid*BLOCKS_SIZE;
+		dist = BlockCoord( mid, 0 );
 		node->planenum = g_MainMap->FindFloatPlane (normal, dist);
 		node->children[0] = BlockTree ( mid, yl, xh, yh);
 		node->children[1] = BlockTree ( xl, yl, mid-1, yh);
@@ -145,7 +190,7 @@ node_t	*BlockTree (int xl, int yl, int xh, int yh)
 		normal[0] = 0;
 		normal[1] = 1;
 		normal[2] = 0;
-		dist = mid*BLOCKS_SIZE;
+		dist = BlockCoord( mid, 1 );
 		node->planenum = g_MainMap->FindFloatPlane (normal, dist);
 		node->children[0] = BlockTree ( xl, mid, xh, yh);
 		node->children[1] = BlockTree ( xl, yl, xh, mid-1);
@@ -164,22 +209,38 @@ int			brush_start, brush_end;
 void ProcessBlock_Thread (int threadnum, int blocknum)
 {
 	int		xblock, yblock;
-	Vector		mins, maxs;
+	DVector		mins, maxs;
 	bspbrush_t	*brushes;
 	tree_t		*tree;
 	node_t		*node;
 
-	yblock = block_yl + blocknum / (block_xh-block_xl+1);
-	xblock = block_xl + blocknum % (block_xh-block_xl+1);
+	if ( s_bSparseBlocks )
+	{
+		xblock = s_SparseBlocksX[blocknum];
+		yblock = s_SparseBlocksY[blocknum];
+	}
+	else
+	{
+		yblock = block_yl + blocknum / (block_xh-block_xl+1);
+		xblock = block_xl + blocknum % (block_xh-block_xl+1);
+	}
 
 	qprintf ("############### block %2i,%2i ###############\n", xblock, yblock);
 
-	mins[0] = xblock*BLOCKS_SIZE;
-	mins[1] = yblock*BLOCKS_SIZE;
+	mins[0] = BlockCoord( xblock, 0 );
+	mins[1] = BlockCoord( yblock, 1 );
 	mins[2] = MIN_COORD_INTEGER;
-	maxs[0] = (xblock+1)*BLOCKS_SIZE;
-	maxs[1] = (yblock+1)*BLOCKS_SIZE;
+	maxs[0] = BlockCoord( xblock+1, 0 );
+	maxs[1] = BlockCoord( yblock+1, 1 );
 	maxs[2] = MAX_COORD_INTEGER;
+	if ( s_bSparseBlocks )
+	{
+		// GMX: the map's height range, in whole blocks
+		mins[2] = floor( g_MainMap->map_mins[2] / BLOCKS_SIZE ) * BLOCKS_SIZE - BLOCKS_SIZE;
+		maxs[2] = ceil( g_MainMap->map_maxs[2] / BLOCKS_SIZE ) * BLOCKS_SIZE + BLOCKS_SIZE;
+		mins[2] = min( mins[2], (double)MIN_COORD_INTEGER );
+		maxs[2] = max( maxs[2], (double)MAX_COORD_INTEGER );
+	}
 
 	// the makelist and chopbrushes could be cached between the passes...
 	brushes = MakeBspBrushList (brush_start, brush_end, mins, maxs, NO_DETAIL);
@@ -252,28 +313,75 @@ void ProcessWorldModel (void)
 		block_yl = floor(g_MainMap->map_mins[1]/BLOCKS_SIZE);
 	}
 
+	// GMX: a world past the stock one is built from its occupied blocks
+	s_bSparseBlocks = !IsInStockWorld( g_MainMap->map_mins ) || !IsInStockWorld( g_MainMap->map_maxs );
+	if ( s_bSparseBlocks )
+	{
+		s_BlockAnchor[0] = floor( g_MainMap->map_mins[0] );
+		s_BlockAnchor[1] = floor( g_MainMap->map_mins[1] );
+		block_xl = 0;
+		block_yl = 0;
+		block_xh = (int)floor( ( g_MainMap->map_maxs[0] - s_BlockAnchor[0] ) / BLOCKS_SIZE );
+		block_yh = (int)floor( ( g_MainMap->map_maxs[1] - s_BlockAnchor[1] ) / BLOCKS_SIZE );
+		s_SparseBlocksX.RemoveAll();
+		s_SparseBlocksY.RemoveAll();
+		s_SparseBlockNodes.clear();
+
+		std::unordered_map<long long, bool> occupied;
+		for ( int i = brush_start; i < brush_end; i++ )
+		{
+			mapbrush_t *mb = &g_MainMap->mapbrushes[i];
+			if ( !mb->numsides || ( mb->contents & CONTENTS_DETAIL ) || mb->mins[0] > mb->maxs[0] )
+				continue;
+			int bxl = (int)floor( ( mb->mins[0] - s_BlockAnchor[0] ) / BLOCKS_SIZE ), bxh = (int)floor( ( mb->maxs[0] - s_BlockAnchor[0] ) / BLOCKS_SIZE );
+			int byl = (int)floor( ( mb->mins[1] - s_BlockAnchor[1] ) / BLOCKS_SIZE ), byh = (int)floor( ( mb->maxs[1] - s_BlockAnchor[1] ) / BLOCKS_SIZE );
+			for ( int x = bxl; x <= bxh; x++ )
+			{
+				for ( int y = byl; y <= byh; y++ )
+				{
+					if ( occupied.insert( { BlockKey( x, y ), true } ).second )
+					{
+						s_SparseBlocksX.AddToTail( x );
+						s_SparseBlocksY.AddToTail( y );
+					}
+				}
+			}
+		}
+		Msg( "GMX: %d occupied blocks\n", s_SparseBlocksX.Count() );
+	}
+
 	// HLTOOLS: updated to +/- MAX_COORD_INTEGER ( new world size limits / worldsize.h )
-	if (block_xl < BLOCKS_MIN)
+	if ( !s_bSparseBlocks )
 	{
-		block_xl = BLOCKS_MIN;
-	}
-	if (block_yl < BLOCKS_MIN)
-	{
-		block_yl = BLOCKS_MIN;
-	}
-	if (block_xh > BLOCKS_MAX)
-	{
-		block_xh = BLOCKS_MAX;
-	}
-	if (block_yh > BLOCKS_MAX)
-	{
-		block_yh = BLOCKS_MAX;
+		if (block_xl < BLOCKS_MIN)
+		{
+			block_xl = BLOCKS_MIN;
+		}
+		if (block_yl < BLOCKS_MIN)
+		{
+			block_yl = BLOCKS_MIN;
+		}
+		if (block_xh > BLOCKS_MAX)
+		{
+			block_xh = BLOCKS_MAX;
+		}
+		if (block_yh > BLOCKS_MAX)
+		{
+			block_yh = BLOCKS_MAX;
+		}
 	}
 
 	for (optimize = 0 ; optimize <= 1 ; optimize++)
 	{
 		qprintf ("--------------------------------------------\n");
 
+		if ( s_bSparseBlocks )
+		{
+			for ( int i = 0; i < s_SparseBlocksX.Count(); i++ )
+				BlockNode( s_SparseBlocksX[i], s_SparseBlocksY[i] ) = NULL;
+			RunThreadsOnIndividual( s_SparseBlocksX.Count(), !verbose, ProcessBlock_Thread );
+		}
+		else
 		RunThreadsOnIndividual ((block_xh-block_xl+1)*(block_yh-block_yl+1),
 			!verbose, ProcessBlock_Thread);
 
@@ -288,12 +396,12 @@ void ProcessWorldModel (void)
 		tree = AllocTree ();
 		tree->headnode = BlockTree (block_xl-1, block_yl-1, block_xh+1, block_yh+1);
 
-		tree->mins[0] = (block_xl)*BLOCKS_SIZE;
-		tree->mins[1] = (block_yl)*BLOCKS_SIZE;
+		tree->mins[0] = BlockCoord( block_xl, 0 );
+		tree->mins[1] = BlockCoord( block_yl, 1 );
 		tree->mins[2] = g_MainMap->map_mins[2] - 8;
 
-		tree->maxs[0] = (block_xh+1)*BLOCKS_SIZE;
-		tree->maxs[1] = (block_yh+1)*BLOCKS_SIZE;
+		tree->maxs[0] = BlockCoord( block_xh+1, 0 );
+		tree->maxs[1] = BlockCoord( block_yh+1, 1 );
 		tree->maxs[2] = g_MainMap->map_maxs[2] + 8;
 
 		//
@@ -400,15 +508,19 @@ void ProcessSubModel( )
 	int			start, end;
 	tree_t		*tree;
 	bspbrush_t	*list;
-	Vector		mins, maxs;
+	DVector		mins, maxs;
 
 	e = &entities[entity_num];
 
 	start = e->firstbrush;
 	end = start + e->numbrushes;
 
+	// GMX: the stock box, around the model's local origin
+	DVector origin = BrushesLocalOrigin( start, end );
 	mins[0] = mins[1] = mins[2] = MIN_COORD_INTEGER;
 	maxs[0] = maxs[1] = maxs[2] = MAX_COORD_INTEGER;
+	mins += origin;
+	maxs += origin;
 	int nDetailScreen = FULL_DETAIL;
 	list = MakeBspBrushList( start, end, mins, maxs, nDetailScreen );
 
@@ -525,9 +637,12 @@ static tree_t *ClipOccluderBrushes( )
 	if ( nBrushCount == 0 )
 		return NULL;
 
-	Vector mins, maxs;
+	DVector mins, maxs;
 	mins[0] = mins[1] = mins[2] = MIN_COORD_INTEGER;
 	maxs[0] = maxs[1] = maxs[2] = MAX_COORD_INTEGER;
+	DVector origin = BrushesLocalOrigin( mapBrushes.Base(), nBrushCount );
+	mins += origin;
+	maxs += origin;
 
 	bspbrush_t *list = MakeBspBrushList( mapBrushes.Base(), nBrushCount, mins, maxs );
 
@@ -738,7 +853,7 @@ void AssignAreaToOccluder( int nOccluder, tree_t *pTree, bool bCrossAreaPortals 
 		for ( int k = 0; k < pOccluderPoly->vertexcount; ++k )
 		{
 			int nVertexIndex = g_OccluderVertexIndices[nFirstVertex + k];
-			node_t *pNode = NodeForPoint( pTree->headnode, dvertexes[ nVertexIndex ].point );
+			node_t *pNode = NodeForPoint( pTree->headnode, g_DVertexes[ nVertexIndex ] );
 
 			SetOccluderArea( nOccluder, pNode->area, nEntityNum );
 
@@ -832,7 +947,7 @@ static void Compute3DSkyboxAreas( node_t *headnode, CUtlVector<int>& areas )
 		if (!strcmp(pEntity, "sky_camera"))
 		{
 			// Found a 3D skybox camera, get a leaf that lies in it
-			node_t *pLeaf = PointInLeaf( headnode, entities[i].origin );
+			node_t *pLeaf = PointInLeaf( headnode, EntityOrigin( &entities[i] ) );
 			if (pLeaf->contents & CONTENTS_SOLID)
 			{
 				Error ("Error! Entity sky_camera in solid volume! at %.1f %.1f %.1f\n", entities[i].origin.x, entities[i].origin.y, entities[i].origin.z);
@@ -903,6 +1018,7 @@ void ProcessModels (void)
 	// Turn the skybox into a cubemap in case we don't build env_cubemap textures.
 	Cubemap_CreateDefaultCubemaps();
 	EndBSPFile ();
+	WriteGMXDump();
 }
 
 
@@ -1193,6 +1309,14 @@ int RunVBSP( int argc, char **argv )
 		{
 			g_bAllowDetailCracks = true;
 		}
+		else if ( !Q_stricmp( argv[i], "-gmxfarpaths" ) )
+		{
+			g_bGMXFarPaths = true;
+		}
+		else if ( !Q_stricmp( argv[i], "-gmxdump" ) && i < argc - 1 )
+		{
+			V_strncpy( g_szGMXDump, argv[++i], sizeof( g_szGMXDump ) );
+		}
 		else if ( !Q_stricmp( argv[i], "-allowdynamicpropsasstatic" ) )
 		{
 			g_bAllowDynamicPropsAsStatic = true;
@@ -1318,6 +1442,9 @@ int RunVBSP( int argc, char **argv )
 				"  -FullMinidumps  : Write large minidumps on crash.\n"
 				"  -defaultluxelsize : Default luxel size if 'lightmapscale' is not set. (Default: 16)\n"
 				"  -maxlightmapdim : Maximum lightmap texture size for a surface. Affects surface subdivision. (Default: 32)\n"
+				"  -gmxdump <file> : GMX: write the double internals (planes, vertexes, texinfo, bounds,\n"
+				"                    collision pieces) to a text file.\n"
+				"  -gmxfarpaths    : GMX: build with the code paths used past the stock world, for testing.\n"
 				);
 			}
 

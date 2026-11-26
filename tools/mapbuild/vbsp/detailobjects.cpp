@@ -97,6 +97,8 @@ static CUtlRBTree< StaticPropLookup_t, unsigned short > s_StaticPropLookup( 0, 3
 //-----------------------------------------------------------------------------
 static CUtlVector<DetailObjectDictLump_t>	s_DetailObjectDictLump;
 static CUtlVector<DetailObjectLump_t>		s_DetailObjectLump;
+// GMX: the detail origins in double, one per s_DetailObjectLump record, in the order they were added
+CUtlVector<DVector>					s_DetailOriginsD;
 static CUtlVector<DetailSpriteDictLump_t>	s_DetailSpriteDictLump;
 
 
@@ -415,13 +417,16 @@ static CUtlVector<bspbrush_t*> s_DetailBlockers;
 
 void AddDetailBlocker( entity_t *pEntity )
 {
-	Vector mins( MIN_COORD_INTEGER, MIN_COORD_INTEGER, MIN_COORD_INTEGER );
-	Vector maxs( MAX_COORD_INTEGER, MAX_COORD_INTEGER, MAX_COORD_INTEGER );
+	// GMX: GMod clips to the stock world box. Far brushes get theirs around them
+	DVector mins( MIN_COORD_INTEGER, MIN_COORD_INTEGER, MIN_COORD_INTEGER );
+	DVector maxs( MAX_COORD_INTEGER, MAX_COORD_INTEGER, MAX_COORD_INTEGER );
 
 	int end = pEntity->firstbrush + pEntity->numbrushes;
 	for ( int i = pEntity->firstbrush; i < end; ++i )
 	{
-		bspbrush_t *pBrush = MakeBspBrushList( i, i + 1, mins, maxs, NO_DETAIL );
+		mapbrush_t *mb = &g_MainMap->mapbrushes[i];
+		DVector origin = GMXLocalOrigin( mb->mins, mb->maxs );
+		bspbrush_t *pBrush = MakeBspBrushList( i, i + 1, origin + mins, origin + maxs, NO_DETAIL );
 		if ( pBrush )
 		{
 			s_DetailBlockers.AddToTail( pBrush );
@@ -432,19 +437,20 @@ void AddDetailBlocker( entity_t *pEntity )
 	pEntity->epairs = NULL;
 }
 
-static bool IsPointInDetailBlocker( const Vector &pt )
+static bool IsPointInDetailBlocker( const DVector &pt )
 {
 	for ( int i = s_DetailBlockers.Count(); --i >= 0; )
 	{
 		bspbrush_t *pBrush = s_DetailBlockers[i];
-		if ( !IsPointInBox( pt, pBrush->mins, pBrush->maxs ) )
+		if ( pt.x < pBrush->mins.x || pt.x > pBrush->maxs.x || pt.y < pBrush->mins.y || pt.y > pBrush->maxs.y ||
+			 pt.z < pBrush->mins.z || pt.z > pBrush->maxs.z )
 			continue;
 
 		bool bInside = true;
 		for ( int j = 0; j < pBrush->numsides; ++j )
 		{
 			const plane_t &plane = g_MainMap->mapplanes[pBrush->sides[j].planenum];
-			if ( DotProduct( pt - plane.normal * plane.dist, plane.normal ) > 0.0f )
+			if ( DotProduct( pt - plane.normal * plane.dist, plane.normal ) > 0.0 )
 			{
 				bInside = false;
 			}
@@ -461,13 +467,13 @@ static bool IsPointInDetailBlocker( const Vector &pt )
 //-----------------------------------------------------------------------------
 // Computes the leaf that the detail lies in
 //-----------------------------------------------------------------------------
-static int ComputeDetailLeaf( const Vector& pt )
+static int ComputeDetailLeaf( const DVector& pt )
 {
 	int node = 0;
 	while( node >= 0 )
 	{
 		dnode_t* pNode = &dnodes[node];
-		dplane_t* pPlane = &dplanes[pNode->planenum];
+		plane_t* pPlane = &g_MainMap->mapplanes[pNode->planenum];
 
 		if (DotProduct(pt, pPlane->normal) < pPlane->dist)
 			node = pNode->children[1];
@@ -507,7 +513,7 @@ static bool IsModelValid( const char* pModelName )
 // Add a detail to the lump.
 //-----------------------------------------------------------------------------
 static int s_nDetailOverflow = 0;
-static void AddDetailToLump( const char* pModelName, const Vector& pt, const QAngle& angles, int nOrientation )
+static void AddDetailToLump( const char* pModelName, const DVector& pt, const QAngle& angles, int nOrientation )
 {
 	Assert( pt.IsValid() && angles.IsValid() );
 
@@ -525,10 +531,11 @@ static void AddDetailToLump( const char* pModelName, const Vector& pt, const QAn
 	int i = s_DetailObjectLump.AddToTail( );
 
 	DetailObjectLump_t& objectLump = s_DetailObjectLump[i];
-	objectLump.m_DetailModel = AddDetailDictLump( pModelName ); 
+	objectLump.m_DetailModel = AddDetailDictLump( pModelName );
 	VectorCopy( angles, objectLump.m_Angles );
-	VectorCopy( pt, objectLump.m_Origin );
+	objectLump.m_Origin = ToVector( pt );
 	objectLump.m_Leaf = ComputeDetailLeaf(pt);
+	s_DetailOriginsD.AddToTail( pt );
 	objectLump.m_Lighting.r = 255;
 	objectLump.m_Lighting.g = 255;
 	objectLump.m_Lighting.b = 255;
@@ -543,7 +550,7 @@ static void AddDetailToLump( const char* pModelName, const Vector& pt, const QAn
 //-----------------------------------------------------------------------------
 // Add a detail sprite to the lump.
 //-----------------------------------------------------------------------------
-static void AddDetailSpriteToLump( const Vector &vecOrigin, const QAngle &vecAngles, int nOrientation,
+static void AddDetailSpriteToLump( const DVector &vecOrigin, const QAngle &vecAngles, int nOrientation,
 								  const Vector2D *pPos, const Vector2D *pTex, float flScale, int iType,
 									int iShapeAngle = 0, int iShapeSize = 0, int iSwayAmount = 0 )
 {
@@ -557,10 +564,11 @@ static void AddDetailSpriteToLump( const Vector &vecOrigin, const QAngle &vecAng
 	}
 
 	DetailObjectLump_t& objectLump = s_DetailObjectLump[i];
-	objectLump.m_DetailModel = AddDetailSpriteDictLump( pPos, pTex ); 
+	objectLump.m_DetailModel = AddDetailSpriteDictLump( pPos, pTex );
 	VectorCopy( vecAngles, objectLump.m_Angles );
-	VectorCopy( vecOrigin, objectLump.m_Origin );
+	objectLump.m_Origin = ToVector( vecOrigin );
 	objectLump.m_Leaf = ComputeDetailLeaf(vecOrigin);
+	s_DetailOriginsD.AddToTail( vecOrigin );
 	objectLump.m_Lighting.r = 255;
 	objectLump.m_Lighting.g = 255;
 	objectLump.m_Lighting.b = 255;
@@ -575,7 +583,7 @@ static void AddDetailSpriteToLump( const Vector &vecOrigin, const QAngle &vecAng
 	objectLump.m_SwayAmount = iSwayAmount;
 }
 
-static void AddDetailSpriteToLump( const Vector &vecOrigin, const QAngle &vecAngles, DetailModel_t const& model, float flScale )
+static void AddDetailSpriteToLump( const DVector &vecOrigin, const QAngle &vecAngles, DetailModel_t const& model, float flScale )
 {
 	AddDetailSpriteToLump( vecOrigin,
 		vecAngles,
@@ -596,7 +604,7 @@ static void AddDetailSpriteToLump( const Vector &vecOrigin, const QAngle &vecAng
 // (only when not in the debugger?)
 // Printing the values of normal at the bottom of the function fixes it as does
 // disabling global optimizations.
-static void PlaceDetail( DetailModel_t const& model, const Vector& pt, const Vector& normal )
+static void PlaceDetail( DetailModel_t const& model, const DVector& pt, const Vector& normal )
 {
 	// But only place it on the surface if it meets the angle constraints...
 	float cosAngle = normal.z;
@@ -694,6 +702,7 @@ static void EmitDetailObjectsOnFace( dface_t* pFace, DetailObject_t& detail )
 	int vertexIdx = (pSurfEdges[0] < 0);
 	int firstVertexIndex = dedges[abs(pSurfEdges[0])].v[vertexIdx];
 	dvertex_t* pFirstVertex = &dvertexes[firstVertexIndex];
+	const DVector &firstVertexD = g_DVertexes[firstVertexIndex];
 	for (int i = 1; i < pFace->numedges - 1; ++i )
 	{
 		int vertexIdx = (pSurfEdges[i] < 0);
@@ -703,6 +712,9 @@ static void EmitDetailObjectsOnFace( dface_t* pFace, DetailObject_t& detail )
 		Vector e1, e2;
 		VectorSubtract( dvertexes[pEdge->v[vertexIdx]].point, pFirstVertex->point, e1 );
 		VectorSubtract( dvertexes[pEdge->v[1 - vertexIdx]].point, pFirstVertex->point, e2 );
+		// GMX: the edges again in double, for the positions
+		DVector e1D = g_DVertexes[pEdge->v[vertexIdx]] - firstVertexD;
+		DVector e2D = g_DVertexes[pEdge->v[1 - vertexIdx]] - firstVertexD;
 
 		// Compute the triangle area
 		Vector areaVec;
@@ -738,9 +750,10 @@ static void EmitDetailObjectsOnFace( dface_t* pFace, DetailObject_t& detail )
 				continue;
 
 			// Got a detail! Place it on the surface...
-			Vector pt, normal;
-			VectorMA( pFirstVertex->point, u, e1, pt );
-			VectorMA( pt, v, e2, pt );
+			DVector pt;
+			Vector normal;
+			VectorMA( firstVertexD, u, e1D, pt );
+			VectorMA( pt, v, e2D, pt );
 			VectorDivide( areaVec, -normalLength, normal );
 
 			if ( IsPointInDetailBlocker( pt ) )
@@ -788,9 +801,10 @@ static float ComputeDisplacementFaceArea( dface_t* pFace )
 //-----------------------------------------------------------------------------
 // Places Detail Objects on a face
 //-----------------------------------------------------------------------------
-static void EmitDetailObjectsOnDisplacementFace( dface_t* pFace, 
+static void EmitDetailObjectsOnDisplacementFace( dface_t* pFace,
 						DetailObject_t& detail, CCoreDispInfo& coreDispInfo )
 {
+	mapdispinfo_t *pMapDisp = &mapdispinfo[pFace->dispinfo];
 	assert(pFace->numedges == 4);
 
 	// We're going to pick a bunch of random points, and then probabilistically
@@ -811,8 +825,9 @@ static void EmitDetailObjectsOnDisplacementFace( dface_t* pFace,
 
 		// Compute alpha
 		float alpha;
-		Vector pt, normal;
-		coreDispInfo.GetPositionOnSurface( u, v, pt, &normal, &alpha );
+		Vector ptF, normal;
+		coreDispInfo.GetPositionOnSurface( u, v, ptF, &normal, &alpha );
+		DVector pt = ToDVector( ptF ) + pMapDisp->localOrigin;
 		// GMod's build multiplies by the reciprocal
 		alpha *= ( 1.0f / 255.0f );
 
@@ -956,7 +971,7 @@ void EmitDetailModels()
 	}
 
 	// Emit specifically specified detail props
-	Vector origin;
+	DVector origin;
 	QAngle angles;
 	Vector2D pos[2];
 	Vector2D tex[2];
@@ -965,7 +980,7 @@ void EmitDetailModels()
 		char* pEntity = ValueForKey(&entities[i], "classname");
 		if (!strcmp(pEntity, "detail_prop") || !strcmp(pEntity, "prop_detail"))
 		{
-			GetVectorForKey( &entities[i], "origin", origin );
+			GetDVectorForKey( &entities[i], "origin", origin );
 			GetAnglesForKey( &entities[i], "angles", angles );
 			char* pModelName = ValueForKey( &entities[i], "model" );
 			int nOrientation = IntForKey( &entities[i], "detailOrientation" );
@@ -979,7 +994,7 @@ void EmitDetailModels()
 
 		if (!strcmp(pEntity, "prop_detail_sprite"))
 		{
-			GetVectorForKey( &entities[i], "origin", origin );
+			GetDVectorForKey( &entities[i], "origin", origin );
 			GetAnglesForKey( &entities[i], "angles", angles );
 			int nOrientation = IntForKey( &entities[i], "detailOrientation" );
 			GetVector2DForKey( &entities[i], "position_ul", pos[0] );

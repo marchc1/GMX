@@ -325,7 +325,7 @@ Vector	baseaxis[18] =
 void TextureAxisFromPlane(plane_t *pln, Vector& xv, Vector& yv)
 {
 	int		bestaxis;
-	vec_t	dot,best;
+	double	dot,best;
 	int		i;
 	
 	best = 0;
@@ -333,7 +333,7 @@ void TextureAxisFromPlane(plane_t *pln, Vector& xv, Vector& yv)
 	
 	for (i=0 ; i<6 ; i++)
 	{
-		dot = DotProduct (pln->normal, baseaxis[i*3]);
+		dot = DotProduct (pln->normal, ToDVector( baseaxis[i*3] ));
 		if (dot > best)
 		{
 			best = dot;
@@ -540,6 +540,60 @@ int AddCloneTexData( dtexdata_t *pExistingTexData, char const *cloneTexDataName 
 
 
 //-----------------------------------------------------------------------------
+// GMX: the double texinfo records, parallel to texinfo
+//-----------------------------------------------------------------------------
+CUtlVector<dtexinfo_t> g_TexInfoD;
+
+dtexinfo_t WidenTexInfo( const texinfo_t &tx )
+{
+	dtexinfo_t dtx;
+	memset( &dtx, 0, sizeof( dtx ) );
+	for ( int i = 0; i < 2; i++ )
+	{
+		for ( int j = 0; j < 4; j++ )
+		{
+			dtx.textureVecsTexelsPerWorldUnits[i][j] = tx.textureVecsTexelsPerWorldUnits[i][j];
+			dtx.lightmapVecsLuxelsPerWorldUnits[i][j] = tx.lightmapVecsLuxelsPerWorldUnits[i][j];
+		}
+	}
+	dtx.flags = tx.flags;
+	dtx.texdata = tx.texdata;
+	return dtx;
+}
+
+// Records added straight to texinfo get a double record widened from the float one
+void SyncTexInfoD()
+{
+	for ( int i = g_TexInfoD.Count(); i < texinfo.Count(); i++ )
+	{
+		g_TexInfoD.AddToTail( WidenTexInfo( texinfo[i] ) );
+	}
+	if ( g_TexInfoD.Count() > texinfo.Count() )
+	{
+		g_TexInfoD.SetCount( texinfo.Count() );
+	}
+}
+
+int AddTexInfo( const texinfo_t &tx, const dtexinfo_t &dtx )
+{
+	SyncTexInfoD();
+	int i = texinfo.AddToTail( tx );
+	g_TexInfoD.AddToTail( dtx );
+	return i;
+}
+
+// A copy of texinfo src with another texdata
+int CloneTexInfo( int src, int texdata )
+{
+	SyncTexInfoD();
+	texinfo_t tx = texinfo[src];
+	dtexinfo_t dtx = g_TexInfoD[src];
+	tx.texdata = texdata;
+	dtx.texdata = texdata;
+	return AddTexInfo( tx, dtx );
+}
+
+//-----------------------------------------------------------------------------
 // Finds a texinfo that exactly matches the passed in texinfo
 //-----------------------------------------------------------------------------
 int FindTexInfo( const texinfo_t &searchTexInfo )
@@ -560,24 +614,35 @@ int FindTexInfo( const texinfo_t &searchTexInfo )
 
 //-----------------------------------------------------------------------------
 // Finds or creates a texinfo that exactly matches the passed in texinfo
+// GMX: the float and the double record both have to match
 //-----------------------------------------------------------------------------
-int FindOrCreateTexInfo( const texinfo_t &searchTexInfo )
+int FindOrCreateTexInfo( const texinfo_t &searchTexInfo, const dtexinfo_t &searchTexInfoD )
 {
-	int i = FindTexInfo( searchTexInfo );
-	if ( i >= 0 )
-		return i;
+	SyncTexInfoD();
+	for( int i = 0; i < texinfo.Count(); i++ )
+	{
+		// Just an early-out for performance
+		if ( texinfo[i].texdata != searchTexInfo.texdata )
+			continue;
 
-	i = texinfo.AddToTail( searchTexInfo );
+		if ( !memcmp( &texinfo[i], &searchTexInfo, sizeof( texinfo_t ) ) && !memcmp( &g_TexInfoD[i], &searchTexInfoD, sizeof( dtexinfo_t ) ) )
+			return i;
+	}
 
 	if ( onlyents )
 	{
 		Error( "FindOrCreateTexInfo:  Tried to create new texinfo during -onlyents compile!\nMust compile without -onlyents" );
 	}
 
-	return i;
+	return AddTexInfo( searchTexInfo, searchTexInfoD );
 }
 
-int TexinfoForBrushTexture (plane_t *plane, brush_texture_t *bt, const Vector& origin)
+int FindOrCreateTexInfo( const texinfo_t &searchTexInfo )
+{
+	return FindOrCreateTexInfo( searchTexInfo, WidenTexInfo( searchTexInfo ) );
+}
+
+int TexinfoForBrushTexture (plane_t *plane, brush_texture_t *bt, const DVector& originD)
 {
 	Vector	vecs[2];
 	int		sv, tv;
@@ -590,6 +655,12 @@ int TexinfoForBrushTexture (plane_t *plane, brush_texture_t *bt, const Vector& o
 		return 0;
 
 	memset (&tx, 0, sizeof(tx));
+
+	// GMX: the float lump record is worked out as stock, from float copies of the inputs.
+	// The double record next to it is worked out from the doubles
+	Vector origin = ToVector( originD );
+	Vector UAxis = ToVector( bt->UAxis ), VAxis = ToVector( bt->VAxis );
+	float shift[2] = { (float)bt->shift[0], (float)bt->shift[1] };
 
 	// HLTOOLS - add support for texture vectors stored in the map file
 	if (g_nMapFileVersion < 220)
@@ -618,7 +689,7 @@ int TexinfoForBrushTexture (plane_t *plane, brush_texture_t *bt, const Vector& o
 		else if (bt->rotate == 270)
 			{ sinv = -1 ; cosv = 0; }
 		else
-		{	
+		{
 			ang = bt->rotate / 180 * M_PI;
 			sinv = sin(ang);
 			cosv = cos(ang);
@@ -630,14 +701,14 @@ int TexinfoForBrushTexture (plane_t *plane, brush_texture_t *bt, const Vector& o
 			sv = 1;
 		else
 			sv = 2;
-					
+
 		if (vecs[1][0])
 			tv = 0;
 		else if (vecs[1][1])
 			tv = 1;
 		else
 			tv = 2;
-						
+
 		for (i=0 ; i<2 ; i++)
 		{
 			ns = cosv * vecs[i][sv] - sinv * vecs[i][tv];
@@ -662,21 +733,21 @@ int TexinfoForBrushTexture (plane_t *plane, brush_texture_t *bt, const Vector& o
 		float invV = 1.0f / bt->textureWorldUnitsPerTexel[1];
 		float invL = 1.0f / bt->lightmapWorldUnitsPerLuxel;
 
-		tx.textureVecsTexelsPerWorldUnits[0][0] = bt->UAxis[0] * invU;
-		tx.textureVecsTexelsPerWorldUnits[0][1] = bt->UAxis[1] * invU;
-		tx.textureVecsTexelsPerWorldUnits[0][2] = bt->UAxis[2] * invU;
+		tx.textureVecsTexelsPerWorldUnits[0][0] = UAxis[0] * invU;
+		tx.textureVecsTexelsPerWorldUnits[0][1] = UAxis[1] * invU;
+		tx.textureVecsTexelsPerWorldUnits[0][2] = UAxis[2] * invU;
 
-		tx.textureVecsTexelsPerWorldUnits[1][0] = bt->VAxis[0] * invV;
-		tx.textureVecsTexelsPerWorldUnits[1][1] = bt->VAxis[1] * invV;
-		tx.textureVecsTexelsPerWorldUnits[1][2] = bt->VAxis[2] * invV;
+		tx.textureVecsTexelsPerWorldUnits[1][0] = VAxis[0] * invV;
+		tx.textureVecsTexelsPerWorldUnits[1][1] = VAxis[1] * invV;
+		tx.textureVecsTexelsPerWorldUnits[1][2] = VAxis[2] * invV;
 
-		tx.lightmapVecsLuxelsPerWorldUnits[0][0] = bt->UAxis[0] * invL;
-		tx.lightmapVecsLuxelsPerWorldUnits[0][1] = bt->UAxis[1] * invL;
-		tx.lightmapVecsLuxelsPerWorldUnits[0][2] = bt->UAxis[2] * invL;
+		tx.lightmapVecsLuxelsPerWorldUnits[0][0] = UAxis[0] * invL;
+		tx.lightmapVecsLuxelsPerWorldUnits[0][1] = UAxis[1] * invL;
+		tx.lightmapVecsLuxelsPerWorldUnits[0][2] = UAxis[2] * invL;
 
-		tx.lightmapVecsLuxelsPerWorldUnits[1][0] = bt->VAxis[0] * invL;
-		tx.lightmapVecsLuxelsPerWorldUnits[1][1] = bt->VAxis[1] * invL;
-		tx.lightmapVecsLuxelsPerWorldUnits[1][2] = bt->VAxis[2] * invL;
+		tx.lightmapVecsLuxelsPerWorldUnits[1][0] = VAxis[0] * invL;
+		tx.lightmapVecsLuxelsPerWorldUnits[1][1] = VAxis[1] * invL;
+		tx.lightmapVecsLuxelsPerWorldUnits[1][2] = VAxis[2] * invL;
 
 		shiftScaleU = bt->textureWorldUnitsPerTexel[0] * invL;
 		shiftScaleV = bt->textureWorldUnitsPerTexel[1] * invL;
@@ -685,16 +756,52 @@ int TexinfoForBrushTexture (plane_t *plane, brush_texture_t *bt, const Vector& o
 	// same sums as GMod's build
 	const float *t0 = tx.textureVecsTexelsPerWorldUnits[0], *t1 = tx.textureVecsTexelsPerWorldUnits[1];
 	const float *l0 = tx.lightmapVecsLuxelsPerWorldUnits[0], *l1 = tx.lightmapVecsLuxelsPerWorldUnits[1];
-	tx.textureVecsTexelsPerWorldUnits[0][3] = ( origin.x * t0[0] + origin.y * t0[1] ) + ( origin.z * t0[2] + bt->shift[0] );
-	tx.textureVecsTexelsPerWorldUnits[1][3] = ( origin.x * t1[0] + origin.y * t1[1] ) + ( origin.z * t1[2] + bt->shift[1] );
-	tx.lightmapVecsLuxelsPerWorldUnits[0][3] = ( shiftScaleU * bt->shift[0] + origin.z * l0[2] ) + ( origin.x * l0[0] + origin.y * l0[1] );
-	tx.lightmapVecsLuxelsPerWorldUnits[1][3] = ( shiftScaleV * bt->shift[1] + origin.z * l1[2] ) + ( origin.x * l1[0] + origin.y * l1[1] );
+	tx.textureVecsTexelsPerWorldUnits[0][3] = ( origin.x * t0[0] + origin.y * t0[1] ) + ( origin.z * t0[2] + shift[0] );
+	tx.textureVecsTexelsPerWorldUnits[1][3] = ( origin.x * t1[0] + origin.y * t1[1] ) + ( origin.z * t1[2] + shift[1] );
+	tx.lightmapVecsLuxelsPerWorldUnits[0][3] = ( shiftScaleU * shift[0] + origin.z * l0[2] ) + ( origin.x * l0[0] + origin.y * l0[1] );
+	tx.lightmapVecsLuxelsPerWorldUnits[1][3] = ( shiftScaleV * shift[1] + origin.z * l1[2] ) + ( origin.x * l1[0] + origin.y * l1[1] );
 
 	tx.flags = bt->flags;
 	tx.texdata = FindOrCreateTexData( bt->name );
 
+	// The double record
+	dtexinfo_t dtx;
+	memset( &dtx, 0, sizeof( dtx ) );
+	double shiftScaleUD = 1.0 / 16.0, shiftScaleVD = 1.0 / 16.0;
+	if (g_nMapFileVersion < 220)
+	{
+		for ( i = 0; i < 2; i++ )
+		{
+			for ( j = 0; j < 3; j++ )
+			{
+				dtx.textureVecsTexelsPerWorldUnits[i][j] = (double)vecs[i][j] / bt->textureWorldUnitsPerTexel[i];
+				dtx.lightmapVecsLuxelsPerWorldUnits[i][j] = dtx.textureVecsTexelsPerWorldUnits[i][j] / 16.0;
+			}
+		}
+	}
+	else
+	{
+		for ( j = 0; j < 3; j++ )
+		{
+			dtx.textureVecsTexelsPerWorldUnits[0][j] = bt->UAxis[j] / bt->textureWorldUnitsPerTexel[0];
+			dtx.textureVecsTexelsPerWorldUnits[1][j] = bt->VAxis[j] / bt->textureWorldUnitsPerTexel[1];
+			dtx.lightmapVecsLuxelsPerWorldUnits[0][j] = bt->UAxis[j] / bt->lightmapWorldUnitsPerLuxel;
+			dtx.lightmapVecsLuxelsPerWorldUnits[1][j] = bt->VAxis[j] / bt->lightmapWorldUnitsPerLuxel;
+		}
+		shiftScaleUD = (double)bt->textureWorldUnitsPerTexel[0] / bt->lightmapWorldUnitsPerLuxel;
+		shiftScaleVD = (double)bt->textureWorldUnitsPerTexel[1] / bt->lightmapWorldUnitsPerLuxel;
+	}
+	for ( i = 0; i < 2; i++ )
+	{
+		double *pt = dtx.textureVecsTexelsPerWorldUnits[i], *pl = dtx.lightmapVecsLuxelsPerWorldUnits[i];
+		pt[3] = bt->shift[i] + originD.x * pt[0] + originD.y * pt[1] + originD.z * pt[2];
+		pl[3] = ( i ? shiftScaleVD : shiftScaleUD ) * bt->shift[i] + originD.x * pl[0] + originD.y * pl[1] + originD.z * pl[2];
+	}
+	dtx.flags = tx.flags;
+	dtx.texdata = tx.texdata;
+
 	// find the texinfo
-	return FindOrCreateTexInfo( tx );
+	return FindOrCreateTexInfo( tx, dtx );
 }
 
 

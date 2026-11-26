@@ -39,7 +39,7 @@ struct LoadSide_t
 	int nSideIndex;
 	int nBaseFlags;
 	int nBaseContents;
-	Vector planepts[3];
+	DVector planepts[3];
 	brush_texture_t	td;
 };
 
@@ -137,9 +137,9 @@ PLANE FINDING
 PlaneTypeForNormal
 =================
 */
-int	PlaneTypeForNormal (Vector& normal)
+int	PlaneTypeForNormal (DVector& normal)
 {
-	vec_t	ax, ay, az;
+	double	ax, ay, az;
 	
 // NOTE: should these have an epsilon around 1.0?		
 	if (normal[0] == 1.0 || normal[0] == -1.0)
@@ -165,7 +165,7 @@ int	PlaneTypeForNormal (Vector& normal)
 PlaneEqual
 ================
 */
-qboolean	PlaneEqual (plane_t *p, Vector& normal, vec_t dist, float normalEpsilon, float distEpsilon)
+qboolean	PlaneEqual (plane_t *p, DVector& normal, double dist, float normalEpsilon, float distEpsilon)
 {
 #if 1
 	if (
@@ -184,17 +184,34 @@ qboolean	PlaneEqual (plane_t *p, Vector& normal, vec_t dist, float normalEpsilon
 	return false;
 }
 
+// GMX: PlaneEqual for planes through ref. Past the stock world the dists are compared at ref
+static qboolean PlaneEqualAt( plane_t *p, DVector &normal, double dist, float normalEpsilon, float distEpsilon, const DVector &ref )
+{
+	if ( IsInStockWorld( ref ) )
+		return PlaneEqual( p, normal, dist, normalEpsilon, distEpsilon );
+
+	return fabs( p->normal.x - normal.x ) < normalEpsilon &&
+		fabs( p->normal.y - normal.y ) < normalEpsilon &&
+		fabs( p->normal.z - normal.z ) < normalEpsilon &&
+		fabs( ( p->dist - dist ) - ( p->normal - normal ).Dot( ref ) ) < distEpsilon;
+}
+
 /*
 ================
 AddPlaneToHash
 ================
 */
+// GMX: the stock hash, (int)fabs(dist) / 8, in 64 bits. Dists go past 2^31
+static int PlaneHash( double dist )
+{
+	return (int)( (long long)fabs( dist ) / 8 ) & (PLANE_HASHES-1);
+}
+
 void CMapFile::AddPlaneToHash (plane_t *p)
 {
 	int		hash;
 
-	hash = (int)fabs(p->dist) / 8;
-	hash &= (PLANE_HASHES-1);
+	hash = PlaneHash( p->dist );
 
 	p->hash_chain = planehash[hash];
 	planehash[hash] = p;
@@ -205,7 +222,7 @@ void CMapFile::AddPlaneToHash (plane_t *p)
 CreateNewFloatPlane
 ================
 */
-int CMapFile::CreateNewFloatPlane (Vector& normal, vec_t dist)
+int CMapFile::CreateNewFloatPlane (DVector& normal, double dist)
 {
 	plane_t	*p, temp;
 
@@ -220,7 +237,7 @@ int CMapFile::CreateNewFloatPlane (Vector& normal, vec_t dist)
 	p->dist = dist;
 	p->type = (p+1)->type = PlaneTypeForNormal (p->normal);
 
-	VectorSubtract (vec3_origin, normal, (p+1)->normal);
+	VectorSubtract (DVector( 0, 0, 0 ), normal, (p+1)->normal);
 	(p+1)->dist = -dist;
 
 	nummapplanes += 2;
@@ -252,7 +269,7 @@ int CMapFile::CreateNewFloatPlane (Vector& normal, vec_t dist)
 SnapVector
 ==============
 */
-bool SnapVector (Vector& normal)
+bool SnapVector (DVector& normal)
 {
 	int		i;
 
@@ -283,13 +300,13 @@ bool SnapVector (Vector& normal)
 // Input  : normal - Plane normal vector (assumed to be unit length).
 //			dist - Plane constant.
 //-----------------------------------------------------------------------------
-void SnapPlane(Vector &normal, vec_t &dist)
+void SnapPlane(DVector &normal, double &dist)
 {
 	SnapVector(normal);
 
-	if (fabs(dist - RoundInt(dist)) < RENDER_DIST_EPSILON)
+	if (fabs(dist - RoundD(dist)) < RENDER_DIST_EPSILON)
 	{
-		dist = RoundInt(dist);
+		dist = RoundD(dist);
 	}
 }
 
@@ -302,7 +319,7 @@ void SnapPlane(Vector &normal, vec_t &dist)
 //			dist - Plane constant.
 //			p0, p1, p2 - Three points on the plane.
 //-----------------------------------------------------------------------------
-void SnapPlane(Vector &normal, vec_t &dist, const Vector &p0, const Vector &p1, const Vector &p2)
+void SnapPlane(DVector &normal, double &dist, const DVector &p0, const DVector &p1, const DVector &p2)
 {
 	if (SnapVector(normal))
 	{
@@ -311,17 +328,17 @@ void SnapPlane(Vector &normal, vec_t &dist, const Vector &p0, const Vector &p1, 
 		// centroid of the three plane points to minimize error. This is like
 		// rotating the plane around the centroid.
 		//
-		Vector p3 = (p0 + p1 + p2) / 3.0f;
+		DVector p3 = (p0 + p1 + p2) * ( 1.0 / 3.0 );
 		dist = normal.Dot(p3);
 		if ( g_snapAxialPlanes )
 		{
-			dist = RoundInt(dist);
+			dist = RoundD(dist);
 		}
 	}
 
-	if (fabs(dist - RoundInt(dist)) < RENDER_DIST_EPSILON)
+	if (fabs(dist - RoundD(dist)) < RENDER_DIST_EPSILON)
 	{
-		dist = RoundInt(dist);
+		dist = RoundD(dist);
 	}
 }
 
@@ -333,7 +350,7 @@ FindFloatPlane
 =============
 */
 #ifndef USE_HASHING
-int CMapFile::FindFloatPlane (Vector& normal, vec_t dist)
+int CMapFile::FindFloatPlane (DVector& normal, double dist)
 {
 	int		i;
 	plane_t	*p;
@@ -348,15 +365,14 @@ int CMapFile::FindFloatPlane (Vector& normal, vec_t dist)
 	return CreateNewFloatPlane (normal, dist);
 }
 #else
-int	CMapFile::FindFloatPlane (Vector& normal, vec_t dist)
+int	CMapFile::FindFloatPlane (DVector& normal, double dist)
 {
 	int		i;
 	plane_t	*p;
 	int		hash, h;
 
 	SnapPlane(normal, dist);
-	hash = (int)fabs(dist) / 8;
-	hash &= (PLANE_HASHES-1);
+	hash = PlaneHash( dist );
 
 	// search the border bins as well
 	for (i=-1 ; i<=1 ; i++)
@@ -373,6 +389,45 @@ int	CMapFile::FindFloatPlane (Vector& normal, vec_t dist)
 }
 #endif
 
+//-----------------------------------------------------------------------------
+// GMX: FindFloatPlane for a plane through ref. Inside the stock world this is
+// FindFloatPlane. Past it, snapping the normal pivots the plane on ref instead
+// of on normal * dist, and planes are compared at ref instead of at the origin.
+// The stock way moves the plane by up to RENDER_NORMAL_EPSILON * |ref| there.
+//-----------------------------------------------------------------------------
+int CMapFile::FindFloatPlane( DVector &normal, double dist, const DVector &ref )
+{
+	if ( IsInStockWorld( ref ) )
+		return FindFloatPlane( normal, dist );
+
+	if ( SnapVector( normal ) )
+	{
+		dist = normal.Dot( ref );
+	}
+	if ( fabs( dist - RoundD( dist ) ) < RENDER_DIST_EPSILON )
+	{
+		dist = RoundD( dist );
+	}
+
+	int hash = PlaneHash( dist );
+	for ( int i = -1; i <= 1; i++ )
+	{
+		int h = ( hash + i ) & ( PLANE_HASHES - 1 );
+		for ( plane_t *p = planehash[h]; p; p = p->hash_chain )
+		{
+			if ( fabs( p->normal.x - normal.x ) < RENDER_NORMAL_EPSILON &&
+				 fabs( p->normal.y - normal.y ) < RENDER_NORMAL_EPSILON &&
+				 fabs( p->normal.z - normal.z ) < RENDER_NORMAL_EPSILON &&
+				 fabs( ( p->dist - dist ) - ( p->normal - normal ).Dot( ref ) ) < RENDER_DIST_EPSILON )
+			{
+				return p - mapplanes;
+			}
+		}
+	}
+
+	return CreateNewFloatPlane( normal, dist );
+}
+
 
 //-----------------------------------------------------------------------------
 // Purpose: Builds a plane normal and distance from three points on the plane.
@@ -381,10 +436,10 @@ int	CMapFile::FindFloatPlane (Vector& normal, vec_t dist)
 // Input  : p0, p1, p2 - Three points on the plane.
 // Output : Returns the index of the plane in the planes list.
 //-----------------------------------------------------------------------------
-int CMapFile::PlaneFromPoints(const Vector &p0, const Vector &p1, const Vector &p2)
+int CMapFile::PlaneFromPoints(const DVector &p0, const DVector &p1, const DVector &p2)
 {
-	Vector	t1, t2, normal;
-	vec_t	dist;
+	DVector	t1, t2, normal;
+	double	dist;
 	
 	VectorSubtract (p0, p1, t1);
 	VectorSubtract (p2, p1, t2);
@@ -395,7 +450,7 @@ int CMapFile::PlaneFromPoints(const Vector &p0, const Vector &p1, const Vector &
 
 	SnapPlane(normal, dist, p0, p1, p2);
 
-	return FindFloatPlane (normal, dist);
+	return FindFloatPlane (normal, dist, p0);
 }
 
 
@@ -475,11 +530,11 @@ void CMapFile::AddBrushBevels (mapbrush_t *b)
 	side_t	sidetemp;
 	brush_texture_t	tdtemp;
 	side_t	*s, *s2;
-	Vector	normal;
-	float	dist;
+	DVector	normal;
+	double	dist;
 	winding_t	*w, *w2;
-	Vector	vec, vec2;
-	float	d;
+	DVector	vec, vec2;
+	double	d;
 
 	//
 	// add the axial planes
@@ -546,7 +601,7 @@ void CMapFile::AddBrushBevels (mapbrush_t *b)
 		for (j=0 ; j<w->numpoints ; j++)
 		{
 			k = (j+1)%w->numpoints;
-			VectorSubtract (ToVector( w->p[j] ), ToVector( w->p[k] ), vec);
+			VectorSubtract (w->p[j], w->p[k], vec);
 			if (VectorNormalize (vec) < 0.5)
 				continue;
 			SnapVector (vec);
@@ -567,7 +622,7 @@ void CMapFile::AddBrushBevels (mapbrush_t *b)
 					CrossProduct (vec, vec2, normal);
 					if (VectorNormalize (normal) < 0.5)
 						continue;
-					dist = DotProduct (ToVector( w->p[j] ), normal);
+					dist = DotProduct (w->p[j], normal);
 
 					// if all the points on all the sides are
 					// behind this plane, it is a proper edge bevel
@@ -575,7 +630,7 @@ void CMapFile::AddBrushBevels (mapbrush_t *b)
 					{
 						// if this plane has allready been used, skip it
 						// NOTE: Use a larger tolerance for collision planes than for rendering planes
-						if ( PlaneEqual(&mapplanes[b->original_sides[k].planenum], normal, dist, 0.01f, 0.01f ) )
+						if ( PlaneEqualAt(&mapplanes[b->original_sides[k].planenum], normal, dist, 0.01f, 0.01f, w->p[j] ) )
 							break;
 
 						w2 = b->original_sides[k].winding;
@@ -583,7 +638,7 @@ void CMapFile::AddBrushBevels (mapbrush_t *b)
 							continue;
 						for (l=0 ; l<w2->numpoints ; l++)
 						{
-							d = DotProduct (ToVector( w2->p[l] ), normal) - dist;
+							d = DotProduct (w2->p[l], normal) - dist;
 							if (d > 0.1)
 								break;	// point in front
 						}
@@ -598,7 +653,7 @@ void CMapFile::AddBrushBevels (mapbrush_t *b)
 						g_MapError.ReportError ("MAX_MAP_BRUSHSIDES");
 					nummapbrushsides++;
 					s2 = &b->original_sides[b->numsides];
-					s2->planenum = FindFloatPlane (normal, dist);
+					s2->planenum = FindFloatPlane (normal, dist, w->p[j]);
 					s2->texinfo = b->original_sides[0].texinfo;
 					s2->contents = b->original_sides[0].contents;
 					s2->bevel = true;
@@ -626,10 +681,13 @@ qboolean CMapFile::MakeBrushWindings (mapbrush_t *ob)
 
 	ClearBounds (ob->mins, ob->maxs);
 
+	// GMX: clip relative to a point near the brush. Zero inside the stock world
+	DVector origin = GMXLocalOrigin( PointNearSides( this, ob->original_sides, ob->numsides ) );
+
 	for (i=0 ; i<ob->numsides ; i++)
 	{
 		plane = &mapplanes[ob->original_sides[i].planenum];
-		w = BaseWindingForPlane (plane->normal, plane->dist);
+		w = BaseWindingForPlane (plane->normal, plane->dist - plane->normal.Dot( origin ));
 		for (j=0 ; j<ob->numsides && w; j++)
 		{
 			if (i == j)
@@ -640,24 +698,26 @@ qboolean CMapFile::MakeBrushWindings (mapbrush_t *ob)
 //			ChopWindingInPlace (&w, plane->normal, plane->dist, 0); //CLIP_EPSILON);
 			// adding an epsilon here, due to precision issues creating complex
 			// displacement surfaces (cab)
-			ChopWindingInPlace( &w, plane->normal, plane->dist, BRUSH_CLIP_EPSILON );
+			ChopWindingInPlace( &w, plane->normal, plane->dist - plane->normal.Dot( origin ), BRUSH_CLIP_EPSILON );
 		}
 
 		side = &ob->original_sides[i];
 		side->winding = w;
 		if (w)
 		{
+			if ( !IsZeroVector( origin ) )
+				TranslateWinding( w, origin );
 			side->visible = true;
 			for (j=0 ; j<w->numpoints ; j++)
-				AddPointToBounds (ToVector( w->p[j] ), ob->mins, ob->maxs);
+				AddPointToBounds (w->p[j], ob->mins, ob->maxs);
 		}
 	}
 
 	for (i=0 ; i<3 ; i++)
 	{
-		if (ob->mins[i] < MIN_COORD_INTEGER || ob->maxs[i] > MAX_COORD_INTEGER)
+		if (ob->mins[i] < origin[i] + MIN_COORD_INTEGER || ob->maxs[i] > origin[i] + MAX_COORD_INTEGER)
 			Msg("Brush %i: bounds out of range\n", ob->id);
-		if (ob->mins[i] > MAX_COORD_INTEGER || ob->maxs[i] < MIN_COORD_INTEGER)
+		if (ob->mins[i] > origin[i] + MAX_COORD_INTEGER || ob->maxs[i] < origin[i] + MIN_COORD_INTEGER)
 			Msg("Brush %i: no visible sides on brush\n", ob->id);
 	}
 
@@ -938,6 +998,8 @@ ChunkFileResult_t LoadDispInfoKeyCallback(const char *szKey, const char *szValue
 	else if( !stricmp( szKey, "startposition" ) )
 	{
 		CChunkFile::ReadKeyValueVector3( szValue, pMapDispInfo->startPosition );
+		pMapDispInfo->startPositionD = ToDVector( pMapDispInfo->startPosition );
+		sscanf( szValue, "[%lf %lf %lf]", &pMapDispInfo->startPositionD.x, &pMapDispInfo->startPositionD.y, &pMapDispInfo->startPositionD.z );
 	}
 	else if( !stricmp( szKey, "flags" ) )
 	{
@@ -1355,7 +1417,8 @@ static ChunkFileResult_t LoadOverlayDataTransitionKeyCallback( const char *szKey
 	}
 	else if ( !stricmp( szKey, "BasisOrigin" ) )
 	{
-		CChunkFile::ReadKeyValueVector3( szValue, pOverlay->vecOrigin );
+		pOverlay->vecOrigin.Init();
+		sscanf( szValue, "%lf %lf %lf", &pOverlay->vecOrigin.x, &pOverlay->vecOrigin.y, &pOverlay->vecOrigin.z );
 	}
 	else if ( !stricmp( szKey, "BasisU" ) )
 	{
@@ -1444,7 +1507,7 @@ static ChunkFileResult_t LoadOverlayTransitionCallback( CChunkFile *pFile, int n
 //-----------------------------------------------------------------------------
 void CMapFile::AddLadderKeys( entity_t *mapent )
 {
-	Vector mins, maxs;
+	DVector mins, maxs;
 	ClearBounds( mins, maxs );
 
 	int i;
@@ -1564,7 +1627,8 @@ ChunkFileResult_t CMapFile::LoadEntityCallback(CChunkFile *pFile, int nParam)
 		}
 		
 		// offset all of the planes and texinfo
-		if ( mapent->origin[0] || mapent->origin[1] || mapent->origin[2] )
+		DVector entOrigin = EntityOrigin( mapent );
+		if ( !IsZeroVector( entOrigin ) )
 		{
 			for (int i=0 ; i<mapent->numbrushes ; i++)
 			{
@@ -1572,11 +1636,11 @@ ChunkFileResult_t CMapFile::LoadEntityCallback(CChunkFile *pFile, int nParam)
 				for (int j=0 ; j<b->numsides ; j++)
 				{
 					side_t *s = &b->original_sides[j];
-					vec_t newdist = mapplanes[s->planenum].dist - DotProduct (mapplanes[s->planenum].normal, mapent->origin);
+					double newdist = mapplanes[s->planenum].dist - DotProduct (mapplanes[s->planenum].normal, entOrigin);
 					s->planenum = FindFloatPlane (mapplanes[s->planenum].normal, newdist);
 					if ( !onlyents )
 					{
-						s->texinfo = TexinfoForBrushTexture (&mapplanes[s->planenum], &side_brushtextures[s-brushsides], mapent->origin);
+						s->texinfo = TexinfoForBrushTexture (&mapplanes[s->planenum], &side_brushtextures[s-brushsides], entOrigin);
 					}
 				}
 				MakeBrushWindings (b);
@@ -1637,7 +1701,7 @@ ChunkFileResult_t CMapFile::LoadEntityCallback(CChunkFile *pFile, int nParam)
 				const char *pSideListStr = ValueForKey( mapent, "sides" );
 				int size;
 				size = IntForKey( mapent, "cubemapsize" );
-				Cubemap_InsertSample( mapent->origin, size );
+				Cubemap_InsertSample( EntityOrigin( mapent ), size );
 				Cubemap_SaveBrushSides( pSideListStr );
 			}
 			// clear out this entity
@@ -2086,14 +2150,14 @@ void CMapFile::CheckForInstances( const char *pszFileName )
 //-----------------------------------------------------------------------------
 void CMapFile::MergeInstance( entity_t *pInstanceEntity, CMapFile *Instance )
 {
-	matrix3x4_t	mat;
+	DMatrix3x4	mat;
 	QAngle		angles;
-	Vector		OriginOffset = pInstanceEntity->origin;
+	DVector		OriginOffset = EntityOrigin( pInstanceEntity );
 
 	m_InstanceCount++;
 
 	GetAnglesForKey( pInstanceEntity, "angles", angles );
-	AngleMatrix( angles, OriginOffset, mat );
+	DAngleMatrix( angles, OriginOffset, mat );
 
 #ifdef MERGE_INSTANCE_DEBUG_INFO
 	Msg( "Instance Remapping: O:( %g, %g, %g ) A:( %g, %g, %g )\n", OriginOffset.x, OriginOffset.y, OriginOffset.z, angles.x, angles.y, angles.z );
@@ -2116,7 +2180,7 @@ void CMapFile::MergeInstance( entity_t *pInstanceEntity, CMapFile *Instance )
 //			InstanceMatrix - the translation / rotation matrix of the instance
 // Output : none
 //-----------------------------------------------------------------------------
-void CMapFile::MergePlanes( entity_t *pInstanceEntity, CMapFile *Instance, Vector &InstanceOrigin, QAngle &InstanceAngle, matrix3x4_t &InstanceMatrix )
+void CMapFile::MergePlanes( entity_t *pInstanceEntity, CMapFile *Instance, DVector &InstanceOrigin, QAngle &InstanceAngle, DMatrix3x4 &InstanceMatrix )
 {
 	// Each pair of planes needs to be added to the main map
 	for ( int i = 0; i < Instance->nummapplanes; i += 2 )
@@ -2136,7 +2200,7 @@ void CMapFile::MergePlanes( entity_t *pInstanceEntity, CMapFile *Instance, Vecto
 //			InstanceMatrix - the translation / rotation matrix of the instance
 // Output : none
 //-----------------------------------------------------------------------------
-void CMapFile::MergeBrushes( entity_t *pInstanceEntity, CMapFile *Instance, Vector &InstanceOrigin, QAngle &InstanceAngle, matrix3x4_t &InstanceMatrix )
+void CMapFile::MergeBrushes( entity_t *pInstanceEntity, CMapFile *Instance, DVector &InstanceOrigin, QAngle &InstanceAngle, DMatrix3x4 &InstanceMatrix )
 {
 	int		max_brush_id = 0;
 
@@ -2158,10 +2222,10 @@ void CMapFile::MergeBrushes( entity_t *pInstanceEntity, CMapFile *Instance, Vect
 
 		if ( i < Instance->entities[ 0 ].numbrushes || ( brush->contents & CONTENTS_LADDER ) != 0 )
 		{	// world spawn brushes as well as ladders we physically move
-			Vector	minsIn = brush->mins;
-			Vector	maxsIn = brush->maxs;
+			DVector	minsIn = brush->mins;
+			DVector	maxsIn = brush->maxs;
 
-			TransformAABB( InstanceMatrix, minsIn, maxsIn, brush->mins, brush->maxs );
+			DTransformAABB( InstanceMatrix, minsIn, maxsIn, brush->mins, brush->maxs );
 		}
 		else
 		{
@@ -2186,7 +2250,7 @@ void CMapFile::MergeBrushes( entity_t *pInstanceEntity, CMapFile *Instance, Vect
 //			InstanceMatrix - the translation / rotation matrix of the instance
 // Output : none
 //-----------------------------------------------------------------------------
-void CMapFile::MergeBrushSides( entity_t *pInstanceEntity, CMapFile *Instance, Vector &InstanceOrigin, QAngle &InstanceAngle, matrix3x4_t &InstanceMatrix )
+void CMapFile::MergeBrushSides( entity_t *pInstanceEntity, CMapFile *Instance, DVector &InstanceOrigin, QAngle &InstanceAngle, DMatrix3x4 &InstanceMatrix )
 {
 	int		max_side_id = 0;
 
@@ -2242,32 +2306,30 @@ void CMapFile::MergeBrushSides( entity_t *pInstanceEntity, CMapFile *Instance, V
 			{
 				for( int point = 0; point < side->winding->numpoints; point++ )
 				{
-					Vector	inPoint = ToVector( side->winding->p[ point ] );
-					Vector	outPoint;
-				VectorTransform( inPoint, InstanceMatrix, outPoint );
-				side->winding->p[ point ] = ToDVector( outPoint );
+					side->winding->p[ point ] = DMatrixTransform( side->winding->p[ point ], InstanceMatrix );
 				}
 			}
 
 			int		planenum = side->planenum;
-			cplane_t inPlane, outPlane;
-			inPlane.normal = mapplanes[ planenum ].normal;
-			inPlane.dist = mapplanes[ planenum ].dist; 
-
-			MatrixTransformPlane( InstanceMatrix, inPlane, outPlane );
-			planenum = FindFloatPlane( outPlane.normal, outPlane.dist );
+			DVector	outNormal = DMatrixRotate( mapplanes[ planenum ].normal, InstanceMatrix );
+			double	outDist = mapplanes[ planenum ].dist * DotProduct( outNormal, outNormal ) +
+				outNormal.x * InstanceMatrix.m[0][3] + outNormal.y * InstanceMatrix.m[1][3] + outNormal.z * InstanceMatrix.m[2][3];
+			if ( side->winding )
+				planenum = FindFloatPlane( outNormal, outDist, side->winding->p[0] );
+			else
+				planenum = FindFloatPlane( outNormal, outDist );
 			side->planenum = planenum;
 
 			brush_texture_t	bt = Instance->side_brushtextures[ i ];
 
-			VectorRotate( Instance->side_brushtextures[ i ].UAxis, InstanceMatrix, bt.UAxis );
-			VectorRotate( Instance->side_brushtextures[ i ].VAxis, InstanceMatrix, bt.VAxis );
+			bt.UAxis = DMatrixRotate( Instance->side_brushtextures[ i ].UAxis, InstanceMatrix );
+			bt.VAxis = DMatrixRotate( Instance->side_brushtextures[ i ].VAxis, InstanceMatrix );
 			bt.shift[ 0 ] -= InstanceOrigin.Dot( bt.UAxis ) / bt.textureWorldUnitsPerTexel[ 0 ];
 			bt.shift[ 1 ] -= InstanceOrigin.Dot( bt.VAxis ) / bt.textureWorldUnitsPerTexel[ 1 ];
 
 			if ( !onlyents )
 			{
-				side->texinfo = TexinfoForBrushTexture ( &mapplanes[ side->planenum ], &bt, vec3_origin );
+				side->texinfo = TexinfoForBrushTexture ( &mapplanes[ side->planenum ], &bt, DVector( 0, 0, 0 ) );
 			}
 		}
 
@@ -2276,8 +2338,8 @@ void CMapFile::MergeBrushSides( entity_t *pInstanceEntity, CMapFile *Instance, V
 			mapdispinfo_t	*disp = side->pMapDisp;
 				
 			disp->brushSideID = side->id;
-			Vector	inPoint = disp->startPosition;
-			VectorTransform( inPoint, InstanceMatrix, disp->startPosition );
+			disp->startPositionD = DMatrixTransform( disp->startPositionD, InstanceMatrix );
+			disp->startPosition = ToVector( disp->startPositionD );
 
 			disp->face.originalface = side;
 			disp->face.texinfo = side->texinfo;
@@ -2286,10 +2348,7 @@ void CMapFile::MergeBrushSides( entity_t *pInstanceEntity, CMapFile *Instance, V
 
 			for( int point = 0; point < disp->face.w->numpoints; point++ )
 			{
-				Vector	inPoint = ToVector( disp->face.w->p[ point ] );
-				Vector	outPoint;
-				VectorTransform( inPoint, InstanceMatrix, outPoint );
-				disp->face.w->p[ point ] = ToDVector( outPoint );
+				disp->face.w->p[ point ] = DMatrixTransform( disp->face.w->p[ point ], InstanceMatrix );
 			}
 
 		}
@@ -2355,7 +2414,7 @@ void CMapFile::ReplaceInstancePair( epair_t *pPair, entity_t *pInstanceEntity )
 //			InstanceMatrix - the translation / rotation matrix of the instance
 // Output : none
 //-----------------------------------------------------------------------------
-void CMapFile::MergeEntities( entity_t *pInstanceEntity, CMapFile *Instance, Vector &InstanceOrigin, QAngle &InstanceAngle, matrix3x4_t &InstanceMatrix )
+void CMapFile::MergeEntities( entity_t *pInstanceEntity, CMapFile *Instance, DVector &InstanceOrigin, QAngle &InstanceAngle, DMatrix3x4 &InstanceMatrix )
 {
 	int						max_entity_id = 0;
 	char					temp[ 2048 ];
@@ -2419,8 +2478,7 @@ void CMapFile::MergeEntities( entity_t *pInstanceEntity, CMapFile *Instance, Vec
 		}
 		else
 		{
-			Vector	inOrigin = entity->origin;
-			VectorTransform( inOrigin, InstanceMatrix, entity->origin );
+			entity->origin = ToVector( DMatrixTransform( ToDVector( entity->origin ), InstanceMatrix ) );
 
 			// search for variables coming from the func_instance to replace inside of the instance
 			// this is done before entity fixup, so fixup may occur on the replaced value.  Not sure if this is a desired order of operation yet.
@@ -2432,7 +2490,9 @@ void CMapFile::MergeEntities( entity_t *pInstanceEntity, CMapFile *Instance, Vec
 #ifdef MERGE_INSTANCE_DEBUG_INFO
 			Msg( "Remapping class %s\n", pEntity );
 #endif // #ifdef MERGE_INSTANCE_DEBUG_INFO
-			GDclass *EntClass = GD.BeginInstanceRemap( pEntity, NameFixup, InstanceOrigin, InstanceAngle );
+			// fgdlib remaps the keys in float
+			Vector InstanceOriginF = ToVector( InstanceOrigin );
+			GDclass *EntClass = GD.BeginInstanceRemap( pEntity, NameFixup, InstanceOriginF, InstanceAngle );
 			if ( EntClass )
 			{
 				for( int j = 0; j < EntClass->GetVariableCount(); j++ )
@@ -2551,7 +2611,7 @@ void CMapFile::MergeEntities( entity_t *pInstanceEntity, CMapFile *Instance, Vec
 //			InstanceMatrix - the translation / rotation matrix of the instance
 // Output : none
 //-----------------------------------------------------------------------------
-void CMapFile::MergeOverlays( entity_t *pInstanceEntity, CMapFile *Instance, Vector &InstanceOrigin, QAngle &InstanceAngle, matrix3x4_t &InstanceMatrix )
+void CMapFile::MergeOverlays( entity_t *pInstanceEntity, CMapFile *Instance, DVector &InstanceOrigin, QAngle &InstanceAngle, DMatrix3x4 &InstanceMatrix )
 {
 	for( int i = Instance->m_StartMapOverlays; i < g_aMapOverlays.Count(); i++ )
 	{
@@ -2667,7 +2727,8 @@ bool LoadMapFile( const char *pszFileName )
 		for (int i=0 ; i<g_MainMap->entities[0].numbrushes ; i++)
 		{
 			// HLTOOLS: Raise map limits
-			if (g_LoadingMap->mapbrushes[i].mins[0] > MAX_COORD_INTEGER)
+			// GMX: past GMX's world. The windingless brushes have mins of 1e30
+			if (g_LoadingMap->mapbrushes[i].mins[0] > GMX_MAX_COORD)
 			{
 				continue;	// no valid points
 			}
@@ -2804,7 +2865,7 @@ ChunkFileResult_t CMapFile::LoadSideCallback(CChunkFile *pFile, LoadSide_t *pSid
 				side->planenum = planenum;
 				if ( !onlyents )
 				{
-					side->texinfo = TexinfoForBrushTexture (&mapplanes[planenum], &pSideInfo->td, vec3_origin);
+					side->texinfo = TexinfoForBrushTexture (&mapplanes[planenum], &pSideInfo->td, DVector( 0, 0, 0 ));
 				}
         
 				// save the td off in case there is an origin brush and we
@@ -2848,7 +2909,7 @@ ChunkFileResult_t LoadSideKeyCallback(const char *szKey, const char *szValue, Lo
 {
 	if (!stricmp(szKey, "plane"))
 	{
-		int nRead = sscanf(szValue, "(%f %f %f) (%f %f %f) (%f %f %f)",
+		int nRead = sscanf(szValue, "(%lf %lf %lf) (%lf %lf %lf) (%lf %lf %lf)",
 			&pSideInfo->planepts[0][0], &pSideInfo->planepts[0][1], &pSideInfo->planepts[0][2],
 			&pSideInfo->planepts[1][0], &pSideInfo->planepts[1][1], &pSideInfo->planepts[1][2],
 			&pSideInfo->planepts[2][0],  &pSideInfo->planepts[2][1],  &pSideInfo->planepts[2][2]);
@@ -2879,7 +2940,7 @@ ChunkFileResult_t LoadSideKeyCallback(const char *szKey, const char *szValue, Lo
 	}
 	else if (!stricmp(szKey, "uaxis"))
 	{
-		int nRead = sscanf(szValue, "[%f %f %f %f] %f", &pSideInfo->td.UAxis[0], &pSideInfo->td.UAxis[1], &pSideInfo->td.UAxis[2], &pSideInfo->td.shift[0], &pSideInfo->td.textureWorldUnitsPerTexel[0]);
+		int nRead = sscanf(szValue, "[%lf %lf %lf %lf] %f", &pSideInfo->td.UAxis[0], &pSideInfo->td.UAxis[1], &pSideInfo->td.UAxis[2], &pSideInfo->td.shift[0], &pSideInfo->td.textureWorldUnitsPerTexel[0]);
 		if (nRead != 5)
 		{
 			g_MapError.ReportError("parsing U axis definition");
@@ -2887,7 +2948,7 @@ ChunkFileResult_t LoadSideKeyCallback(const char *szKey, const char *szValue, Lo
 	}
 	else if (!stricmp(szKey, "vaxis"))
 	{
-		int nRead = sscanf(szValue, "[%f %f %f %f] %f", &pSideInfo->td.VAxis[0], &pSideInfo->td.VAxis[1], &pSideInfo->td.VAxis[2], &pSideInfo->td.shift[1], &pSideInfo->td.textureWorldUnitsPerTexel[1]);
+		int nRead = sscanf(szValue, "[%lf %lf %lf %lf] %f", &pSideInfo->td.VAxis[0], &pSideInfo->td.VAxis[1], &pSideInfo->td.VAxis[2], &pSideInfo->td.shift[1], &pSideInfo->td.textureWorldUnitsPerTexel[1]);
 		if (nRead != 5)
 		{
 			g_MapError.ReportError("parsing V axis definition");
@@ -3086,8 +3147,8 @@ ChunkFileResult_t CMapFile::LoadSolidCallback(CChunkFile *pFile, LoadEntity_t *p
 		//
 		if (b->contents & CONTENTS_ORIGIN)
 		{
-			char	string[32];
-			Vector	origin;
+			char	string[80];
+			DVector	origin;
 
 			if (num_entities == 1)
 			{
@@ -3097,10 +3158,11 @@ ChunkFileResult_t CMapFile::LoadSolidCallback(CChunkFile *pFile, LoadEntity_t *p
 			VectorAdd (b->mins, b->maxs, origin);
 			VectorScale (origin, 0.5, origin);
 
-			sprintf (string, "%i %i %i", (int)origin[0], (int)origin[1], (int)origin[2]);
+			// GMX: 64 bit, the same text as stock's %i inside the stock world
+			sprintf (string, "%lld %lld %lld", (long long)origin[0], (long long)origin[1], (long long)origin[2]);
 			SetKeyValue (&entities[b->entitynum], "origin", string);
 
-			VectorCopy (origin, entities[b->entitynum].origin);
+			entities[b->entitynum].origin = ToVector( origin );
 
 			// don't keep this brush
 			b->numsides = 0;
