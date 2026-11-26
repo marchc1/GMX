@@ -39,8 +39,14 @@ namespace gmx::engine
 	class TracePatch final : public Patch
 	{
 	public:
-		std::string_view Name() const override { return "engine relative traces"; }
+		/// client: only the world's part, relative to the client frame, and stock without one
+		explicit TracePatch(bool client = false) : client_(client) {}
+
+		std::string_view Name() const override { return client_ ? "engine client world traces" : "engine relative traces"; }
 		std::string_view Module() const override { return "engine.dll"; }
 		std::expected<void, std::string> Apply(const ModuleImage& image) override;
+
+	private:
+		bool client_;
 	};
 }

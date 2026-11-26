@@ -1,5 +1,6 @@
 #include "gmx/engine/origin_encoding_patch.h"
 
+#include "gmx/engine/double_queries.h"
 #include "gmx/log.h"
 #include "gmx/mirror/mirror.h"
 
@@ -56,7 +57,6 @@ namespace gmx::engine
 		constexpr std::ptrdiff_t BufferOverflow = 0x14;
 
 		constexpr int AxisBits = 64;
-		constexpr int WideBits = 3 * AxisBits;
 
 		using EncodeFn = void (*)(const std::byte* object, const float* value, const std::byte* prop, std::byte* out, int objectId);
 		using DecodeFn = void (*)(std::byte* info);
@@ -157,12 +157,21 @@ namespace gmx::engine
 			return value;
 		}
 
-		math::Vector3d ReadWide(std::byte* in)
+		SentOrigin ReadWide(std::byte* in)
 		{
-			math::Vector3d value;
+			SentOrigin sent;
+			sent.world = ReadBits(in, 1) != 0;
 			for (int axis = 0; axis < 3; ++axis)
-				value[axis] = std::bit_cast<double>(ReadBits(in, AxisBits));
-			return value;
+				sent.value[axis] = std::bit_cast<double>(ReadBits(in, AxisBits));
+			return sent;
+		}
+
+		math::Vector3f InClientFrame(const SentOrigin& sent)
+		{
+			auto frame = ClientFrame();
+			if (!sent.world || !frame)
+				return mirror::Narrow(sent.value);
+			return mirror::Narrow(sent.value - *frame);
 		}
 
 		void EncodeHook(const std::byte* object, const float* value, const std::byte* prop, std::byte* out, int objectId)
@@ -171,14 +180,12 @@ namespace gmx::engine
 			if (!Widened(prop))
 				return state.encode(object, value, prop, out, objectId);
 			math::Vector3f floats{value[0], value[1], value[2]};
-			math::Vector3d wide(floats);
+			SentOrigin sent{.value = math::Vector3d(floats)};
 			if (auto provider = state.provider.load())
-			{
-				if (auto exact = provider(objectId, floats))
-					wide = *exact;
-			}
+				sent = provider(objectId, floats);
+			WriteBits(out, sent.world ? 1 : 0, 1);
 			for (int axis = 0; axis < 3; ++axis)
-				WriteBits(out, std::bit_cast<std::uint64_t>(wide[axis]), AxisBits);
+				WriteBits(out, std::bit_cast<std::uint64_t>(sent.value[axis]), AxisBits);
 		}
 
 		void DecodeHook(std::byte* info)
@@ -186,14 +193,16 @@ namespace gmx::engine
 			auto& state = Current();
 			if (!Widened(At<const std::byte*>(info, DecodeSendProp)))
 				return state.decode(info);
-			auto value = ReadWide(At<std::byte*>(info, DecodeIn));
-			auto floats = mirror::Narrow(value);
+			auto sent = ReadWide(At<std::byte*>(info, DecodeIn));
+			auto floats = InClientFrame(sent);
+			const auto& value = sent.value;
 			std::memcpy(info + DecodeValue, &floats, sizeof(floats));
 			{
 				std::scoped_lock lock(state.mutex);
 				int index = At<int>(info, DecodeObjectId);
 				bool first = !state.received.contains(index);
-				state.received[index] = {floats, value};
+				auto field = At<std::byte*>(info, DecodeData) - At<std::byte*>(info, DecodeStruct);
+				state.received[index] = {floats, value, sent.world, field};
 				static int logged = 0;
 				if (first && logged < 32 && std::max({std::abs(value.x), std::abs(value.y)}) > 1.0e6)
 				{
@@ -211,7 +220,7 @@ namespace gmx::engine
 			auto& state = Current();
 			if (!Widened(prop))
 				return state.compare(prop, first, second);
-			bool differ = false;
+			bool differ = ReadBits(first, 1) != ReadBits(second, 1);
 			for (int axis = 0; axis < 3; ++axis)
 				differ |= ReadBits(first, AxisBits) != ReadBits(second, AxisBits);
 			return differ ? 1 : 0;
@@ -222,7 +231,7 @@ namespace gmx::engine
 			auto& state = Current();
 			if (!Widened(prop))
 				return state.isZero(prop, in);
-			auto value = ReadWide(in);
+			auto value = ReadWide(in).value;
 			return value[0] == 0.0 && value[1] == 0.0 && value[2] == 0.0;
 		}
 
@@ -231,7 +240,7 @@ namespace gmx::engine
 			auto& state = Current();
 			if (!Widened(prop))
 				return state.skip(prop, in);
-			ReadBits(in, WideBits);
+			ReadWide(in);
 		}
 
 		/// The row whose GetTypeNameString gives "DPT_Vector": `lea rax, name` then `ret`
@@ -313,6 +322,14 @@ namespace gmx::engine
 		if (found == state.received.end())
 			return std::nullopt;
 		return found->second;
+	}
+
+	void RenarrowReceived()
+	{
+		auto& state = Current();
+		std::scoped_lock lock(state.mutex);
+		for (auto& [index, received] : state.received)
+			received.floats = InClientFrame({received.value, received.world});
 	}
 
 	std::expected<void, std::string> OriginEncodingPatch::Apply(const ModuleImage& image)

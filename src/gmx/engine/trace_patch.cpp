@@ -79,6 +79,8 @@ namespace gmx::engine
 			BoxTraceFn originalBoxTrace = nullptr;
 			ClearTraceFn clearTrace = nullptr;
 			PointContentsFn originalPointContents = nullptr;
+			/// Client: stock unless the client has a frame
+			bool client = false;
 			std::atomic<CollideableToOriginFn> toOrigin = nullptr;
 			std::atomic<CollideableBackFn> back = nullptr;
 		};
@@ -172,21 +174,36 @@ namespace gmx::engine
 			return {lo - extents, hi + extents};
 		}
 
+		/// A frame at the origin is no frame
+		std::optional<math::Vector3d> MovedFrame()
+		{
+			auto frame = FrameOrigin();
+			if (frame && frame->x == 0.0 && frame->y == 0.0 && frame->z == 0.0)
+				return std::nullopt;
+			return frame;
+		}
+
 		void BoxTraceHook(const std::byte* ray, int headNode, int mask, bool computeEndpoint, std::byte* trace)
 		{
 			auto& state = Current();
+			if (state.client && !FrameOrigin())
+				return state.originalBoxTrace(ray, headNode, mask, computeEndpoint, trace);
 			auto map = MapBounds();
 			math::Vector3d start, delta;
 			auto swept = SweptBox(ray, start, delta);
 			auto startPos = start + DoubleAt(ray, RayStartOffset);
 			bool world = !map || headNode != 0 || partition::Overlaps(swept, *map) || partition::Overlaps(swept, StockWorld);
-			if (world && !FrameOrigin())
+			if (world && !MovedFrame())
 				return state.originalBoxTrace(ray, headNode, mask, computeEndpoint, trace);
 			if (world)
 			{
 				alignas(16) std::byte moved[RaySize];
 				RayFrom(ray, start, delta, moved);
-				state.originalBoxTrace(moved, headNode, mask, computeEndpoint, trace);
+				{
+					// world points from here in
+					QueryFrame absolute(math::Vector3d{});
+					state.originalBoxTrace(moved, headNode, mask, computeEndpoint, trace);
+				}
 				return PutTrace(trace, startPos, delta, 0.0);
 			}
 
@@ -200,15 +217,18 @@ namespace gmx::engine
 		int PointContentsHook(const float* point, int headNode)
 		{
 			auto& state = Current();
+			if (state.client && !FrameOrigin())
+				return state.originalPointContents(point, headNode);
 			auto map = MapBounds();
 			auto at = DoublePoint(point);
 			partition::Bounds here{at, at};
 			if (map && headNode == 0 && !partition::Overlaps(here, *map) && !partition::Overlaps(here, StockWorld))
 				return 0;
-			if (!FrameOrigin())
+			if (!MovedFrame())
 				return state.originalPointContents(point, headNode);
 			auto absolute = mirror::Narrow(at);
 			float where[3] = {absolute.x, absolute.y, absolute.z};
+			QueryFrame world(math::Vector3d{});
 			return state.originalPointContents(where, headNode);
 		}
 
@@ -285,6 +305,7 @@ namespace gmx::engine
 
 		auto& state = Current();
 		state.clearTrace = reinterpret_cast<ClearTraceFn>(sites->clearTrace);
+		state.client = client_;
 		for (auto [target, hook, original] : {
 				 std::tuple{sites->clipRayToCollideable, reinterpret_cast<void*>(&ClipHook), reinterpret_cast<void**>(&state.original)},
 				 std::tuple{sites->boxTrace, reinterpret_cast<void*>(&BoxTraceHook), reinterpret_cast<void**>(&state.originalBoxTrace)},
@@ -292,6 +313,9 @@ namespace gmx::engine
 					 reinterpret_cast<void**>(&state.originalPointContents)},
 			 })
 		{
+			// the client's entities are already in its frame
+			if (client_ && target == sites->clipRayToCollideable)
+				continue;
 			auto detour = Detour::Create(reinterpret_cast<void*>(target), hook);
 			if (!detour)
 			{

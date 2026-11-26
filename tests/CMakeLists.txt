@@ -34,6 +34,7 @@ if(WIN32)
 		platform/windows/module_watcher_tests.cpp
 		platform/windows/rtti_tests.cpp
 		platform/windows/watchpoint_tests.cpp
+		client/client_binary_tests.cpp
 		engine/partition_binary_tests.cpp
 		lua/userdata_binary_tests.cpp
 		lua/vector_library_tests.cpp
@@ -45,6 +46,8 @@ endif()
 # Tests that read the game's binaries skip themselves when they aren't there
 set(GMX_GAME_BIN_DIR "${GMX_DEDICATED_DIR}/bin/win64" CACHE PATH "Game bin folder the binary tests read")
 target_compile_definitions(gmx_tests PRIVATE GMX_GAME_BIN_DIR="${GMX_GAME_BIN_DIR}")
+set(GMX_CLIENT_GAME_BIN_DIR "${GMX_CLIENT_DIR}/garrysmod/bin/win64" CACHE PATH "Client game bin folder the binary tests read")
+target_compile_definitions(gmx_tests PRIVATE GMX_CLIENT_GAME_BIN_DIR="${GMX_CLIENT_GAME_BIN_DIR}")
 
 target_include_directories(gmx_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(gmx_tests PRIVATE gmx sdk_reference GTest::gtest_main)

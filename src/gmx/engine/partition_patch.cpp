@@ -47,7 +47,6 @@ namespace gmx::engine
 			InitFn originalInit = nullptr;
 			std::atomic<ElementBoundsProvider> provider = nullptr;
 			std::atomic<FoundInFrame> found = nullptr;
-			std::optional<partition::Bounds> map;
 		};
 
 		State& Current()
@@ -316,7 +315,7 @@ namespace gmx::engine
 			// the stock Init drops every handle, so this does too
 			Current().originalInit(self, worldMin, worldMax);
 			Grid().Clear();
-			Current().map = BoundsOf(worldMin, worldMax);
+			SetMapBounds(BoundsOf(worldMin, worldMax));
 		}
 
 		template <class Fn>
@@ -380,11 +379,6 @@ namespace gmx::engine
 			}
 		}
 		return {};
-	}
-
-	std::optional<partition::Bounds> MapBounds()
-	{
-		return Current().map;
 	}
 
 	void SetFoundInFrame(FoundInFrame found)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gmx/engine/map_bounds.h"
 #include "gmx/patching/patch.h"
 
 // Takes the engine's spatial partition over with gmx::partition::SpatialGrid: no world bounds, double inside.
@@ -19,9 +20,6 @@ namespace gmx::engine
 	/// Each element an entity search (box, sphere, point) finds in a query frame, before the engine gets it
 	using FoundInFrame = void (*)(void* entity);
 	void SetFoundInFrame(FoundInFrame found);
-
-	/// The world's bounds, as the engine gave them to the partition at map load
-	std::optional<partition::Bounds> MapBounds();
 
 	class PartitionPatch final : public Patch
 	{

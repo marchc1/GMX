@@ -1,0 +1,345 @@
+#include "gmx/client/client_frame_patch.h"
+
+#include "gmx/client/client_binary.h"
+#include "gmx/engine/double_queries.h"
+#include "gmx/engine/map_bounds.h"
+#include "gmx/engine/origin_encoding_patch.h"
+#include "gmx/hooking/detour.h"
+#include "gmx/log.h"
+#include "gmx/mirror/mirror.h"
+#include "gmx/platform/rtti.h"
+
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace gmx::client
+{
+	namespace
+	{
+		// ClientFrameStage_t
+		constexpr int FrameStart = 0;
+
+		// CInterpolatedVar<Vector>: the value it watches, its ring of { double time, Vector value }, the last networked
+		// value
+		constexpr std::ptrdiff_t HistoryValue = 0x08;
+		constexpr std::ptrdiff_t HistoryEntries = 0x10;
+		constexpr std::ptrdiff_t HistoryCapacity = 0x18;
+		constexpr std::ptrdiff_t HistoryFirst = 0x1A;
+		constexpr std::ptrdiff_t HistoryCount = 0x1C;
+		constexpr std::ptrdiff_t HistoryLastNetworked = 0x20;
+		constexpr std::size_t HistoryEntrySize = 0x18;
+		constexpr std::ptrdiff_t HistoryEntryValue = 0x08;
+		/// How far into an entity to look for its origin's history
+		constexpr std::ptrdiff_t HistorySearch = 0x2000;
+
+		// datamap_t: its fields, how many, its base map. typedescription_t: type, name, offsets (in the entity, packed)
+		constexpr std::ptrdiff_t MapFields = 0x0;
+		constexpr std::ptrdiff_t MapFieldCount = 0x8;
+		constexpr std::ptrdiff_t MapBase = 0x18;
+		constexpr std::size_t FieldSize = 0x58;
+		constexpr std::ptrdiff_t FieldType = 0x0;
+		constexpr std::ptrdiff_t FieldName = 0x8;
+		constexpr std::ptrdiff_t FieldPackedOffset = 0x14;
+		constexpr int FieldVector = 3;
+		constexpr int FieldPositionVector = 15;
+
+		using FrameStageFn = void (*)(void* self, int stage);
+		using GetMapFn = std::byte* (*)(void* entity);
+		using SetLocalOriginFn = void (*)(void* entity, const math::Vector3f* origin);
+		using GetLocalPlayerFn = void* (*)();
+		using GetAbsOriginFn = const math::Vector3f* (*)(void* entity);
+		using GetEntityFn = void* (*)(void* list, int index);
+		/// CBaseHandle has its own copy constructor, so MSVC passes it by address
+		using GetEntityFromHandleFn = void* (*)(void* list, const std::uint32_t* handle);
+
+		struct State
+		{
+			ClientBinary binary;
+			ModuleImage image;
+			/// Once client.dll has started
+			void* entityList = nullptr;
+			std::optional<Detour> detour;
+			FrameStageFn frameStage = nullptr;
+			std::ptrdiff_t history = -1;
+			/// Where each prediction map's positions are in its packed copies
+			std::unordered_map<const std::byte*, std::vector<std::ptrdiff_t>> predicted;
+			std::mutex mutex;
+			std::vector<FrameMoved> listeners;
+		};
+
+		State& Current()
+		{
+			static State state;
+			return state;
+		}
+
+		template <class T>
+		T& Field(void* object, std::ptrdiff_t offset)
+		{
+			return *reinterpret_cast<T*>(static_cast<std::byte*>(object) + offset);
+		}
+
+		template <class Fn>
+		Fn Virtual(void* object, int slot)
+		{
+			return (*reinterpret_cast<Fn**>(object))[slot];
+		}
+
+		bool IsZero(const math::Vector3d& v)
+		{
+			return v.x == 0.0 && v.y == 0.0 && v.z == 0.0;
+		}
+
+		bool Inside(const math::Vector3d& p, const math::Vector3d& lo, const math::Vector3d& hi, double margin)
+		{
+			for (int axis = 0; axis < 3; ++axis)
+			{
+				if (p[axis] < lo[axis] - margin || p[axis] > hi[axis] + margin)
+					return false;
+			}
+			return true;
+		}
+
+		math::Vector3f Shifted(const math::Vector3f& value, const math::Vector3d& delta)
+		{
+			return mirror::Narrow(math::Vector3d(value) - delta);
+		}
+
+		/// m_iv_vecOrigin: the Vector history whose value is the entity's m_vecOrigin
+		std::ptrdiff_t HistoryOffset(State& state, void* entity)
+		{
+			if (state.history >= 0)
+				return state.history;
+			auto* origin = static_cast<std::byte*>(entity) + state.binary.localOrigin;
+			for (std::ptrdiff_t at = 0; at + HistoryValue + 8 <= HistorySearch; at += 8)
+			{
+				if (Field<const void*>(entity, at) == state.binary.vectorHistoryVTable && Field<std::byte*>(entity, at + HistoryValue) == origin)
+				{
+					state.history = at;
+					Log::Info("client frame: origin history at +{:#x}", at);
+					return at;
+				}
+			}
+			return -1;
+		}
+
+		void ShiftHistory(void* history, const math::Vector3d& delta)
+		{
+			auto* entries = Field<std::byte*>(history, HistoryEntries);
+			int capacity = Field<std::uint16_t>(history, HistoryCapacity);
+			int first = Field<std::uint16_t>(history, HistoryFirst);
+			int count = Field<std::uint16_t>(history, HistoryCount);
+			if (entries && capacity > 0)
+			{
+				for (int i = 0; i < count; ++i)
+				{
+					auto* value = reinterpret_cast<math::Vector3f*>(entries + ((first + i) % capacity) * HistoryEntrySize + HistoryEntryValue);
+					*value = Shifted(*value, delta);
+				}
+			}
+			if (auto* last = Field<math::Vector3f*>(history, HistoryLastNetworked))
+				*last = Shifted(*last, delta);
+		}
+
+		/// The packed offsets of a prediction map's origins, its bases' included
+		const std::vector<std::ptrdiff_t>& PredictedOrigins(State& state, const std::byte* map)
+		{
+			auto [found, added] = state.predicted.try_emplace(map);
+			if (!added)
+				return found->second;
+			for (auto* level = map; level; level = *reinterpret_cast<std::byte* const*>(level + MapBase))
+			{
+				auto* fields = *reinterpret_cast<std::byte* const*>(level + MapFields);
+				int count = *reinterpret_cast<const int*>(level + MapFieldCount);
+				for (int i = 0; fields && i < count; ++i)
+				{
+					auto* field = fields + i * FieldSize;
+					int type = *reinterpret_cast<const int*>(field + FieldType);
+					auto* name = *reinterpret_cast<const char* const*>(field + FieldName);
+					if ((type != FieldVector && type != FieldPositionVector) || !name || std::string_view(name).find("Origin") == std::string_view::npos)
+						continue;
+					found->second.push_back(*reinterpret_cast<const int*>(field + FieldPackedOffset));
+					Log::Info("client frame: predicted {} at packed +{:#x}", name, found->second.back());
+				}
+			}
+			return found->second;
+		}
+
+		/// Prediction puts these back before it predicts again
+		void ShiftPrediction(State& state, void* entity, const math::Vector3d& delta)
+		{
+			const auto& b = state.binary;
+			auto* original = Field<std::byte*>(entity, b.originalData);
+			if (!original)
+				return;
+			auto* map = Virtual<GetMapFn>(entity, GetPredDescMapSlot)(entity);
+			if (!map)
+				return;
+			const auto& origins = PredictedOrigins(state, map);
+			auto shift = [&](std::byte* copy) {
+				for (auto offset : origins)
+				{
+					auto* value = reinterpret_cast<math::Vector3f*>(copy + offset);
+					*value = Shifted(*value, delta);
+				}
+			};
+			shift(original);
+			for (int slot = 0; slot < PredictionSlots; ++slot)
+			{
+				if (auto* copy = Field<std::byte*>(entity, b.intermediateData + slot * static_cast<std::ptrdiff_t>(sizeof(void*))))
+					shift(copy);
+			}
+		}
+
+		bool HasParent(State& state, void* entity)
+		{
+			auto handle = Field<std::uint32_t>(entity, state.binary.moveParent);
+			if (handle == InvalidHandle)
+				return false;
+			auto* list = state.entityList;
+			return Virtual<GetEntityFromHandleFn>(list, GetClientEntityFromHandleSlot)(list, &handle) != nullptr;
+		}
+
+		void ShiftEntity(State& state, void* entity, int index, const math::Vector3d& frame, const math::Vector3d& delta)
+		{
+			const auto& b = state.binary;
+			if (HasParent(state, entity))
+				return;
+			if (auto history = HistoryOffset(state, entity); history >= 0)
+				ShiftHistory(static_cast<std::byte*>(entity) + history, delta);
+			ShiftPrediction(state, entity, delta);
+			if (auto received = engine::LastReceivedOrigin(index); received && received->world && received->field > 0)
+				Field<math::Vector3f>(entity, received->field) = mirror::Narrow(received->value - frame);
+			if (Field<bool>(entity, b.renderOriginSet))
+				Field<math::Vector3f>(entity, b.renderOrigin) = Shifted(Field<math::Vector3f>(entity, b.renderOrigin), delta);
+			auto local = Shifted(Field<math::Vector3f>(entity, b.localOrigin), delta);
+			reinterpret_cast<SetLocalOriginFn>(b.setLocalOrigin)(entity, &local);
+		}
+
+		void MoveFrame(State& state, const math::Vector3d& from, const math::Vector3d& to)
+		{
+			auto delta = to - from;
+			engine::SetClientFrame(to);
+			auto* list = state.entityList;
+			auto getEntity = Virtual<GetEntityFn>(list, GetClientEntitySlot);
+			int shifted = 0;
+			for (int index = 0; index < EntityEntries; ++index)
+			{
+				auto* entity = getEntity(list, index);
+				if (!entity || !platform::DerivesFrom(entity, "C_BaseEntity"))
+					continue;
+				ShiftEntity(state, entity, index, to, delta);
+				++shifted;
+			}
+			engine::RenarrowReceived();
+			std::vector<FrameMoved> listeners;
+			{
+				std::scoped_lock lock(state.mutex);
+				listeners = state.listeners;
+			}
+			for (auto listener : listeners)
+				listener(delta);
+			Log::Info("client frame: moved to {:.0f} {:.0f} {:.0f}, {} entities shifted", to.x, to.y, to.z, shifted);
+		}
+
+		void Update(State& state)
+		{
+			if (!engine::WideOrigins())
+			{
+				if (engine::ClientFrame())
+				{
+					engine::SetClientFrame(std::nullopt);
+					Log::Info("client frame: off");
+				}
+				return;
+			}
+			auto frame = engine::ClientFrame();
+			if (!frame)
+			{
+				engine::SetClientFrame(math::Vector3d{});
+				Log::Info("client frame: on, at the origin");
+				return;
+			}
+			auto* player = reinterpret_cast<GetLocalPlayerFn>(state.binary.getLocalPlayer)();
+			if (!player)
+				return;
+			auto* abs = Virtual<GetAbsOriginFn>(player, GetAbsOriginSlot)(player);
+			auto position = math::Vector3d(*abs) + *frame;
+			std::optional<std::pair<math::Vector3d, math::Vector3d>> map;
+			if (auto bounds = engine::MapBounds())
+				map = std::pair{bounds->min, bounds->max};
+			auto next = FrameFor(position, *frame, map);
+			if (next != *frame)
+				MoveFrame(state, *frame, next);
+		}
+
+		void FrameStageHook(void* self, int stage)
+		{
+			auto& state = Current();
+			if (!state.entityList)
+			{
+				if (auto list = EntityList(state.image))
+					state.entityList = *list;
+			}
+			if (stage == FrameStart && state.entityList)
+				Update(state);
+			state.frameStage(self, stage);
+		}
+	}
+
+	math::Vector3d FrameFor(const math::Vector3d& position, const math::Vector3d& current,
+		const std::optional<std::pair<math::Vector3d, math::Vector3d>>& map)
+	{
+		if (!map)
+			return current;
+		const auto& [lo, hi] = *map;
+		// back to the origin a little further in than it left, so it doesn't flip at the edge
+		double margin = IsZero(current) ? MapMargin : MapMargin - FrameStep / 2;
+		if (Inside(position, lo, hi, margin))
+			return {};
+		if (!IsZero(current))
+		{
+			bool near = true;
+			for (int axis = 0; axis < 3; ++axis)
+				near = near && std::abs(position[axis] - current[axis]) <= FrameReach;
+			if (near)
+				return current;
+		}
+		math::Vector3d snapped;
+		for (int axis = 0; axis < 3; ++axis)
+			snapped[axis] = std::round(position[axis] / FrameStep) * FrameStep;
+		return snapped;
+	}
+
+	void AddFrameListener(FrameMoved listener)
+	{
+		auto& state = Current();
+		std::scoped_lock lock(state.mutex);
+		state.listeners.push_back(listener);
+	}
+
+	std::expected<void, std::string> ClientFramePatch::Apply(const ModuleImage& image)
+	{
+		auto binary = ClientBinary::Find(image);
+		if (!binary)
+			return std::unexpected(binary.error());
+		auto& state = Current();
+		state.binary = *binary;
+		state.image = image;
+		Log::Info("client frame: m_vecOrigin +{:#x}, m_vecAbsOrigin +{:#x}, move parent +{:#x}", binary->localOrigin,
+			binary->absOrigin, binary->moveParent);
+
+		auto detour = Detour::Create(reinterpret_cast<void*>(binary->frameStageNotify), reinterpret_cast<void*>(&FrameStageHook));
+		if (!detour)
+			return std::unexpected(detour.error());
+		state.frameStage = detour->Original<FrameStageFn>();
+		if (auto enabled = detour->Enable(); !enabled)
+			return enabled;
+		state.detour = std::move(*detour);
+		return {};
+	}
+}

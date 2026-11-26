@@ -2,9 +2,14 @@ configure_file(gmx/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/gmx/versio
 
 add_library(gmx STATIC
 	gmx/boot.cpp
+	gmx/client/client_binary.cpp
+	gmx/client/client_frame_patch.cpp
+	gmx/client/showpos_patch.cpp
 	gmx/engine/partition_binary.cpp
+	gmx/engine/client_view_patch.cpp
 	gmx/engine/double_queries.cpp
 	gmx/engine/handshake_patch.cpp
+	gmx/engine/map_bounds.cpp
 	gmx/engine/origin_encoding_patch.cpp
 	gmx/engine/partition_patch.cpp
 	gmx/engine/pvs_patch.cpp

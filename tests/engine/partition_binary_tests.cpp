@@ -1,3 +1,4 @@
+#include "gmx/engine/client_view_patch.h"
 #include "gmx/engine/partition_binary.h"
 #include "gmx/engine/pvs_patch.h"
 #include "gmx/engine/trace_patch.h"
@@ -74,4 +75,18 @@ TEST_F(ShippedEngine, FindsTheTraceClipAndWorldTrace)
 	EXPECT_NE(sites->clipRayToCollideable, 0u);
 	EXPECT_NE(sites->boxTrace, 0u);
 	EXPECT_NE(sites->clearTrace, 0u);
+}
+
+TEST_F(ShippedEngine, FindsTheClientView)
+{
+	auto sites = gmx::engine::ClientViewSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(Rva(sites->pointLeaf), 0x1884B0u);
+	EXPECT_EQ(Rva(sites->leavesInBox), 0xEFE90u);
+	EXPECT_EQ(Rva(sites->leavesInSphere), 0xEFFD0u);
+	EXPECT_EQ(Rva(sites->leavesAlongRay), 0xF0060u);
+	EXPECT_EQ(Rva(sites->buildWorldLists), 0xEADE0u);
+	EXPECT_EQ(Rva(sites->drawWorldLists), 0xEBF20u);
+	EXPECT_EQ(Rva(sites->skyboxVisible), 0x7F690u);
+	EXPECT_EQ(sites->skyVisible, 0x588);
 }

@@ -2,6 +2,8 @@
 
 #include "gmx/mirror/mirror.h"
 
+#include <array>
+#include <atomic>
 #include <utility>
 #include <vector>
 
@@ -13,6 +15,19 @@ namespace gmx::engine
 		thread_local std::vector<QueryRay> rays;
 		thread_local std::vector<std::pair<math::Vector3f, math::Vector3d>> mapped;
 		thread_local std::optional<math::Vector3d> frame;
+
+		/// Read from any thread, written between frames: two slots, so a reader never sees half a write
+		struct ClientFrameSlots
+		{
+			std::array<math::Vector3d, 2> slots;
+			std::atomic<int> current = -1;
+		};
+
+		ClientFrameSlots& Client()
+		{
+			static ClientFrameSlots client;
+			return client;
+		}
 
 		math::Vector3f FloatsOf(const float* v)
 		{
@@ -87,7 +102,31 @@ namespace gmx::engine
 
 	std::optional<math::Vector3d> FrameOrigin()
 	{
-		return frame;
+		if (frame)
+			return frame;
+		return ClientFrame();
+	}
+
+	void SetClientFrame(std::optional<math::Vector3d> origin)
+	{
+		auto& client = Client();
+		if (!origin)
+		{
+			client.current.store(-1, std::memory_order_release);
+			return;
+		}
+		int next = client.current.load(std::memory_order_relaxed) == 0 ? 1 : 0;
+		client.slots[next] = *origin;
+		client.current.store(next, std::memory_order_release);
+	}
+
+	std::optional<math::Vector3d> ClientFrame()
+	{
+		auto& client = Client();
+		int current = client.current.load(std::memory_order_acquire);
+		if (current < 0)
+			return std::nullopt;
+		return client.slots[current];
 	}
 
 	std::optional<math::Vector3d> RegisteredPoint(const float* v)
@@ -110,7 +149,7 @@ namespace gmx::engine
 	{
 		if (auto registered = RegisteredPoint(v))
 			return *registered;
-		return math::Vector3d(FloatsOf(v)) + frame.value_or(math::Vector3d{});
+		return math::Vector3d(FloatsOf(v)) + FrameOrigin().value_or(math::Vector3d{});
 	}
 
 	std::optional<RayDoubles> DoubleRay(const float* start, const float* delta)
@@ -126,8 +165,8 @@ namespace gmx::engine
 				return RayDoubles{.start = ray.start + (ray.mins + ray.maxs) * 0.5, .delta = ray.end - ray.start};
 			}
 		}
-		if (frame)
-			return RayDoubles{.start = math::Vector3d(givenStart) + *frame, .delta = math::Vector3d(givenDelta)};
+		if (auto origin = FrameOrigin())
+			return RayDoubles{.start = math::Vector3d(givenStart) + *origin, .delta = math::Vector3d(givenDelta)};
 		return std::nullopt;
 	}
 }

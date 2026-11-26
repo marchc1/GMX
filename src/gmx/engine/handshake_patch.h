@@ -15,7 +15,7 @@
 
 namespace gmx::engine
 {
-	inline constexpr std::uint16_t ProtocolVersion = 1;
+	inline constexpr std::uint16_t ProtocolVersion = 2;
 	inline constexpr std::string_view AllowStockOption = "-gmx_allow_stock";
 
 	enum class ServerKind

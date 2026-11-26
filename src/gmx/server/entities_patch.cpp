@@ -173,17 +173,24 @@ namespace gmx::server
 		}
 
 		/// What a wide m_vecOrigin sends for an entity: its double, where the floats are its unparented origin
-		std::optional<math::Vector3d> NetworkedOrigin(int index, const math::Vector3f& floats)
+		engine::SentOrigin NetworkedOrigin(int index, const math::Vector3f& floats)
 		{
+			engine::SentOrigin sent{.value = math::Vector3d(floats)};
 			auto& state = Current();
 			if (!state.entities)
-				return std::nullopt;
+				return sent;
 			auto& entities = *state.entities;
 			auto* entity = entities.FromIndex(index);
-			if (!entity || entities.HasParent(entity) || !entities.Origins().Tracks(entities.AbsOrigin(entity)) ||
-				!mirror::SameBits(*entities.AbsOrigin(entity), floats))
-				return std::nullopt;
-			return entities.Origin(entity);
+			if (!entity)
+				return sent;
+			if (entities.HasParent(entity))
+			{
+				sent.world = false;
+				return sent;
+			}
+			if (entities.Origins().Tracks(entities.AbsOrigin(entity)) && mirror::SameBits(*entities.AbsOrigin(entity), floats))
+				sent.value = entities.Origin(entity);
+			return sent;
 		}
 
 		void StartMonitor(State& state)

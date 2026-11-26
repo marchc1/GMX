@@ -1,0 +1,242 @@
+#include "gmx/client/client_binary.h"
+
+#include "gmx/memory/code.h"
+#include "gmx/memory/signature.h"
+#include "gmx/platform/rtti.h"
+
+#include <cstring>
+#include <format>
+#include <optional>
+#include <string_view>
+#include <vector>
+
+namespace gmx::client
+{
+	namespace
+	{
+		constexpr int FrameStageNotifySlot = 35;
+		constexpr const char* FrameStageNotifyPattern = "48 83 EC 28 89 15 ?? ?? ?? ?? 83 FA 06";
+
+		// Entity:SetLocalPos: GetEntity(1), GetVector(2), then SetLocalOrigin(entity, vector)
+		constexpr const char* SetLocalPosCallPattern = "B9 02 00 00 00 E8 ?? ?? ?? ?? 48 8B D0 48 8B CB E8";
+		constexpr std::size_t SetLocalOriginCall = 16;
+		// compares m_vecOrigin first
+		constexpr const char* SetLocalOriginPattern = "48 89 5C 24 08 57 48 83 EC 20 F3 0F 10 81";
+		constexpr std::size_t LocalOriginDisplacement = 14;
+
+		// LocalPlayer's registration: its name, then its function
+		constexpr const char* RegisteredFunctionPattern = "48 8D 0D ?? ?? ?? ?? 48 89 0D";
+		// LocalPlayer(): the lua interface's check, then C_BasePlayer::GetLocalPlayer
+		constexpr const char* LocalPlayerCallPattern = "FF 90 90 01 00 00 E8";
+
+		// GetAbsOrigin: Lua's m_RenderOrigin if it's set, else CalcAbsolutePosition and m_vecAbsOrigin
+		constexpr int GetAbsOriginVirtual = 9;
+		constexpr const char* GetAbsOriginPattern =
+			"40 53 48 83 EC 20 80 B9 ?? ?? ?? ?? 00 48 8B D9 74 ?? 48 8D 81 ?? ?? ?? ?? 48 83 C4 20 5B C3 E8 ?? ?? ?? ?? 48 8D 83";
+		constexpr std::size_t RenderOriginSetDisplacement = 8;
+		constexpr std::size_t RenderOriginDisplacement = 21;
+		constexpr std::size_t CalcAbsoluteCall = 31;
+		constexpr std::size_t AbsOriginDisplacement = 39;
+		// CalcAbsolutePosition: the move parent's handle, against INVALID_EHANDLE_INDEX
+		// C_BaseEntity::InitPredictable: once, m_pOriginalData and then the m_pIntermediateData[] it allocates
+		constexpr const char* PredictionDataPattern =
+			"48 83 BB ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? 48 8B 03 B2 01 48 8B CB FF 90 ?? ?? ?? ?? 33 FF 48 39 BB";
+		constexpr std::size_t OriginalDataDisplacement = 3;
+		constexpr const char* IntermediateDataPattern = "48 8D B3";
+		constexpr const char* MoveParentPattern = "41 8B 86 ?? ?? ?? ?? 83 F8 FF";
+		constexpr std::size_t MoveParentDisplacement = 3;
+
+		std::string_view ImageText(const ModuleImage& image)
+		{
+			return {reinterpret_cast<const char*>(image.image.data()), image.image.size()};
+		}
+
+		/// A NUL-terminated name in the image, standing alone
+		std::optional<std::uintptr_t> FindName(const ModuleImage& image, std::string_view name)
+		{
+			auto text = ImageText(image);
+			std::string needle(name);
+			needle.push_back('\0');
+			for (auto at = text.find(needle); at != std::string_view::npos; at = text.find(needle, at + 1))
+			{
+				if (at > 0 && text[at - 1] == '\0')
+					return image.base + at;
+			}
+			return std::nullopt;
+		}
+
+		/// Lua binding tables: { name, help, function }
+		std::vector<std::uintptr_t> BindingsNamed(const ModuleImage& image, std::string_view name)
+		{
+			std::vector<std::uintptr_t> functions;
+			auto address = FindName(image, name);
+			if (!address)
+				return functions;
+			const auto* words = reinterpret_cast<const std::uintptr_t*>(image.image.data());
+			auto count = image.image.size() / sizeof(std::uintptr_t);
+			for (std::size_t i = 0; i + 2 < count; ++i)
+			{
+				if (words[i] == *address)
+					functions.push_back(words[i + 2]);
+			}
+			return functions;
+		}
+
+		bool InCode(const ModuleImage& image, std::uintptr_t address)
+		{
+			auto code = reinterpret_cast<std::uintptr_t>(image.code.data());
+			return address >= code && address < code + image.code.size();
+		}
+
+		/// The code that takes the address of target with a rip-relative lea
+		std::optional<std::uintptr_t> LeaOf(const ModuleImage& image, std::uintptr_t target)
+		{
+			const auto* code = reinterpret_cast<const std::uint8_t*>(image.code.data());
+			auto base = reinterpret_cast<std::uintptr_t>(image.code.data());
+			for (std::size_t at = 0; at + 7 <= image.code.size(); ++at)
+			{
+				if ((code[at] != 0x48 && code[at] != 0x4C) || code[at + 1] != 0x8D || (code[at + 2] & 0xC7) != 0x05)
+					continue;
+				std::int32_t displacement;
+				std::memcpy(&displacement, code + at + 3, sizeof(displacement));
+				if (base + at + 7 + displacement == target)
+					return base + at;
+			}
+			return std::nullopt;
+		}
+
+		std::expected<std::size_t, std::string> FindIn(std::uintptr_t start, std::size_t length, const char* pattern, const char* what)
+		{
+			auto signature = Signature::Parse(pattern);
+			if (!signature)
+				return std::unexpected(signature.error());
+			auto found = signature->FindUnique({reinterpret_cast<const std::byte*>(start), length});
+			if (!found)
+				return std::unexpected(std::format("{}: {}", what, found.error()));
+			return *found;
+		}
+
+		bool StartsWith(std::uintptr_t function, const char* pattern)
+		{
+			auto signature = Signature::Parse(pattern);
+			return signature && signature->MatchesStartOf({reinterpret_cast<const std::byte*>(function), 0x80});
+		}
+
+		std::expected<void, std::string> FindSetLocalOrigin(const ModuleImage& image, ClientBinary& binary)
+		{
+			for (auto function : BindingsNamed(image, "SetLocalPos"))
+			{
+				if (!InCode(image, function))
+					continue;
+				auto at = FindIn(function, 0x100, SetLocalPosCallPattern, "Entity:SetLocalPos");
+				if (!at)
+					continue;
+				auto target = CallTarget(function + *at + SetLocalOriginCall);
+				if (!target || !StartsWith(*target, SetLocalOriginPattern))
+					continue;
+				binary.setLocalOrigin = *target;
+				binary.localOrigin = ReadAt<std::int32_t>(*target + LocalOriginDisplacement);
+				return {};
+			}
+			return std::unexpected("no C_BaseEntity::SetLocalOrigin behind Entity:SetLocalPos");
+		}
+
+		std::expected<void, std::string> FindLocalPlayer(const ModuleImage& image, ClientBinary& binary)
+		{
+			auto name = FindName(image, "LocalPlayer");
+			if (!name)
+				return std::unexpected("no LocalPlayer name");
+			auto registration = LeaOf(image, *name);
+			if (!registration)
+				return std::unexpected("no LocalPlayer registration");
+			auto at = FindIn(*registration + 7, 0x40, RegisteredFunctionPattern, "LocalPlayer's function");
+			if (!at)
+				return std::unexpected(at.error());
+			auto function = RelativeTarget(*registration + 7 + *at + 3);
+			auto call = FindIn(function, 0x40, LocalPlayerCallPattern, "LocalPlayer()");
+			if (!call)
+				return std::unexpected(call.error());
+			auto target = CallTarget(function + *call + Signature::Parse(LocalPlayerCallPattern)->Size() - 1);
+			if (!target)
+				return std::unexpected(target.error());
+			binary.getLocalPlayer = *target;
+			return {};
+		}
+
+		std::expected<void, std::string> FindEntityLayout(const ModuleImage& image, ClientBinary& binary)
+		{
+			auto vtable = platform::FindVTable(image, "C_BaseEntity");
+			if (!vtable)
+				return std::unexpected(vtable.error());
+			auto getAbsOrigin = (*vtable)[GetAbsOriginVirtual];
+			if (!StartsWith(getAbsOrigin, GetAbsOriginPattern))
+				return std::unexpected("C_BaseEntity::GetAbsOrigin doesn't look as expected");
+			binary.renderOriginSet = ReadAt<std::int32_t>(getAbsOrigin + RenderOriginSetDisplacement);
+			binary.renderOrigin = ReadAt<std::int32_t>(getAbsOrigin + RenderOriginDisplacement);
+			binary.absOrigin = ReadAt<std::int32_t>(getAbsOrigin + AbsOriginDisplacement);
+			auto calcAbsolute = CallTarget(getAbsOrigin + CalcAbsoluteCall);
+			if (!calcAbsolute)
+				return std::unexpected(calcAbsolute.error());
+			auto parent = FindIn(*calcAbsolute, 0x120, MoveParentPattern, "C_BaseEntity::CalcAbsolutePosition");
+			if (!parent)
+				return std::unexpected(parent.error());
+			binary.moveParent = ReadAt<std::int32_t>(*calcAbsolute + *parent + MoveParentDisplacement);
+			return {};
+		}
+	}
+
+	std::expected<void, std::string> FindPredictionData(const ModuleImage& image, ClientBinary& binary)
+	{
+		auto code = reinterpret_cast<std::uintptr_t>(image.code.data());
+		auto at = FindIn(code, image.code.size(), PredictionDataPattern, "C_BaseEntity::InitPredictable");
+		if (!at)
+			return std::unexpected(at.error());
+		auto function = code + *at;
+		binary.originalData = ReadAt<std::int32_t>(function + OriginalDataDisplacement);
+		auto signature = Signature::Parse(IntermediateDataPattern);
+		auto arrays = signature->FindAll({reinterpret_cast<const std::byte*>(function), 0x100});
+		if (arrays.empty())
+			return std::unexpected("no m_pIntermediateData in C_BaseEntity::InitPredictable");
+		binary.intermediateData = ReadAt<std::int32_t>(function + arrays.front() + 3);
+		return {};
+	}
+
+	std::expected<void*, std::string> EntityList(const ModuleImage& image)
+	{
+		constexpr const char* Interface = "VClientEntityList003";
+		using CreateInterfaceFn = void* (*)(const char* name, int* code);
+		auto* create = reinterpret_cast<CreateInterfaceFn>(platform::FindExport(image, "CreateInterface"));
+		if (!create)
+			return std::unexpected("client.dll doesn't export CreateInterface");
+		if (auto* list = create(Interface, nullptr))
+			return list;
+		return std::unexpected(std::format("no {}", Interface));
+	}
+
+	std::expected<ClientBinary, std::string> ClientBinary::Find(const ModuleImage& image)
+	{
+		ClientBinary binary;
+		auto client = platform::FindVTable(image, "CHLClient");
+		if (!client)
+			return std::unexpected(client.error());
+		binary.frameStageNotify = (*client)[FrameStageNotifySlot];
+		if (!StartsWith(binary.frameStageNotify, FrameStageNotifyPattern))
+			return std::unexpected("CHLClient::FrameStageNotify doesn't look as expected");
+
+		if (auto found = FindSetLocalOrigin(image, binary); !found)
+			return std::unexpected(found.error());
+		if (auto found = FindLocalPlayer(image, binary); !found)
+			return std::unexpected(found.error());
+		if (auto found = FindEntityLayout(image, binary); !found)
+			return std::unexpected(found.error());
+		if (auto found = FindPredictionData(image, binary); !found)
+			return std::unexpected(found.error());
+
+		auto history = platform::FindVTable(image, "?$CInterpolatedVar@VVector@@");
+		if (!history)
+			return std::unexpected(history.error());
+		binary.vectorHistoryVTable = *history;
+
+		return binary;
+	}
+}

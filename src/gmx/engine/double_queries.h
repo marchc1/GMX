@@ -72,8 +72,12 @@ namespace gmx::engine
 		std::optional<math::Vector3d> outer_;
 	};
 
-	/// The current frame's origin, if this thread's queries are relative
+	/// The current frame's origin, if this thread's queries are relative: its own frame, or else the client's
 	std::optional<math::Vector3d> FrameOrigin();
+
+	/// Client: the whole client works relative to this, set while on a GMX server (client/client_origin.h)
+	void SetClientFrame(std::optional<math::Vector3d> origin);
+	std::optional<math::Vector3d> ClientFrame();
 
 	/// The double a query point stands for, or the float itself
 	math::Vector3d DoublePoint(const float* v);
