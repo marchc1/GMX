@@ -399,7 +399,8 @@ namespace gmxbsp
 	using LeafMinDistToWater = float;
 
 	/// Leaf ambient index (51, 52), one per leaf. The engine fills firstAmbientSample itself as a running sum of the
-	/// counts, so samples go in leaf order
+	/// counts, so samples go in leaf order. Readers ignore it; GMX's tools write the running sum, the converter keeps
+	/// what stock wrote
 	struct LeafAmbientIndex
 	{
 		std::uint32_t ambientSampleCount;
@@ -439,6 +440,7 @@ namespace gmxbsp
 		std::uint16_t flags;
 		std::uint16_t version;
 		std::int64_t offset;
+		/// uncompressed, as stock, when the game lump is LZMA compressed
 		std::int64_t length;
 	};
 	static_assert(sizeof(GameLumpEntry) == 24);
