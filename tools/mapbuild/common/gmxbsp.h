@@ -2,7 +2,8 @@
 
 // GMX BSP, revision 1: the on-disk layouts.
 // A stock dheader_t with version GMX\0, then GMX's header and lump table. Changed lumps keep their stock slot with
-// version GmxLumpVersion; unchanged ones stay stock. Padding is explicit: every double sits on 8 bytes
+// version GmxLumpVersion, even when empty; unchanged ones stay stock. Padding is explicit: every double sits on 8
+// bytes, and inside variable lumps every count is followed by padding so the records after it start on 8 bytes
 
 #include <cstddef>
 #include <cstdint>
@@ -44,7 +45,7 @@ namespace gmxbsp
 		std::int32_t version;
 		/// uncompressed length when LZMA compressed, as stock
 		std::int32_t fourCC;
-		/// the stock lump this stands in for, -1 for none
+		/// the stock lump this stands in for, -1 for none. Length 0 means unused, and then this is -1
 		std::int32_t replaces;
 		std::int32_t reserved;
 	};
@@ -99,8 +100,10 @@ namespace gmxbsp
 		BrushSidesLump = 19,
 		AreaPortalsLump = 21,
 		DispInfoLump = 26,
+		VertNormalIndicesLump = 31,
+		LeafAmbientIndexHdrLump = 51,
+		LeafAmbientIndexLump = 52,
 		OriginalFacesLump = 27,
-		PhysDispLump = 28,
 		PhysCollideLump = 29,
 		GameLump = 35,
 		LeafWaterDataLump = 36,
@@ -395,6 +398,18 @@ namespace gmxbsp
 
 	using LeafMinDistToWater = float;
 
+	/// Leaf ambient index (51, 52), one per leaf. The engine fills firstAmbientSample itself as a running sum of the
+	/// counts, so samples go in leaf order
+	struct LeafAmbientIndex
+	{
+		std::uint32_t ambientSampleCount;
+		std::uint32_t firstAmbientSample;
+	};
+	static_assert(sizeof(LeafAmbientIndex) == 8);
+
+	/// Vertex normal indices (31)
+	using VertNormalIndex = std::uint32_t;
+
 	/// The stock 24-byte CompressedLightCube, then the sample's position
 	struct LeafAmbientLighting
 	{
@@ -403,8 +418,8 @@ namespace gmxbsp
 	};
 	static_assert(sizeof(LeafAmbientLighting) == 48);
 
-	/// Occlusion lump: int count, Occluder[count], int polyCount, stock doccluderpolydata_t[polyCount],
-	/// int indexCount, int indices[indexCount] (into the vertexes lump)
+	/// Occlusion lump: int32 count, int32 pad, Occluder[count], int32 polyCount, stock doccluderpolydata_t[polyCount],
+	/// int32 indexCount, int32 indices[indexCount] (into the vertexes lump)
 	struct Occluder
 	{
 		std::int32_t flags;
@@ -416,8 +431,21 @@ namespace gmxbsp
 	};
 	static_assert(sizeof(Occluder) == 64);
 
-	/// Game lump 'sprp' at StaticPropsVersion: the dictionary as stock (128-byte names), then uint32 leaf count and
-	/// uint32 leaves, then uint32 prop count and these. GMod's v10 with doubles and wide indices
+	/// The game lump (35) at GmxLumpVersion: int32 count, int32 pad, then these. Offsets are from the start of lump 35,
+	/// so it can sit anywhere in the file
+	struct GameLumpEntry
+	{
+		std::int32_t id;
+		std::uint16_t flags;
+		std::uint16_t version;
+		std::int64_t offset;
+		std::int64_t length;
+	};
+	static_assert(sizeof(GameLumpEntry) == 24);
+
+	/// Game lump 'sprp' at StaticPropsVersion: int32 dictionary count, then 128-byte names as stock, int32 leaf count,
+	/// uint32 leaves, int32 prop count, padding to 8, then these. GMod's v10 with doubles, wide indices, and v7's colour
+	/// and v11's scale
 	struct StaticProp
 	{
 		double origin[3];
@@ -438,17 +466,21 @@ namespace gmxbsp
 		std::uint32_t flags;
 		std::uint16_t lightmapResolutionX;
 		std::uint16_t lightmapResolutionY;
+		/// RGBA, as GMod's v7+ (255 255 255 255 when unset)
+		std::uint8_t diffuseModulation[4];
+		/// as GMod's v11+ (1 when unset)
+		float uniformScale;
 	};
 	static_assert(offsetof(StaticProp, lightingOrigin) == 64);
-	static_assert(sizeof(StaticProp) == 104);
+	static_assert(offsetof(StaticProp, diffuseModulation) == 104);
+	static_assert(sizeof(StaticProp) == 112);
 
-	/// Game lump 'dprp' at DetailPropsVersion: dictionaries as stock, then uint32 count and these
+	/// Game lump 'dprp' at DetailPropsVersion: the dictionaries as stock, then int32 count, padding to 8, then these
 	struct DetailProp
 	{
 		double origin[3];
 		float angles[3];
-		std::uint16_t detailModel;
-		std::uint16_t pad;
+		std::uint32_t detailModel;
 		std::uint32_t leaf;
 		std::uint8_t lighting[4];
 		std::uint32_t lightStyles;
@@ -467,7 +499,8 @@ namespace gmxbsp
 	static_assert(sizeof(DetailProp) == 72);
 
 	/// PhysCollide at GmxLumpVersion: per model a ModelCollide, then per piece a CollidePiece and its data (the stock
-	/// solids then key data, relative to the piece's origin). A model index of -1 ends the lump, as stock
+	/// solids then key data, relative to the piece's origin), padded to 8. {-1, 0} ends the lump.
+	/// PhysDisp (28) stays stock and optional: the engine builds displacement collision without it
 	struct ModelCollide
 	{
 		std::int32_t modelIndex;
@@ -484,7 +517,8 @@ namespace gmxbsp
 	};
 	static_assert(sizeof(CollidePiece) == 40);
 
-	/// GMX lump LightingLayersLump: LightingLayersHeader, then FaceLayers per face of the faces lump, then the
+	/// GMX lump LightingLayersLump, at GmxLumpVersion: LightingLayersHeader, then FaceLayers per face, indexed as
+	/// the faces lump (7) is and shared by FACES_HDR (58), which has the same faces in the same order, then the
 	/// luxel bytes. Each layer is one byte per luxel over the face's lightmap rectangle, (size + 1) by (size + 1),
 	/// as stock lightmaps; 255 is fully visible
 	struct LightingLayersHeader
