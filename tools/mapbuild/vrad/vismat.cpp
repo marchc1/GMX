@@ -7,6 +7,7 @@
 //=============================================================================//
 
 #include "vrad.h"
+#include "trace_embree.h"
 
 #define	HALFBIT
 
@@ -41,7 +42,9 @@ public:
 	// start and stop in frame coordinates
 	FORCEINLINE void TestMakeTransfer( const DVector &frame, Vector start, Vector stop, int ndxShooter, int ndxReciever )
 	{
-		if ( !g_bEmbree && g_TraceWorld.CellCount() == 1 && g_TraceWorld.CellOrigin( 0 ) == frame )
+		if ( g_TraceWorld.UsesEmbreeStream( frame ) )
+			g_TraceWorld.AddToEmbreeStream( m_EmbreeStream, start, stop, &m_pResults[m_nTests] );
+		else if ( !g_bEmbree && g_TraceWorld.CellCount() == 1 && g_TraceWorld.CellOrigin( 0 ) == frame )
 		{
 			if ( g_bGmxStats )
 				Stats_Count( STATS_RAYS, 1 );
@@ -63,6 +66,7 @@ private:
 	int *m_pShooterPatches;
 	int *m_pRecieverPatches;
 	RayStream m_RayStream;
+	EmbreeRayStream m_EmbreeStream;
 	transfer_t *m_AllTransfers;
 };
 
@@ -83,7 +87,9 @@ CTransferMaker::~CTransferMaker()
 
 void CTransferMaker::Finish()
 {
-	if ( g_TraceWorld.CellCount() )
+	if ( g_bEmbree )
+		g_TraceWorld.FinishEmbreeStream( m_EmbreeStream );
+	else if ( g_TraceWorld.CellCount() )
 		g_TraceWorld.CellEnv( 0 )->FinishRayStream( m_RayStream );
 	for ( int i = 0; i < m_nTests; ++i )
 	{

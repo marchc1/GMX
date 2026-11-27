@@ -7,6 +7,7 @@
 #include "frames.h"
 
 struct EmbreeCell;
+struct EmbreeRayStream;
 
 struct TraceWorldResult
 {
@@ -29,6 +30,17 @@ public:
 	void Trace4Rays( const DVector &frame, const FourRays &rays, fltx4 TMin, fltx4 TMax, TraceWorldResult *out,
 		int32 skip_id = -1, ITransparentTriangleCallback *pCallback = NULL, bool bAnyHit = false );
 	void TraceSingleRay( const DVector &frame, const Vector &start, const Vector &end, RayTracingSingleResult *out, bool bAnyHit = false );
+
+	// -embree, rays in the only cell's own frame: per lane 1.0 if the first thing the ray hits before TMax isn't sky.
+	// Returns false, and does nothing, in any other case. Then Trace4Rays has to do it
+	bool TraceSkyOcclusion( const DVector &frame, const FourRays &rays, fltx4 TMin, fltx4 TMax, fltx4 *pOcclusion,
+		int32 skip_id, ITransparentTriangleCallback *pCallback );
+
+	// vismat's rays, -embree: whether anything is between start and end. Whether this takes the rays, or they go
+	// through TraceSingleRay / the cell env's own ray stream, depends on the frame
+	bool UsesEmbreeStream( const DVector &frame ) const;
+	void AddToEmbreeStream( EmbreeRayStream &s, const Vector &start, const Vector &end, RayTracingSingleResult *out );
+	void FinishEmbreeStream( EmbreeRayStream &s );
 
 	int CellCount() const { return m_Cells.Count(); }
 	RayTracingEnvironment *CellEnv( int i ) { return m_Cells[i].m_pEnv; }
@@ -62,6 +74,7 @@ private:
 
 extern CTraceWorld g_TraceWorld;
 
-// -embree, and -embree1 for one rtcIntersect1/rtcOccluded1 per ray instead of the 4-wide calls (trace_embree.h)
+// -embree, and -embree1 for one rtcIntersect1/rtcOccluded1 per ray instead of the 4-wide calls (trace_embree.h).
+// With -embree the cells have no KD tree
 extern bool g_bEmbree;
 extern bool g_bEmbreeSingle;

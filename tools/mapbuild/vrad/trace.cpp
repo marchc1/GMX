@@ -367,26 +367,31 @@ void TestLine_DoesHitSky( const DVector &frame, FourVectors const& start, FourVe
 	RayTracingResult &rt_result = traceResult.m_Result;
 	CCoverageCountTexture coverageCallback;
 
-	g_TraceWorld.Trace4Rays( frame, myrays, Four_Zeros, len, &traceResult, TRACE_ID_STATICPROP | static_prop_to_skip, g_bTextureShadows? &coverageCallback : 0 );
-
-	if ( bDoDebug )
+	fltx4 occlusion;
+	// -embree answers this without the closest hit: sky first, then anything in front of it blocks the ray
+	if ( bDoDebug || !g_bEmbree || !g_TraceWorld.TraceSkyOcclusion( frame, myrays, Four_Zeros, len, &occlusion, TRACE_ID_STATICPROP | static_prop_to_skip, g_bTextureShadows ? &coverageCallback : 0 ) )
 	{
-		WriteTrace( "trace.txt", myrays, rt_result );
-	}
+		g_TraceWorld.Trace4Rays( frame, myrays, Four_Zeros, len, &traceResult, TRACE_ID_STATICPROP | static_prop_to_skip, g_bTextureShadows? &coverageCallback : 0 );
 
-	float aOcclusion[4];
-	for ( int i = 0; i < 4; i++ )
-	{
-		aOcclusion[i] = 0.0f;
-		if ( ( rt_result.HitIds[i] != -1 ) &&
-		     ( rt_result.HitDistance.m128_f32[i] < len.m128_f32[i] ) )
+		if ( bDoDebug )
 		{
-			int id = traceResult.m_pEnv[i]->OptimizedTriangleList[rt_result.HitIds[i]].m_Data.m_IntersectData.m_nTriangleID;
-			if ( !( id & TRACE_ID_SKY ) )
-				aOcclusion[i] = 1.0f;
+			WriteTrace( "trace.txt", myrays, rt_result );
 		}
+
+		float aOcclusion[4];
+		for ( int i = 0; i < 4; i++ )
+		{
+			aOcclusion[i] = 0.0f;
+			if ( ( rt_result.HitIds[i] != -1 ) &&
+			     ( rt_result.HitDistance.m128_f32[i] < len.m128_f32[i] ) )
+			{
+				int id = traceResult.m_pEnv[i]->OptimizedTriangleList[rt_result.HitIds[i]].m_Data.m_IntersectData.m_nTriangleID;
+				if ( !( id & TRACE_ID_SKY ) )
+					aOcclusion[i] = 1.0f;
+			}
+		}
+		occlusion = LoadUnalignedSIMD( aOcclusion );
 	}
-	fltx4 occlusion = LoadUnalignedSIMD( aOcclusion );
 	if (g_bTextureShadows)
 		occlusion = MaxSIMD ( occlusion, coverageCallback.GetCoverage() );
 

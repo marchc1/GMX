@@ -93,16 +93,19 @@ void CTraceWorld::AddAxisAlignedRectangularSolid( int32 id, const DVector &mins,
 
 void CTraceWorld::SetupAccelerationStructure()
 {
-#ifdef VRAD_EMBREE
-	// from the vertices, which the KD setup replaces with its intersection data
-	if ( g_bEmbree )
-	{
-		for ( int i = 0; i < m_Cells.Count(); i++ )
-			m_Cells[i].m_pEmbree = Embree_BuildCell( m_Cells[i].m_pEnv );
-	}
-#endif
 	for ( int i = 0; i < m_Cells.Count(); i++ )
+	{
+#ifdef VRAD_EMBREE
+		if ( g_bEmbree )
+		{
+			// from the vertices, which the setup replaces with the intersection data. No KD tree
+			m_Cells[i].m_pEmbree = Embree_BuildCell( m_Cells[i].m_pEnv );
+			Embree_FinishEnv( m_Cells[i].m_pEnv );
+			continue;
+		}
+#endif
 		m_Cells[i].m_pEnv->SetupAccelerationStructure();
+	}
 	if ( m_Cells.Count() > 1 )
 		Msg( "%d ray trace cells\n", m_Cells.Count() );
 }
@@ -183,10 +186,15 @@ void CTraceWorld::Trace4RaysCounted( const DVector &frame, const FourRays &rays,
 		t_pCurrentEnv = pEnv;
 		if ( m_Cells[0].m_pEmbree )
 		{
-			// Embree can offer a triangle more than once, the callback sees it once per ray
-			CCellTriangleCallback cellCallback( pCallback );
-			cellCallback.m_pIds = &m_Cells[0].m_WorldTriIds;
-			TraceCell( m_Cells[0], rays, TMin, TMax, &out->m_Result, skip_id, pCallback ? &cellCallback : NULL, bAnyHit );
+			if ( pCallback )
+			{
+				// Embree can offer a triangle more than once, the callback sees it once per ray
+				CCellTriangleCallback cellCallback( pCallback );
+				cellCallback.m_pIds = &m_Cells[0].m_WorldTriIds;
+				TraceCell( m_Cells[0], rays, TMin, TMax, &out->m_Result, skip_id, &cellCallback, bAnyHit );
+			}
+			else
+				TraceCell( m_Cells[0], rays, TMin, TMax, &out->m_Result, skip_id, NULL, bAnyHit );
 		}
 		else
 			pEnv->Trace4Rays( rays, TMin, TMax, &out->m_Result, skip_id, pCallback );
@@ -336,4 +344,55 @@ void CTraceWorld::TraceSingleRay( const DVector &frame, const Vector &start, con
 	out->HitDistance = SubFloat( r.m_Result.HitDistance, 0 );
 	out->ray_length = len;
 	out->surface_normal = r.m_Result.surface_normal.Vec( 0 );
+}
+
+bool CTraceWorld::TraceSkyOcclusion( const DVector &frame, const FourRays &rays, fltx4 TMin, fltx4 TMax, fltx4 *pOcclusion,
+	int32 skip_id, ITransparentTriangleCallback *pCallback )
+{
+#ifdef VRAD_EMBREE
+	if ( !g_bEmbree || m_Cells.Count() != 1 || !( m_Cells[0].m_Origin == frame ) )
+		return false;
+
+	if ( g_bGmxStats )
+	{
+		int active = TestSignSIMD( CmpLeSIMD( TMin, TMax ) );
+		Stats_Count( STATS_RAYS, ( active & 1 ) + ( ( active >> 1 ) & 1 ) + ( ( active >> 2 ) & 1 ) + ( ( active >> 3 ) & 1 ) );
+	}
+
+	Cell &cell = m_Cells[0];
+	t_pCurrentEnv = cell.m_pEnv;
+	if ( pCallback )
+	{
+		CCellTriangleCallback cellCallback( pCallback );
+		cellCallback.m_pIds = &cell.m_WorldTriIds;
+		Embree_TraceSky( cell.m_pEmbree, rays, TMin, TMax, pOcclusion, skip_id, &cellCallback );
+	}
+	else
+		Embree_TraceSky( cell.m_pEmbree, rays, TMin, TMax, pOcclusion, skip_id, NULL );
+	return true;
+#else
+	return false;
+#endif
+}
+
+bool CTraceWorld::UsesEmbreeStream( const DVector &frame ) const
+{
+	return g_bEmbree && m_Cells.Count() == 1 && m_Cells[0].m_Origin == frame;
+}
+
+void CTraceWorld::AddToEmbreeStream( EmbreeRayStream &s, const Vector &start, const Vector &end, RayTracingSingleResult *out )
+{
+#ifdef VRAD_EMBREE
+	if ( g_bGmxStats )
+		Stats_Count( STATS_RAYS, 1 );
+	Embree_AddToRayStream( m_Cells[0].m_pEmbree, s, start, end, out );
+#endif
+}
+
+void CTraceWorld::FinishEmbreeStream( EmbreeRayStream &s )
+{
+#ifdef VRAD_EMBREE
+	if ( m_Cells.Count() )
+		Embree_FinishRayStream( m_Cells[0].m_pEmbree, s );
+#endif
 }
