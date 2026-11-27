@@ -36,7 +36,7 @@ TEST(FastImpact, LeavesNormalSpeedsAlone)
 
 TEST(FastImpact, FinishesFastHeadOn)
 {
-	// the traced 67,520 in/s case: IVP left the centres closing at 1081 m/s
+	// head-on at 67,520 in/s, with IVP leaving the centres closing at 1081 m/s
 	std::array<ImpactBody, 2> before = {Box({-1715, 0, 0}), Box({1715, 0, 0})};
 	std::array<ImpactBody, 2> after = {Box({-540.5, 0, 0}, {0, 0, 900}), Box({540.5, 0, 0}, {0, 0, -900})};
 

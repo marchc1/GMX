@@ -5,7 +5,7 @@
 #include <string_view>
 
 // Tracks every entity (gmx::server::Entities) and keeps its double origin in step with vphysics.
-// With the launch option it also samples the code that writes m_vecAbsOrigin and logs it, as the work queue
+// With the launch option it also samples the code that writes m_vecAbsOrigin and logs it
 
 namespace gmx::server
 {

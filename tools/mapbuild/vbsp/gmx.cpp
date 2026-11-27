@@ -155,7 +155,7 @@ DVector BrushesLocalOrigin( int start, int end )
 }
 
 //-----------------------------------------------------------------------------
-// The stock lumps: narrowing from the double internals. A GMX writer replaces this
+// The stock lumps: narrowing from the double internals
 //-----------------------------------------------------------------------------
 CUtlVector<DBounds> g_NodeBoundsD;
 CUtlVector<DBounds> g_LeafBoundsD;
@@ -186,7 +186,7 @@ void NarrowShortBounds( const DVector &mins, const DVector &maxs, short *outMins
 }
 
 //-----------------------------------------------------------------------------
-// -gmxdump <file>: the double internals as text, for checking them (the far test)
+// -gmxdump <file>: the double internals as text, for checking them
 //-----------------------------------------------------------------------------
 char g_szGMXDump[MAX_PATH] = { 0 };
 
@@ -449,7 +449,7 @@ void WriteGMXBSP( const char *pFileName )
 	if ( !gmxbsp::Load( pFileName, map, &error ) )
 		Error( "GMX: can't read %s back: %s\n", pFileName, error.c_str() );
 
-	// -gmxcheck: the stock file widened and narrowed again, next to it, for bspdiff
+	// -gmxcheck: the stock file widened and narrowed again, next to it, to compare with the stock file
 	if ( g_bGMXCheck )
 	{
 		char narrowed[MAX_PATH];

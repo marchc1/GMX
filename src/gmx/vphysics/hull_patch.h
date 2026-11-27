@@ -9,7 +9,7 @@
 // the object's collision pairs and it falls through whatever it lands on.
 // This asks IVP's own reset to run early, once the total passes what vanilla can reach in 10 s.
 // That reset also takes what the hull moved off an empty synapse list's 1e10 "nothing to report": after 1e10 m of
-// travel in all, or in one jump, IVP looked for an event in an empty list and crashed. The empty list keeps its
+// travel in all, or in one jump, IVP looks for an event in an empty list and crashes. The empty list keeps its
 // 1e10, and longer jumps are made in steps
 
 namespace gmx::vphysics

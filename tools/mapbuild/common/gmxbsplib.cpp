@@ -1254,7 +1254,7 @@ namespace gmxbsp
 					return false;
 			}
 			if ( !m.stock[63].data.empty() )
-				return Fail( error, "DISP_MULTIBLEND (lump 63) isn't handled yet" );
+				return Fail( error, "DISP_MULTIBLEND (lump 63) isn't supported" );
 			// leafs first: the ambient samples are fractions of their boxes
 			if ( !WidenStockLump( m, LeafsLump, error ) )
 				return false;

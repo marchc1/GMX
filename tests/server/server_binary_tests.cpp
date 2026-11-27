@@ -1,12 +1,12 @@
-﻿#include "gmx/platform/windows/pe_image.h"
+#include "gmx/platform/windows/pe_image.h"
+#include "gmx/server/collision_property_patch.h"
 #include "gmx/server/constraint_sources_patch.h"
 #include "gmx/server/coord_limit_patch.h"
 #include "gmx/server/datadesc.h"
-#include "gmx/server/server_binary.h"
-#include "gmx/server/collision_property_patch.h"
+#include "gmx/server/explosions_patch.h"
 #include "gmx/server/movement_patch.h"
 #include "gmx/server/player_physics_patch.h"
-#include "gmx/server/explosions_patch.h"
+#include "gmx/server/server_binary.h"
 #include "gmx/server/simulation_patch.h"
 #include "gmx/server/transmit_patch.h"
 #include "gmx/server/weapons_patch.h"
@@ -90,7 +90,6 @@ TEST_F(ShippedServer, DataDescChecksTheFieldType)
 	EXPECT_FALSE(gmx::server::FindDataDescOffset(image_, "m_vecAbsOrigin", gmx::server::FieldType::Vector));
 	EXPECT_FALSE(gmx::server::FindDataDescOffset(image_, "m_gmxNoSuchField", gmx::server::FieldType::Vector));
 }
-
 
 TEST_F(ShippedServer, FindsWhereConstraintsAreMade)
 {

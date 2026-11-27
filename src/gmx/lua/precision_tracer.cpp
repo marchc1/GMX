@@ -1,4 +1,4 @@
-﻿#include "gmx/lua/precision_tracer.h"
+#include "gmx/lua/precision_tracer.h"
 
 #include "gmx/log.h"
 #include "gmx/lua/userdata.h"

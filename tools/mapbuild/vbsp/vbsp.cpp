@@ -1028,8 +1028,7 @@ void LoadPhysicsDLL( void )
 }
 
 
-// mathlib's _VectorNormalize, built with vbsp's /fp:precise. Our mathlib is /fp:fast, and MSVC 19.5x
-// turns its multiply by 1/len into a divide there. GMod's build (MSVC 14.29) multiplies
+// VectorNormalize the way GMod's vbsp does it, a multiply by 1/len. mathlib's, built /fp:fast, divides
 extern float (FASTCALL *pfVectorNormalize)(Vector& v);
 static float FASTCALL VectorNormalizeAsGMod( Vector &vec )
 {
@@ -1433,8 +1432,8 @@ int RunVBSP( int argc, char **argv )
 				"  -snapaxial   : Snap axial planes to integer coordinates.\n"
 				"  -block # #      : Control the grid size mins that vbsp chops the level on.\n"
 				"  -blocks # # # # : Enter the mins and maxs for the grid size vbsp uses.\n"
-				"  -blocksize #    : Control the size of each grid square that vbsp chops the level on.  Default is 1024.  "
-				"-dumpstaticprops: Dump static props to staticprop*.txt\n"
+				"  -blocksize #    : Control the size of each grid square that vbsp chops the level on.  Default is 1024.\n"
+				"  -dumpstaticprops: Dump static props to staticprop*.txt\n"
 				"  -dumpcollide    : Write files with collision info.\n"
 				"  -forceskyvis	   : Enable vis calculations in 3d skybox leaves\n"
 				"  -luxelscale #   : Scale all lightmaps by this amount (default: 1.0).\n"

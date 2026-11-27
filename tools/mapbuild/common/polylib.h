@@ -78,8 +78,8 @@ void TranslateWinding( winding_t *pWinding, const DVector &offset );
 void pw(winding_t *w);
 
 
-// GMX float bridge. Lets the stock float tool code call the double windings: planes and points go in
-// widened, results come out narrowed. Delete this block once a tool is converted and fix what breaks.
+// Float bridge for float tool code: planes and points go in widened, results come out narrowed.
+// A tool in double defines POLYLIB_NO_FLOAT_BRIDGE.
 #ifndef POLYLIB_NO_FLOAT_BRIDGE
 
 inline void WindingCenter( winding_t *w, Vector &center )

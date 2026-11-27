@@ -6,7 +6,7 @@
 
 // The engine's PVS comes from the map's BSP. Outside the map there's nothing to block a view, but stock puts every
 // point out there in solid, which sees nothing and is seen by nothing. AI looks for a player in its PVS to decide
-// how often to think, so far NPCs thought less often than near ones.
+// how often to think, so far NPCs would think less often than near ones.
 // Outside the map's bounds is open space: in the world, a point or box there in every PVS, and a cluster asked for
 // from out there sees everything.
 // In a query frame the points given are relative to it, and go to the BSP as world.

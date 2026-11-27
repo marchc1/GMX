@@ -1652,7 +1652,7 @@ ChunkFileResult_t CMapFile::LoadEntityCallback(CChunkFile *pFile, int nParam)
 		//
 		const char *pClassName = ValueForKey( mapent, "classname" );
 
-		// GMod's vbsp stamps worldspawn with "vbsp_exe" "gmod_64" and its build date
+		// GMod's vbsp stamps worldspawn with "vbsp_exe" "gmod_64" and its build date. This one is "gmx_64"
 		if ( !strcmp( "worldspawn", pClassName ) )
 		{
 			SetKeyValue( mapent, "vbsp_exe", "gmx_64" );

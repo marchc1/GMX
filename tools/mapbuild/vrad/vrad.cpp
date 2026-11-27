@@ -2214,7 +2214,6 @@ void VRAD_LoadBSP( char const *pFilename )
 		g_pFaces = dfaces;
 	}
 
-
 	ComputeFaceFrames();
 
 	ParseEntities ();
@@ -2436,7 +2435,7 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 		}
 		else if ( !Q_stricmp( argv[i], "-gmx_offset" ) )
 		{
-			// test harness, not in the usage: lights the BSP moved by this, in double. Output is in BSP coordinates
+			// for testing, not in the usage: lights the BSP moved by this, in double. Output is in BSP coordinates
 			if ( i + 3 < argc )
 			{
 				g_vWorldOffset.Init( atof( argv[i+1] ), atof( argv[i+2] ), atof( argv[i+3] ) );
@@ -2880,8 +2879,8 @@ void PrintUsage( int argc, char **argv )
 		"  -maxdispsamplesize #: Set max displacement sample size (default: 512).\n"
 		"  -softsun <n>    : Treat the sun as an area light source of size <n> degrees."
 		"                    Produces soft shadows.\n"
-		"  -SunSamplesAreaLight # : Set max number of samples from the light_enviroment. Makes lighting better at cost of compile speed. (default: 30).\n"
 		"                    Recommended values are between 0 and 5. Default is 0.\n"
+		"  -SunSamplesAreaLight # : Set max number of samples from the light_environment. Makes lighting better at cost of compile speed. (default: 30).\n"
 		"  -FullMinidumps  : Write large minidumps on crash.\n"
 		"  -chop           : Smallest number of luxel widths for a bounce patch, used on edges\n"
 		"  -maxchop		   : Coarsest allowed number of luxel widths for a patch, used in face interiors\n"
@@ -2896,10 +2895,10 @@ void PrintUsage( int argc, char **argv )
 		"  -textureshadows : Allows texture alpha channels to block light - rays intersecting alpha surfaces will sample the texture\n"
 		"  -noskyboxrecurse : Turn off recursion into 3d skybox (skybox shadows on world)\n"
 		"  -nossprops      : Globally disable self-shadowing on static props\n"
-		"  -softenCosine      : If applied, makes the lighting more soft.\n"
-		"  -bounceFromNamed   : If applied, indirect lighting is also applied from named lights.\n"
-		"  -AmbientFromLeafCenters   : Samples ambient lighting from the center of the leaf instead of random points.\n"
-		"  -LeafAmbientSampleReduction   <float> : Tries to reduce number of ambient cube samples in each leaf by given amount. Expects a percent as a float [0-1] range.\n"
+		"  -softenCosine   : If applied, makes the lighting more soft.\n"
+		"  -bounceFromNamed : If applied, indirect lighting is also applied from named lights.\n"
+		"  -AmbientFromLeafCenters : Samples ambient lighting from the center of the leaf instead of random points.\n"
+		"  -LeafAmbientSampleReduction <float> : Tries to reduce number of ambient cube samples in each leaf by given amount. Expects a percent as a float [0-1] range.\n"
 		"\n"
 		);
 }

@@ -1,4 +1,4 @@
-// patch-7's bspfile.h with the limits GMod's x64 vbsp uses. See tools/mapbuild/GMOD_CHANGES.md
+// patch-7's bspfile.h with the limits GMod's x64 vbsp uses
 //========= Copyright Valve Corporation, All rights reserved. ============//
 //
 // Purpose: Defines and structures for the BSP file format.

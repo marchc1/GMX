@@ -39,7 +39,6 @@ namespace gmx::client
 		constexpr std::size_t RenderOriginDisplacement = 21;
 		constexpr std::size_t CalcAbsoluteCall = 31;
 		constexpr std::size_t AbsOriginDisplacement = 39;
-		// CalcAbsolutePosition: the move parent's handle, against INVALID_EHANDLE_INDEX
 		// C_BaseEntity::InitPredictable: once, m_pOriginalData and then the m_pIntermediateData[] it allocates
 		constexpr const char* PredictionDataPattern =
 			"48 83 BB ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? 48 8B 03 B2 01 48 8B CB FF 90 ?? ?? ?? ?? 33 FF 48 39 BB";
@@ -59,6 +58,7 @@ namespace gmx::client
 			"48 83 EC 28 48 8B 05 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? 48 89 5C 24 30 48 89 6C 24 38 33 ED "
 			"48 89 74 24 40 48 89 7C 24 48 4C 89 74 24 20 44 8B F5 39 68 10 0F 8E ?? ?? ?? ?? 0F 1F 44 00 00 "
 			"48 8B 00 41 8B CE 48 8B 3C C8 48 8B 0D";
+		// CalcAbsolutePosition: the move parent's handle, against INVALID_EHANDLE_INDEX
 		constexpr const char* MoveParentPattern = "41 8B 86 ?? ?? ?? ?? 83 F8 FF";
 		constexpr std::size_t MoveParentDisplacement = 3;
 

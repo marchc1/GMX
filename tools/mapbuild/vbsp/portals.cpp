@@ -340,7 +340,7 @@ void MakeHeadnodePortals (tree_t *tree)
 			ChopWindingInPlace (&portals[i]->winding, bplanes[j].normal, bplanes[j].dist - bplanes[j].normal.Dot( origin ), ON_EPSILON);
 			if ( !portals[i]->winding )
 			{
-				Error( "MakeHeadnodePortals winding became null. Cannot conitnue. Malformed VMF?\n" );
+				Error( "MakeHeadnodePortals winding became null. Cannot continue. Malformed VMF?\n" );
 			}
 		}
 		if ( !IsZeroVector( origin ) )
@@ -615,7 +615,7 @@ void MakeTreePortals_r (node_t *node)
 				dtexdata_t *pTexData = GetTexData( pTexInfo->texdata );
 				pMatName = TexDataStringTable_GetString( pTexData->nameStringTableID );
 			}
-			Vector point = ToVector( node->portals->winding->p[0] );	// a message
+			Vector point = ToVector( node->portals->winding->p[0] );
 			Warning("WARNING: BSP node with unbounded volume (material: %s, near %s)\n", pMatName, VecToString(point) );
 			break;
 		}

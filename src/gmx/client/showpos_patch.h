@@ -3,7 +3,7 @@
 #include "gmx/patching/patch.h"
 
 // cl_showpos prints the local player's origin as the client has it: relative to the client frame
-// (client/client_frame_patch.h). Its line is drawn with the world position instead, as GarrysModLargeMaps did
+// (client/client_frame_patch.h). Its line is drawn with the world position instead
 
 namespace gmx::client
 {

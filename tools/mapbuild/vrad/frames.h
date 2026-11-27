@@ -9,7 +9,7 @@
 
 const double FRAME_SIZE = 65536.0;
 
-// the -gmx_offset test harness moves the whole BSP by this, in double, as it's loaded
+// -gmx_offset moves the whole BSP by this, in double, as it's loaded
 extern DVector g_vWorldOffset;
 extern bool g_bWorldOffset;
 

@@ -3,3 +3,4 @@
 /.vs/
 CMakeUserPresets.json
 __pycache__/
+build.local.ps1

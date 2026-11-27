@@ -89,7 +89,7 @@ inline bool SideHasCubemapAndWasntManuallyReferenced( int iSide )
 DVector s_CubemapOriginsD[MAX_MAP_CUBEMAPSAMPLES];
 
 // The origin a cubemap's textures and patched materials are named by. With -gmx it's the double
-// origin rounded half away from zero (gmxbsp.CUBEMAP_NAMING), past +-2^31 too. Stock's ints otherwise
+// origin rounded half away from zero, past +-2^31 too. Stock's ints otherwise
 static void CubemapNameOrigin( int cubemapID, long long origin[3] )
 {
 	for ( int k = 0; k < 3; k++ )

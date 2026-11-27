@@ -7,8 +7,7 @@
 #include <chrono>
 #include <cstdio>
 
-// GMX's Vector in a real LuaJIT state from the game's lua_shared.dll. The full stock comparison is done in game;
-// this covers the precision rules and the layout handling
+// GMX's Vector in a real LuaJIT state from the game's lua_shared.dll: the precision rules and the layout handling
 
 using gmx::tests::LuaHarness;
 namespace lua = gmx::lua;
@@ -28,7 +27,7 @@ namespace
 		return 0;
 	}
 
-	/// A Vector the way the game made them before GMX: 0x20 bytes, floats only
+	/// A stock Vector: 0x20 bytes, floats only
 	int StockVector(lua::lua_State* L)
 	{
 		const auto& api = *lua::LoadedApi();
@@ -137,4 +136,3 @@ TEST_F(VectorLibrary, DISABLED_Speed)
 		time("local a, n = Vector(1, 2, 3), 0 for i = 1, 1000000 do n = n + a.x + a.y + a.z end"),
 		time("local a, s = Vector(), Vector(0.5, 0.25, 0.125) for i = 1, 1000000 do a:Add(s) a:Mul(0.5) end"));
 }
-

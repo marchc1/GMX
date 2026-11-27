@@ -7,7 +7,7 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 if(NOT WIN32)
-	message(FATAL_ERROR "The Linux platform layer isn't written yet")
+	message(FATAL_ERROR "GMX has no Linux platform layer, so it only builds for Windows")
 endif()
 
 set(CMAKE_CXX_STANDARD 23)

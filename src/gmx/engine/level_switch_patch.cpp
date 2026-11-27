@@ -205,7 +205,6 @@ namespace gmx::engine
 		if (!detour)
 			return std::unexpected(detour.error());
 		state.original = detour->Original<SpawnServerFn>();
-		// the switch itself
 		if (auto enabled = detour->EnableAlways(); !enabled)
 			return enabled;
 		state.detour = std::move(*detour);

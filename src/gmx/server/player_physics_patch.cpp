@@ -1,4 +1,4 @@
-﻿#include "gmx/server/player_physics_patch.h"
+#include "gmx/server/player_physics_patch.h"
 
 #include "gmx/engine/double_queries.h"
 #include "gmx/hooking/detour.h"

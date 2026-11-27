@@ -7,7 +7,7 @@ namespace gmx
 	enum class Host
 	{
 		Dedicated,
-		/// The game client. Only what's built for it so far: Step 7 adds the rest
+		/// The game client
 		Client,
 	};
 

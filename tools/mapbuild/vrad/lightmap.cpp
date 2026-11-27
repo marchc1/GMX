@@ -1676,8 +1676,7 @@ void ExportDirectLightsToWorldLights()
 		wl->cluster	= dl->light.cluster;
 		wl->type	= dl->light.type;
 		wl->style	= dl->light.style;
-		// the one place a position is narrowed for the stock lumps, back in BSP coordinates.
-		// A GMX writer would take m_vWorldOrigin instead
+		// the one place a position is narrowed for the stock lumps, back in BSP coordinates
 		wl->origin = ToVector( dl->m_vWorldOrigin - g_vWorldOffset );
 		g_WorldLightOrigins.AddToTail( dl->m_vWorldOrigin );
 		// FIXME: why does vrad want 0 to 255 and not 0 to 1??

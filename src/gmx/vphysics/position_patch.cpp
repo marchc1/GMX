@@ -1,4 +1,4 @@
-﻿#include "gmx/vphysics/position_patch.h"
+#include "gmx/vphysics/position_patch.h"
 
 #include "gmx/engine/double_queries.h"
 #include "gmx/hooking/detour.h"
@@ -185,6 +185,7 @@ namespace gmx::vphysics
 			position[1] = relative.y;
 			position[2] = relative.z;
 		}
+
 		/// In a frame the point is relative to it. These only use the point minus the core's position
 		template <class Call>
 		void CoreInFrame(void* object, Call call)

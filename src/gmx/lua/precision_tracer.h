@@ -12,8 +12,6 @@
 // tables, and counts per function:
 //   in:  a Vector holding more than its floats went into a stock function, which only reads the floats
 //   out: a stock function returned a far Vector (directly or in a table) that only has its floats
-// The counts rank what to convert next, like the m_vecAbsOrigin writer log does for C++
-
 namespace gmx::lua
 {
 	inline constexpr std::string_view TraceLuaOption = "-gmx_trace_lua";

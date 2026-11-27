@@ -1,4 +1,4 @@
-﻿#include "gmx/vphysics/shadow_patch.h"
+#include "gmx/vphysics/shadow_patch.h"
 
 #include "gmx/engine/double_queries.h"
 #include "gmx/hooking/detour.h"

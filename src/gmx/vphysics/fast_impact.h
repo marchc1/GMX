@@ -29,8 +29,7 @@ namespace gmx::vphysics
 	};
 
 	/// How far the centres may still close in one PSI after IVP's solve, in radii of the smaller movable body.
-	/// Measured: small props head-on at the stock 4000 in/s limit reach about 3.7 and IVP copes; 64 in boxes at
-	/// 20000 in/s reach 5.3 and still bounce; a 32 in box into a static slab at 20000 in/s reaches 7.4 and goes through
+	/// Hits at stock speeds stay under it
 	inline constexpr double FastApproachRadii = 5.0;
 
 	/// m/s. Two bodies head-on at the stock 4000 in/s server limit. Nothing below this changes.

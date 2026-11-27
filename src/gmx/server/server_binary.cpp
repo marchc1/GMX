@@ -111,90 +111,89 @@ namespace gmx::server
 
 	namespace
 	{
-	std::expected<ServerBinary, std::string> Search(const ModuleImage& image)
-	{
-		auto entityList = platform::FindVTable(image, "CGlobalEntityList");
-		if (!entityList)
-			return std::unexpected(entityList.error());
-		auto gameDll = platform::FindVTable(image, "CServerGameDLL");
-		if (!gameDll)
-			return std::unexpected(gameDll.error());
+		std::expected<ServerBinary, std::string> Search(const ModuleImage& image)
+		{
+			auto entityList = platform::FindVTable(image, "CGlobalEntityList");
+			if (!entityList)
+				return std::unexpected(entityList.error());
+			auto gameDll = platform::FindVTable(image, "CServerGameDLL");
+			if (!gameDll)
+				return std::unexpected(gameDll.error());
 
-		ServerBinary binary;
+			ServerBinary binary;
 
-		auto onAdd = VirtualAt(image, *entityList, OnAddEntitySlot, OnAddEntityPattern, "CGlobalEntityList::OnAddEntity");
-		if (!onAdd)
-			return std::unexpected(onAdd.error());
-		auto onRemove = VirtualAt(image, *entityList, OnRemoveEntitySlot, OnRemoveEntityPattern, "CGlobalEntityList::OnRemoveEntity");
-		if (!onRemove)
-			return std::unexpected(onRemove.error());
-		auto gameFrame = VirtualAt(image, *gameDll, GameFrameSlot, GameFramePattern, "CServerGameDLL::GameFrame");
-		if (!gameFrame)
-			return std::unexpected(gameFrame.error());
+			auto onAdd = VirtualAt(image, *entityList, OnAddEntitySlot, OnAddEntityPattern, "CGlobalEntityList::OnAddEntity");
+			if (!onAdd)
+				return std::unexpected(onAdd.error());
+			auto onRemove = VirtualAt(image, *entityList, OnRemoveEntitySlot, OnRemoveEntityPattern, "CGlobalEntityList::OnRemoveEntity");
+			if (!onRemove)
+				return std::unexpected(onRemove.error());
+			auto gameFrame = VirtualAt(image, *gameDll, GameFrameSlot, GameFramePattern, "CServerGameDLL::GameFrame");
+			if (!gameFrame)
+				return std::unexpected(gameFrame.error());
 
-		binary.onAddEntity = *onAdd;
-		binary.onRemoveEntity = *onRemove;
-		binary.gameFrame = *gameFrame;
+			binary.onAddEntity = *onAdd;
+			binary.onRemoveEntity = *onRemove;
+			binary.gameFrame = *gameFrame;
 
-		// the byte after each pattern's `call [rax + slot]`
-		auto addSlot = ReadAt<std::uint8_t>(*onAdd + Signature::Parse(OnAddEntityPattern)->Size());
-		auto removeSlot = ReadAt<std::uint8_t>(*onRemove + Signature::Parse(OnRemoveEntityPattern)->Size());
-		if (addSlot != removeSlot)
-			return std::unexpected(std::format("GetBaseEntity is slot {:#x} in OnAddEntity but {:#x} in OnRemoveEntity", addSlot, removeSlot));
-		binary.getBaseEntitySlot = addSlot;
+			// the byte after each pattern's `call [rax + slot]`
+			auto addSlot = ReadAt<std::uint8_t>(*onAdd + Signature::Parse(OnAddEntityPattern)->Size());
+			auto removeSlot = ReadAt<std::uint8_t>(*onRemove + Signature::Parse(OnRemoveEntityPattern)->Size());
+			if (addSlot != removeSlot)
+				return std::unexpected(std::format("GetBaseEntity is slot {:#x} in OnAddEntity but {:#x} in OnRemoveEntity", addSlot, removeSlot));
+			binary.getBaseEntitySlot = addSlot;
 
-		auto absOrigin = FindDataDescOffset(image, "m_vecAbsOrigin", FieldType::PositionVector);
-		if (!absOrigin)
-			return std::unexpected(std::format("CBaseEntity::m_vecAbsOrigin: {}", absOrigin.error()));
-		binary.absOriginOffset = *absOrigin;
+			auto absOrigin = FindDataDescOffset(image, "m_vecAbsOrigin", FieldType::PositionVector);
+			if (!absOrigin)
+				return std::unexpected(std::format("CBaseEntity::m_vecAbsOrigin: {}", absOrigin.error()));
+			binary.absOriginOffset = *absOrigin;
 
-		auto physicsObject = FindDataDescOffset(image, "m_pPhysicsObject", FieldType::Custom);
-		if (!physicsObject)
-			return std::unexpected(std::format("CBaseEntity::m_pPhysicsObject: {}", physicsObject.error()));
-		binary.physicsObjectOffset = *physicsObject;
+			auto physicsObject = FindDataDescOffset(image, "m_pPhysicsObject", FieldType::Custom);
+			if (!physicsObject)
+				return std::unexpected(std::format("CBaseEntity::m_pPhysicsObject: {}", physicsObject.error()));
+			binary.physicsObjectOffset = *physicsObject;
 
-		auto moveType = FindDataDescOffset(image, "m_MoveType", FieldType::Unchecked);
-		if (!moveType)
-			return std::unexpected(std::format("CBaseEntity::m_MoveType: {}", moveType.error()));
-		binary.moveTypeOffset = *moveType;
+			auto moveType = FindDataDescOffset(image, "m_MoveType", FieldType::Unchecked);
+			if (!moveType)
+				return std::unexpected(std::format("CBaseEntity::m_MoveType: {}", moveType.error()));
+			binary.moveTypeOffset = *moveType;
 
-		auto engineFlags = FindDataDescOffset(image, "m_iEFlags", FieldType::Integer);
-		if (!engineFlags)
-			return std::unexpected(std::format("CBaseEntity::m_iEFlags: {}", engineFlags.error()));
-		binary.engineFlagsOffset = *engineFlags;
+			auto engineFlags = FindDataDescOffset(image, "m_iEFlags", FieldType::Integer);
+			if (!engineFlags)
+				return std::unexpected(std::format("CBaseEntity::m_iEFlags: {}", engineFlags.error()));
+			binary.engineFlagsOffset = *engineFlags;
 
-		auto coordinateFrame = FindDataDescOffset(image, "m_rgflCoordinateFrame", FieldType::Unchecked);
-		if (!coordinateFrame)
-			return std::unexpected(std::format("CBaseEntity::m_rgflCoordinateFrame: {}", coordinateFrame.error()));
-		binary.coordinateFrameOffset = *coordinateFrame;
+			auto coordinateFrame = FindDataDescOffset(image, "m_rgflCoordinateFrame", FieldType::Unchecked);
+			if (!coordinateFrame)
+				return std::unexpected(std::format("CBaseEntity::m_rgflCoordinateFrame: {}", coordinateFrame.error()));
+			binary.coordinateFrameOffset = *coordinateFrame;
 
-		auto localOrigin = FindDataDescOffset(image, "m_vecOrigin", FieldType::Vector);
-		if (!localOrigin)
-			return std::unexpected(std::format("CBaseEntity::m_vecOrigin: {}", localOrigin.error()));
-		binary.localOriginOffset = *localOrigin;
+			auto localOrigin = FindDataDescOffset(image, "m_vecOrigin", FieldType::Vector);
+			if (!localOrigin)
+				return std::unexpected(std::format("CBaseEntity::m_vecOrigin: {}", localOrigin.error()));
+			binary.localOriginOffset = *localOrigin;
 
-		auto moveParent = FindDataDescOffset(image, "m_hMoveParent", FieldType::Unchecked);
-		if (!moveParent)
-			return std::unexpected(std::format("CBaseEntity::m_hMoveParent: {}", moveParent.error()));
-		binary.moveParentOffset = *moveParent;
+			auto moveParent = FindDataDescOffset(image, "m_hMoveParent", FieldType::Unchecked);
+			if (!moveParent)
+				return std::unexpected(std::format("CBaseEntity::m_hMoveParent: {}", moveParent.error()));
+			binary.moveParentOffset = *moveParent;
 
-		auto initLuaClasses = FindUniqueIn(image.code, InitLuaClassesPattern, "InitLuaClasses");
-		if (!initLuaClasses)
-			return std::unexpected(initLuaClasses.error());
-		if (!ReferencesString(image, *initLuaClasses, InitLuaClassesError))
-			return std::unexpected("InitLuaClasses doesn't report class errors as expected");
-		binary.initLuaClasses = *initLuaClasses;
-		binary.luaInterfaceGlobal = RelativeTarget(*initLuaClasses + Signature::Parse(InitLuaClassesPattern)->Size());
+			auto initLuaClasses = FindUniqueIn(image.code, InitLuaClassesPattern, "InitLuaClasses");
+			if (!initLuaClasses)
+				return std::unexpected(initLuaClasses.error());
+			if (!ReferencesString(image, *initLuaClasses, InitLuaClassesError))
+				return std::unexpected("InitLuaClasses doesn't report class errors as expected");
+			binary.initLuaClasses = *initLuaClasses;
+			binary.luaInterfaceGlobal = RelativeTarget(*initLuaClasses + Signature::Parse(InitLuaClassesPattern)->Size());
 
-		auto vphysicsUpdate = FindUniqueIn(image.code, VPhysicsUpdatePattern, "CBaseEntity::VPhysicsUpdate");
-		if (!vphysicsUpdate)
-			return std::unexpected(vphysicsUpdate.error());
-		if (!ReferencesString(image, *vphysicsUpdate, VPhysicsUpdateWarning))
-			return std::unexpected("CBaseEntity::VPhysicsUpdate doesn't warn about vphysics positions as expected");
-		binary.vphysicsUpdate = *vphysicsUpdate;
+			auto vphysicsUpdate = FindUniqueIn(image.code, VPhysicsUpdatePattern, "CBaseEntity::VPhysicsUpdate");
+			if (!vphysicsUpdate)
+				return std::unexpected(vphysicsUpdate.error());
+			if (!ReferencesString(image, *vphysicsUpdate, VPhysicsUpdateWarning))
+				return std::unexpected("CBaseEntity::VPhysicsUpdate doesn't warn about vphysics positions as expected");
+			binary.vphysicsUpdate = *vphysicsUpdate;
 
-
-		return binary;
-	}
+			return binary;
+		}
 	}
 }
