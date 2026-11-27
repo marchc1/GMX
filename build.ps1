@@ -17,6 +17,10 @@ if (-not $vs) { throw "No Visual Studio install with the x64 C++ tools found" }
 Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll" -ErrorAction Stop
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64" | Out-Null
 
+# Machine paths (GMX_DEDICATED_DIR, GMX_CLIENT_DIR) as environment variables, kept out of the repo
+$local = Join-Path $PSScriptRoot "build.local.ps1"
+if (Test-Path $local) { . $local }
+
 # VS ships a newer cmake and ninja than whatever is on PATH
 $env:PATH = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin;$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;$env:PATH"
 
