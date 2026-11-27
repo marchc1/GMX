@@ -25,8 +25,7 @@ mb_tool(vrad_dll)
 target_compile_definitions(vrad_dll PRIVATE VRAD DLLNAME=vrad_dll _USRDLL)
 target_link_libraries(vrad_dll PRIVATE mb_raytrace mb_vtf mb_bitmap)
 
-# -embree: Intel Embree 4 as a second ray tracer. Intel's prebuilt Windows release: building Embree from source with
-# MSVC takes the best part of an hour (its curve intersectors build whatever geometry is switched off)
+# -embree: Intel Embree 4 as a second ray tracer, from Intel's prebuilt Windows release
 option(GMX_MAPTOOLS_EMBREE "Build vrad's -embree ray tracer (Embree 4)" ON)
 if(GMX_MAPTOOLS_EMBREE)
 	include(FetchContent)

@@ -62,6 +62,6 @@ private:
 
 extern CTraceWorld g_TraceWorld;
 
-// -embree, -embree1 (trace_embree.h)
+// -embree, and -embree1 for one rtcIntersect1/rtcOccluded1 per ray instead of the 4-wide calls (trace_embree.h)
 extern bool g_bEmbree;
 extern bool g_bEmbreeSingle;

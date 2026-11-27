@@ -5,9 +5,6 @@
 
 #include "raytrace.h"
 
-// g_bEmbree is -embree. g_bEmbreeSingle is -embree1: one rtcIntersect1/rtcOccluded1 per ray instead of the
-// 4-wide calls
-
 struct EmbreeCell;
 
 // call before pEnv->SetupAccelerationStructure(), while the env still has its triangle vertices
@@ -18,5 +15,3 @@ void Embree_FreeCell( EmbreeCell *pCell );
 // before TMax (HitIds 0, HitDistance 0). pCallback sees each candidate hit on a transparent triangle.
 void Embree_Trace4Rays( EmbreeCell *pCell, const FourRays &rays, fltx4 TMin, fltx4 TMax, RayTracingResult *out,
 	int32 skip_id, ITransparentTriangleCallback *pCallback, bool bAnyHit );
-
-bool Embree_Available();

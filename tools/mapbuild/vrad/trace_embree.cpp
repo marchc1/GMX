@@ -34,11 +34,6 @@ static RTCDevice Device()
 	return s_Device;
 }
 
-bool Embree_Available()
-{
-	return true;
-}
-
 EmbreeCell *Embree_BuildCell( RayTracingEnvironment *pEnv )
 {
 	EmbreeCell *pCell = new EmbreeCell;
