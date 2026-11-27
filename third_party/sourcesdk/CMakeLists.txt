@@ -3,7 +3,7 @@ include(FetchContent)
 
 FetchContent_Declare(
 	sourcesdk
-	URL https://github.com/RaphaelIT7/sourcesdk-minimal/archive/b20f9998cc4ef19631d66ade8bcdf26f89198555.tar.gz
+	URL https://github.com/RaphaelIT7/sourcesdk-minimal/archive/2bccbc378d9d6f3e85d3702e1b3d9a0fd90046ca.tar.gz
 	SOURCE_SUBDIR do-not-use-upstream-build
 )
 FetchContent_MakeAvailable(sourcesdk)
