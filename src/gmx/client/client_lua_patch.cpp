@@ -21,6 +21,7 @@
 #include <format>
 #include <optional>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace gmx::client
@@ -86,6 +87,7 @@ namespace gmx::client
 			{"CLuaEmitter", "GetPos", Gives(At(1))},
 			{"CLuaParticle", "SetPos", Takes(At(2))},
 			{"CLuaParticle", "GetPos", Gives(At(1))},
+			{"CNewParticleEffect", "SetSortOrigin", Takes(At(2))},
 			{"ProjectedTexture", "SetPos", Takes(At(2))},
 			{"ProjectedTexture", "GetPos", Gives(At(1))},
 			{"CEffectData", "SetOrigin", Takes(At(2))},
@@ -121,6 +123,9 @@ namespace gmx::client
 			{"ents", "FindInCone", Takes(At(1))},
 			{"ents", "FindAlongRay", Takes(At(1) | At(2))},
 			{"sound", "Play", Takes(At(2))},
+			{"util", "ParticleTracer", Takes(At(2) | At(3))},
+			{"util", "ParticleTracerEx", Takes(At(2) | At(3))},
+			{nullptr, "ParticleEffect", Takes(At(2))},
 			{nullptr, "EyePos", Gives(At(1))},
 			{nullptr, "ParticleEmitter", Takes(At(1))},
 			{nullptr, "EmitSound", Takes(At(2))},
@@ -272,6 +277,62 @@ namespace gmx::client
 			return results;
 		}
 
+		/// Where each particle effect Lua made is, in world space, by its userdata
+		std::unordered_map<const void*, math::Vector3d>& EffectOrigins()
+		{
+			static std::unordered_map<const void*, math::Vector3d> origins;
+			return origins;
+		}
+
+		constexpr std::size_t MaxEffectOrigins = 4096;
+
+		void RememberEffect(const void* effect, const math::Vector3d& origin)
+		{
+			auto& origins = EffectOrigins();
+			if (origins.size() >= MaxEffectOrigins)
+				origins.clear();
+			origins[effect] = origin;
+		}
+
+		/// CreateParticleSystemNoEntity(name, pos, ang)
+		int CreateEffectWrapper(lua::lua_State* L)
+		{
+			const auto& api = wrapping::Lua();
+			auto frame = Moved();
+			auto position = frame ? wrapping::VectorArgument(L, 2) : std::nullopt;
+			if (position)
+				wrapping::ReplaceVector(L, 2, *position - *frame);
+			int results = wrapping::CallOriginal(L);
+			if (position && results >= 1 && api.type(L, 1) == lua::Userdata)
+				RememberEffect(api.topointer(L, 1), *position);
+			return results;
+		}
+
+		/// CNewParticleEffect:SetControlPoint(id, value). Control point 0 is where the effect is. The others hold positions
+		/// or plain data (colours, sizes): one nearer the effect than the world's origin is a position
+		int SetControlPointWrapper(lua::lua_State* L)
+		{
+			const auto& api = wrapping::Lua();
+			auto frame = Moved();
+			auto value = frame ? wrapping::VectorArgument(L, 3) : std::nullopt;
+			if (!value)
+				return wrapping::CallOriginal(L);
+			const void* effect = api.topointer(L, 1);
+			bool position = true;
+			if (api.tonumber(L, 2) == 0.0)
+				RememberEffect(effect, *value);
+			else
+			{
+				const auto& origins = EffectOrigins();
+				auto found = origins.find(effect);
+				auto anchor = found != origins.end() ? found->second : *frame;
+				position = math::LengthSqr(*value - anchor) < math::LengthSqr(*value);
+			}
+			if (position)
+				wrapping::ReplaceVector(L, 3, *value - *frame);
+			return wrapping::CallOriginal(L);
+		}
+
 		/// Per thread, what each call into Lua still has to convert on its way out
 		thread_local std::vector<const HookSpec*> calls;
 
@@ -399,6 +460,16 @@ namespace gmx::client
 					Log::Warning("client lua: not wrapped: {}", wrapped.error());
 					++missing;
 				}
+			}
+			if (auto wrapped = wrapping::WrapGlobalWith(*api, L, "CreateParticleSystemNoEntity", &CreateEffectWrapper, nullptr); !wrapped)
+			{
+				Log::Warning("client lua: not wrapped: {}", wrapped.error());
+				++missing;
+			}
+			if (auto wrapped = wrapping::WrapWith(*api, L, "CNewParticleEffect", "SetControlPoint", &SetControlPointWrapper, nullptr); !wrapped)
+			{
+				Log::Warning("client lua: not wrapped: {}", wrapped.error());
+				++missing;
 			}
 			if (auto net = lua::InstallWideNetVectors(*api, L); !net)
 			{
