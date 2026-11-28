@@ -18,4 +18,7 @@ namespace gmx::engine
 
 	/// Outside the map's bounds, where there's no world
 	bool OutsideMap(const partition::Bounds& box);
+
+	/// Outside the map, or on a GMX world outside its island's interior: where its sky walls were is open too
+	bool InOpenSpace(const math::Vector3d& point);
 }

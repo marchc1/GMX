@@ -122,15 +122,6 @@ namespace gmx::engine
 			return v.x == 0.0 && v.y == 0.0 && v.z == 0.0;
 		}
 
-		/// Outside the map, or in a GMX world outside its island: where the island's sky walls were is open too
-		bool InOpenSpace(const math::Vector3d& point)
-		{
-			if (OutsideMap({point, point}))
-				return true;
-			auto world = world::CurrentWorld();
-			return world && !partition::Contains(world->interior, point);
-		}
-
 		/// The frame this thread's points are in, if they aren't world
 		std::optional<math::Vector3d> Frame()
 		{
@@ -237,7 +228,9 @@ namespace gmx::engine
 			bool more = true;
 			if (partition::Overlaps(world, *map))
 				more = original(*frame);
-			if (more && !FullyInside(world, *map))
+			// a GMX world's island ends at its sky walls: their leaves are solid, and never drawn
+			auto island = world::CurrentWorld();
+			if (more && !FullyInside(world, island ? island->interior : *map))
 				more = EnumerateOpenLeaf(enumerator, context);
 			return more;
 		}
@@ -322,10 +315,11 @@ namespace gmx::engine
 			bool far = !IsZero(*frame);
 			if (!far)
 			{
-				// from inside the map it's stock, the 3D skybox's view included: that one is always inside
+				// from inside a stock map it's stock, the 3D skybox's view included: that one is always inside.
+				// A GMX world's island is open all around, so what's out there is in view from inside it too
 				using ViewOriginFn = const float* (*)(void* self);
 				auto view = DoubleAt((*reinterpret_cast<ViewOriginFn**>(self))[ViewOriginSlot](self));
-				if (!InOpenSpace(view))
+				if (!world::CurrentWorld() && !InOpenSpace(view))
 					return;
 				if (std::find(leaves, leaves + count, static_cast<std::uint16_t>(open)) != leaves + count)
 					return;

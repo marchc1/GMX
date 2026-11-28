@@ -64,4 +64,12 @@ namespace gmx::engine
 		auto map = MapBounds();
 		return map && !partition::Overlaps(box, *map);
 	}
+
+	bool InOpenSpace(const math::Vector3d& point)
+	{
+		if (OutsideMap({point, point}))
+			return true;
+		auto world = world::CurrentWorld();
+		return world && !partition::Contains(world->interior, point);
+	}
 }

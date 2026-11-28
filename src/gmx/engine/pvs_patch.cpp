@@ -1,6 +1,7 @@
 #include "gmx/engine/pvs_patch.h"
 
 #include "gmx/engine/double_queries.h"
+#include "gmx/engine/map_bounds.h"
 #include "gmx/engine/partition_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/memory/code.h"
@@ -75,15 +76,7 @@ namespace gmx::engine
 
 		bool Outside(const math::Vector3d& point)
 		{
-			auto map = MapBounds();
-			if (!map)
-				return false;
-			for (int i = 0; i < 3; ++i)
-			{
-				if (point[i] < map->min[i] || point[i] > map->max[i])
-					return true;
-			}
-			return false;
+			return InOpenSpace(point);
 		}
 
 		bool Outside(const float* point)

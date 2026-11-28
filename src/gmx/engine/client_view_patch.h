@@ -9,7 +9,8 @@
 // Outside the map's bounds there's no world, but stock puts everything out there in solid leaves, which are never
 // drawn, so a far prop is in no visible leaf. Out there is one open leaf here: a real empty leaf of the map with sky
 // over it, which far renderables go into and get their light and fog from.
-// From inside the map it's stock. From outside, the open leaf is drawn too, and the 3D skybox is drawn as the 2D one.
+// From inside a stock map it's stock. From outside, or anywhere on a GMX world, the open leaf is drawn too, and the 3D
+// skybox is drawn as the 2D one. On a GMX world, past the island's sky walls is out there too.
 // A frame away from the origin is far from the map: the map's surfaces and leaves aren't drawn there, only the sky
 
 namespace gmx::engine
