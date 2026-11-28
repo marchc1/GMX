@@ -42,6 +42,8 @@ namespace gmx::world
 				if (!height)
 					return std::unexpected("gmx_world: the flat generator needs a height");
 				GroundSurface surface{*height, std::string(settings.Get("material").value_or(""))};
+				if (auto prop = settings.Get("surfaceprop"))
+					surface.surfaceProp = std::string(*prop);
 				for (auto [key, axis] : {std::pair{"uaxis", &surface.u}, std::pair{"vaxis", &surface.v}})
 				{
 					auto text = settings.Get(key);

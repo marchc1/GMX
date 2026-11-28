@@ -39,6 +39,8 @@ namespace gmx::world
 	{
 		double height = 0.0;
 		std::string material;
+		/// What it's made of for physics and sounds, as surfaceproperties.txt names it
+		std::string surfaceProp = "default";
 		TextureAxis u;
 		TextureAxis v{{0.0, -1.0, 0.0}};
 	};
