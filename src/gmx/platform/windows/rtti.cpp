@@ -57,7 +57,7 @@ namespace gmx::platform
 			return std::unexpected(std::format("no type descriptor for {}", className));
 		}
 
-		std::vector<std::size_t> FindLocators(std::span<const std::byte> image, std::size_t typeDescriptor)
+		std::vector<std::size_t> FindLocators(std::span<const std::byte> image, std::size_t typeDescriptor, std::uint32_t offset)
 		{
 			std::vector<std::size_t> found;
 			for (std::size_t at = 0; at + sizeof(CompleteObjectLocator) <= image.size(); at += 4)
@@ -65,7 +65,7 @@ namespace gmx::platform
 				if (Read<std::uint32_t>(image, at) != LocatorSignature)
 					continue;
 				auto locator = Read<CompleteObjectLocator>(image, at);
-				if (locator.typeDescriptor == typeDescriptor && locator.self == at && locator.offset == 0)
+				if (locator.typeDescriptor == typeDescriptor && locator.self == at && locator.offset == offset)
 					found.push_back(at);
 			}
 			return found;
@@ -104,11 +104,17 @@ namespace gmx::platform
 
 	std::expected<const std::uintptr_t*, std::string> FindVTable(const ModuleImage& image, std::string_view className)
 	{
+		return FindVTable(image, className, 0);
+	}
+
+	std::expected<const std::uintptr_t*, std::string> FindVTable(const ModuleImage& image, std::string_view className,
+		std::uint32_t baseOffset)
+	{
 		auto typeDescriptor = FindTypeDescriptor(image.image, className);
 		if (!typeDescriptor)
 			return std::unexpected(typeDescriptor.error());
 
-		auto locators = FindLocators(image.image, *typeDescriptor);
+		auto locators = FindLocators(image.image, *typeDescriptor, baseOffset);
 		if (locators.size() != 1)
 			return std::unexpected(std::format("{} object locators for {}, expected one", locators.size(), className));
 

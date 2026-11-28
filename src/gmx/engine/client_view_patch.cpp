@@ -10,6 +10,7 @@
 #include "gmx/memory/signature.h"
 #include "gmx/mirror/mirror.h"
 #include "gmx/platform/rtti.h"
+#include "gmx/world/world.h"
 
 #include <algorithm>
 #include <array>
@@ -121,6 +122,15 @@ namespace gmx::engine
 			return v.x == 0.0 && v.y == 0.0 && v.z == 0.0;
 		}
 
+		/// Outside the map, or in a GMX world outside its island: where the island's sky walls were is open too
+		bool InOpenSpace(const math::Vector3d& point)
+		{
+			if (OutsideMap({point, point}))
+				return true;
+			auto world = world::CurrentWorld();
+			return world && !partition::Contains(world->interior, point);
+		}
+
 		/// The frame this thread's points are in, if they aren't world
 		std::optional<math::Vector3d> Frame()
 		{
@@ -203,7 +213,7 @@ namespace gmx::engine
 			if (!frame)
 				return state.pointLeaf(point);
 			auto world = DoubleAt(point) + *frame;
-			if (OutsideMap({world, world}))
+			if (InOpenSpace(world))
 			{
 				if (int leaf = OpenLeaf(); leaf >= 0)
 					return leaf;
@@ -315,7 +325,7 @@ namespace gmx::engine
 				// from inside the map it's stock, the 3D skybox's view included: that one is always inside
 				using ViewOriginFn = const float* (*)(void* self);
 				auto view = DoubleAt((*reinterpret_cast<ViewOriginFn**>(self))[ViewOriginSlot](self));
-				if (!OutsideMap({view, view}))
+				if (!InOpenSpace(view))
 					return;
 				if (std::find(leaves, leaves + count, static_cast<std::uint16_t>(open)) != leaves + count)
 					return;
@@ -343,26 +353,33 @@ namespace gmx::engine
 		{
 			auto& state = Current();
 			auto frame = ClientFrame();
-			if (frame && !IsZero(*frame))
-			{
+			bool far = frame && !IsZero(*frame);
+			if (far)
 				flags &= DrawSkybox;
-				// it's the map's surfaces that say whether sky is in view, and there are none out here
-				if (list && state.skyVisible)
-					*(static_cast<std::byte*>(list) + state.skyVisible) = std::byte{1};
+			// it's the map's surfaces that say whether sky is in view, and there are none out here
+			bool open = far;
+			if (frame && !far)
+			{
+				using ViewOriginFn = const float* (*)(void* self);
+				open = InOpenSpace(DoubleAt((*reinterpret_cast<ViewOriginFn**>(self))[ViewOriginSlot](self)));
 			}
+			if (open && list && state.skyVisible)
+				*(static_cast<std::byte*>(list) + state.skyVisible) = std::byte{1};
 			state.drawWorldLists(self, list, flags, waterZAdjust, extra);
 		}
 
 		int SkyboxVisibleHook(void* self, const float* point)
 		{
 			auto& state = Current();
-			int visible = state.skyboxVisible(self, point);
 			auto frame = ClientFrame();
+			// the map's leaves out there are solid and see no sky
+			if (frame && InOpenSpace(DoubleAt(point) + *frame))
+				return Skybox2d;
+			int visible = state.skyboxVisible(self, point);
 			if (!frame || visible != Skybox3d)
 				return visible;
 			// the 3D skybox would draw the open space too, at its scale
-			auto world = DoubleAt(point) + *frame;
-			if (!IsZero(*frame) || OutsideMap({world, world}))
+			if (!IsZero(*frame))
 				return Skybox2d;
 			return visible;
 		}

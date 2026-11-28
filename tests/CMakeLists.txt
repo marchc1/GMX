@@ -26,6 +26,7 @@ add_executable(gmx_tests
 	vphysics/broadphase_tests.cpp
 	vphysics/constraint_frames_tests.cpp
 	vphysics/fast_impact_tests.cpp
+	world/world_tests.cpp
 )
 
 if(WIN32)
@@ -51,7 +52,7 @@ set(GMX_CLIENT_GAME_BIN_DIR "${GMX_CLIENT_DIR}/garrysmod/bin/win64" CACHE PATH "
 target_compile_definitions(gmx_tests PRIVATE GMX_CLIENT_GAME_BIN_DIR="${GMX_CLIENT_GAME_BIN_DIR}")
 
 target_include_directories(gmx_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(gmx_tests PRIVATE gmx sdk_reference GTest::gtest_main)
+target_link_libraries(gmx_tests PRIVATE gmx gmx_bsp sdk_reference GTest::gtest_main)
 gmx_configure_target(gmx_tests)
 
 # Something for the module watcher to see get loaded

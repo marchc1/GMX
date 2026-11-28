@@ -6,6 +6,7 @@
 #include "gmx/engine/client_view_patch.h"
 #include "gmx/engine/handshake_patch.h"
 #include "gmx/engine/level_switch_patch.h"
+#include "gmx/engine/map_files_patch.h"
 #include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/engine/partition_patch.h"
 #include "gmx/engine/pvs_patch.h"
@@ -47,6 +48,7 @@ namespace gmx
 {
 	void AddPatches(PatchRegistry& registry, Host host)
 	{
+		registry.Add(std::make_unique<engine::MapFilesPatch>());
 		if (host == Host::Client)
 		{
 			registry.Add(std::make_unique<engine::HandshakePatch>());

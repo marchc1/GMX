@@ -1,7 +1,10 @@
 #include "gmx/engine/trace_patch.h"
 
 #include "gmx/engine/double_queries.h"
+#include "gmx/engine/island_shell.h"
+#include "gmx/engine/map_bounds.h"
 #include "gmx/engine/partition_patch.h"
+#include "gmx/world/world.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
@@ -58,8 +61,15 @@ namespace gmx::engine
 		constexpr std::ptrdiff_t TraceEnd = 0xC;
 		constexpr std::ptrdiff_t TraceNormal = 0x18;
 		constexpr std::ptrdiff_t TraceDistance = 0x24;
+		constexpr std::ptrdiff_t TracePlaneType = 0x28;
+		constexpr std::ptrdiff_t TracePlaneSigns = 0x29;
 		constexpr std::ptrdiff_t TraceFraction = 0x2C;
+		constexpr std::ptrdiff_t TraceContents = 0x30;
+		constexpr std::ptrdiff_t TraceAllSolid = 0x36;
+		constexpr std::ptrdiff_t TraceStartSolid = 0x37;
 
+		constexpr std::uint8_t PlaneZ = 2;
+		constexpr int ContentsSolid = 1;
 		constexpr unsigned ContentsHitbox = 0x40000000;
 
 		// MAX_COORD_INTEGER: anything inside is a trace vanilla can make, and keeps its stock result
@@ -183,14 +193,12 @@ namespace gmx::engine
 			return frame;
 		}
 
-		void BoxTraceHook(const std::byte* ray, int headNode, int mask, bool computeEndpoint, std::byte* trace)
+		/// The BSP's part of a world trace
+		void TraceBsp(const std::byte* ray, int headNode, int mask, bool computeEndpoint, std::byte* trace,
+			const math::Vector3d& start, const math::Vector3d& delta, const partition::Bounds& swept)
 		{
 			auto& state = Current();
-			if (state.client && !FrameOrigin())
-				return state.originalBoxTrace(ray, headNode, mask, computeEndpoint, trace);
 			auto map = MapBounds();
-			math::Vector3d start, delta;
-			auto swept = SweptBox(ray, start, delta);
 			auto startPos = start + DoubleAt(ray, RayStartOffset);
 			bool world = !map || headNode != 0 || partition::Overlaps(swept, *map) || partition::Overlaps(swept, StockWorld);
 			if (world && !MovedFrame())
@@ -210,17 +218,49 @@ namespace gmx::engine
 			state.clearTrace(trace);
 			PutTrace(trace, startPos, delta, 0.0);
 		}
+
+		/// The ground's part, where it's nearer than what the BSP found
+		void TraceGround(const world::World& world, const std::byte* ray, std::byte* trace, const math::Vector3d& start,
+			const math::Vector3d& delta)
+		{
+			auto hit = world.ground->Trace(start, delta, DoubleAt(ray, RayExtents));
+			if (hit.startSolid)
+				Put(trace, TraceStartSolid, true);
+			if (hit.allSolid)
+				Put(trace, TraceAllSolid, true);
+			if (hit.fraction >= static_cast<double>(Get<float>(trace, TraceFraction)) && !hit.allSolid)
+				return;
+			Put(trace, TraceFraction, static_cast<float>(hit.fraction));
+			Put(trace, TraceNormal, mirror::Narrow(hit.normal));
+			Put(trace, TraceDistance, static_cast<float>(hit.distance));
+			Put(trace, TracePlaneType, PlaneZ);
+			Put(trace, TracePlaneSigns, std::uint8_t{0});
+			Put(trace, TraceContents, ContentsSolid);
+			PutTrace(trace, start + DoubleAt(ray, RayStartOffset), delta, 0.0);
+		}
+
+		void BoxTraceHook(const std::byte* ray, int headNode, int mask, bool computeEndpoint, std::byte* trace)
+		{
+			auto& state = Current();
+			if (state.client && !FrameOrigin())
+				return state.originalBoxTrace(ray, headNode, mask, computeEndpoint, trace);
+			auto world = headNode == 0 ? world::CurrentWorld() : nullptr;
+			if (world)
+				OpenIslandShell(*world);
+			math::Vector3d start, delta;
+			auto swept = SweptBox(ray, start, delta);
+			TraceBsp(ray, headNode, mask, computeEndpoint, trace, start, delta, swept);
+			if (world && (mask & ContentsSolid))
+				TraceGround(*world, ray, trace, start, delta);
+		}
 	}
 
 	namespace
 	{
-		int PointContentsHook(const float* point, int headNode)
+		int BspContents(const float* point, int headNode, const math::Vector3d& at)
 		{
 			auto& state = Current();
-			if (state.client && !FrameOrigin())
-				return state.originalPointContents(point, headNode);
 			auto map = MapBounds();
-			auto at = DoublePoint(point);
 			partition::Bounds here{at, at};
 			if (map && headNode == 0 && !partition::Overlaps(here, *map) && !partition::Overlaps(here, StockWorld))
 				return 0;
@@ -230,6 +270,21 @@ namespace gmx::engine
 			float where[3] = {absolute.x, absolute.y, absolute.z};
 			QueryFrame world(math::Vector3d{});
 			return state.originalPointContents(where, headNode);
+		}
+
+		int PointContentsHook(const float* point, int headNode)
+		{
+			auto& state = Current();
+			if (state.client && !FrameOrigin())
+				return state.originalPointContents(point, headNode);
+			auto world = headNode == 0 ? world::CurrentWorld() : nullptr;
+			if (world)
+				OpenIslandShell(*world);
+			auto at = DoublePoint(point);
+			int contents = BspContents(point, headNode, at);
+			if (world && world->ground->Solid(at))
+				contents |= ContentsSolid;
+			return contents;
 		}
 
 		std::expected<std::uintptr_t, std::string> CallAfter(std::uintptr_t function, const char* pattern, std::size_t call,
@@ -302,6 +357,11 @@ namespace gmx::engine
 		auto sites = TraceSites::Locate(image);
 		if (!sites)
 			return std::unexpected(sites.error());
+
+		auto arrays = CollisionArrays::Locate(sites->pointContents);
+		if (!arrays)
+			return std::unexpected(arrays.error());
+		SetCollisionArrays(*arrays);
 
 		auto& state = Current();
 		state.clearTrace = reinterpret_cast<ClearTraceFn>(sites->clearTrace);

@@ -6,13 +6,16 @@ add_library(gmx STATIC
 	gmx/client/client_binary.cpp
 	gmx/client/client_frame_patch.cpp
 	gmx/client/client_lua_patch.cpp
+	gmx/client/ground_renderer.cpp
 	gmx/client/showpos_patch.cpp
 	gmx/engine/partition_binary.cpp
 	gmx/engine/client_view_patch.cpp
 	gmx/engine/double_queries.cpp
 	gmx/engine/handshake_patch.cpp
+	gmx/engine/island_shell.cpp
 	gmx/engine/level_switch_patch.cpp
 	gmx/engine/map_bounds.cpp
+	gmx/engine/map_files_patch.cpp
 	gmx/engine/origin_encoding_patch.cpp
 	gmx/engine/partition_patch.cpp
 	gmx/engine/pvs_patch.cpp
@@ -77,6 +80,10 @@ add_library(gmx STATIC
 	gmx/vphysics/vehicle_patch.cpp
 	gmx/vphysics/vphysics_binary.cpp
 	gmx/vphysics/vphysics_patch.cpp
+	gmx/world/flat_ground.cpp
+	gmx/world/keyvalue_text.cpp
+	gmx/world/sky_light.cpp
+	gmx/world/world.cpp
 )
 
 if(WIN32)
@@ -97,7 +104,22 @@ target_include_directories(gmx PUBLIC
 	${CMAKE_CURRENT_SOURCE_DIR}
 	${CMAKE_CURRENT_BINARY_DIR}/generated
 )
-target_link_libraries(gmx PRIVATE minhook ws2_32)
+
+# The GMX BSP library the map tools use, so the game reads maps the way the tools write them
+set(GMX_MAPBUILD_COMMON ${PROJECT_SOURCE_DIR}/tools/mapbuild/common)
+add_library(gmx_bsp STATIC
+	${GMX_MAPBUILD_COMMON}/gmxbsplib.cpp
+	${GMX_MAPBUILD_COMMON}/lzma/C/LzmaDec.c
+	gmxbsp/lzma.cpp
+)
+target_include_directories(gmx_bsp PUBLIC ${GMX_MAPBUILD_COMMON})
+target_include_directories(gmx_bsp PRIVATE ${GMX_MAPBUILD_COMMON}/lzma/C)
+target_compile_definitions(gmx_bsp PRIVATE _7ZIP_ST _CRT_SECURE_NO_WARNINGS)
+if(MSVC)
+	target_compile_options(gmx_bsp PRIVATE /W3 /utf-8)
+endif()
+
+target_link_libraries(gmx PRIVATE minhook ws2_32 gmx_bsp)
 gmx_configure_target(gmx)
 if(GMX_AVX2)
 	gmx_enable_avx2(gmx)

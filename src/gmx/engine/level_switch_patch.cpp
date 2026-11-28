@@ -2,6 +2,7 @@
 
 #include "gmx/activation.h"
 #include "gmx/engine/bsp_header.h"
+#include "gmx/engine/map_files_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
 #include "gmx/memory/code.h"
@@ -103,6 +104,7 @@ namespace gmx::engine
 			if (!files)
 				return std::nullopt;
 			auto path = std::format("maps/{}.bsp", map);
+			RawMapFiles raw;
 			auto* file = Slot<OpenFn>(files, OpenSlot)(files, path.c_str(), "rb", "GAME");
 			if (!file)
 				return std::nullopt;

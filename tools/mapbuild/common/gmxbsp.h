@@ -28,6 +28,8 @@ namespace gmxbsp
 	enum GmxLumpId : int
 	{
 		LightingLayersLump = 0,
+		/// GMX world entities (gmx_world, ...), as entity lump text
+		WorldLump = 1,
 	};
 
 	struct StockLump

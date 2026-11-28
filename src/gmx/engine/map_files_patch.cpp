@@ -1,0 +1,343 @@
+#include "gmx/engine/map_files_patch.h"
+
+#include "gmx/engine/bsp_header.h"
+#include "gmx/hooking/detour.h"
+#include "gmx/log.h"
+#include "gmx/platform/rtti.h"
+
+#include "gmxbsplib.h"
+
+#include <algorithm>
+#include <cctype>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace gmx::engine
+{
+	namespace
+	{
+		// IFileSystem
+		constexpr int AddSearchPathSlot = 7;
+		constexpr int GetSearchPathSlot = 13;
+		constexpr int OpenExSlot = 69;
+		// IBaseFileSystem, the second base, 8 bytes into the object
+		constexpr std::uint32_t BaseFileSystemOffset = 8;
+		constexpr int ReadSlot = 0;
+		constexpr int OpenSlot = 2;
+		constexpr int CloseSlot = 3;
+
+		using OpenExFn = void* (*)(void* self, const char* name, const char* options, unsigned flags, const char* pathId, char** resolved);
+		using OpenFn = void* (*)(void* self, const char* name, const char* options, const char* pathId);
+		using AddSearchPathFn = void (*)(void* self, const char* path, const char* pathId, int addType);
+		using GetSearchPathFn = int (*)(void* self, const char* pathId, bool packFiles, char* out, int outSize);
+		using ReadFn = int (*)(void* self, void* out, int size, void* file);
+		using CloseFn = void (*)(void* self, void* file);
+
+		struct Converted
+		{
+			std::uint64_t size = 0;
+			std::uint64_t hash = 0;
+			std::string stockPath;
+			std::shared_ptr<const world::World> world;
+		};
+
+		struct State
+		{
+			std::vector<Detour> detours;
+			OpenExFn openEx = nullptr;
+			OpenFn open = nullptr;
+			AddSearchPathFn addSearchPath = nullptr;
+			std::mutex mutex;
+			std::map<std::string, Converted> converted;
+			std::shared_ptr<const world::World> lastOpened;
+		};
+
+		State& Current()
+		{
+			static State state;
+			return state;
+		}
+
+		thread_local int raw = 0;
+
+		template <class Fn>
+		Fn Slot(void* object, int slot)
+		{
+			return reinterpret_cast<Fn>((*static_cast<void***>(object))[slot]);
+		}
+
+		void* BaseOf(void* fileSystem)
+		{
+			return static_cast<std::byte*>(fileSystem) + BaseFileSystemOffset;
+		}
+
+		void* FileSystemOf(void* base)
+		{
+			return static_cast<std::byte*>(base) - BaseFileSystemOffset;
+		}
+
+		std::string Lower(std::string_view text)
+		{
+			std::string out(text);
+			std::ranges::transform(out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			std::ranges::replace(out, '\\', '/');
+			return out;
+		}
+
+		/// The map's name for a path to a .bsp in a maps folder
+		std::optional<std::string> MapNameOf(const char* path)
+		{
+			if (!path)
+				return std::nullopt;
+			auto lower = Lower(path);
+			if (!lower.ends_with(".bsp"))
+				return std::nullopt;
+			auto slash = lower.rfind('/');
+			auto folder = lower.substr(0, slash == std::string::npos ? 0 : slash);
+			if (folder != "maps" && !folder.ends_with("/maps"))
+				return std::nullopt;
+			auto file = slash == std::string::npos ? lower : lower.substr(slash + 1);
+			return file.substr(0, file.size() - 4);
+		}
+
+		std::uint64_t Hash(const std::vector<std::uint8_t>& data)
+		{
+			std::uint64_t hash = 14695981039346656037ull;
+			for (auto b : data)
+				hash = (hash ^ b) * 1099511628211ull;
+			return hash;
+		}
+
+		/// The whole file if it's a GMX map, empty if it's another map, nullopt if it won't open
+		std::optional<std::vector<std::uint8_t>> ReadIfGmx(void* fileSystem, const char* path, const char* pathId)
+		{
+			auto& state = Current();
+			void* file = state.openEx(fileSystem, path, "rb", 0, pathId, nullptr);
+			if (!file)
+				return std::nullopt;
+			auto* base = BaseOf(fileSystem);
+			std::vector<std::uint8_t> data(8);
+			int got = Slot<ReadFn>(base, ReadSlot)(base, data.data(), static_cast<int>(data.size()), file);
+			if (got != static_cast<int>(data.size()) ||
+				MapFormatOf({reinterpret_cast<const std::byte*>(data.data()), data.size()}) != MapFormat::Gmx)
+			{
+				Slot<CloseFn>(base, CloseSlot)(base, file);
+				return std::vector<std::uint8_t>{};
+			}
+			constexpr int Chunk = 1 << 20;
+			for (;;)
+			{
+				auto at = data.size();
+				data.resize(at + Chunk);
+				int read = Slot<ReadFn>(base, ReadSlot)(base, data.data() + at, Chunk, file);
+				data.resize(at + std::max(read, 0));
+				if (read < Chunk)
+					break;
+			}
+			Slot<CloseFn>(base, CloseSlot)(base, file);
+			return data;
+		}
+
+		std::filesystem::path CacheFolder(void* fileSystem)
+		{
+			char paths[8192] = {};
+			Slot<GetSearchPathFn>(fileSystem, GetSearchPathSlot)(fileSystem, "MOD", false, paths, sizeof(paths));
+			// the first folder: the list also holds VPKs
+			std::string_view list(paths);
+			std::filesystem::path folder;
+			while (!list.empty())
+			{
+				auto end = list.find(';');
+				std::filesystem::path entry(list.substr(0, end));
+				std::error_code error;
+				if (!entry.empty() && std::filesystem::is_directory(entry, error))
+				{
+					folder = entry;
+					break;
+				}
+				list = end == std::string_view::npos ? std::string_view{} : list.substr(end + 1);
+			}
+			// not a maps folder: the stock copies aren't maps to redirect themselves
+			return folder / "cache" / "gmx";
+		}
+
+		std::expected<std::string, std::string> WriteStock(void* fileSystem, const std::string& name, std::uint64_t hash,
+			const gmxbsp::Bytes& stock)
+		{
+			std::error_code error;
+			auto folder = CacheFolder(fileSystem);
+			std::filesystem::create_directories(folder, error);
+			if (error)
+				return std::unexpected(std::format("can't make {}: {}", folder.string(), error.message()));
+			// named by content, so a copy the engine has open is never rewritten
+			auto path = folder / std::format("{}_{:016x}.bsp", name, hash);
+			if (std::filesystem::file_size(path, error) == stock.size() && !error)
+				return path.string();
+			auto temporary = path;
+			temporary += ".part";
+			{
+				std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+				out.write(reinterpret_cast<const char*>(stock.data()), static_cast<std::streamsize>(stock.size()));
+				if (!out)
+					return std::unexpected(std::format("can't write {}", temporary.string()));
+			}
+			std::filesystem::rename(temporary, path, error);
+			if (error)
+				return std::unexpected(std::format("can't write {}: {}", path.string(), error.message()));
+			return path.string();
+		}
+
+		std::optional<Converted> Convert(void* fileSystem, const std::string& name, const std::vector<std::uint8_t>& data,
+			std::uint64_t hash)
+		{
+			gmxbsp::Map map;
+			std::string error;
+			if (!gmxbsp::LoadMemory(data.data(), data.size(), map, &error))
+			{
+				Log::Error("map {}: not a GMX map GMX can read: {}", name, error);
+				return std::nullopt;
+			}
+			for (auto& lump : map.stock)
+				lump.compressed = false;
+			gmxbsp::Bytes stock;
+			if (!gmxbsp::NarrowToStock(map, false, stock, &error))
+			{
+				Log::Error("map {}: doesn't fit the engine's stock layouts: {}", name, error);
+				return std::nullopt;
+			}
+			auto path = WriteStock(fileSystem, name, hash, stock);
+			if (!path)
+			{
+				Log::Error("map {}: {}", name, path.error());
+				return std::nullopt;
+			}
+
+			Converted converted{data.size(), hash, *path, nullptr};
+			if (auto world = world::WorldOf(name, map))
+				converted.world = std::move(*world);
+			else
+				Log::Warning("map {}: no world: {}", name, world.error());
+			Log::Info("map {}: GMX map, the engine reads its stock copy {}", name, *path);
+			return converted;
+		}
+
+		/// Where the engine should open a map file instead, if it's a GMX map
+		std::optional<std::string> Redirect(void* fileSystem, const char* path, const char* pathId)
+		{
+			auto name = MapNameOf(path);
+			if (!name || raw > 0)
+				return std::nullopt;
+			auto& state = Current();
+			auto data = ReadIfGmx(fileSystem, path, pathId);
+			if (!data || data->empty())
+			{
+				std::scoped_lock lock(state.mutex);
+				if (data)
+					state.lastOpened.reset();
+				return std::nullopt;
+			}
+
+			auto hash = Hash(*data);
+			std::scoped_lock lock(state.mutex);
+			auto known = state.converted.find(*name);
+			if (known == state.converted.end() || known->second.size != data->size() || known->second.hash != hash)
+			{
+				auto converted = Convert(fileSystem, *name, *data, hash);
+				if (!converted)
+					return std::nullopt;
+				known = state.converted.insert_or_assign(*name, std::move(*converted)).first;
+			}
+			state.lastOpened = known->second.world;
+			return known->second.stockPath;
+		}
+
+		void* OpenExHook(void* self, const char* name, const char* options, unsigned flags, const char* pathId, char** resolved)
+		{
+			auto& state = Current();
+			if (auto stock = Redirect(self, name, pathId))
+				return state.openEx(self, stock->c_str(), options, flags, nullptr, resolved);
+			return state.openEx(self, name, options, flags, pathId, resolved);
+		}
+
+		void* OpenHook(void* self, const char* name, const char* options, const char* pathId)
+		{
+			auto& state = Current();
+			if (auto stock = Redirect(FileSystemOf(self), name, pathId))
+				return state.open(self, stock->c_str(), options, nullptr);
+			return state.open(self, name, options, pathId);
+		}
+
+		void AddSearchPathHook(void* self, const char* path, const char* pathId, int addType)
+		{
+			auto& state = Current();
+			if (auto stock = Redirect(self, path, nullptr))
+			{
+				Log::Info("map files: {} searched as {}", path, *stock);
+				return state.addSearchPath(self, stock->c_str(), pathId, addType);
+			}
+			state.addSearchPath(self, path, pathId, addType);
+		}
+	}
+
+	RawMapFiles::RawMapFiles()
+	{
+		++raw;
+	}
+
+	RawMapFiles::~RawMapFiles()
+	{
+		--raw;
+	}
+
+	std::shared_ptr<const world::World> LastOpenedWorld()
+	{
+		auto& state = Current();
+		std::scoped_lock lock(state.mutex);
+		return state.lastOpened;
+	}
+
+	std::expected<void, std::string> MapFilesPatch::Apply(const ModuleImage& image)
+	{
+		auto primary = platform::FindVTable(image, "CFileSystem_Stdio");
+		if (!primary)
+			return std::unexpected(primary.error());
+		auto base = platform::FindVTable(image, "CFileSystem_Stdio", BaseFileSystemOffset);
+		if (!base)
+			return std::unexpected(base.error());
+
+		auto& state = Current();
+		for (auto [target, hook, original] : {
+				 std::tuple{(*primary)[OpenExSlot], reinterpret_cast<void*>(&OpenExHook), reinterpret_cast<void**>(&state.openEx)},
+				 std::tuple{(*base)[OpenSlot], reinterpret_cast<void*>(&OpenHook), reinterpret_cast<void**>(&state.open)},
+				 std::tuple{(*primary)[AddSearchPathSlot], reinterpret_cast<void*>(&AddSearchPathHook),
+					 reinterpret_cast<void**>(&state.addSearchPath)},
+			 })
+		{
+			auto detour = Detour::Create(reinterpret_cast<void*>(target), hook);
+			if (!detour)
+			{
+				state.detours.clear();
+				return std::unexpected(detour.error());
+			}
+			*original = detour->Original<void*>();
+			state.detours.push_back(std::move(*detour));
+		}
+		// stock can't load a GMX map, so this changes nothing for stock play
+		for (auto& detour : state.detours)
+		{
+			if (auto enabled = detour.EnableAlways(); !enabled)
+			{
+				state.detours.clear();
+				return enabled;
+			}
+		}
+		return {};
+	}
+}

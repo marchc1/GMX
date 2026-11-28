@@ -1,5 +1,10 @@
 #include "gmx/engine/map_bounds.h"
 
+#include "gmx/engine/map_files_patch.h"
+#include "gmx/log.h"
+#include "gmx/world/world.h"
+
+#include <atomic>
 #include <mutex>
 
 namespace gmx::engine
@@ -10,6 +15,7 @@ namespace gmx::engine
 		{
 			std::mutex mutex;
 			std::optional<partition::Bounds> map;
+			std::atomic<std::uint64_t> loads = 0;
 		};
 
 		State& Current()
@@ -29,8 +35,15 @@ namespace gmx::engine
 	void SetMapBounds(const partition::Bounds& bounds)
 	{
 		auto& state = Current();
-		std::scoped_lock lock(state.mutex);
-		state.map = bounds;
+		{
+			std::scoped_lock lock(state.mutex);
+			state.map = bounds;
+		}
+		++state.loads;
+		auto world = LastOpenedWorld();
+		world::SetCurrentWorld(world);
+		if (world)
+			Log::Info("map {}: GMX world on", world->map);
 	}
 
 	void ForgetMapBounds()
@@ -38,6 +51,12 @@ namespace gmx::engine
 		auto& state = Current();
 		std::scoped_lock lock(state.mutex);
 		state.map.reset();
+		world::SetCurrentWorld(nullptr);
+	}
+
+	std::uint64_t MapLoads()
+	{
+		return Current().loads.load();
 	}
 
 	bool OutsideMap(const partition::Bounds& box)
