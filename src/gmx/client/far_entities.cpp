@@ -1,6 +1,7 @@
 #include "gmx/client/far_entities.h"
 
 #include "gmx/client/bone_setup_patch.h"
+#include "gmx/client/client_binary.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/lua/userdata.h"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace gmx::client
 {
@@ -39,6 +41,7 @@ namespace gmx::client
 			WorldSpaceCenter,
 			WorldSpaceAABB,
 			NearestPoint,
+			EyePos,
 		};
 
 		struct Wrapped
@@ -54,7 +57,40 @@ namespace gmx::client
 			{"WorldSpaceCenter", Function::WorldSpaceCenter},
 			{"WorldSpaceAABB", Function::WorldSpaceAABB},
 			{"NearestPoint", Function::NearestPoint},
+			{"EyePos", Function::EyePos},
 		};
+
+		struct State
+		{
+			std::optional<ClientBinary> binary;
+			ModuleImage image;
+			void* entityList = nullptr;
+		};
+
+		State& Current()
+		{
+			static State state;
+			return state;
+		}
+
+		using GetEntityFromHandleFn = void* (*)(void* list, const std::uint32_t* handle);
+
+		/// The C_BaseEntity behind a handle. The entity list is there once client.dll has started
+		std::byte* EntityOf(std::uint32_t handle)
+		{
+			auto& state = Current();
+			if (!state.binary)
+				return nullptr;
+			if (!state.entityList)
+			{
+				auto list = EntityList(state.image);
+				if (!list)
+					return nullptr;
+				state.entityList = *list;
+			}
+			auto getEntity = (*reinterpret_cast<GetEntityFromHandleFn**>(state.entityList))[GetClientEntityFromHandleSlot];
+			return static_cast<std::byte*>(getEntity(state.entityList, &handle));
+		}
 
 		/// self:method() for self at 1, as Lua has it
 		std::optional<Vector3d> VectorMethod(lua_State* L, const char* method)
@@ -160,7 +196,8 @@ namespace gmx::client
 			std::optional<Matrix3x4d> matrix;
 		};
 
-		Exact Compute(lua_State* L, Function function, const Matrix3x4d& toWorld, const std::optional<Vector3d>& argument)
+		Exact Compute(lua_State* L, Function function, std::uint32_t handle, const Matrix3x4d& toWorld,
+			const std::optional<Vector3d>& argument)
 		{
 			auto origin = toWorld.Origin();
 			switch (function)
@@ -204,6 +241,17 @@ namespace gmx::client
 					local[i] = std::clamp(local[i], (*mins)[i], (*maxs)[i]);
 				return {.first = CollisionToWorld(rotated, origin, local)};
 			}
+			case Function::EyePos:
+			{
+				// C_BaseEntity::EyePosition: GetAbsOrigin() + m_vecViewOffset. A player in a vehicle or the local
+				// player's chase view give something else, and stock's float stays
+				auto* entity = EntityOf(handle);
+				if (!entity)
+					return {};
+				math::Vector3f offset;
+				std::memcpy(&offset, entity + Current().binary->viewOffset, sizeof(offset));
+				return {.first = origin + Vector3d(offset)};
+			}
 			}
 			return {};
 		}
@@ -239,7 +287,7 @@ namespace gmx::client
 			double inputs = 0.0;
 			if (auto toWorld = ExactTransform(L, *frame))
 			{
-				exact = Compute(L, function, *toWorld, argument);
+				exact = Compute(L, function, *handle, *toWorld, argument);
 				inputs = Largest(toWorld->Origin() - *frame);
 				if (worldArgument && argument)
 					inputs = std::max(inputs, Largest(*argument - *frame));
@@ -296,6 +344,13 @@ namespace gmx::client
 				return origin;
 		}
 		return engine::ClientFrame();
+	}
+
+	void SetFarEntitiesBinary(const ClientBinary& binary, const ModuleImage& image)
+	{
+		auto& state = Current();
+		state.binary = binary;
+		state.image = image;
 	}
 
 	std::expected<void, std::string> InstallFarEntityFunctions(const lua::Api& api, lua_State* L)

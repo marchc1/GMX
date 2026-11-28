@@ -30,6 +30,8 @@ namespace gmx::client
 		/// The origin Lua's m_RenderOrigin sets, and whether it's set
 		std::ptrdiff_t renderOrigin = 0;
 		std::ptrdiff_t renderOriginSet = 0;
+		/// m_vecViewOffset, which C_BaseEntity::EyePosition adds to GetAbsOrigin
+		std::ptrdiff_t viewOffset = 0;
 		/// The plane Entity:SetRenderClipPlane keeps: its normal and its distance
 		std::ptrdiff_t renderClipNormal = 0;
 		std::ptrdiff_t renderClipDistance = 0;
@@ -87,7 +89,8 @@ namespace gmx::client
 	inline constexpr int RenderContextReleaseSlot = 1;
 	inline constexpr int MaterialView = 0;
 	inline constexpr int MaterialModel = 10;
-	/// NUM_ENT_ENTRIES: networked entities first, then client-only ones
+	/// NUM_ENT_ENTRIES: networked entities first (MAX_EDICTS of them), then client-only ones
 	inline constexpr int EntityEntries = 1 << 14;
+	inline constexpr int NetworkedEntries = 1 << 13;
 	inline constexpr std::uint32_t InvalidHandle = 0xFFFFFFFF;
 }

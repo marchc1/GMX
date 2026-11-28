@@ -21,6 +21,7 @@ namespace gmx::server
 
 		// where a float position loses whole units
 		constexpr double FloatUnits = 16777216.0;
+		constexpr double FloatEpsilon = 1.1920928955078125e-07;
 
 		/// Whether the stock answer can't be vanilla's: a position that isn't exactly a float, or one where floats
 		/// lose whole units. Otherwise the stock call keeps it bit for bit
@@ -64,7 +65,8 @@ namespace gmx::server
 			api.settop(L, top);
 		}
 
-		/// HitPos is the start plus the fraction of the way, as the engine works it out
+		/// HitPos is the start plus the fraction of the way, as the engine works it out, and Normal the way's direction
+		/// through VectorNormalize (length + FLT_EPSILON)
 		void FixTrace(lua_State* L, int table, const engine::QueryRay& ray)
 		{
 			const auto& api = Lua();
@@ -73,8 +75,10 @@ namespace gmx::server
 			double fraction = api.type(L, -1) == lua::Number ? api.tonumber(L, -1) : 1.0;
 			api.settop(L, top);
 
+			auto way = ray.end - ray.start;
 			SetVectorField(L, table, "StartPos", ray.start);
-			SetVectorField(L, table, "HitPos", ray.start + (ray.end - ray.start) * fraction);
+			SetVectorField(L, table, "HitPos", ray.start + way * fraction);
+			SetVectorField(L, table, "Normal", way * (1.0 / (std::sqrt(math::Dot(way, way)) + FloatEpsilon)));
 		}
 
 		/// self:method() returning a Vector, for self at an absolute index

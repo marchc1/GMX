@@ -155,6 +155,23 @@ namespace gmx::server
 			return results;
 		}
 
+		/// The doubles kept for the surrounding bounds, while the game still has their floats
+		int EntityGetSurroundingBounds(lua_State* L)
+		{
+			auto entity = EntityArgument(L, 1);
+			int results = CallOriginal(L);
+			auto entities = TrackedEntities();
+			auto bounds = entity && entities ? entities->SurroundingBoundsOf(entity) : nullptr;
+			auto mins = results >= 2 ? lua::VectorRef::At(Lua(), L, 1) : std::nullopt;
+			auto maxs = results >= 2 ? lua::VectorRef::At(Lua(), L, 2) : std::nullopt;
+			if (bounds && mins && maxs && mirror::SameBits(mins->Floats(), bounds->mins) && mirror::SameBits(maxs->Floats(), bounds->maxs))
+			{
+				mins->Set(bounds->doubleMins);
+				maxs->Set(bounds->doubleMaxs);
+			}
+			return results;
+		}
+
 		/// An NPC position setter: the AI stores the float, and the double is kept beside it. data: the Vector's index
 		int NpcStoredSetter(lua_State* L)
 		{
@@ -546,7 +563,10 @@ namespace gmx::server
 			{"Entity", "GetLocalPos", EntityLocalOrigin},
 			{"Entity", "GetNetworkOrigin", EntityLocalOrigin},
 			{"Entity", "SetLocalPos", EntitySetLocalPos},
+			// sets m_vecOrigin too, as SetLocalPos does
+			{"Entity", "SetNetworkOrigin", EntitySetLocalPos},
 			{"Entity", "NearestPoint", EntityNearestPoint},
+			{"Entity", "GetSurroundingBounds", EntityGetSurroundingBounds},
 			{"CMoveData", "GetOrigin", MoveDataGetOrigin},
 			{"CMoveData", "SetOrigin", MoveDataSetOrigin},
 		};

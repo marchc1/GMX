@@ -9,6 +9,7 @@
 #include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
+#include "gmx/lua/anchored_functions.h"
 #include "gmx/lua/lua_calls_patch.h"
 #include "gmx/lua/matrix_library.h"
 #include "gmx/lua/net_vectors.h"
@@ -87,9 +88,8 @@ namespace gmx::client
 		/// Metatables
 		constexpr Wrapped Methods[] = {
 			{"Entity", "SetPos", Takes(At(2))},
-			{"Entity", "EyePos", Gives(At(1))},
-			{"Entity", "GetNetworkOrigin", Gives(At(1))},
 			{"Entity", "SetNetworkOrigin", Takes(At(2))},
+			{"Entity", "GetSurroundingBounds", Gives(At(1) | At(2))},
 			{"Entity", "GetAttachment", Attachment},
 			{"Entity", "SetBoneMatrix", TakesMatrix(At(3))},
 			{"Entity", "SetBonePosition", Takes(At(3))},
@@ -139,6 +139,7 @@ namespace gmx::client
 			{"render", "ComputeLighting", Takes(At(1))},
 			{"render", "ComputeDynamicLighting", Takes(At(1))},
 			{"render", "GetLightColor", Takes(At(1))},
+			{"render", "ComputePixelDiameterOfSphere", Takes(At(1))},
 			{"cam", "Start", View},
 			{"cam", "Start3D2D", {.space = Space::View3D, .arguments = At(1)}},
 			{"cam", "PushModelMatrix", {.space = Space::View3D, .matrixArguments = At(1), .relativeWhen = 2}},
@@ -153,6 +154,7 @@ namespace gmx::client
 			{"util", "ParticleTracerEx", Takes(At(2) | At(3))},
 			{nullptr, "ParticleEffect", Takes(At(2))},
 			{nullptr, "EyePos", Gives(At(1))},
+			{nullptr, "MainEyePos", Gives(At(1))},
 			{nullptr, "ParticleEmitter", Takes(At(1))},
 			{nullptr, "EmitSound", Takes(At(2))},
 		};
@@ -509,6 +511,51 @@ namespace gmx::client
 			return 0;
 		}
 
+		/// Entity:GetLocalPos, GetNetworkOrigin and SetLocalPos. Without a parent the local position is the world one,
+		/// and with one it's left as it is. A client-only entity has no network origin
+		enum class LocalPosition
+		{
+			Get,
+			Network,
+			Set,
+		};
+		constexpr LocalPosition GetLocal = LocalPosition::Get;
+		constexpr LocalPosition GetNetwork = LocalPosition::Network;
+		constexpr LocalPosition SetLocal = LocalPosition::Set;
+
+		bool HasParent(lua::lua_State* L)
+		{
+			const auto& api = wrapping::Lua();
+			int top = api.gettop(L);
+			bool parent = false;
+			if (wrapping::CallMethod(L, "GetParent", 1) && wrapping::CallMethodOn(L, api.gettop(L), "IsValid", 1))
+				parent = api.toboolean(L, -1) != 0;
+			api.settop(L, top);
+			return parent;
+		}
+
+		int LocalPositionWrapper(lua::lua_State* L)
+		{
+			const auto& api = wrapping::Lua();
+			auto which = *static_cast<const LocalPosition*>(api.touserdata(L, wrapping::Data));
+			auto frame = Moved();
+			auto handle = lua::EntityHandleAt(api, L, 1);
+			if (!frame || !handle || HasParent(L))
+				return wrapping::CallOriginal(L);
+			if (which == LocalPosition::Network && static_cast<int>(*handle & (EntityEntries - 1)) >= NetworkedEntries)
+				return wrapping::CallOriginal(L);
+			if (which == LocalPosition::Set)
+			{
+				if (auto position = wrapping::VectorArgument(L, 2))
+					wrapping::ReplaceVector(L, 2, *position - *frame);
+				return wrapping::CallOriginal(L);
+			}
+			int results = wrapping::CallOriginal(L);
+			if (auto vector = results >= 1 ? lua::VectorRef::At(api, L, 1) : std::nullopt)
+				vector->Set(ExactOrigin(*handle, vector->Floats(), *frame));
+			return results;
+		}
+
 		/// GMod's type for an IMesh
 		constexpr std::uint8_t TypeMesh = 28;
 
@@ -727,6 +774,23 @@ namespace gmx::client
 				Log::Warning("client lua: not wrapped: {}", wrapped.error());
 				++missing;
 			}
+			for (auto [name, which] : {std::pair{"GetLocalPos", &GetLocal}, std::pair{"GetNetworkOrigin", &GetNetwork},
+					 std::pair{"SetLocalPos", &SetLocal}})
+			{
+				if (auto wrapped = wrapping::WrapWith(*api, L, "Entity", name, &LocalPositionWrapper, which); !wrapped)
+				{
+					Log::Warning("client lua: not wrapped: {}", wrapped.error());
+					++missing;
+				}
+			}
+			for (auto functions : {lua::SharedAnchoredFunctions(), lua::ClientAnchoredFunctions()})
+			{
+				if (auto anchored = lua::InstallAnchoredFunctions(*api, L, functions); !anchored)
+				{
+					Log::Warning("client lua: not wrapped: {}", anchored.error());
+					++missing;
+				}
+			}
 			if (auto wrapped = wrapping::WrapLibrary(*api, L, "mesh", "Begin", &MeshBeginWrapper); !wrapped)
 			{
 				Log::Warning("client lua: not wrapped: {}", wrapped.error());
@@ -793,6 +857,7 @@ namespace gmx::client
 		auto& state = Current();
 		state.binary = *binary;
 		SetRenderSpaceBinary(*binary);
+		SetFarEntitiesBinary(*binary, image);
 		auto detour = Detour::Create(reinterpret_cast<void*>(binary->initLuaClasses), reinterpret_cast<void*>(&InitLuaClassesHook));
 		if (!detour)
 			return std::unexpected(detour.error());

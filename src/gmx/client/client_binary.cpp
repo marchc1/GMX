@@ -85,6 +85,15 @@ namespace gmx::client
 		constexpr const char* GetMatrixPattern = "BA 0A 00 00 00 48 8B CB FF 90";
 		constexpr std::size_t GetMatrixSlotDisplacement = 10;
 
+		// C_BaseEntity::EyePosition (0x18016f900 in 2026.09.17): GetViewOffset(), then GetAbsOrigin() added to it
+		constexpr int EyePositionVirtual = 141;
+		constexpr const char* EyePositionPattern =
+			"48 8B 01 48 8B F2 48 8B D9 FF 90 ?? ?? ?? ?? 4C 8B 03 48 8B CB 48 8B F8 41 FF 50 48 F3 0F 10 07";
+		constexpr std::size_t ViewOffsetSlotDisplacement = 11;
+		// GetViewOffset: lea rax, [rcx + m_vecViewOffset]; ret
+		constexpr const char* GetViewOffsetPattern = "48 8D 81 ?? ?? ?? ?? C3";
+		constexpr std::size_t ViewOffsetDisplacement = 3;
+
 		// CalcAbsolutePosition: the move parent's handle, against INVALID_EHANDLE_INDEX
 		constexpr const char* MoveParentPattern = "41 8B 86 ?? ?? ?? ?? 83 F8 FF";
 		constexpr std::size_t MoveParentDisplacement = 3;
@@ -224,6 +233,15 @@ namespace gmx::client
 			if (!parent)
 				return std::unexpected(parent.error());
 			binary.moveParent = ReadAt<std::int32_t>(*calcAbsolute + *parent + MoveParentDisplacement);
+
+			auto eye = FindIn((*vtable)[EyePositionVirtual], 0x40, EyePositionPattern, "C_BaseEntity::EyePosition");
+			if (!eye)
+				return std::unexpected(eye.error());
+			int viewOffsetSlot = ReadAt<std::int32_t>((*vtable)[EyePositionVirtual] + *eye + ViewOffsetSlotDisplacement) / 8;
+			auto getViewOffset = (*vtable)[viewOffsetSlot];
+			if (!StartsWith(getViewOffset, GetViewOffsetPattern))
+				return std::unexpected("C_BaseEntity::GetViewOffset doesn't look as expected");
+			binary.viewOffset = ReadAt<std::int32_t>(getViewOffset + ViewOffsetDisplacement);
 			return {};
 		}
 
