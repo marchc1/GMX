@@ -85,6 +85,11 @@ namespace gmx::client
 		constexpr const char* GetMatrixPattern = "BA 0A 00 00 00 48 8B CB FF 90";
 		constexpr std::size_t GetMatrixSlotDisplacement = 10;
 
+		// CEffectData:SetOrigin and SetStart (0x180131a20, 0x180131ba0): GetVector(2), copied into the data
+		constexpr const char* EffectVectorPattern = "B9 02 00 00 00 E8 ?? ?? ?? ?? 8B 08 89 4B ?? 8B 48 04 89 4B ?? 8B 40 08 89 43";
+		constexpr const char* EffectOriginPattern = "B9 02 00 00 00 E8 ?? ?? ?? ?? 8B 08 89 0B 8B 48 04 89 4B 04 8B 40 08 89 43 08";
+		constexpr std::size_t EffectVectorDisplacement = 14;
+
 		// C_BaseEntity::EyePosition (0x18016f900 in 2026.09.17): GetViewOffset(), then GetAbsOrigin() added to it
 		constexpr int EyePositionVirtual = 141;
 		constexpr const char* EyePositionPattern =
@@ -286,6 +291,29 @@ namespace gmx::client
 		return std::unexpected("no render clip plane behind Entity:SetRenderClipPlane");
 	}
 
+	std::expected<void, std::string> FindEffectData(const ModuleImage& image, ClientBinary& binary)
+	{
+		bool origin = false;
+		for (auto function : BindingsNamed(image, "SetOrigin"))
+		{
+			if (InCode(image, function) && FindIn(function, 0x80, EffectOriginPattern, "CEffectData:SetOrigin"))
+				origin = true;
+		}
+		std::optional<std::ptrdiff_t> start;
+		for (auto function : BindingsNamed(image, "SetStart"))
+		{
+			if (!InCode(image, function))
+				continue;
+			if (auto at = FindIn(function, 0x80, EffectVectorPattern, "CEffectData:SetStart"))
+				start = ReadAt<std::int8_t>(function + *at + EffectVectorDisplacement);
+		}
+		if (!origin || !start)
+			return std::unexpected("no CEffectData behind its SetOrigin and SetStart");
+		binary.effectOrigin = 0;
+		binary.effectStart = *start;
+		return {};
+	}
+
 	std::expected<void, std::string> FindRenderContext(const ModuleImage& image, ClientBinary& binary)
 	{
 		for (auto function : BindingsNamed(image, "GetModelMatrix"))
@@ -364,6 +392,8 @@ namespace gmx::client
 		if (auto found = FindRenderClipPlane(image, binary); !found)
 			return std::unexpected(found.error());
 		if (auto found = FindRenderContext(image, binary); !found)
+			return std::unexpected(found.error());
+		if (auto found = FindEffectData(image, binary); !found)
 			return std::unexpected(found.error());
 
 		auto code = reinterpret_cast<std::uintptr_t>(image.code.data());

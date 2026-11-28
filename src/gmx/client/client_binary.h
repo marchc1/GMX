@@ -30,6 +30,9 @@ namespace gmx::client
 		/// The origin Lua's m_RenderOrigin sets, and whether it's set
 		std::ptrdiff_t renderOrigin = 0;
 		std::ptrdiff_t renderOriginSet = 0;
+		/// CEffectData's m_vOrigin and m_vStart
+		std::ptrdiff_t effectOrigin = 0;
+		std::ptrdiff_t effectStart = 0;
 		/// m_vecViewOffset, which C_BaseEntity::EyePosition adds to GetAbsOrigin
 		std::ptrdiff_t viewOffset = 0;
 		/// The plane Entity:SetRenderClipPlane keeps: its normal and its distance

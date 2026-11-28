@@ -2,6 +2,7 @@
 
 #include "gmx/client/bone_setup_patch.h"
 #include "gmx/client/client_binary.h"
+#include "gmx/client/effect_data.h"
 #include "gmx/client/far_entities.h"
 #include "gmx/client/ground_renderer.h"
 #include "gmx/client/render_space.h"
@@ -111,10 +112,6 @@ namespace gmx::client
 			{"CNewParticleEffect", "SetSortOrigin", Takes(At(2))},
 			{"ProjectedTexture", "SetPos", Takes(At(2))},
 			{"ProjectedTexture", "GetPos", Gives(At(1))},
-			{"CEffectData", "SetOrigin", Takes(At(2))},
-			{"CEffectData", "GetOrigin", Gives(At(1))},
-			{"CEffectData", "SetStart", Takes(At(2))},
-			{"CEffectData", "GetStart", Gives(At(1))},
 		};
 
 		/// Libraries, then globals (no table)
@@ -790,6 +787,11 @@ namespace gmx::client
 					Log::Warning("client lua: not wrapped: {}", anchored.error());
 					++missing;
 				}
+			}
+			if (auto effects = InstallEffectData(*api, L, Current().binary); !effects)
+			{
+				Log::Warning("client lua: not wrapped: {}", effects.error());
+				++missing;
 			}
 			if (auto wrapped = wrapping::WrapLibrary(*api, L, "mesh", "Begin", &MeshBeginWrapper); !wrapped)
 			{
