@@ -12,6 +12,8 @@
 #include "gmx/engine/partition_patch.h"
 #include "gmx/engine/pvs_patch.h"
 #include "gmx/engine/trace_patch.h"
+#include "gmx/lua/addon_fixes.h"
+#include "gmx/lua/chunk_loader.h"
 #include "gmx/lua/coordinate_enums_patch.h"
 #include "gmx/lua/lua_calls_patch.h"
 #include "gmx/lua/menu_status_patch.h"
@@ -51,6 +53,8 @@ namespace gmx
 	void AddPatches(PatchRegistry& registry, Host host)
 	{
 		registry.Add(std::make_unique<engine::MapFilesPatch>());
+		registry.Add(std::make_unique<lua::ChunkLoaderPatch>());
+		registry.Add(std::make_unique<lua::AddonFixesPatch>());
 		if (host == Host::Client)
 		{
 			registry.Add(std::make_unique<engine::HandshakePatch>());

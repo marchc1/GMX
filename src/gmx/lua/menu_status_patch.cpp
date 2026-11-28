@@ -2,10 +2,9 @@
 
 #include "gmx/boot.h"
 #include "gmx/engine/handshake_patch.h"
-#include "gmx/hooking/detour.h"
 #include "gmx/log.h"
+#include "gmx/lua/chunk_loader.h"
 #include "gmx/lua/lua_api.h"
-#include "gmx/platform/module.h"
 #include "gmx/version.h"
 
 #include <format>
@@ -55,12 +54,8 @@ function PANEL:PaintOver( w, h )
 end
 )lua";
 
-		using LoadBufferFn = int (*)(void* L, const char* buffer, std::size_t size, const char* name, const char* mode);
-
 		struct State
 		{
-			std::optional<Detour> detour;
-			LoadBufferFn original = nullptr;
 			std::optional<Api> api;
 		};
 
@@ -92,34 +87,28 @@ end
 			return 1;
 		}
 
-		int LoadWith(void* L, const char* buffer, std::size_t size, const char* name, const char* mode, std::string_view script)
+		std::string With(std::string_view source, std::string_view script)
 		{
-			auto source = std::string(buffer, size) + "\n" + std::string(script);
-			return Current().original(L, source.data(), source.size(), name, mode);
+			return std::string(source) + "\n" + std::string(script);
 		}
 
-		int LoadBufferHook(void* L, const char* buffer, std::size_t size, const char* name, const char* mode)
+		std::optional<std::string> MenuRewriter(lua_State* L, std::string_view chunk, std::string_view source)
 		{
 			auto& state = Current();
-			if (!name || !buffer)
-				return state.original(L, buffer, size, name, mode);
-			std::string_view chunk(name);
-
 			if (chunk.ends_with(MainMenuChunk))
 			{
 				auto status = MenuStatusText(CurrentBootStatus().failed);
 				Log::Info("main menu: {}", status);
-				return LoadWith(L, buffer, size, name, mode, std::vformat(StatusScript, std::make_format_args(status)));
+				return With(source, std::vformat(StatusScript, std::make_format_args(status)));
 			}
 			if (chunk.ends_with(LoadingChunk) && state.api)
 			{
-				auto* lua = static_cast<lua_State*>(L);
-				state.api->pushcclosure(lua, &ServerState, 0);
-				state.api->setfield(lua, GlobalsIndex, "GMX_ServerState");
+				state.api->pushcclosure(L, &ServerState, 0);
+				state.api->setfield(L, GlobalsIndex, "GMX_ServerState");
 				Log::Info("loading screen: shows the server's kind");
-				return LoadWith(L, buffer, size, name, mode, LoadingScript);
+				return With(source, LoadingScript);
 			}
-			return state.original(L, buffer, size, name, mode);
+			return std::nullopt;
 		}
 	}
 
@@ -135,18 +124,8 @@ end
 		auto api = Api::Load(image);
 		if (!api)
 			return std::unexpected(api.error());
-		auto* load = platform::FindExport(image, "luaL_loadbufferx");
-		if (!load)
-			return std::unexpected(std::format("{} doesn't export luaL_loadbufferx", image.name));
-		auto detour = Detour::Create(load, reinterpret_cast<void*>(&LoadBufferHook));
-		if (!detour)
-			return std::unexpected(detour.error());
-		auto& state = Current();
-		state.api = *api;
-		state.original = detour->Original<LoadBufferFn>();
-		if (auto enabled = detour->Enable(); !enabled)
-			return enabled;
-		state.detour.emplace(std::move(*detour));
+		Current().api = *api;
+		AddChunkRewriter(&MenuRewriter);
 		return {};
 	}
 }

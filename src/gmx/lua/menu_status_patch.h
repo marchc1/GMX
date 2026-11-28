@@ -8,7 +8,7 @@
 // No line at all means GMX didn't load, as after Steam's file check puts the stock launcher.dll back.
 // The loading screen shows whether the server being joined runs GMX (engine/handshake_patch.h).
 // The menu's own Lua can't be changed on disk, so a few lines are added to menu/mainmenu.lua and menu/loading.lua as
-// lua_shared loads them
+// lua_shared loads them (lua/chunk_loader.h)
 
 namespace gmx::lua
 {
