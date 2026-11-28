@@ -73,7 +73,10 @@ namespace gmx::lua
 		void (*call)(lua_State*, int, int) = nullptr;
 		int (*error)(lua_State*) = nullptr;
 		int (*typerror)(lua_State*, int, const char*) = nullptr;
+		int (*argerror)(lua_State*, int, const char*) = nullptr;
 		double (*checknumber)(lua_State*, int) = nullptr;
+		/// Pushes "chunk:line: " for the function at that level, as luaL_error puts before its message
+		void (*where)(lua_State*, int) = nullptr;
 
 		// only for running Lua outside the game
 		lua_State* (*newstate)() = nullptr;

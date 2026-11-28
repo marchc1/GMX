@@ -60,4 +60,41 @@ namespace gmx::math
 		constexpr bool operator==(const Matrix3x4d&) const = default;
 	};
 	static_assert(sizeof(Matrix3x4d) == 96);
+
+	/// VMatrix in double: m[row][column], the translation in column 3
+	struct Matrix4x4d
+	{
+		double m[4][4] = {};
+
+		static constexpr Matrix4x4d Identity()
+		{
+			Matrix4x4d identity;
+			for (int i = 0; i < 4; ++i)
+				identity.m[i][i] = 1.0;
+			return identity;
+		}
+
+		/// With the bottom row 0 0 0 1
+		static constexpr Matrix4x4d From3x4(const Matrix3x4d& from)
+		{
+			Matrix4x4d d;
+			for (int row = 0; row < 3; ++row)
+				for (int column = 0; column < 4; ++column)
+					d.m[row][column] = from.m[row][column];
+			d.m[3][3] = 1.0;
+			return d;
+		}
+
+		constexpr Vector3d Translation() const { return {m[0][3], m[1][3], m[2][3]}; }
+
+		constexpr void SetTranslation(const Vector3d& t)
+		{
+			m[0][3] = t.x;
+			m[1][3] = t.y;
+			m[2][3] = t.z;
+		}
+
+		constexpr bool operator==(const Matrix4x4d&) const = default;
+	};
+	static_assert(sizeof(Matrix4x4d) == 128);
 }

@@ -1,19 +1,22 @@
 #include "gmx/client/client_lua_patch.h"
 
+#include "gmx/client/bone_setup_patch.h"
 #include "gmx/client/client_binary.h"
+#include "gmx/client/far_entities.h"
 #include "gmx/client/ground_renderer.h"
+#include "gmx/client/render_space.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
 #include "gmx/lua/lua_calls_patch.h"
+#include "gmx/lua/matrix_library.h"
 #include "gmx/lua/net_vectors.h"
 #include "gmx/lua/userdata.h"
 #include "gmx/lua/userdata_patch.h"
 #include "gmx/lua/vector_library.h"
 #include "gmx/memory/code.h"
 #include "gmx/mirror/mirror.h"
-#include "gmx/server/lua_matrix_functions.h"
 #include "gmx/server/lua_wrapping.h"
 
 #include <array>
@@ -31,10 +34,23 @@ namespace gmx::client
 	{
 		namespace wrapping = server::wrapping;
 
+		/// When a function's positions are world positions
+		enum class Space
+		{
+			Always,
+			/// Drawn with: in a 3D view with no model matrix (client/render_space.h)
+			Drawn,
+			/// In a 3D view
+			View3D,
+			/// The model matrix, in a 3D view, when there is one
+			Model,
+		};
+
 		/// Which of a function's arguments and results are positions (bit i is index i + 1), and the position fields
 		/// of a table given as its first argument or got back as its first result
 		struct Spec
 		{
+			Space space = Space::Always;
 			std::uint8_t arguments = 0;
 			std::uint8_t results = 0;
 			std::array<const char*, 2> argumentFields{};
@@ -58,8 +74,8 @@ namespace gmx::client
 		/// cam.Start3D and the like are Lua, over cam.Start
 		constexpr Spec View{.argumentFields = {"origin"}};
 		constexpr Spec Attachment{.resultFields = {"Pos"}};
-		constexpr Spec GivesMatrix{.matrixResults = At(1)};
 		constexpr Spec TakesMatrix(std::uint8_t arguments) { return {.matrixArguments = arguments}; }
+		constexpr Spec Draws(std::uint8_t arguments) { return {.space = Space::Drawn, .arguments = arguments}; }
 
 		struct Wrapped
 		{
@@ -72,18 +88,12 @@ namespace gmx::client
 		constexpr Wrapped Methods[] = {
 			{"Entity", "SetPos", Takes(At(2))},
 			{"Entity", "EyePos", Gives(At(1))},
-			{"Entity", "LocalToWorld", Gives(At(1))},
-			{"Entity", "WorldToLocal", Takes(At(2))},
-			{"Entity", "NearestPoint", {.arguments = At(2), .results = At(1)}},
-			{"Entity", "WorldSpaceCenter", Gives(At(1))},
-			{"Entity", "WorldSpaceAABB", Gives(At(1) | At(2))},
-			{"Entity", "GetBonePosition", Gives(At(1))},
 			{"Entity", "GetNetworkOrigin", Gives(At(1))},
 			{"Entity", "SetNetworkOrigin", Takes(At(2))},
 			{"Entity", "GetAttachment", Attachment},
-			{"Entity", "GetWorldTransformMatrix", GivesMatrix},
-			{"Entity", "GetBoneMatrix", GivesMatrix},
 			{"Entity", "SetBoneMatrix", TakesMatrix(At(3))},
+			{"Entity", "SetBonePosition", Takes(At(3))},
+			{"Entity", "SetRenderBoundsWS", Takes(At(2) | At(3))},
 			{"Player", "GetShootPos", Gives(At(1))},
 			{"PhysObj", "GetPos", Gives(At(1))},
 			{"PhysObj", "SetPos", Takes(At(2))},
@@ -113,23 +123,26 @@ namespace gmx::client
 			{"util", "TraceHull", Trace},
 			{"util", "TraceEntity", Trace},
 			{"util", "PointContents", Takes(At(1))},
-			{"render", "DrawLine", Takes(At(1) | At(2))},
-			{"render", "DrawBox", Takes(At(1))},
-			{"render", "DrawWireframeBox", Takes(At(1))},
-			{"render", "DrawSphere", Takes(At(1))},
-			{"render", "DrawWireframeSphere", Takes(At(1))},
-			{"render", "DrawBeam", Takes(At(1) | At(2))},
-			{"render", "AddBeam", Takes(At(1))},
-			{"render", "DrawSprite", Takes(At(1))},
-			{"render", "DrawQuad", Takes(At(1) | At(2) | At(3) | At(4))},
-			{"render", "DrawQuadEasy", Takes(At(1))},
+			{"util", "Decal", Takes(At(2) | At(3))},
+			{"util", "DecalEx", Takes(At(3))},
+			{"render", "DrawLine", Draws(At(1) | At(2))},
+			{"render", "DrawBox", Draws(At(1))},
+			{"render", "DrawWireframeBox", Draws(At(1))},
+			{"render", "DrawSphere", Draws(At(1))},
+			{"render", "DrawWireframeSphere", Draws(At(1))},
+			{"render", "DrawBeam", Draws(At(1) | At(2))},
+			{"render", "AddBeam", Draws(At(1))},
+			{"render", "DrawSprite", Draws(At(1))},
+			{"render", "DrawQuad", Draws(At(1) | At(2) | At(3) | At(4))},
+			{"render", "DrawQuadEasy", Draws(At(1))},
 			{"render", "SetLightingOrigin", Takes(At(1))},
 			{"render", "ComputeLighting", Takes(At(1))},
 			{"render", "ComputeDynamicLighting", Takes(At(1))},
 			{"render", "GetLightColor", Takes(At(1))},
 			{"cam", "Start", View},
-			{"cam", "PushModelMatrix", {.matrixArguments = At(1), .relativeWhen = 2}},
-			{"cam", "GetModelMatrix", GivesMatrix},
+			{"cam", "Start3D2D", {.space = Space::View3D, .arguments = At(1)}},
+			{"cam", "PushModelMatrix", {.space = Space::View3D, .matrixArguments = At(1), .relativeWhen = 2}},
+			{"cam", "GetModelMatrix", {.space = Space::Model, .matrixResults = At(1)}},
 			{"render", "RenderView", View},
 			{"ents", "FindInSphere", Takes(At(1))},
 			{"ents", "FindInBox", Takes(At(1) | At(2))},
@@ -193,6 +206,35 @@ namespace gmx::client
 			return frame;
 		}
 
+		/// Where the first argument's floats are measured from: the frame, or its own origin while its bones are set up
+		std::optional<math::Vector3d> FrameOf(const lua::Api& api, lua::lua_State* L)
+		{
+			if (Placing())
+			{
+				if (auto handle = lua::EntityHandleAt(api, L, 1))
+				{
+					if (auto origin = PlacedOrigin(*handle))
+						return origin;
+				}
+			}
+			return Moved();
+		}
+
+		/// Whether the positions of a function of this space are world positions now
+		bool InWorld(Space space)
+		{
+			if (space == Space::Always)
+				return true;
+			auto current = CurrentRenderSpace();
+			switch (space)
+			{
+			case Space::Drawn: return current.World();
+			case Space::View3D: return current.view3D;
+			case Space::Model: return current.view3D && !current.modelIdentity;
+			default: return true;
+			}
+		}
+
 		/// Pushes a Vector from outside a wrapper, where its metatable isn't an upvalue
 		void PushVector(const lua::Api& api, lua::lua_State* L, const math::Vector3d& value)
 		{
@@ -234,10 +276,12 @@ namespace gmx::client
 		int PositionsWrapper(lua::lua_State* L)
 		{
 			const auto& api = wrapping::Lua();
-			auto frame = Moved();
+			auto frame = FrameOf(api, L);
 			if (!frame)
 				return wrapping::CallOriginal(L);
 			const auto& spec = *static_cast<const Spec*>(api.touserdata(L, wrapping::Data));
+			if (!InWorld(spec.space))
+				return wrapping::CallOriginal(L);
 
 			int arguments = api.gettop(L);
 			for (int i = 1; i <= arguments && i <= 8; ++i)
@@ -253,31 +297,31 @@ namespace gmx::client
 				for (const auto* field : spec.argumentFields)
 					ShiftField(api, L, 1, field, -*frame);
 			}
-			// the caller's matrices get their own translations back afterwards
-			std::array<std::pair<float*, math::Vector3d>, 2> matrices{};
+			// the caller's matrices get themselves back afterwards
+			std::array<std::optional<std::pair<lua::MatrixRef, math::Matrix4x4d>>, 2> matrices{};
 			std::size_t moved = 0;
 			bool relative = spec.relativeWhen && spec.relativeWhen <= arguments && api.toboolean(L, spec.relativeWhen);
 			for (int i = 1; i <= arguments && i <= 8 && !relative && moved < matrices.size(); ++i)
 			{
 				if (!(spec.matrixArguments & At(i)))
 					continue;
-				if (auto* matrix = server::MatrixAt(L, i))
+				if (auto matrix = lua::MatrixRef::At(api, L, i))
 				{
-					auto translation = server::MatrixTranslation(matrix);
-					matrices[moved++] = {matrix, translation};
-					server::SetMatrixTranslation(matrix, translation - *frame);
+					auto value = matrix->Get();
+					matrices[moved++].emplace(*matrix, value);
+					matrix->SetTranslation(value.Translation() - *frame);
 				}
 			}
 
 			int results = wrapping::CallOriginal(L);
 			for (std::size_t i = 0; i < moved; ++i)
-				server::SetMatrixTranslation(matrices[i].first, matrices[i].second);
+				matrices[i]->first.Set(matrices[i]->second);
 			for (int i = 1; i <= results && i <= 8; ++i)
 			{
 				if (!(spec.matrixResults & At(i)))
 					continue;
-				if (auto* matrix = server::MatrixAt(L, i))
-					server::SetMatrixTranslation(matrix, server::MatrixTranslation(matrix) + *frame);
+				if (auto matrix = lua::MatrixRef::At(api, L, i))
+					matrix->SetTranslation(matrix->Translation() + *frame);
 			}
 			for (int i = 1; i <= results && i <= 8; ++i)
 			{
@@ -306,14 +350,52 @@ namespace gmx::client
 			auto vector = results >= 1 ? lua::VectorRef::At(api, L, 1) : std::nullopt;
 			if (!vector)
 				return results;
-			auto position = vector->Get() + *frame;
+			auto placedAt = handle && Placing() ? PlacedOrigin(*handle) : std::nullopt;
+			auto position = vector->Get() + (placedAt ? *placedAt : *frame);
+			if (handle && !placedAt)
+				position = ExactOrigin(*handle, vector->Floats(), *frame);
+			wrapping::ReplaceVector(L, 1, position);
+			return results;
+		}
+
+		/// A bone's translation from Entity:GetBoneMatrix or GetBonePosition in world space: the double kept from
+		/// setting up a far entity's bones, else the floats from where they're measured
+		math::Vector3d BoneInWorld(std::optional<std::uint32_t> handle, int bone, const math::Vector3d& floats,
+			const std::optional<math::Vector3d>& from)
+		{
 			if (handle)
 			{
-				auto received = engine::LastReceivedOrigin(static_cast<int>(*handle & 0x3FFF));
-				if (received && received->world && mirror::SameBits(mirror::Narrow(received->value - *frame), vector->Floats()))
-					position = received->value;
+				if (auto exact = ExactBone(*handle, bone, mirror::Narrow(floats)))
+					return *exact;
 			}
-			wrapping::ReplaceVector(L, 1, position);
+			return from ? floats + *from : floats;
+		}
+
+		int BoneMatrixWrapper(lua::lua_State* L)
+		{
+			const auto& api = wrapping::Lua();
+			if (!engine::ClientFrame())
+				return wrapping::CallOriginal(L);
+			auto handle = lua::EntityHandleAt(api, L, 1);
+			int bone = static_cast<int>(api.tonumber(L, 2));
+			auto from = FrameOf(api, L);
+			int results = wrapping::CallOriginal(L);
+			if (auto matrix = results >= 1 ? lua::MatrixRef::At(api, L, 1) : std::nullopt)
+				matrix->SetTranslation(BoneInWorld(handle, bone, matrix->Translation(), from));
+			return results;
+		}
+
+		int BonePositionWrapper(lua::lua_State* L)
+		{
+			const auto& api = wrapping::Lua();
+			if (!engine::ClientFrame())
+				return wrapping::CallOriginal(L);
+			auto handle = lua::EntityHandleAt(api, L, 1);
+			int bone = static_cast<int>(api.tonumber(L, 2));
+			auto from = FrameOf(api, L);
+			int results = wrapping::CallOriginal(L);
+			if (auto vector = results >= 1 ? wrapping::VectorArgument(L, 1) : std::nullopt)
+				wrapping::ReplaceVector(L, 1, BoneInWorld(handle, bone, *vector, from));
 			return results;
 		}
 
@@ -380,24 +462,96 @@ namespace gmx::client
 			auto frame = Moved();
 			if (!frame || api.type(L, 2) != lua::Table || api.toboolean(L, 3))
 				return wrapping::CallOriginal(L);
-			// the caller's matrices get their own translations back afterwards
-			std::vector<std::pair<float*, math::Vector3d>> moved;
+			// the caller's matrices get themselves back afterwards
+			std::vector<std::pair<lua::MatrixRef, math::Matrix4x4d>> moved;
 			for (int i = 1;; ++i)
 			{
 				api.pushnumber(L, i);
 				api.rawget(L, 2);
-				auto* matrix = server::MatrixAt(L, -1);
+				auto matrix = lua::MatrixRef::At(api, L, -1);
 				api.settop(L, -2);
 				if (!matrix)
 					break;
-				auto translation = server::MatrixTranslation(matrix);
-				moved.emplace_back(matrix, translation);
-				server::SetMatrixTranslation(matrix, translation - *frame);
+				auto value = matrix->Get();
+				moved.emplace_back(*matrix, value);
+				matrix->SetTranslation(value.Translation() - *frame);
 			}
 			int results = wrapping::CallOriginal(L);
-			for (const auto& [matrix, translation] : moved)
-				server::SetMatrixTranslation(matrix, translation);
+			for (const auto& [matrix, value] : moved)
+				matrix.Set(value);
 			return results;
+		}
+
+		/// Entity's __newindex. Entity:SetRenderOrigin is Lua setting ent.m_RenderOrigin, which keeps the Vector in the
+		/// entity's table and copies it in for C++. C++ gets it from the frame, and the table keeps the caller's own
+		int EntityNewIndexWrapper(lua::lua_State* L)
+		{
+			const auto& api = wrapping::Lua();
+			auto frame = Moved();
+			std::size_t length = 0;
+			const char* key = api.type(L, 2) == lua::String ? api.tolstring(L, 2, &length) : nullptr;
+			auto world = frame && key && std::string_view(key, length) == "m_RenderOrigin" ? wrapping::VectorArgument(L, 3)
+																						  : std::nullopt;
+			if (!world)
+				return wrapping::CallOriginal(L);
+			api.settop(L, 3);
+			api.pushvalue(L, wrapping::Original);
+			api.pushvalue(L, 1);
+			api.pushvalue(L, 2);
+			PushVector(api, L, *world - *frame);
+			api.call(L, 3, 0);
+			if (wrapping::CallMethod(L, "GetTable", 1) && api.type(L, -1) == lua::Table)
+			{
+				api.pushvalue(L, 2);
+				api.pushvalue(L, 3);
+				api.rawset(L, -3);
+			}
+			return 0;
+		}
+
+		/// GMod's type for an IMesh
+		constexpr std::uint8_t TypeMesh = 28;
+
+		/// The frame a mesh being built has its positions from, decided at mesh.Begin. Its vertices are all drawn at
+		/// mesh.End, in the same space. An IMesh built with mesh.Begin(imesh, ...) is drawn later, in whatever space
+		/// it's drawn in, so its positions go in as they are
+		std::optional<math::Vector3d> meshFrame;
+
+		int MeshBeginWrapper(lua::lua_State* L)
+		{
+			const auto& api = wrapping::Lua();
+			bool stored = api.type(L, 1) == lua::Userdata && lua::TypeOf(api.touserdata(L, 1)) == TypeMesh;
+			auto frame = Moved();
+			meshFrame = !stored && frame && CurrentRenderSpace().World() ? frame : std::nullopt;
+			return wrapping::CallOriginal(L);
+		}
+
+		int MeshPositionWrapper(lua::lua_State* L)
+		{
+			auto position = meshFrame ? wrapping::VectorArgument(L, 1) : std::nullopt;
+			if (position)
+				wrapping::ReplaceVector(L, 1, *position - *meshFrame);
+			return wrapping::CallOriginal(L);
+		}
+
+		/// Where a clip plane's normal is: Entity:SetRenderClipPlane(normal, distance), render.PushCustomClipPlane(normal,
+		/// distance). The distance follows it
+		constexpr int MethodPlane = 2;
+		constexpr int LibraryPlane = 1;
+
+		/// A world plane's distance, from the frame
+		int ClipPlaneWrapper(lua::lua_State* L)
+		{
+			const auto& api = wrapping::Lua();
+			int normalAt = *static_cast<const int*>(api.touserdata(L, wrapping::Data));
+			auto frame = Moved();
+			auto normal = frame ? wrapping::VectorArgument(L, normalAt) : std::nullopt;
+			if (!normal || api.type(L, normalAt + 1) != lua::Number)
+				return wrapping::CallOriginal(L);
+			api.pushnumber(L, api.tonumber(L, normalAt + 1) - math::Dot(*normal, *frame));
+			api.insert(L, normalAt + 1);
+			api.remove(L, normalAt + 2);
+			return wrapping::CallOriginal(L);
 		}
 
 		/// Per thread, what each call into Lua still has to convert on its way out
@@ -524,7 +678,7 @@ namespace gmx::client
 			if (auto vectors = lua::InstallVectorLibrary(*api, L); !vectors)
 				return std::unexpected(std::format("Vector: {}", vectors.error()));
 			// world-space matrices are far out like positions are
-			if (auto matrices = server::InstallMatrixFunctions(*api, L); !matrices)
+			if (auto matrices = lua::InstallMatrixLibrary(*api, L); !matrices)
 				Log::Warning("client lua: VMatrix: {}", matrices.error());
 			if (auto wrapped = wrapping::Wrap(*api, L, "Entity", "GetPos", &GetPosWrapper); !wrapped)
 				return wrapped;
@@ -563,6 +717,47 @@ namespace gmx::client
 				Log::Warning("client lua: not wrapped: {}", wrapped.error());
 				++missing;
 			}
+			if (auto wrapped = wrapping::WrapWith(*api, L, "Entity", "GetBoneMatrix", &BoneMatrixWrapper, nullptr); !wrapped)
+			{
+				Log::Warning("client lua: not wrapped: {}", wrapped.error());
+				++missing;
+			}
+			if (auto wrapped = wrapping::WrapWith(*api, L, "Entity", "GetBonePosition", &BonePositionWrapper, nullptr); !wrapped)
+			{
+				Log::Warning("client lua: not wrapped: {}", wrapped.error());
+				++missing;
+			}
+			if (auto wrapped = wrapping::WrapLibrary(*api, L, "mesh", "Begin", &MeshBeginWrapper); !wrapped)
+			{
+				Log::Warning("client lua: not wrapped: {}", wrapped.error());
+				++missing;
+			}
+			if (auto wrapped = wrapping::WrapLibrary(*api, L, "mesh", "Position", &MeshPositionWrapper); !wrapped)
+			{
+				Log::Warning("client lua: not wrapped: {}", wrapped.error());
+				++missing;
+			}
+			if (auto wrapped = wrapping::Wrap(*api, L, "Entity", "__newindex", &EntityNewIndexWrapper); !wrapped)
+			{
+				Log::Warning("client lua: not wrapped: {}", wrapped.error());
+				++missing;
+			}
+			if (auto wrapped = wrapping::WrapWith(*api, L, "Entity", "SetRenderClipPlane", &ClipPlaneWrapper, &MethodPlane); !wrapped)
+			{
+				Log::Warning("client lua: not wrapped: {}", wrapped.error());
+				++missing;
+			}
+			if (auto wrapped = wrapping::WrapLibraryWith(*api, L, "render", "PushCustomClipPlane", &ClipPlaneWrapper, &LibraryPlane);
+				!wrapped)
+			{
+				Log::Warning("client lua: not wrapped: {}", wrapped.error());
+				++missing;
+			}
+			if (auto far = InstallFarEntityFunctions(*api, L); !far)
+			{
+				Log::Warning("client lua: not wrapped: {}", far.error());
+				++missing;
+			}
 			if (auto net = lua::InstallWideNetVectors(*api, L); !net)
 			{
 				Log::Warning("client lua: not wrapped: {}", net.error());
@@ -597,6 +792,7 @@ namespace gmx::client
 			return std::unexpected(binary.error());
 		auto& state = Current();
 		state.binary = *binary;
+		SetRenderSpaceBinary(*binary);
 		auto detour = Detour::Create(reinterpret_cast<void*>(binary->initLuaClasses), reinterpret_cast<void*>(&InitLuaClassesHook));
 		if (!detour)
 			return std::unexpected(detour.error());

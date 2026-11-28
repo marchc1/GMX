@@ -58,6 +58,33 @@ namespace gmx::client
 			"48 83 EC 28 48 8B 05 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? 48 89 5C 24 30 48 89 6C 24 38 33 ED "
 			"48 89 74 24 40 48 89 7C 24 48 4C 89 74 24 20 44 8B F5 39 68 10 0F 8E ?? ?? ?? ?? 0F 1F 44 00 00 "
 			"48 8B 00 41 8B CE 48 8B 3C C8 48 8B 0D";
+		// IClientRenderable's place in C_BaseAnimating, and its SetupBones (in 2026.09.17, client.dll 0x1801a4e80)
+		constexpr std::uint32_t RenderableBase = 8;
+		constexpr int SetupBonesSlot = 16;
+		constexpr const char* SetupBonesPattern = "44 89 44 24 18 48 89 54 24 10 B8";
+		// the bones copied out at the end: the cache's count against nMaxBones, then its matrices
+		constexpr const char* CopyBonesPattern = "48 85 FF 74 ?? 4D 63 86 ?? ?? ?? ?? 45 3B E0 0F 8C ?? ?? ?? ?? 49 8B 96";
+		constexpr std::size_t BoneCountDisplacement = 8;
+		constexpr std::size_t BoneCacheDisplacement = 24;
+		// new CIKContext for a model with IK chains, into m_pIk
+		constexpr const char* IkPattern = "B9 ?? ?? 00 00 E8 ?? ?? ?? ?? 48 85 C0 74 ?? 48 8B C8 E8 ?? ?? ?? ?? 49 89 86";
+		constexpr std::size_t IkDisplacement = 26;
+		constexpr std::size_t SetupBonesLength = 0x1000;
+
+		// Entity:SetRenderClipPlane (client.dll 0x18012adc0 in 2026.09.17): the normal from GetVector(2) copied in, then
+		// the distance from GetNumber(3)
+		constexpr const char* ClipNormalPattern = "BA 03 00 00 00 8B 08 89 8B ?? ?? ?? ?? 8B 48 04 89 8B";
+		constexpr std::size_t ClipNormalDisplacement = 9;
+		constexpr const char* ClipDistancePattern = "F3 0F 11 8B";
+		constexpr std::size_t ClipDistanceDisplacement = 4;
+
+		// cam.GetModelMatrix (0x1800bcc20): materials->GetRenderContext(), then GetMatrix(MATERIAL_MODEL, out)
+		constexpr const char* RenderContextPattern = "48 8B 0D ?? ?? ?? ?? 48 8B 01 FF 90 ?? ?? ?? ?? 48 8B D8";
+		constexpr std::size_t MaterialSystemDisplacement = 3;
+		constexpr std::size_t RenderContextSlotDisplacement = 12;
+		constexpr const char* GetMatrixPattern = "BA 0A 00 00 00 48 8B CB FF 90";
+		constexpr std::size_t GetMatrixSlotDisplacement = 10;
+
 		// CalcAbsolutePosition: the move parent's handle, against INVALID_EHANDLE_INDEX
 		constexpr const char* MoveParentPattern = "41 8B 86 ?? ?? ?? ?? 83 F8 FF";
 		constexpr std::size_t MoveParentDisplacement = 3;
@@ -199,6 +226,64 @@ namespace gmx::client
 			binary.moveParent = ReadAt<std::int32_t>(*calcAbsolute + *parent + MoveParentDisplacement);
 			return {};
 		}
+
+		/// SetupBones works from the renderable, so its offsets are taken back to the entity
+		std::expected<void, std::string> FindBoneSetup(const ModuleImage& image, ClientBinary& binary)
+		{
+			auto vtable = platform::FindVTable(image, "C_BaseAnimating", RenderableBase);
+			if (!vtable)
+				return std::unexpected(vtable.error());
+			auto function = (*vtable)[SetupBonesSlot];
+			if (!StartsWith(function, SetupBonesPattern))
+				return std::unexpected("C_BaseAnimating::SetupBones doesn't look as expected");
+			auto copy = FindIn(function, SetupBonesLength, CopyBonesPattern, "C_BaseAnimating::SetupBones");
+			if (!copy)
+				return std::unexpected(copy.error());
+			auto ik = FindIn(function, SetupBonesLength, IkPattern, "C_BaseAnimating::SetupBones");
+			if (!ik)
+				return std::unexpected(ik.error());
+			binary.setupBones = function;
+			binary.renderable = RenderableBase;
+			binary.boneCount = RenderableBase + ReadAt<std::int32_t>(function + *copy + BoneCountDisplacement);
+			binary.boneCache = RenderableBase + ReadAt<std::int32_t>(function + *copy + BoneCacheDisplacement);
+			binary.ik = RenderableBase + ReadAt<std::int32_t>(function + *ik + IkDisplacement);
+			return {};
+		}
+	}
+
+	std::expected<void, std::string> FindRenderClipPlane(const ModuleImage& image, ClientBinary& binary)
+	{
+		for (auto function : BindingsNamed(image, "SetRenderClipPlane"))
+		{
+			if (!InCode(image, function))
+				continue;
+			auto normal = FindIn(function, 0x80, ClipNormalPattern, "Entity:SetRenderClipPlane");
+			auto distance = FindIn(function, 0x80, ClipDistancePattern, "Entity:SetRenderClipPlane");
+			if (!normal || !distance)
+				continue;
+			binary.renderClipNormal = ReadAt<std::int32_t>(function + *normal + ClipNormalDisplacement);
+			binary.renderClipDistance = ReadAt<std::int32_t>(function + *distance + ClipDistanceDisplacement);
+			return {};
+		}
+		return std::unexpected("no render clip plane behind Entity:SetRenderClipPlane");
+	}
+
+	std::expected<void, std::string> FindRenderContext(const ModuleImage& image, ClientBinary& binary)
+	{
+		for (auto function : BindingsNamed(image, "GetModelMatrix"))
+		{
+			if (!InCode(image, function))
+				continue;
+			auto context = FindIn(function, 0x80, RenderContextPattern, "cam.GetModelMatrix");
+			auto matrix = FindIn(function, 0x80, GetMatrixPattern, "cam.GetModelMatrix");
+			if (!context || !matrix)
+				continue;
+			binary.materialSystemGlobal = RelativeTarget(function + *context + MaterialSystemDisplacement);
+			binary.getRenderContextSlot = ReadAt<std::int32_t>(function + *context + RenderContextSlotDisplacement) / 8;
+			binary.getMatrixSlot = ReadAt<std::int32_t>(function + *matrix + GetMatrixSlotDisplacement) / 8;
+			return {};
+		}
+		return std::unexpected("no render context behind cam.GetModelMatrix");
 	}
 
 	std::expected<void, std::string> FindPredictionData(const ModuleImage& image, ClientBinary& binary)
@@ -255,6 +340,12 @@ namespace gmx::client
 		if (auto found = FindEntityLayout(image, binary); !found)
 			return std::unexpected(found.error());
 		if (auto found = FindPredictionData(image, binary); !found)
+			return std::unexpected(found.error());
+		if (auto found = FindBoneSetup(image, binary); !found)
+			return std::unexpected(found.error());
+		if (auto found = FindRenderClipPlane(image, binary); !found)
+			return std::unexpected(found.error());
+		if (auto found = FindRenderContext(image, binary); !found)
 			return std::unexpected(found.error());
 
 		auto code = reinterpret_cast<std::uintptr_t>(image.code.data());

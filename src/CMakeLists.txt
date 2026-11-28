@@ -3,11 +3,14 @@ configure_file(gmx/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/gmx/versio
 add_library(gmx STATIC
 	gmx/activation.cpp
 	gmx/boot.cpp
+	gmx/client/bone_setup_patch.cpp
 	gmx/client/client_binary.cpp
 	gmx/client/client_frame_patch.cpp
 	gmx/client/client_lua_patch.cpp
+	gmx/client/far_entities.cpp
 	gmx/client/far_plane_patch.cpp
 	gmx/client/ground_renderer.cpp
+	gmx/client/render_space.cpp
 	gmx/client/showpos_patch.cpp
 	gmx/engine/partition_binary.cpp
 	gmx/engine/client_view_patch.cpp
@@ -28,6 +31,7 @@ add_library(gmx STATIC
 	gmx/lua/chunk_loader.cpp
 	gmx/lua/coordinate_enums_patch.cpp
 	gmx/lua/lua_calls_patch.cpp
+	gmx/lua/matrix_library.cpp
 	gmx/lua/menu_status_patch.cpp
 	gmx/lua/net_vectors.cpp
 	gmx/lua/precision_tracer.cpp

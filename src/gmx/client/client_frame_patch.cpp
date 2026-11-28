@@ -8,6 +8,7 @@
 #include "gmx/log.h"
 #include "gmx/mirror/mirror.h"
 #include "gmx/platform/rtti.h"
+#include "gmx/server/coord_limit_patch.h"
 
 #include <cmath>
 #include <cstring>
@@ -23,9 +24,9 @@ namespace gmx::client
 		// ClientFrameStage_t
 		constexpr int FrameStart = 0;
 
-		/// Positions are measured from the frame, so far is only far from the player: the checks for a reasonable
-		/// position (Lua's SetPos, removing "crazy" physics) allow this much from it instead of 16384
-		constexpr float FrameCoordinateLimit = 1 << 20;
+		/// The checks for a reasonable position (Lua's SetPos, removing "crazy" physics) take the server's limit, from the
+		/// frame. Lua can put a client entity anywhere in the world
+		constexpr float FrameCoordinateLimit = server::MaxEntityPosCoord;
 
 		// CInterpolatedVar<Vector>: the value it watches, its ring of { double time, Vector value }, the last networked
 		// value
@@ -267,6 +268,12 @@ namespace gmx::client
 		void ShiftEntity(State& state, void* entity, int index, const math::Vector3d& frame, const math::Vector3d& delta)
 		{
 			const auto& b = state.binary;
+			// Lua's render origin and clip plane are world space, parent or not
+			if (Field<bool>(entity, b.renderOriginSet))
+				Field<math::Vector3f>(entity, b.renderOrigin) = Shifted(Field<math::Vector3f>(entity, b.renderOrigin), delta);
+			auto normal = math::Vector3d(Field<math::Vector3f>(entity, b.renderClipNormal));
+			auto& distance = Field<float>(entity, b.renderClipDistance);
+			distance = mirror::Narrow(distance - math::Dot(normal, delta));
 			if (HasParent(state, entity))
 				return;
 			// What the client has may be the float of a far world position, from before the frame came out to it. The
@@ -288,8 +295,6 @@ namespace gmx::client
 			if (auto history = HistoryOffset(state, entity); history >= 0)
 				ShiftHistory(static_cast<std::byte*>(entity) + history, shift);
 			ShiftPrediction(state, entity, shift);
-			if (Field<bool>(entity, b.renderOriginSet))
-				Field<math::Vector3f>(entity, b.renderOrigin) = Shifted(Field<math::Vector3f>(entity, b.renderOrigin), delta);
 			auto local = Shifted(Field<math::Vector3f>(entity, b.localOrigin), shift);
 			reinterpret_cast<SetLocalOriginFn>(b.setLocalOrigin)(entity, &local);
 		}

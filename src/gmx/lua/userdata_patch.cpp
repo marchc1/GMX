@@ -46,13 +46,22 @@ namespace gmx::lua
 		void* NewUserdataHook(void* self, unsigned int size)
 		{
 			auto& state = Current();
-			if (size != StockVectorSize)
-				return state.original(self, size);
-
-			auto userdata = state.original(self, static_cast<unsigned int>(GmxVectorSize));
-			if (userdata)
-				MarkDoublesUnset(userdata);
-			return userdata;
+			if (size == StockVectorSize)
+			{
+				auto userdata = state.original(self, static_cast<unsigned int>(GmxVectorSize));
+				if (userdata)
+					MarkDoublesUnset(userdata);
+				return userdata;
+			}
+			// any other userdata this size gets room it doesn't use
+			if (size == StockMatrixSize)
+			{
+				auto userdata = state.original(self, static_cast<unsigned int>(GmxMatrixSize));
+				if (userdata)
+					MarkMatrixDoublesUnset(userdata);
+				return userdata;
+			}
+			return state.original(self, size);
 		}
 
 		std::span<const std::byte> BytesAt(const ModuleImage& image, std::uintptr_t address)

@@ -30,6 +30,22 @@ namespace gmx::client
 		/// The origin Lua's m_RenderOrigin sets, and whether it's set
 		std::ptrdiff_t renderOrigin = 0;
 		std::ptrdiff_t renderOriginSet = 0;
+		/// The plane Entity:SetRenderClipPlane keeps: its normal and its distance
+		std::ptrdiff_t renderClipNormal = 0;
+		std::ptrdiff_t renderClipDistance = 0;
+
+		/// The global holding the client's IMaterialSystem, its GetRenderContext slot and IMatRenderContext::GetMatrix's
+		std::uintptr_t materialSystemGlobal = 0;
+		int getRenderContextSlot = 0;
+		int getMatrixSlot = 0;
+
+		/// C_BaseAnimating's IClientRenderable::SetupBones, and where that base is in an entity
+		std::uintptr_t setupBones = 0;
+		std::ptrdiff_t renderable = 0;
+		/// C_BaseAnimating: m_CachedBoneData's matrices and how many, m_pIk
+		std::ptrdiff_t boneCache = 0;
+		std::ptrdiff_t boneCount = 0;
+		std::ptrdiff_t ik = 0;
 
 		/// Prediction's copies of an entity's predicted fields: m_pOriginalData, m_pIntermediateData[]
 		std::ptrdiff_t originalData = 0;
@@ -51,7 +67,8 @@ namespace gmx::client
 	/// IClientEntityList, from the loaded and started client.dll
 	std::expected<void*, std::string> EntityList(const ModuleImage& image);
 
-	/// C_BaseEntity's slots for GetAbsOrigin, GetPredDescMap
+	/// C_BaseEntity's slots for GetRefEHandle, GetAbsOrigin, GetPredDescMap
+	inline constexpr int GetRefEHandleSlot = 2;
 	inline constexpr int GetAbsOriginSlot = 9;
 	inline constexpr int GetPredDescMapSlot = 15;
 	/// MULTIPLAYER_BACKUP: m_pIntermediateData's slots
@@ -64,6 +81,12 @@ namespace gmx::client
 	inline constexpr int GetObjectListSlot = 47;
 	inline constexpr int SetPositionSlot = 45;
 	inline constexpr int GetPositionSlot = 47;
+	/// IMatRenderContext's AddRef and Release, which Lua's bindings call around using it, and MaterialMatrixMode_t's
+	/// MATERIAL_VIEW and MATERIAL_MODEL
+	inline constexpr int RenderContextAddRefSlot = 0;
+	inline constexpr int RenderContextReleaseSlot = 1;
+	inline constexpr int MaterialView = 0;
+	inline constexpr int MaterialModel = 10;
 	/// NUM_ENT_ENTRIES: networked entities first, then client-only ones
 	inline constexpr int EntityEntries = 1 << 14;
 	inline constexpr std::uint32_t InvalidHandle = 0xFFFFFFFF;

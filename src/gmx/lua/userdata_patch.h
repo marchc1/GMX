@@ -8,7 +8,8 @@
 #include <string>
 
 // Every Vector the game or a module makes goes through ILuaBase::NewUserdata(0x20), inlined Push_Vector copies
-// included. This makes those 0x20 byte userdata big enough for GMX's doubles, and publishes the Lua API
+// included, and every VMatrix through NewUserdata(0x50). This makes those userdata big enough for GMX's doubles, and
+// publishes the Lua API
 
 namespace gmx::lua
 {

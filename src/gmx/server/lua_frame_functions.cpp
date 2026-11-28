@@ -5,7 +5,6 @@
 #include "gmx/platform/rtti.h"
 #include "gmx/server/entities.h"
 #include "gmx/server/entity_frame.h"
-#include "gmx/server/lua_matrix_functions.h"
 #include "gmx/server/lua_wrapping.h"
 #include "gmx/vphysics/constraint_frames.h"
 
@@ -119,12 +118,12 @@ namespace gmx::server
 		void ConvertResult(lua_State* L, int index, const EntityFrame& frame, bool point, bool fields)
 		{
 			const auto& api = Lua();
-			if (auto* matrix = MatrixAt(L, index))
+			if (auto matrix = lua::MatrixRef::At(api, L, index))
 			{
-				auto relative = mirror::Narrow(MatrixTranslation(matrix));
+				auto relative = mirror::Narrow(matrix->Translation());
 				auto largest = std::max({std::abs(frame.Origin().x), std::abs(frame.Origin().y), std::abs(frame.Origin().z)});
 				if (std::max({std::abs(relative.x), std::abs(relative.y), std::abs(relative.z)}) <= largest * 0.5)
-					SetMatrixTranslation(matrix, frame.Absolute(relative));
+					matrix->SetTranslation(frame.Absolute(relative));
 				return;
 			}
 			if (point)

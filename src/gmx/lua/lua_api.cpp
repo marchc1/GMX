@@ -63,7 +63,9 @@ namespace gmx::lua
 		Resolve(luaShared, "lua_call", api.call, missing);
 		Resolve(luaShared, "lua_error", api.error, missing);
 		Resolve(luaShared, "luaL_typerror", api.typerror, missing);
+		Resolve(luaShared, "luaL_argerror", api.argerror, missing);
 		Resolve(luaShared, "luaL_checknumber", api.checknumber, missing);
+		Resolve(luaShared, "luaL_where", api.where, missing);
 		Resolve(luaShared, "luaL_newstate", api.newstate, missing);
 		Resolve(luaShared, "luaL_openlibs", api.openlibs, missing);
 		Resolve(luaShared, "luaL_loadstring", api.loadstring, missing);

@@ -41,6 +41,14 @@ namespace gmx::lua
 		doubles[2] = nan;
 	}
 
+	void MarkMatrixDoublesUnset(void* userdata)
+	{
+		auto nan = std::numeric_limits<double>::quiet_NaN();
+		auto doubles = reinterpret_cast<double*>(Bytes(userdata) + MatrixDoublesOffset);
+		for (int i = 0; i < 16; ++i)
+			doubles[i] = nan;
+	}
+
 	std::uint8_t TypeOf(const void* userdata)
 	{
 		return static_cast<std::uint8_t>(static_cast<const std::byte*>(userdata)[TypeOffset]);
@@ -118,6 +126,64 @@ namespace gmx::lua
 		doubles[0] = value.x;
 		doubles[1] = value.y;
 		doubles[2] = value.z;
+
+		api.pushvalue(L, metatable);
+		api.setmetatable(L, -2);
+	}
+
+	std::optional<MatrixRef> MatrixRef::At(const Api& api, lua_State* L, int index)
+	{
+		auto userdata = UserdataOfType(api, L, index, TypeMatrix);
+		if (!userdata)
+			return std::nullopt;
+		auto floats = static_cast<float*>(ValueOf(userdata));
+		if (!floats)
+			return std::nullopt;
+		bool inline_ = floats == reinterpret_cast<float*>(Bytes(userdata) + InlineValueOffset);
+		double* doubles = nullptr;
+		if (inline_ && api.objlen(L, index) >= GmxMatrixSize)
+			doubles = reinterpret_cast<double*>(Bytes(userdata) + MatrixDoublesOffset);
+		return MatrixRef(floats, doubles);
+	}
+
+	math::Matrix4x4d MatrixRef::Get() const
+	{
+		math::Matrix4x4d value;
+		bool valid = doubles_ != nullptr;
+		for (int i = 0; i < 16 && valid; ++i)
+			valid = mirror::SameBits(mirror::Narrow(doubles_[i]), floats_[i]);
+		for (int i = 0; i < 16; ++i)
+			value.m[i / 4][i % 4] = valid ? doubles_[i] : floats_[i];
+		return value;
+	}
+
+	void MatrixRef::Set(const math::Matrix4x4d& value) const
+	{
+		for (int i = 0; i < 16; ++i)
+		{
+			floats_[i] = mirror::Narrow(value.m[i / 4][i % 4]);
+			if (doubles_)
+				doubles_[i] = value.m[i / 4][i % 4];
+		}
+	}
+
+	void MatrixRef::SetTranslation(const math::Vector3d& translation) const
+	{
+		auto value = Get();
+		value.SetTranslation(translation);
+		Set(value);
+	}
+
+	void PushMatrix(const Api& api, lua_State* L, const math::Matrix4x4d& value, int metatable)
+	{
+		if (metatable < 0 && metatable > RegistryIndex)
+			metatable = api.gettop(L) + metatable + 1;
+
+		auto userdata = api.newuserdata(L, GmxMatrixSize);
+		auto inlineValue = Bytes(userdata) + InlineValueOffset;
+		std::memcpy(Bytes(userdata) + ValueOffset, &inlineValue, sizeof(inlineValue));
+		Bytes(userdata)[TypeOffset] = static_cast<std::byte>(TypeMatrix);
+		MatrixRef(reinterpret_cast<float*>(inlineValue), reinterpret_cast<double*>(Bytes(userdata) + MatrixDoublesOffset)).Set(value);
 
 		api.pushvalue(L, metatable);
 		api.setmetatable(L, -2);
