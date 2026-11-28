@@ -480,10 +480,38 @@ void CPlaneList::AddConvex( CPhysConvex *pConvex )
 	}
 }
 
+// GMX: with a gmx_world the map is an island in an open world. Its sky brushes are only there to seal
+// it for vbsp, and don't collide
+static bool s_bOpenSky = false;
+
+static bool BrushHasSky( int brushnumber )
+{
+	const dbrush_t &brush = dbrushes[brushnumber];
+	for ( int i = 0; i < brush.numsides; i++ )
+	{
+		int ti = dbrushsides[brush.firstside + i].texinfo;
+		if ( ti >= 0 && ( texinfo[ti].flags & ( SURF_SKY | SURF_SKY2D ) ) )
+			return true;
+	}
+	return false;
+}
+
+static bool MapHasGMXWorld()
+{
+	for ( int i = 0; i < num_entities; i++ )
+	{
+		if ( !Q_stricmp( ValueForKey( &entities[i], "classname" ), "gmx_world" ) )
+			return true;
+	}
+	return false;
+}
+
 // Adds a single brush as a convex object
 void CPlaneList::ReferenceBrush( int brushnumber )
 {
 	if ( !(dbrushes[brushnumber].contents & m_contentsMask) )
+		return;
+	if ( s_bOpenSky && BrushHasSky( brushnumber ) )
 		return;
 	if ( s_pPieceBrushes && !s_pPieceBrushes[brushnumber] )
 		return;
@@ -1743,6 +1771,10 @@ void EmitPhysCollision()
 
 	CUtlVector<CPhysCollisionEntry *> collisionList[MAX_MAP_MODELS];
 	CTextBuffer *pTextBuffer[MAX_MAP_MODELS];
+
+	s_bOpenSky = MapHasGMXWorld();
+	if ( s_bOpenSky )
+		Msg( "gmx_world: sky brushes left out of collision\n" );
 
 	int physModelCount = 0, totalSize = 0;
 
