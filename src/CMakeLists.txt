@@ -24,6 +24,7 @@ add_library(gmx STATIC
 	gmx/fatal.cpp
 	gmx/log.cpp
 	gmx/lua/lua_api.cpp
+	gmx/lua/coordinate_enums_patch.cpp
 	gmx/lua/lua_calls_patch.cpp
 	gmx/lua/menu_status_patch.cpp
 	gmx/lua/net_vectors.cpp

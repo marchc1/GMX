@@ -12,6 +12,7 @@
 #include "gmx/engine/partition_patch.h"
 #include "gmx/engine/pvs_patch.h"
 #include "gmx/engine/trace_patch.h"
+#include "gmx/lua/coordinate_enums_patch.h"
 #include "gmx/lua/lua_calls_patch.h"
 #include "gmx/lua/menu_status_patch.h"
 #include "gmx/lua/userdata_patch.h"
@@ -63,6 +64,7 @@ namespace gmx
 			registry.Add(std::make_unique<client::ClientLuaPatch>());
 			registry.Add(std::make_unique<lua::UserdataPatch>());
 			registry.Add(std::make_unique<lua::LuaCallsPatch>());
+			registry.Add(std::make_unique<lua::CoordinateEnumsPatch>(true));
 			registry.Add(std::make_unique<lua::MenuStatusPatch>());
 			if (platform::HasLaunchOption(platform::BackgroundOption))
 				registry.Add(std::make_unique<platform::FrameCapturePatch>());
@@ -101,5 +103,6 @@ namespace gmx
 		registry.Add(std::make_unique<server::TransmitPatch>());
 		registry.Add(std::make_unique<lua::UserdataPatch>());
 		registry.Add(std::make_unique<lua::LuaCallsPatch>());
+		registry.Add(std::make_unique<lua::CoordinateEnumsPatch>(false));
 	}
 }
