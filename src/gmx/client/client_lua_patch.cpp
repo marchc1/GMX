@@ -13,6 +13,7 @@
 #include "gmx/lua/vector_library.h"
 #include "gmx/memory/code.h"
 #include "gmx/mirror/mirror.h"
+#include "gmx/server/lua_matrix_functions.h"
 #include "gmx/server/lua_wrapping.h"
 
 #include <array>
@@ -38,6 +39,11 @@ namespace gmx::client
 			std::uint8_t results = 0;
 			std::array<const char*, 2> argumentFields{};
 			std::array<const char*, 3> resultFields{};
+			/// VMatrix arguments and results whose translation is a position
+			std::uint8_t matrixArguments = 0;
+			std::uint8_t matrixResults = 0;
+			/// The matrix arguments are relative when this argument is true (cam.PushModelMatrix's multiply)
+			int relativeWhen = 0;
 		};
 
 		constexpr std::uint8_t At(int index)
@@ -52,6 +58,8 @@ namespace gmx::client
 		/// cam.Start3D and the like are Lua, over cam.Start
 		constexpr Spec View{.argumentFields = {"origin"}};
 		constexpr Spec Attachment{.resultFields = {"Pos"}};
+		constexpr Spec GivesMatrix{.matrixResults = At(1)};
+		constexpr Spec TakesMatrix(std::uint8_t arguments) { return {.matrixArguments = arguments}; }
 
 		struct Wrapped
 		{
@@ -73,6 +81,9 @@ namespace gmx::client
 			{"Entity", "GetNetworkOrigin", Gives(At(1))},
 			{"Entity", "SetNetworkOrigin", Takes(At(2))},
 			{"Entity", "GetAttachment", Attachment},
+			{"Entity", "GetWorldTransformMatrix", GivesMatrix},
+			{"Entity", "GetBoneMatrix", GivesMatrix},
+			{"Entity", "SetBoneMatrix", TakesMatrix(At(3))},
 			{"Player", "GetShootPos", Gives(At(1))},
 			{"PhysObj", "GetPos", Gives(At(1))},
 			{"PhysObj", "SetPos", Takes(At(2))},
@@ -117,6 +128,8 @@ namespace gmx::client
 			{"render", "ComputeDynamicLighting", Takes(At(1))},
 			{"render", "GetLightColor", Takes(At(1))},
 			{"cam", "Start", View},
+			{"cam", "PushModelMatrix", {.matrixArguments = At(1), .relativeWhen = 2}},
+			{"cam", "GetModelMatrix", GivesMatrix},
 			{"render", "RenderView", View},
 			{"ents", "FindInSphere", Takes(At(1))},
 			{"ents", "FindInBox", Takes(At(1) | At(2))},
@@ -240,8 +253,32 @@ namespace gmx::client
 				for (const auto* field : spec.argumentFields)
 					ShiftField(api, L, 1, field, -*frame);
 			}
+			// the caller's matrices get their own translations back afterwards
+			std::array<std::pair<float*, math::Vector3d>, 2> matrices{};
+			std::size_t moved = 0;
+			bool relative = spec.relativeWhen && spec.relativeWhen <= arguments && api.toboolean(L, spec.relativeWhen);
+			for (int i = 1; i <= arguments && i <= 8 && !relative && moved < matrices.size(); ++i)
+			{
+				if (!(spec.matrixArguments & At(i)))
+					continue;
+				if (auto* matrix = server::MatrixAt(L, i))
+				{
+					auto translation = server::MatrixTranslation(matrix);
+					matrices[moved++] = {matrix, translation};
+					server::SetMatrixTranslation(matrix, translation - *frame);
+				}
+			}
 
 			int results = wrapping::CallOriginal(L);
+			for (std::size_t i = 0; i < moved; ++i)
+				server::SetMatrixTranslation(matrices[i].first, matrices[i].second);
+			for (int i = 1; i <= results && i <= 8; ++i)
+			{
+				if (!(spec.matrixResults & At(i)))
+					continue;
+				if (auto* matrix = server::MatrixAt(L, i))
+					server::SetMatrixTranslation(matrix, server::MatrixTranslation(matrix) + *frame);
+			}
 			for (int i = 1; i <= results && i <= 8; ++i)
 			{
 				if (!(spec.results & At(i)))
@@ -334,6 +371,33 @@ namespace gmx::client
 			if (position)
 				wrapping::ReplaceVector(L, 3, *value - *frame);
 			return wrapping::CallOriginal(L);
+		}
+
+		/// IMesh:DrawSkinned(bones, relative). Without relative the bones are world-space matrices
+		int DrawSkinnedWrapper(lua::lua_State* L)
+		{
+			const auto& api = wrapping::Lua();
+			auto frame = Moved();
+			if (!frame || api.type(L, 2) != lua::Table || api.toboolean(L, 3))
+				return wrapping::CallOriginal(L);
+			// the caller's matrices get their own translations back afterwards
+			std::vector<std::pair<float*, math::Vector3d>> moved;
+			for (int i = 1;; ++i)
+			{
+				api.pushnumber(L, i);
+				api.rawget(L, 2);
+				auto* matrix = server::MatrixAt(L, -1);
+				api.settop(L, -2);
+				if (!matrix)
+					break;
+				auto translation = server::MatrixTranslation(matrix);
+				moved.emplace_back(matrix, translation);
+				server::SetMatrixTranslation(matrix, translation - *frame);
+			}
+			int results = wrapping::CallOriginal(L);
+			for (const auto& [matrix, translation] : moved)
+				server::SetMatrixTranslation(matrix, translation);
+			return results;
 		}
 
 		/// Per thread, what each call into Lua still has to convert on its way out
@@ -459,6 +523,9 @@ namespace gmx::client
 				return std::unexpected("lua_shared.dll's API isn't loaded");
 			if (auto vectors = lua::InstallVectorLibrary(*api, L); !vectors)
 				return std::unexpected(std::format("Vector: {}", vectors.error()));
+			// world-space matrices are far out like positions are
+			if (auto matrices = server::InstallMatrixFunctions(*api, L); !matrices)
+				Log::Warning("client lua: VMatrix: {}", matrices.error());
 			if (auto wrapped = wrapping::Wrap(*api, L, "Entity", "GetPos", &GetPosWrapper); !wrapped)
 				return wrapped;
 			int missing = 0;
@@ -487,6 +554,11 @@ namespace gmx::client
 				++missing;
 			}
 			if (auto wrapped = wrapping::WrapWith(*api, L, "CNewParticleEffect", "SetControlPoint", &SetControlPointWrapper, nullptr); !wrapped)
+			{
+				Log::Warning("client lua: not wrapped: {}", wrapped.error());
+				++missing;
+			}
+			if (auto wrapped = wrapping::WrapWith(*api, L, "IMesh", "DrawSkinned", &DrawSkinnedWrapper, nullptr); !wrapped)
 			{
 				Log::Warning("client lua: not wrapped: {}", wrapped.error());
 				++missing;
