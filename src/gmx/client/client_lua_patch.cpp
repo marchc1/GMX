@@ -153,6 +153,9 @@ namespace gmx::client
 			{"CalcViewModelView", At(3) | At(5), 0, false, true},
 		};
 
+		/// ENT:CalcAbsolutePosition(pos, ang), called by C++ on the entity itself. ACF's scalable entities return GetPos()
+		constexpr HookSpec EntityPosition{"CalcAbsolutePosition", At(2), 0, false, true};
+
 		struct State
 		{
 			ClientBinary binary;
@@ -346,6 +349,17 @@ namespace gmx::client
 			return nullptr;
 		}
 
+		/// The function being called is the entity's own CalcAbsolutePosition
+		bool CallsEntityPosition(const lua::Api& api, lua::lua_State* L, int function, int arguments)
+		{
+			if (arguments != 3 || api.type(L, function + 1) != lua::Userdata || !lua::VectorRef::At(api, L, function + 2))
+				return false;
+			api.getfield(L, function + 1, EntityPosition.name.data());
+			bool same = api.rawequal(L, -1, function) != 0;
+			api.settop(L, -2);
+			return same;
+		}
+
 		/// The world's ground, drawn from the hooks the game runs around its frame
 		void DrawWorld(const lua::Api& api, lua::lua_State* L, int name, int arguments)
 		{
@@ -403,6 +417,8 @@ namespace gmx::client
 			const HookSpec* hook = nullptr;
 			auto frame = Moved();
 			int name = api->gettop(L) - arguments + 1;
+			// the hook's own arguments come after its name and the gamemode
+			int first = name + 2;
 			if (arguments >= 2 && api->type(L, name) == lua::String && api->type(L, name + 1) == lua::Table)
 				DrawWorld(*api, L, name, arguments);
 			if (frame && arguments >= 2 && api->type(L, name) == lua::String && api->type(L, name + 1) == lua::Table)
@@ -411,11 +427,15 @@ namespace gmx::client
 				const char* text = api->tolstring(L, name, &length);
 				hook = HookNamed({text, length});
 			}
+			else if (frame && CallsEntityPosition(*api, L, name - 1, arguments))
+			{
+				hook = &EntityPosition;
+				// a method: the entity, then its arguments
+				first = name;
+			}
 			calls.push_back(hook);
 			if (!hook)
 				return;
-			// the hook's own arguments come after its name and the gamemode
-			int first = name + 2;
 			for (int i = 1; i <= 8 && first + i - 1 <= api->gettop(L); ++i)
 			{
 				if (!(hook->arguments & At(i)))
