@@ -1,6 +1,7 @@
 #include "gmx/vphysics/island_physics.h"
 
 #include "gmx/engine/chunk_streaming.h"
+#include "gmx/engine/double_queries.h"
 #include "gmx/engine/island_collision.h"
 #include "gmx/log.h"
 #include "gmx/vphysics/constraint_frames.h"
@@ -119,7 +120,8 @@ namespace gmx::vphysics
 
 			const auto& interfaces = PhysicsInterfaces();
 			auto* environment = state.environment;
-			const auto& origin = island.Origin();
+			// a client's physics is in its frame, and moves with it
+			auto origin = island.Origin() - engine::ClientFrame().value_or(math::Vector3d{});
 			Vector3f position{static_cast<float>(origin.x), static_cast<float>(origin.y), static_cast<float>(origin.z)};
 			Vector3f angles{0.0f, 90.0f * static_cast<float>(island.QuarterTurns()), 0.0f};
 			auto surface = [&](const char* name) {
@@ -140,7 +142,7 @@ namespace gmx::vphysics
 				auto flags = Virtual<GetCallbackFlagsFn>(object, GetCallbackFlagsSlot)(object);
 				Virtual<SetCallbackFlagsFn>(object, SetCallbackFlagsSlot)(object, static_cast<unsigned short>(flags | FluidTouchCallback));
 				// made through float metres: far out it goes where the double says
-				if (IsFar(origin))
+				if (DoublePhysicsObjects() && IsFar(origin))
 					DoublePhysicsObjects()->SetPosition(static_cast<GamePhysicsObject*>(object), origin,
 						{0.0f, angles.y, 0.0f}, true);
 				bodies.objects.push_back(object);
@@ -204,7 +206,7 @@ namespace gmx::vphysics
 	{
 		auto& state = Current();
 		const auto& interfaces = PhysicsInterfaces();
-		if (!interfaces.physics || !DoublePhysicsObjects())
+		if (!interfaces.physics)
 			return;
 		auto* environment = Virtual<GetEnvironmentFn>(interfaces.physics, GetActiveEnvironmentByIndexSlot)(interfaces.physics, 0);
 		if (environment != state.environment)
