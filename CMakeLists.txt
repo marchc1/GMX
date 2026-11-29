@@ -14,6 +14,18 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# The release build is RelWithDebInfo: full inlining and whole-program optimization, with debug info
+if(MSVC)
+	foreach(flags CMAKE_C_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_RELWITHDEBINFO)
+		string(REPLACE "/Ob1" "/Ob2" ${flags} "${${flags}}")
+	endforeach()
+	foreach(flags CMAKE_EXE_LINKER_FLAGS_RELWITHDEBINFO CMAKE_SHARED_LINKER_FLAGS_RELWITHDEBINFO CMAKE_MODULE_LINKER_FLAGS_RELWITHDEBINFO)
+		string(REPLACE "/INCREMENTAL" "/INCREMENTAL:NO" ${flags} "${${flags}}")
+		string(APPEND ${flags} " /OPT:REF /OPT:ICF")
+	endforeach()
+endif()
+set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
+
 option(GMX_BUILD_TESTS "Build the test suite" ON)
 option(GMX_AVX2 "Build the GMX library with AVX2 and FMA" ON)
 option(GMX_BUILD_MAP_TOOLS "Build vbsp, vvis and vrad from tools/mapbuild" OFF)
