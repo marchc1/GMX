@@ -299,11 +299,12 @@ return ground
 			}};
 			if (!PushFunction(api, L, "quad"))
 				break;
-			api.pushnumber(L, surface->height - frame.z);
+			// world positions, as Lua's are: mesh.Position takes the frame off (client/client_lua_patch.h)
+			api.pushnumber(L, surface->height);
 			for (const auto& corner : corners)
 			{
-				api.pushnumber(L, corner.x - frame.x);
-				api.pushnumber(L, corner.y - frame.y);
+				api.pushnumber(L, corner.x);
+				api.pushnumber(L, corner.y);
 				api.pushnumber(L, surface->u.At(corner) / state.width - baseU);
 				api.pushnumber(L, surface->v.At(corner) / state.height - baseV);
 			}
