@@ -77,12 +77,12 @@ namespace gmx::lua
 		double (*checknumber)(lua_State*, int) = nullptr;
 		/// Pushes "chunk:line: " for the function at that level, as luaL_error puts before its message
 		void (*where)(lua_State*, int) = nullptr;
+		int (*pcall)(lua_State*, int, int, int) = nullptr;
 
 		// only for running Lua outside the game
 		lua_State* (*newstate)() = nullptr;
 		void (*openlibs)(lua_State*) = nullptr;
 		int (*loadstring)(lua_State*, const char*) = nullptr;
-		int (*pcall)(lua_State*, int, int, int) = nullptr;
 		void (*close)(lua_State*) = nullptr;
 
 		static std::expected<Api, std::string> Load(const ModuleImage& luaShared);

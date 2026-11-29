@@ -6,12 +6,15 @@
 #include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
+#include "gmx/memory/code.h"
+#include "gmx/memory/signature.h"
 #include "gmx/mirror/mirror.h"
 #include "gmx/platform/rtti.h"
 #include "gmx/server/coord_limit_patch.h"
 
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
@@ -23,6 +26,7 @@ namespace gmx::client
 	{
 		// ClientFrameStage_t
 		constexpr int FrameStart = 0;
+		constexpr int RenderEnd = 6;
 
 		/// The checks for a reasonable position (Lua's SetPos, removing "crazy" physics) take the server's limit, from the
 		/// frame. Lua can put a client entity anywhere in the world
@@ -49,6 +53,12 @@ namespace gmx::client
 		constexpr std::ptrdiff_t RopeSprings = 0x10;
 		constexpr int RopeMaxNodes = 64;
 		constexpr std::size_t RopeNodeSize = 3 * sizeof(math::Vector3f);
+		// C_SpriteTrail::UpdateTrail (0x1802dd530): m_nFirstStep, m_vecSteps, then the newest step's index in the ring and
+		// its offset. A step starts with its position
+		constexpr const char* TrailStepsPattern = "8B 83 30 27 00 00 48 8D BB 30 17 00 00 03 C1 48 FF C8 83 E0 7F 48 C1 E0 05";
+		constexpr std::size_t TrailStepsDisplacement = 9;
+		constexpr std::size_t TrailMaskByte = 20;
+		constexpr std::size_t TrailShiftByte = 24;
 
 		// datamap_t: its fields, how many, its base map. typedescription_t: type, name, offsets (in the entity, packed)
 		constexpr std::ptrdiff_t MapFields = 0x0;
@@ -86,9 +96,17 @@ namespace gmx::client
 			LevelInitFn levelInit = nullptr;
 			std::ptrdiff_t history = -1;
 			std::ptrdiff_t ropeNodes = -1;
+			/// C_SpriteTrail's ring of steps: where, how many, how far apart
+			std::ptrdiff_t trailSteps = -1;
+			int trailStepCount = 0;
+			std::ptrdiff_t trailStepSize = 0;
 			float stockCoordinateLimit = 0.0f;
 			/// Where each prediction map's positions are in its packed copies
 			std::unordered_map<const std::byte*, std::vector<std::ptrdiff_t>> predicted;
+			std::vector<FrameMovedFn> frameMoved;
+			std::vector<RenderedFn> rendered;
+			/// Where the local player is, in world space, as of this frame's start
+			std::optional<math::Vector3d> player;
 		};
 
 		State& Current()
@@ -256,6 +274,18 @@ namespace gmx::client
 			}
 		}
 
+		/// A sprite trail's steps, which are world points and not its entity's. Unused ones are written before they're read
+		void ShiftTrail(State& state, void* trail, const math::Vector3d& delta)
+		{
+			if (state.trailSteps < 0)
+				return;
+			for (int i = 0; i < state.trailStepCount; ++i)
+			{
+				auto& step = Field<math::Vector3f>(trail, state.trailSteps + i * state.trailStepSize);
+				step = Shifted(step, delta);
+			}
+		}
+
 		bool HasParent(State& state, void* entity)
 		{
 			auto handle = Field<std::uint32_t>(entity, state.binary.moveParent);
@@ -334,12 +364,16 @@ namespace gmx::client
 				ShiftEntity(state, entity, index, to, delta);
 				if (platform::DerivesFrom(entity, "C_RopeKeyframe"))
 					ShiftRope(state, entity, delta);
+				else if (platform::DerivesFrom(entity, "C_SpriteTrail"))
+					ShiftTrail(state, entity, delta);
 				++shifted;
 			}
 			int objects = ShiftPhysics(state, delta);
 			engine::RenarrowReceived();
 			Log::Info("client frame: moved to {:.0f} {:.0f} {:.0f}, {} entities and {} physics objects shifted", to.x, to.y, to.z, shifted,
 				objects);
+			for (auto moved : state.frameMoved)
+				moved(from, to);
 		}
 
 		void Update(State& state)
@@ -369,6 +403,7 @@ namespace gmx::client
 				return;
 			auto* abs = Virtual<GetAbsOriginFn>(player, GetAbsOriginSlot)(player);
 			auto position = math::Vector3d(*abs) + *frame;
+			state.player = position;
 			std::optional<std::pair<math::Vector3d, math::Vector3d>> map;
 			if (auto bounds = engine::MapBounds())
 				map = std::pair{bounds->min, bounds->max};
@@ -387,6 +422,7 @@ namespace gmx::client
 				Log::Info("client frame: back at the origin for a new level");
 			}
 			engine::ForgetReceived();
+			state.player.reset();
 			state.levelInit(self, map);
 		}
 
@@ -401,7 +437,25 @@ namespace gmx::client
 			if (stage == FrameStart && state.entityList)
 				Update(state);
 			state.frameStage(self, stage);
+			if (stage == RenderEnd && state.player)
+			{
+				if (auto frame = engine::ClientFrame())
+				{
+					for (auto rendered : state.rendered)
+						rendered(*frame, *state.player);
+				}
+			}
 		}
+	}
+
+	void OnFrameMoved(FrameMovedFn moved)
+	{
+		Current().frameMoved.push_back(moved);
+	}
+
+	void OnRendered(RenderedFn rendered)
+	{
+		Current().rendered.push_back(rendered);
 	}
 
 	math::Vector3d FrameFor(const math::Vector3d& position, const math::Vector3d& current,
@@ -438,6 +492,19 @@ namespace gmx::client
 		state.image = image;
 		Log::Info("client frame: m_vecOrigin +{:#x}, m_vecAbsOrigin +{:#x}, move parent +{:#x}", binary->localOrigin,
 			binary->absOrigin, binary->moveParent);
+
+		auto trail = Signature::Parse(TrailStepsPattern);
+		if (!trail)
+			return std::unexpected(trail.error());
+		if (auto steps = trail->FindUnique(image.code))
+		{
+			auto at = reinterpret_cast<std::uintptr_t>(image.code.data()) + *steps;
+			state.trailSteps = ReadAt<std::int32_t>(at + TrailStepsDisplacement);
+			state.trailStepCount = ReadAt<std::uint8_t>(at + TrailMaskByte) + 1;
+			state.trailStepSize = std::ptrdiff_t{1} << ReadAt<std::uint8_t>(at + TrailShiftByte);
+		}
+		else
+			Log::Warning("client frame: sprite trails stay behind when the frame moves: C_SpriteTrail::UpdateTrail: {}", steps.error());
 
 		auto level = Detour::Create(reinterpret_cast<void*>(binary->levelInitPreEntity), reinterpret_cast<void*>(&LevelInitHook));
 		if (!level)

@@ -10,8 +10,10 @@ add_library(gmx STATIC
 	gmx/client/effect_data.cpp
 	gmx/client/far_entities.cpp
 	gmx/client/far_plane_patch.cpp
+	gmx/client/frame_step_shift.cpp
 	gmx/client/ground_renderer.cpp
 	gmx/client/render_space.cpp
+	gmx/client/world_objects.cpp
 	gmx/client/showpos_patch.cpp
 	gmx/engine/partition_binary.cpp
 	gmx/engine/client_view_patch.cpp

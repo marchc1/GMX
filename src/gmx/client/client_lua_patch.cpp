@@ -2,10 +2,12 @@
 
 #include "gmx/client/bone_setup_patch.h"
 #include "gmx/client/client_binary.h"
+#include "gmx/client/client_frame_patch.h"
 #include "gmx/client/effect_data.h"
 #include "gmx/client/far_entities.h"
 #include "gmx/client/ground_renderer.h"
 #include "gmx/client/render_space.h"
+#include "gmx/client/world_objects.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/hooking/detour.h"
@@ -137,6 +139,22 @@ namespace gmx::client
 			{"render", "ComputeDynamicLighting", Takes(At(1))},
 			{"render", "GetLightColor", Takes(At(1))},
 			{"render", "ComputePixelDiameterOfSphere", Takes(At(1))},
+			{"debugoverlay", "Axis", Takes(At(1))},
+			{"debugoverlay", "Box", Takes(At(1))},
+			{"debugoverlay", "BoxAngles", Takes(At(1))},
+			{"debugoverlay", "Cross", Takes(At(1))},
+			{"debugoverlay", "EntityTextAtPosition", Takes(At(1))},
+			{"debugoverlay", "Grid", Takes(At(1))},
+			{"debugoverlay", "Line", Takes(At(1) | At(2))},
+			{"debugoverlay", "Sphere", Takes(At(1))},
+			{"debugoverlay", "SweptBox", Takes(At(1) | At(2))},
+			{"debugoverlay", "Text", Takes(At(1))},
+			{"debugoverlay", "Triangle", Takes(At(1) | At(2) | At(3))},
+			{"effects", "BeamRingPoint", Takes(At(1))},
+			{"effects", "BubbleTrail", Takes(At(1) | At(2))},
+			// a world box to fill
+			{"effects", "Bubbles", Takes(At(1) | At(2))},
+			{"effects", "TracerSound", Takes(At(1) | At(2))},
 			{"cam", "Start", View},
 			{"cam", "Start3D2D", {.space = Space::View3D, .arguments = At(1)}},
 			{"cam", "PushModelMatrix", {.space = Space::View3D, .matrixArguments = At(1), .relativeWhen = 2}},
@@ -788,6 +806,11 @@ namespace gmx::client
 					++missing;
 				}
 			}
+			if (auto objects = InstallWorldObjects(*api, L); !objects)
+			{
+				Log::Warning("client lua: not wrapped: {}", objects.error());
+				++missing;
+			}
 			if (auto effects = InstallEffectData(*api, L, Current().binary); !effects)
 			{
 				Log::Warning("client lua: not wrapped: {}", effects.error());
@@ -835,6 +858,16 @@ namespace gmx::client
 			return {};
 		}
 
+		void FrameMoved(const math::Vector3d&, const math::Vector3d& to)
+		{
+			ShiftLights(to);
+		}
+
+		void Rendered(const math::Vector3d& frame, const math::Vector3d& player)
+		{
+			PlaceProjectedTextures(Current().client.load(), frame, player);
+		}
+
 		void InitLuaClassesHook(void* luaInterface)
 		{
 			auto& state = Current();
@@ -860,6 +893,8 @@ namespace gmx::client
 		state.binary = *binary;
 		SetRenderSpaceBinary(*binary);
 		SetFarEntitiesBinary(*binary, image);
+		OnFrameMoved(&FrameMoved);
+		OnRendered(&Rendered);
 		auto detour = Detour::Create(reinterpret_cast<void*>(binary->initLuaClasses), reinterpret_cast<void*>(&InitLuaClassesHook));
 		if (!detour)
 			return std::unexpected(detour.error());

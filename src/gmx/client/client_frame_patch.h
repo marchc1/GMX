@@ -19,6 +19,16 @@ namespace gmx::client
 	/// How far past the map's bounds the frame stays at the origin
 	inline constexpr double MapMargin = 8192.0;
 
+	/// Called on the main thread right after the frame has moved and the entities and physics have moved with it, for
+	/// what else keeps positions relative to the frame
+	using FrameMovedFn = void (*)(const math::Vector3d& from, const math::Vector3d& to);
+	void OnFrameMoved(FrameMovedFn moved);
+
+	/// Called on the main thread once each frame has rendered, while there's a frame, with the frame and where the local
+	/// player is in world space
+	using RenderedFn = void (*)(const math::Vector3d& frame, const math::Vector3d& player);
+	void OnRendered(RenderedFn rendered);
+
 	/// Where the frame should be for a player at position, given where it is now
 	math::Vector3d FrameFor(const math::Vector3d& position, const math::Vector3d& current,
 		const std::optional<std::pair<math::Vector3d, math::Vector3d>>& map);
