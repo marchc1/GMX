@@ -1,5 +1,6 @@
 #include "gmx/world/face_mesh.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <map>
@@ -9,10 +10,9 @@ namespace gmx::world
 {
 	namespace
 	{
-		/// Whole texture repeats come off in steps this long, in texels, so neighbouring meshes still line up
-		constexpr double TexelStretch = 65536.0;
 		/// Under the 16-bit index limit
 		constexpr std::size_t BatchVertices = 60000;
+		constexpr std::size_t MinPageSide = 4;
 
 		math::Vector3f Narrow(const math::Vector3d& v)
 		{
@@ -20,24 +20,28 @@ namespace gmx::world
 		}
 	}
 
-	IslandMesh FaceMesh(std::span<const BrushFace> faces, const math::Vector3d& origin, const SkyLight* sky)
+	IslandMesh FaceMesh(std::span<const BrushFace> faces, const math::Vector3d& origin, const math::Vector3d& anchor,
+		const SkyLight* sky)
 	{
 		IslandMesh mesh;
 		mesh.faces = faces.size();
 		if (faces.empty())
 			return mesh;
 
+		// square, and no smaller than the material system's smallest
 		LightmapPage page;
-		page.width = static_cast<int>(std::bit_ceil(faces.size()));
-		page.height = 1;
-		page.texels.assign(static_cast<std::size_t>(page.width), {});
+		auto side = std::bit_ceil(static_cast<std::size_t>(std::ceil(std::sqrt(static_cast<double>(faces.size())))));
+		page.width = page.height = static_cast<int>(std::max<std::size_t>(side, MinPageSide));
+		page.texels.assign(static_cast<std::size_t>(page.width) * page.height, {});
 
 		std::map<std::string, std::vector<std::size_t>> open;
 		for (std::size_t f = 0; f < faces.size(); ++f)
 		{
 			const auto& face = faces[f];
 			auto light = sky ? OpenGroundLight(*sky, face.normal) : math::Vector3d{1.0, 1.0, 1.0};
-			page.texels[f] = Narrow(light);
+			auto column = static_cast<int>(f % static_cast<std::size_t>(page.width));
+			auto row = static_cast<int>(f / static_cast<std::size_t>(page.width));
+			page.texels[static_cast<std::size_t>(row * page.width + column)] = Narrow(light);
 
 			auto& list = open[face.side->material];
 			if (list.empty() || mesh.batches[list.back()].vertices.size() + face.points.size() > BatchVertices)
@@ -53,12 +57,13 @@ namespace gmx::world
 
 			const auto& u = face.side->u;
 			const auto& v = face.side->v;
-			double uShift = std::floor(u.At(origin) / TexelStretch) * TexelStretch;
-			double vShift = std::floor(v.At(origin) / TexelStretch) * TexelStretch;
+			double uShift = std::floor(u.At(anchor));
+			double vShift = std::floor(v.At(anchor));
 			auto normal = Narrow(face.normal);
 			auto tangentS = Narrow(math::Normalized(u.axis - face.normal * math::Dot(u.axis, face.normal)));
 			auto tangentT = Narrow(math::Normalized(math::Cross(face.normal, math::Vector3d(tangentS))));
-			float lightmap[2] = {(static_cast<float>(f) + 0.5f) / static_cast<float>(page.width), 0.5f};
+			float lightmap[2] = {(static_cast<float>(column) + 0.5f) / static_cast<float>(page.width),
+				(static_cast<float>(row) + 0.5f) / static_cast<float>(page.height)};
 
 			auto start = static_cast<std::uint16_t>(batch.vertices.size());
 			for (const auto& point : face.points)

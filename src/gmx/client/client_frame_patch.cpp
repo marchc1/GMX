@@ -410,7 +410,7 @@ namespace gmx::client
 			engine::SetViewer(nullptr, position);
 			engine::UpdateChunks();
 			vphysics::UpdateIslandPhysics();
-			UpdateIslandRenderer();
+			UpdateIslandRenderer(position);
 			std::optional<std::pair<math::Vector3d, math::Vector3d>> map;
 			if (auto bounds = engine::MapBounds())
 				map = std::pair{bounds->min, bounds->max};

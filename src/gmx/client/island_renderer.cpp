@@ -6,12 +6,16 @@
 #include "gmx/engine/island_collision.h"
 #include "gmx/log.h"
 #include "gmx/platform/process.h"
+#include "gmx/world/brush_faces.h"
+#include "gmx/world/chunks.h"
+#include "gmx/world/face_mesh.h"
 #include "gmx/world/island_mesh.h"
 #include "gmx/world/world.h"
 
 #include "gmxbsplib.h"
 
 #include <algorithm>
+#include <iterator>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -19,7 +23,9 @@
 #include <format>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
+#include <span>
 #include <vector>
 #include <windows.h>
 
@@ -137,17 +143,40 @@ namespace gmx::client
 			math::Vector3f maxs;
 		};
 
-		/// One island map's meshes, pages and materials
-		struct MapGraphics
+		/// Meshes, their lightmap pages and materials: an island map's, or a group of chunks'
+		struct Graphics
 		{
-			std::string map;
 			std::vector<void*> pages;
 			std::vector<Batch> batches;
 		};
 
+		/// Loaded chunks in one cell of this detail are drawn as one
+		constexpr int NearDetail = 2;
+		/// Past the loaded chunks, cells of this detail
+		constexpr int FarDetail = 3;
+		/// Chunk faces take their texture coordinates from the corner of the cell this big the viewer is in
+		constexpr double AnchorSize = 262144.0;
+
+		/// Loaded chunks with brushes, drawn together
+		struct NearGroup
+		{
+			std::vector<std::shared_ptr<const world::LoadedChunk>> chunks;
+			std::shared_ptr<Graphics> graphics;
+			partition::Bounds bounds;
+		};
+
+		/// A coarse chunk out past the loaded ones, with the loaded chunks' columns cut out of its faces
+		struct FarCell
+		{
+			std::vector<world::Brush> brushes;
+			std::vector<world::ChunkKey> cutBy;
+			std::shared_ptr<Graphics> graphics;
+			partition::Bounds bounds;
+		};
+
 		struct Placement
 		{
-			std::shared_ptr<MapGraphics> graphics;
+			std::shared_ptr<Graphics> graphics;
 			math::Vector3d origin;
 			int turns = 0;
 			partition::Bounds bounds;
@@ -185,7 +214,14 @@ namespace gmx::client
 			void* hardware = nullptr;
 			void* fileSystem = nullptr;
 			std::shared_ptr<const world::World> world;
-			std::map<std::string, std::shared_ptr<MapGraphics>, std::less<>> maps;
+			std::map<std::string, std::shared_ptr<Graphics>, std::less<>> maps;
+			std::shared_ptr<const world::ChunkSnapshot> snapshot;
+			std::map<world::ChunkKey, NearGroup> nearGroups;
+			std::map<world::ChunkKey, FarCell> farCells;
+			std::optional<math::Vector3d> anchor;
+			/// The far cell the viewer was in when they were last updated
+			std::optional<world::ChunkKey> farCentre;
+			int uploads = 0;
 			std::set<std::string, std::less<>> mounted;
 			std::set<std::string, std::less<>> failed;
 			std::vector<Placement> placements;
@@ -352,7 +388,7 @@ namespace gmx::client
 			return mesh;
 		}
 
-		void Release(State& state, MapGraphics& graphics)
+		void Release(State& state, Graphics& graphics)
 		{
 			RenderContext context(state.materials);
 			for (auto& batch : graphics.batches)
@@ -367,50 +403,41 @@ namespace gmx::client
 			graphics.pages.clear();
 		}
 
-		std::expected<std::shared_ptr<MapGraphics>, std::string> Load(State& state, const engine::IslandCollision& island)
+		int HdrType(const State& state)
 		{
-			const auto& map = island.Map();
-			auto file = island.File().string();
-			// its materials and the cubemaps they use are in its pakfile
-			if (!state.mounted.contains(map) && state.fileSystem)
-			{
-				Virtual<void (*)(void*, const char*, const char*, int)>(state.fileSystem, AddSearchPathSlot)(state.fileSystem, file.c_str(),
-					"GAME", AddToTail);
-				state.mounted.insert(map);
-			}
+			return state.hardware ? Virtual<int (*)(void*)>(state.hardware, GetHdrTypeSlot)(state.hardware) : 0;
+		}
 
-			gmxbsp::Map bsp;
-			std::string error;
-			if (!gmxbsp::Load(file.c_str(), bsp, &error, {.skipUnwidened = true}))
-				return std::unexpected(error);
-			int hdrType = state.hardware ? Virtual<int (*)(void*)>(state.hardware, GetHdrTypeSlot)(state.hardware) : 0;
-			auto mesh = world::BuildIslandMesh(bsp, {.hdr = hdrType != 0, .splitClusters = false});
-			if (!mesh)
-				return std::unexpected(mesh.error());
-
-			auto graphics = std::make_shared<MapGraphics>();
-			graphics->map = map;
+		/// A mesh's pages and batches made through the material system
+		std::expected<std::shared_ptr<Graphics>, std::string> Upload(State& state, const world::IslandMesh& mesh, int& translucent)
+		{
+			int hdrType = HdrType(state);
+			auto graphics = std::make_shared<Graphics>();
 			RenderContext context(state.materials);
 			if (!context)
 				return std::unexpected("no render context");
-			for (std::size_t i = 0; i < mesh->pages.size(); ++i)
+			for (std::size_t i = 0; i < mesh.pages.size(); ++i)
 			{
-				const auto& page = mesh->pages[i];
+				const auto& page = mesh.pages[i];
 				int format = Rgba8888;
 				auto bits = PageBits(page, hdrType, format);
-				auto name = std::format("gmx/islands/{}/lightmap{}", map, i);
+				// every page its own name: one of the same name is found instead of made
+				auto name = std::format("gmx/lightmaps/{}", state.uploads++);
 				int flags = TextureFlags | (hdrType == 0 ? SrgbFlag : 0);
 				auto* texture = Virtual<void* (*)(void*, const char*, const char*, int, int, int, int, int, std::byte*, int)>(state.materials,
 					CreateTextureFromBitsSlot)(state.materials, name.c_str(), "Lightmaps", page.width, page.height, 1, format,
 					static_cast<int>(bits.size()), bits.data(), flags);
 				if (!texture)
+				{
+					Release(state, *graphics);
 					return std::unexpected(std::format("lightmap page {} wasn't made", i));
+				}
 				Virtual<void (*)(void*)>(texture, TextureAddRefSlot)(texture);
 				graphics->pages.push_back(texture);
 			}
 
-			int translucent = 0;
-			for (const auto& batch : mesh->batches)
+			translucent = 0;
+			for (const auto& batch : mesh.batches)
 			{
 				auto* material = Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(state.materials, FindMaterialSlot)(
 					state.materials, batch.material.c_str(), "World textures", true, nullptr);
@@ -434,10 +461,59 @@ namespace gmx::client
 				}
 				graphics->batches.push_back(drawn);
 			}
+			return graphics;
+		}
+
+		std::expected<std::shared_ptr<Graphics>, std::string> LoadIsland(State& state, const engine::IslandCollision& island)
+		{
+			const auto& map = island.Map();
+			auto file = island.File().string();
+			// its materials and the cubemaps they use are in its pakfile
+			if (!state.mounted.contains(map) && state.fileSystem)
+			{
+				Virtual<void (*)(void*, const char*, const char*, int)>(state.fileSystem, AddSearchPathSlot)(state.fileSystem, file.c_str(),
+					"GAME", AddToTail);
+				state.mounted.insert(map);
+			}
+
+			gmxbsp::Map bsp;
+			std::string error;
+			if (!gmxbsp::Load(file.c_str(), bsp, &error, {.skipUnwidened = true}))
+				return std::unexpected(error);
+			auto mesh = world::BuildIslandMesh(bsp, {.hdr = HdrType(state) != 0, .splitClusters = false});
+			if (!mesh)
+				return std::unexpected(mesh.error());
+			int translucent = 0;
+			auto graphics = Upload(state, *mesh, translucent);
+			if (!graphics)
+				return graphics;
 			Log::Info("island {}: {} faces in {} meshes ({} translucent), {} lightmap pages of {}x{}", map, mesh->faces,
-				graphics->batches.size(), translucent, graphics->pages.size(), mesh->pages.empty() ? 0 : mesh->pages[0].width,
+				(*graphics)->batches.size(), translucent, (*graphics)->pages.size(), mesh->pages.empty() ? 0 : mesh->pages[0].width,
 				mesh->pages.empty() ? 0 : mesh->pages[0].height);
 			return graphics;
+		}
+
+		/// Faces drawn from origin, lit by the world's sky
+		std::shared_ptr<Graphics> UploadFaces(State& state, std::span<const world::BrushFace> faces, const math::Vector3d& origin)
+		{
+			if (faces.empty())
+				return nullptr;
+			const auto& sky = HdrType(state) != 0 ? state.world->skyHdr : state.world->skyLdr;
+			auto mesh = world::FaceMesh(faces, origin, state.anchor.value_or(math::Vector3d{}), sky ? &*sky : nullptr);
+			int translucent = 0;
+			auto graphics = Upload(state, mesh, translucent);
+			if (!graphics)
+			{
+				Log::Warning("chunk faces not drawn: {}", graphics.error());
+				return nullptr;
+			}
+			return *graphics;
+		}
+
+		/// The key of the cell of this detail a chunk is in
+		world::ChunkKey CellOf(const world::ChunkKey& chunk, int detail)
+		{
+			return {chunk.x >> detail, chunk.y >> detail, chunk.z >> detail};
 		}
 
 		/// Whether any of the box is inside every plane
@@ -466,7 +542,7 @@ namespace gmx::client
 			return {{std::min(a.x, b.x), std::min(a.y, b.y), std::min(a.z, b.z)}, {std::max(a.x, b.x), std::max(a.y, b.y), std::max(a.z, b.z)}};
 		}
 
-		void Bind(void* c, const MapGraphics& graphics, const Batch& batch)
+		void Bind(void* c, const Graphics& graphics, const Batch& batch)
 		{
 			++Current().stats.binds;
 			Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, batch.material, nullptr);
@@ -541,9 +617,15 @@ namespace gmx::client
 			state.stats.placements += static_cast<long long>(inView.size());
 			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
 
-			// opaque: each map's batches once for all its placements in view, so a material is bound once
+			// opaque: each graphics' batches once for all its placements in view, so a material is bound once
+			std::vector<const Graphics*> shown;
+			for (const auto* placement : inView)
+			{
+				if (std::ranges::find(shown, placement->graphics.get()) == shown.end())
+					shown.push_back(placement->graphics.get());
+			}
 			std::vector<const Placement*> drawn;
-			for (const auto& [map, graphics] : state.maps)
+			for (const auto* graphics : shown)
 			{
 				for (const auto& batch : graphics->batches)
 				{
@@ -552,7 +634,7 @@ namespace gmx::client
 					drawn.clear();
 					for (const auto* placement : inView)
 					{
-						if (placement->graphics == graphics && batchInView(*placement, batch))
+						if (placement->graphics.get() == graphics && batchInView(*placement, batch))
 							drawn.push_back(placement);
 					}
 					if (drawn.empty())
@@ -595,7 +677,153 @@ namespace gmx::client
 
 	namespace
 	{
-		void UpdateIslands(State& state)
+		void ReleaseChunks(State& state)
+		{
+			for (auto& [key, group] : state.nearGroups)
+			{
+				if (group.graphics)
+					Release(state, *group.graphics);
+			}
+			for (auto& [key, cell] : state.farCells)
+			{
+				if (cell.graphics)
+					Release(state, *cell.graphics);
+			}
+			state.nearGroups.clear();
+			state.farCells.clear();
+			state.snapshot = nullptr;
+			state.anchor.reset();
+			state.farCentre.reset();
+		}
+
+		/// Loaded chunks with brushes, a group per near cell, rebuilt when its chunks change
+		void UpdateNear(State& state, const world::ChunkSnapshot& snapshot)
+		{
+			double size = std::ldexp(state.world->chunkSize, NearDetail);
+			std::map<world::ChunkKey, std::vector<std::shared_ptr<const world::LoadedChunk>>> groups;
+			for (const auto& [key, chunk] : snapshot.chunks)
+			{
+				if (!chunk->brushes.empty())
+					groups[CellOf(key, NearDetail)].push_back(chunk);
+			}
+			for (auto it = state.nearGroups.begin(); it != state.nearGroups.end();)
+			{
+				if (groups.contains(it->first))
+				{
+					++it;
+					continue;
+				}
+				if (it->second.graphics)
+					Release(state, *it->second.graphics);
+				it = state.nearGroups.erase(it);
+			}
+			for (auto& [key, chunks] : groups)
+			{
+				auto& group = state.nearGroups[key];
+				if (group.chunks == chunks)
+					continue;
+				if (group.graphics)
+					Release(state, *group.graphics);
+				group.chunks = std::move(chunks);
+				group.bounds = world::ChunkBounds(key, size);
+				std::vector<world::BrushFace> faces;
+				for (const auto& chunk : group.chunks)
+					std::ranges::move(world::FacesOf(chunk->brushes), std::back_inserter(faces));
+				group.graphics = UploadFaces(state, faces, group.bounds.min);
+			}
+		}
+
+		/// Coarse cells out to the far range, the loaded chunks cut out of them
+		void UpdateFar(State& state, const world::ChunkSnapshot& snapshot, const math::Vector3d& viewer)
+		{
+			const auto& world = *state.world;
+			double size = std::ldexp(world.chunkSize, FarDetail);
+			// they're only looked at again when the viewer moves to another cell: a cell's worth more
+			double reach = world.farRange + size;
+			std::set<world::ChunkKey> wanted;
+			auto centre = world::ChunkAt(viewer, size);
+			auto cells = static_cast<std::int64_t>(std::ceil(reach / size));
+			for (auto x = centre.x - cells; x <= centre.x + cells; ++x)
+				for (auto y = centre.y - cells; y <= centre.y + cells; ++y)
+					for (auto z = centre.z - cells; z <= centre.z + cells; ++z)
+					{
+						world::ChunkKey key{x, y, z};
+						auto bounds = world::ChunkBounds(key, size);
+						if (world::DistanceTo(bounds, viewer) <= reach && world::OccupancyOf(world, bounds) != world::Occupancy::Empty)
+							wanted.insert(key);
+					}
+
+			// the loaded chunks that cut each far cell, in one pass
+			std::map<world::ChunkKey, std::vector<world::ChunkKey>> cuts;
+			for (const auto& [chunkKey, chunk] : snapshot.chunks)
+			{
+				if (!chunk->brushes.empty())
+					cuts[CellOf(chunkKey, FarDetail)].push_back(chunkKey);
+			}
+
+			for (auto it = state.farCells.begin(); it != state.farCells.end();)
+			{
+				if (wanted.contains(it->first))
+				{
+					++it;
+					continue;
+				}
+				if (it->second.graphics)
+					Release(state, *it->second.graphics);
+				it = state.farCells.erase(it);
+			}
+			for (const auto& key : wanted)
+			{
+				auto [at, made] = state.farCells.try_emplace(key);
+				auto& cell = at->second;
+				if (made)
+				{
+					auto generated = world::GenerateChunk(world, key, FarDetail);
+					for (auto& layer : generated.layers)
+						std::ranges::move(layer.brushes, std::back_inserter(cell.brushes));
+					cell.bounds = generated.request.bounds;
+				}
+
+				std::vector<world::ChunkKey> cutBy;
+				if (auto found = cuts.find(key); found != cuts.end())
+					cutBy = std::move(found->second);
+				if (!made && cutBy == cell.cutBy)
+					continue;
+				if (cell.graphics)
+					Release(state, *cell.graphics);
+				cell.cutBy = std::move(cutBy);
+
+				std::vector<world::BrushFace> faces;
+				for (const auto& face : world::FacesOf(cell.brushes))
+				{
+					std::vector<world::BrushFace> pieces{face};
+					for (const auto& chunkKey : cell.cutBy)
+					{
+						auto column = world::ChunkBounds(chunkKey, world.chunkSize);
+						std::vector<world::BrushFace> left;
+						for (const auto& piece : pieces)
+						{
+							double low = piece.points.front().z;
+							double high = low;
+							for (const auto& point : piece.points)
+							{
+								low = std::min(low, point.z);
+								high = std::max(high, point.z);
+							}
+							if (high < column.min.z || low > column.max.z)
+								left.push_back(piece);
+							else
+								std::ranges::move(world::OutsideColumn(piece, column), std::back_inserter(left));
+						}
+						pieces = std::move(left);
+					}
+					std::ranges::move(pieces, std::back_inserter(faces));
+				}
+				cell.graphics = UploadFaces(state, faces, cell.bounds.min);
+			}
+		}
+
+		void UpdateIslands(State& state, const math::Vector3d& viewer)
 		{
 			if (!state.materials)
 			{
@@ -614,12 +842,14 @@ namespace gmx::client
 					Release(state, *graphics);
 				state.maps.clear();
 				state.failed.clear();
+				ReleaseChunks(state);
 				state.world = world;
 			}
 
 			std::vector<Placement> placements;
 			std::set<std::string, std::less<>> used;
-			if (auto chunks = engine::LoadedChunks())
+			auto chunks = engine::LoadedChunks();
+			if (chunks)
 			{
 				for (const auto& piece : chunks->pieces)
 				{
@@ -632,7 +862,7 @@ namespace gmx::client
 					auto known = state.maps.find(map);
 					if (known == state.maps.end())
 					{
-						auto loaded = Load(state, island->Collision());
+						auto loaded = LoadIsland(state, island->Collision());
 						if (!loaded)
 						{
 							Log::Warning("island {}: not drawn: {}", map, loaded.error());
@@ -643,6 +873,34 @@ namespace gmx::client
 					}
 					used.insert(map);
 					placements.push_back({known->second, island->Origin(), island->QuarterTurns(), island->Bounds()});
+				}
+			}
+			if (state.world && chunks)
+			{
+				auto anchor = world::ChunkBounds(world::ChunkAt(viewer, AnchorSize), AnchorSize).min;
+				if (state.anchor != anchor)
+				{
+					ReleaseChunks(state);
+					state.anchor = anchor;
+				}
+				auto farCentre = world::ChunkAt(viewer, std::ldexp(state.world->chunkSize, FarDetail));
+				if (chunks != state.snapshot || farCentre != state.farCentre)
+				{
+					if (chunks != state.snapshot)
+						UpdateNear(state, *chunks);
+					UpdateFar(state, *chunks, viewer);
+					state.snapshot = chunks;
+					state.farCentre = farCentre;
+				}
+				for (const auto& [key, group] : state.nearGroups)
+				{
+					if (group.graphics)
+						placements.push_back({group.graphics, group.bounds.min, 0, group.bounds});
+				}
+				for (const auto& [key, cell] : state.farCells)
+				{
+					if (cell.graphics)
+						placements.push_back({cell.graphics, cell.bounds.min, 0, cell.bounds});
 				}
 			}
 			state.placements = std::move(placements);
@@ -674,11 +932,11 @@ namespace gmx::client
 		}
 	}
 
-	void UpdateIslandRenderer()
+	void UpdateIslandRenderer(const math::Vector3d& viewer)
 	{
 		auto& state = Current();
 		auto start = std::chrono::steady_clock::now();
-		UpdateIslands(state);
+		UpdateIslands(state, viewer);
 		if (!state.stats.on)
 			return;
 		state.stats.updateMs += MillisecondsSince(start);

@@ -12,7 +12,6 @@ add_library(gmx STATIC
 	gmx/client/far_plane_patch.cpp
 	gmx/client/frame_step_shift.cpp
 	gmx/client/island_renderer.cpp
-	gmx/client/ground_renderer.cpp
 	gmx/client/render_space.cpp
 	gmx/client/world_objects.cpp
 	gmx/client/showpos_patch.cpp

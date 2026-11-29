@@ -31,6 +31,8 @@ namespace gmx::world
 	inline constexpr double DefaultChunkSize = 8192.0;
 	/// The full-detail range of a map without range or fog
 	inline constexpr double DefaultRange = 16384.0;
+	/// How far a map without fog is drawn
+	inline constexpr double DefaultFarRange = 262144.0;
 
 	struct Layer
 	{
@@ -48,6 +50,8 @@ namespace gmx::world
 		double chunkSize = DefaultChunkSize;
 		/// How far around a player chunks load at full detail: gmx_world's range, or else the map's fog end
 		double range = DefaultRange;
+		/// How far it's drawn at all, the coarser past range: the map's fog end, never less than range
+		double farRange = DefaultFarRange;
 		std::vector<Layer> layers;
 		/// Inside it the world is the BSP's
 		partition::Bounds core;

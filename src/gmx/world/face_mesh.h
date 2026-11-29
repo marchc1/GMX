@@ -8,10 +8,12 @@
 
 // Generated faces as a mesh the island renderer draws: a batch per material, positions relative to an origin, and a
 // small lightmap page with a texel per face, each lit the way vrad lights a surface that sees all of the sun and sky.
-// Texture coordinates drop whole stretches of 65536 texels at the origin so they stay small, the same at every origin
+// Texture coordinates are taken relative to an anchor so they stay small. Meshes made with the same anchor line up,
+// whatever the material's texture and detail scales
 
 namespace gmx::world
 {
 	/// Without a sky the faces are fully lit
-	IslandMesh FaceMesh(std::span<const BrushFace> faces, const math::Vector3d& origin, const SkyLight* sky);
+	IslandMesh FaceMesh(std::span<const BrushFace> faces, const math::Vector3d& origin, const math::Vector3d& anchor,
+		const SkyLight* sky);
 }

@@ -5,7 +5,6 @@
 #include "gmx/client/client_frame_patch.h"
 #include "gmx/client/effect_data.h"
 #include "gmx/client/far_entities.h"
-#include "gmx/client/ground_renderer.h"
 #include "gmx/client/render_space.h"
 #include "gmx/client/world_objects.h"
 #include "gmx/engine/double_queries.h"
@@ -640,23 +639,6 @@ namespace gmx::client
 			return same;
 		}
 
-		/// The world's ground, drawn from the hooks the game runs around its frame
-		void DrawWorld(const lua::Api& api, lua::lua_State* L, int name, int arguments)
-		{
-			std::size_t length = 0;
-			const char* text = api.tolstring(L, name, &length);
-			std::string_view hook(text, length);
-			if (hook == "PreRender")
-				return PrepareGround(api, L);
-			if (hook != "PreDrawOpaqueRenderables")
-				return;
-			// after the name and the gamemode: depth, skybox, 3D skybox
-			int first = name + 2;
-			bool depth = arguments >= 3 && api.toboolean(L, first);
-			bool skybox3d = arguments >= 5 && api.toboolean(L, first + 2);
-			DrawGround(api, L, depth, skybox3d);
-		}
-
 		/// hook.Call(name, gamemode, ...) from C++
 		void ObserveCall(bool entering, lua::lua_State* L, int arguments, int results, int status)
 		{
@@ -699,8 +681,6 @@ namespace gmx::client
 			int name = api->gettop(L) - arguments + 1;
 			// the hook's own arguments come after its name and the gamemode
 			int first = name + 2;
-			if (arguments >= 2 && api->type(L, name) == lua::String && api->type(L, name + 1) == lua::Table)
-				DrawWorld(*api, L, name, arguments);
 			if (frame && arguments >= 2 && api->type(L, name) == lua::String && api->type(L, name + 1) == lua::Table)
 			{
 				std::size_t length = 0;
@@ -853,8 +833,6 @@ namespace gmx::client
 				++missing;
 			}
 			Log::Info("client lua: world space, {} functions not found", missing);
-			if (auto ground = InstallGroundRenderer(*api, L); !ground)
-				Log::Warning("client lua: {}", ground.error());
 			return {};
 		}
 

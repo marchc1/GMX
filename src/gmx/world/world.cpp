@@ -233,24 +233,25 @@ namespace gmx::world
 		auto entities = ParseKeyValueBlocks(TextOf(map.stock[0].data));
 		world->skyLdr = SkyLightOf(entities, false);
 		world->skyHdr = SkyLightOf(entities, true);
+		std::optional<double> fogEnd;
+		for (const auto& entity : entities)
+		{
+			auto end = entity.Number("fogend");
+			if (entity.Get("classname") == "env_fog_controller" && end && *end > 0.0)
+			{
+				fogEnd = *end;
+				break;
+			}
+		}
 		if (auto range = base->Number("range"))
 		{
 			if (!(*range > 0.0))
 				return std::unexpected(std::format("gmx_world: range {} isn't more than 0", *range));
 			world->range = *range;
 		}
-		else
-		{
-			for (const auto& entity : entities)
-			{
-				auto end = entity.Number("fogend");
-				if (entity.Get("classname") == "env_fog_controller" && end && *end > 0.0)
-				{
-					world->range = *end;
-					break;
-				}
-			}
-		}
+		else if (fogEnd)
+			world->range = *fogEnd;
+		world->farRange = std::max(world->range, fogEnd.value_or(DefaultFarRange));
 		return world;
 	}
 
