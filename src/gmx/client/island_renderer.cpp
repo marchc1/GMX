@@ -129,6 +129,7 @@ namespace gmx::client
 			void* material = nullptr;
 			void* mesh = nullptr;
 			int page = WhiteLightmapPage;
+			bool translucent = false;
 			/// In the map's coordinates
 			math::Vector3f mins;
 			math::Vector3f maxs;
@@ -387,14 +388,11 @@ namespace gmx::client
 					state.materials, batch.material.c_str(), "World textures", true, nullptr);
 				if (!material)
 					continue;
-				if (Virtual<bool (*)(void*)>(material, IsTranslucentSlot)(material))
-				{
-					++translucent;
-					continue;
-				}
 				Virtual<void (*)(void*)>(material, MaterialAddRefSlot)(material);
 				auto* made = MakeMesh(*context, material, batch);
 				Batch drawn{material, made, batch.page};
+				drawn.translucent = Virtual<bool (*)(void*)>(material, IsTranslucentSlot)(material);
+				translucent += drawn.translucent ? 1 : 0;
 				if (!batch.vertices.empty())
 				{
 					drawn.mins = drawn.maxs = batch.vertices.front().position;
@@ -408,8 +406,8 @@ namespace gmx::client
 				}
 				graphics->batches.push_back(drawn);
 			}
-			Log::Info("island {}: {} faces in {} meshes, {} lightmap pages, {} translucent batches not drawn", map, mesh->faces,
-				graphics->batches.size(), graphics->pages.size(), translucent);
+			Log::Info("island {}: {} faces in {} meshes ({} translucent), {} lightmap pages", map, mesh->faces,
+				graphics->batches.size(), translucent, graphics->pages.size());
 			return graphics;
 		}
 
@@ -439,7 +437,36 @@ namespace gmx::client
 			return {{std::min(a.x, b.x), std::min(a.y, b.y), std::min(a.z, b.z)}, {std::max(a.x, b.x), std::max(a.y, b.y), std::max(a.z, b.z)}};
 		}
 
-		void Draw(unsigned long flags)
+		void Bind(void* c, const MapGraphics& graphics, const Batch& batch)
+		{
+			Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, batch.material, nullptr);
+			if (batch.page >= 0)
+				Virtual<void (*)(void*, void*)>(c, BindLightmapTextureSlot)(c, graphics.pages[static_cast<std::size_t>(batch.page)]);
+			else
+				Virtual<void (*)(void*, int)>(c, BindLightmapPageSlot)(c, WhiteLightmapPage);
+		}
+
+		/// The mesh with the model matrix moved to the placement, relative to the frame
+		void DrawPlaced(void* c, const Placement& placement, const math::Vector3d& frame, void* mesh)
+		{
+			auto offset = placement.origin - frame;
+			Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
+			Virtual<void (*)(void*, float, float, float)>(c, TranslateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
+				static_cast<float>(offset.z));
+			if (placement.turns % 4 != 0)
+			{
+				double angle = 1.5707963267948966 * placement.turns;
+				auto cos = static_cast<float>(std::cos(angle));
+				auto sin = static_cast<float>(std::sin(angle));
+				// matrix3x4_t, about z
+				float rotation[3][4] = {{cos, -sin, 0.0f, 0.0f}, {sin, cos, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f}};
+				Virtual<void (*)(void*, const float*)>(c, MultMatrixSlot)(c, &rotation[0][0]);
+			}
+			Virtual<void (*)(void*, int, int)>(mesh, DrawSlot)(mesh, -1, 0);
+			Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
+		}
+
+		void Draw(unsigned long flags, const math::Vector3d& view)
 		{
 			auto& state = Current();
 			if ((flags & ShadowDepthPass) || state.placements.empty() || !state.materials)
@@ -450,59 +477,61 @@ namespace gmx::client
 			auto* c = *context;
 			auto frame = engine::ClientFrame().value_or(math::Vector3d{});
 			auto frustum = engine::ViewFrustum();
+			auto batchInView = [&](const Placement& placement, const Batch& batch) {
+				if (!batch.mesh)
+					return false;
+				if (!frustum)
+					return true;
+				auto [mins, maxs] = Turned(batch.mins, batch.maxs, placement.turns);
+				auto offset = placement.origin - frame;
+				return InView(*frustum, mins + offset, maxs + offset);
+			};
+			std::vector<const Placement*> inView;
+			for (const auto& placement : state.placements)
+			{
+				if (!frustum || InView(*frustum, placement.bounds.min - frame, placement.bounds.max - frame))
+					inView.push_back(&placement);
+			}
+			if (inView.empty())
+				return;
 			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
 
-			// each map's batches drawn once for all its placements in view: a material is bound once
-			std::vector<const Placement*> inView;
-			std::vector<const Placement*> batchInView;
+			// opaque: each map's batches once for all its placements in view, so a material is bound once
+			std::vector<const Placement*> drawn;
 			for (const auto& [map, graphics] : state.maps)
 			{
-				inView.clear();
-				for (const auto& placement : state.placements)
-				{
-					if (placement.graphics == graphics &&
-						(!frustum || InView(*frustum, placement.bounds.min - frame, placement.bounds.max - frame)))
-						inView.push_back(&placement);
-				}
-				if (inView.empty())
-					continue;
 				for (const auto& batch : graphics->batches)
 				{
-					if (!batch.mesh)
+					if (batch.translucent)
 						continue;
-					batchInView.clear();
+					drawn.clear();
 					for (const auto* placement : inView)
 					{
-						auto [mins, maxs] = Turned(batch.mins, batch.maxs, placement->turns);
-						auto offset = placement->origin - frame;
-						if (!frustum || InView(*frustum, mins + offset, maxs + offset))
-							batchInView.push_back(placement);
+						if (placement->graphics == graphics && batchInView(*placement, batch))
+							drawn.push_back(placement);
 					}
-					if (batchInView.empty())
+					if (drawn.empty())
 						continue;
-					Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, batch.material, nullptr);
-					if (batch.page >= 0)
-						Virtual<void (*)(void*, void*)>(c, BindLightmapTextureSlot)(c, graphics->pages[static_cast<std::size_t>(batch.page)]);
-					else
-						Virtual<void (*)(void*, int)>(c, BindLightmapPageSlot)(c, WhiteLightmapPage);
-					for (const auto* placement : batchInView)
-					{
-						auto offset = placement->origin - frame;
-						Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
-						Virtual<void (*)(void*, float, float, float)>(c, TranslateSlot)(c, static_cast<float>(offset.x),
-							static_cast<float>(offset.y), static_cast<float>(offset.z));
-						if (placement->turns % 4 != 0)
-						{
-							double angle = 1.5707963267948966 * placement->turns;
-							auto cos = static_cast<float>(std::cos(angle));
-							auto sin = static_cast<float>(std::sin(angle));
-							// matrix3x4_t, about z
-							float rotation[3][4] = {{cos, -sin, 0.0f, 0.0f}, {sin, cos, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f}};
-							Virtual<void (*)(void*, const float*)>(c, MultMatrixSlot)(c, &rotation[0][0]);
-						}
-						Virtual<void (*)(void*, int, int)>(batch.mesh, DrawSlot)(batch.mesh, -1, 0);
-						Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
-					}
+					Bind(c, *graphics, batch);
+					for (const auto* placement : drawn)
+						DrawPlaced(c, *placement, frame, batch.mesh);
+				}
+			}
+
+			// translucent: the farthest placement first
+			auto distance = [&](const Placement* placement) {
+				auto center = (placement->bounds.min + placement->bounds.max) * 0.5 - frame;
+				return math::Dot(center - view, center - view);
+			};
+			std::sort(inView.begin(), inView.end(), [&](const Placement* a, const Placement* b) { return distance(a) > distance(b); });
+			for (const auto* placement : inView)
+			{
+				for (const auto& batch : placement->graphics->batches)
+				{
+					if (!batch.translucent || !batchInView(*placement, batch))
+						continue;
+					Bind(c, *placement->graphics, batch);
+					DrawPlaced(c, *placement, frame, batch.mesh);
 				}
 			}
 		}

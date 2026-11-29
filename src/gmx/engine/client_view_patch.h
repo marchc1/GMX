@@ -21,8 +21,9 @@
 
 namespace gmx::engine
 {
-	/// After the map's world lists are drawn, in the same view and passes. flags are DrawWorldLists'
-	using WorldListsDrawnFn = void (*)(unsigned long flags);
+	/// After the map's world lists are drawn, in the same view and passes. flags are DrawWorldLists', the view's origin is
+	/// in the frame's coordinates
+	using WorldListsDrawnFn = void (*)(unsigned long flags, const math::Vector3d& view);
 	void OnWorldListsDrawn(WorldListsDrawnFn drawn);
 
 	struct FrustumPlane

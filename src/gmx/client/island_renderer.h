@@ -7,8 +7,9 @@
 // material and lightmap page, with lightmap pages GMX makes from the map's baked lighting through the material system
 // (bound as the user lightmap). Every placement draws them at its origin. A map's meshes are made the first time one of
 // its islands loads near this client and kept while any of them is loaded. Its pakfile is mounted for its materials.
-// Placements and batches outside the view's frustum are skipped. No vis.
-// Not drawn yet: displacements, water, translucent faces, decals and overlays
+// Placements and batches outside the view's frustum are skipped. No vis. Translucent faces come after the opaque ones,
+// the farthest placement first.
+// Not drawn yet: displacements, water, decals and overlays
 
 namespace gmx::client
 {

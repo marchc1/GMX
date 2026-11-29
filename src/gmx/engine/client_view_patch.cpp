@@ -491,7 +491,7 @@ namespace gmx::engine
 			{
 				state.drawWorldLists(self, list, flags, waterZAdjust, extra);
 				if (auto drawn = state.worldListsDrawn.load())
-					drawn(flags);
+					drawn(flags, DoubleAt(ViewOriginOf(self)));
 				return;
 			}
 
@@ -510,7 +510,7 @@ namespace gmx::engine
 			using ReleaseFn = int (*)(void* self);
 			reinterpret_cast<ReleaseFn>(vtable[ReleaseSlot])(context);
 			if (auto drawn = state.worldListsDrawn.load())
-				drawn(flags);
+				drawn(flags, DoubleAt(ViewOriginOf(self)));
 		}
 
 		/// What the view sees of the map: the leaves its origins are really in decide
