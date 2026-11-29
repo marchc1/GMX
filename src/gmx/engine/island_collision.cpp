@@ -229,6 +229,17 @@ namespace gmx::engine
 		return Current().displacements;
 	}
 
+	const std::byte* MainWorldCollide()
+	{
+		const auto* data = reinterpret_cast<const std::byte*>(Current().binary.bspData);
+		if (!data)
+			return nullptr;
+		const auto* models = Get<const std::byte*>(data, bsp::Models);
+		if (!models || Get<int>(data, bsp::ModelCount) < 1)
+			return nullptr;
+		return models + bsp::ModelCollide;
+	}
+
 	bool MapLoading()
 	{
 		const auto& binary = Current().binary;

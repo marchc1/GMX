@@ -15,12 +15,15 @@
 #include "gmxbsplib.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -40,6 +43,7 @@ namespace gmx::vphysics
 		constexpr int FinishedSlot = 2;
 		constexpr int ParseSolidSlot = 3;
 		constexpr int ParseFluidSlot = 4;
+		constexpr int ParseSurfaceTableSlot = 6;
 		constexpr int SkipBlockSlot = 9;
 		/// solid_t starts with its index; the rest is room for its names, mass centre and objectparams_t
 		constexpr std::size_t SolidSize = 0x1000;
@@ -73,6 +77,10 @@ namespace gmx::vphysics
 		// IPhysicsSurfaceProps
 		constexpr int SurfacePropCountSlot = 2;
 		constexpr int GetPropNameSlot = 7;
+		constexpr int SetWorldMaterialIndexTableSlot = 8;
+		/// A triangle's material is 7 bits, 0 being its object's own
+		constexpr std::size_t MaterialSlotCount = 128;
+		using MaterialTable = std::array<int, MaterialSlotCount>;
 		/// Well under the 24-bit size of a polysoup's compact surface (152 bytes a triangle)
 		constexpr std::size_t SoupTriangles = 40000;
 		/// vphysics drops a triangle smaller than 7.75e-4 square inches with a warning
@@ -149,10 +157,21 @@ namespace gmx::vphysics
 			std::vector<void*> collides;
 		};
 
+		/// vphysics' one table from a triangle's material number to a surface (CIVPMaterialManager's prop map), which
+		/// PhysCreateWorld_Shared fills from the main map's "materialtable" (client.dll 0x1802af67f in 2026.09.17): what
+		/// the map uses, the rest 0. The map's numbers stay; each island surface takes a free one
+		struct MaterialSlots
+		{
+			MaterialTable surfaces{};
+			std::array<bool, MaterialSlotCount> taken{};
+			bool warned = false;
+		};
+
 		struct State
 		{
 			void* environment = nullptr;
 			void* worldEntity = nullptr;
+			std::optional<MaterialSlots> slots;
 			std::map<const world::CollisionPiece*, Bodies> bodies;
 			std::map<const engine::IslandCollision*, std::weak_ptr<Hulls>> hulls;
 			/// Destroyed, but kept until the environment's dead objects no longer use their collides
@@ -183,8 +202,8 @@ namespace gmx::vphysics
 		}
 
 		/// Each triangle of the rebuilt solid takes the material of the shipped solid's triangle from the same brush that
-		/// faces most the same way. Gives how many rebuilt hulls have no brush in the shipped solid
-		int CopyMaterials(void* collision, void* shipped, void* rebuilt)
+		/// faces most the same way, renumbered by remap. Gives how many rebuilt hulls have no brush in the shipped solid
+		int CopyMaterials(void* collision, void* shipped, void* rebuilt, const std::function<int(int)>& remap)
 		{
 			int unmatched = 0;
 			auto* from = Virtual<void* (*)(void*, void*)>(collision, CreateQueryModelSlot)(collision, shipped);
@@ -233,7 +252,7 @@ namespace gmx::vphysics
 						if (best < 0)
 							continue;
 						auto material = Virtual<int (*)(void*, int, int)>(from, TriangleMaterialSlot)(from, source, best);
-						Virtual<void (*)(void*, int, int, int)>(to, SetTriangleMaterialSlot)(to, i, t, material);
+						Virtual<void (*)(void*, int, int, int)>(to, SetTriangleMaterialSlot)(to, i, t, remap(material));
 					}
 				}
 			}
@@ -246,8 +265,8 @@ namespace gmx::vphysics
 
 		/// ConvertWorldBrushesToPhysCollide: a hull per brush with the contents, from its planes, the brush's index as its
 		/// game data. Sky and 3D skybox brushes are empty in the island's collision, so they're left out
-		void* BuildSolid(void* collision, const engine::IslandCollision& island, int contents, void* shipped, int& hullCount,
-			int& unmatched)
+		void* BuildSolid(void* collision, const engine::IslandCollision& island, int contents, void* shipped,
+			const std::function<int(int)>& remap, int& hullCount, int& unmatched)
 		{
 			std::vector<void*> convexes;
 			for (auto& brush : island.WorldBrushes(contents))
@@ -267,7 +286,7 @@ namespace gmx::vphysics
 			auto* collide = Virtual<void* (*)(void*, void**, int)>(collision, ConvertConvexToCollideSlot)(collision, convexes.data(),
 				static_cast<int>(convexes.size()));
 			if (collide && shipped)
-				unmatched += CopyMaterials(collision, shipped, collide);
+				unmatched += CopyMaterials(collision, shipped, collide, remap);
 			return collide;
 		}
 
@@ -379,9 +398,11 @@ namespace gmx::vphysics
 			alignas(16) std::byte data[FluidSize]{};
 		};
 
-		/// The world's solids and fluids from its vcollide's key values
-		void ParseBlocks(void* collision, const char* keyValues, std::vector<SolidBlock>& solids, std::vector<FluidBlock>& fluids)
+		/// The world's solids, fluids and material numbers (-1 where it has none) from its vcollide's key values
+		void ParseBlocks(void* collision, const char* keyValues, std::vector<SolidBlock>& solids, std::vector<FluidBlock>& fluids,
+			MaterialTable& materials)
 		{
+			materials.fill(-1);
 			auto* parser = Virtual<KeyParserCreateFn>(collision, KeyParserCreateSlot)(collision, keyValues);
 			if (!parser)
 				return;
@@ -400,15 +421,68 @@ namespace gmx::vphysics
 					auto& fluid = fluids.emplace_back();
 					Virtual<ParseFn>(parser, ParseFluidSlot)(parser, fluid.data, nullptr);
 				}
+				else if (block == "materialtable")
+					Virtual<void (*)(void*, int*, void*)>(parser, ParseSurfaceTableSlot)(parser, materials.data(), nullptr);
 				else
 					Virtual<SkipBlockFn>(parser, SkipBlockSlot)(parser);
 			}
 			Virtual<KeyParserDestroyFn>(collision, KeyParserDestroySlot)(collision, parser);
 		}
 
-		/// The island map's solids rebuilt without its sky and 3D skybox, once for all its placements
+		/// The slots as the main map left them
+		MaterialSlots MainMaterialSlots(void* collision)
+		{
+			MaterialSlots slots;
+			slots.taken[0] = true;
+			const auto* collide = engine::MainWorldCollide();
+			const auto* keyValues = collide ? Get<const char*>(collide, CollideKeyValues) : nullptr;
+			if (!keyValues)
+				return slots;
+			std::vector<SolidBlock> solids;
+			std::vector<FluidBlock> fluids;
+			MaterialTable materials;
+			ParseBlocks(collision, keyValues, solids, fluids, materials);
+			for (std::size_t i = 1; i < MaterialSlotCount; ++i)
+			{
+				slots.taken[i] = materials[i] >= 0;
+				slots.surfaces[i] = std::max(materials[i], 0);
+			}
+			return slots;
+		}
+
+		/// The material number of a surface: one that has it already, else a free one, highest first. 0 when none is left
+		int MaterialSlotOf(State& state, int surface)
+		{
+			auto& slots = *state.slots;
+			for (std::size_t i = 1; i < MaterialSlotCount; ++i)
+			{
+				if (slots.taken[i] && slots.surfaces[i] == surface)
+					return static_cast<int>(i);
+			}
+			for (auto i = MaterialSlotCount - 1; i > 0; --i)
+			{
+				if (slots.taken[i])
+					continue;
+				slots.taken[i] = true;
+				slots.surfaces[i] = surface;
+				auto* surfaceProps = PhysicsInterfaces().surfaceProps;
+				Virtual<void (*)(void*, const int*, int)>(surfaceProps, SetWorldMaterialIndexTableSlot)(surfaceProps,
+					slots.surfaces.data(), static_cast<int>(MaterialSlotCount));
+				return static_cast<int>(i);
+			}
+			if (!slots.warned)
+			{
+				Log::Warning("island physics: all {} material numbers are taken; more surfaces fall back to their object's",
+					MaterialSlotCount - 1);
+				slots.warned = true;
+			}
+			return 0;
+		}
+
+		/// The island map's solids rebuilt without its sky and 3D skybox, once for all its placements. Their triangles'
+		/// materials are renumbered from the island's table to the shared one
 		std::shared_ptr<Hulls> HullsOf(State& state, const engine::IslandCollision& island, std::span<const SolidBlock> blocks,
-			void* const* shipped, int solidCount)
+			void* const* shipped, int solidCount, const MaterialTable& materials)
 		{
 			if (auto known = state.hulls.find(&island); known != state.hulls.end())
 			{
@@ -416,6 +490,13 @@ namespace gmx::vphysics
 					return hulls;
 			}
 			auto* collision = PhysicsInterfaces().collision;
+			if (!state.slots)
+				state.slots = MainMaterialSlots(collision);
+			auto remap = [&](int local) {
+				if (local <= 0 || static_cast<std::size_t>(local) >= MaterialSlotCount || materials[static_cast<std::size_t>(local)] < 0)
+					return 0;
+				return MaterialSlotOf(state, materials[static_cast<std::size_t>(local)]);
+			};
 			auto hulls = std::make_shared<Hulls>(collision);
 			auto start = std::chrono::steady_clock::now();
 			int built = 0;
@@ -426,7 +507,7 @@ namespace gmx::vphysics
 				if (block.index < 0 || block.index >= solidCount)
 					continue;
 				int count = 0;
-				if (auto* collide = BuildSolid(collision, island, static_cast<int>(block.contents), shipped[block.index], count,
+				if (auto* collide = BuildSolid(collision, island, static_cast<int>(block.contents), shipped[block.index], remap, count,
 						unmatched))
 					hulls->solids.emplace(block.index, collide);
 				built += count;
@@ -462,8 +543,9 @@ namespace gmx::vphysics
 			auto* environment = state.environment;
 			std::vector<SolidBlock> solidBlocks;
 			std::vector<FluidBlock> fluidBlocks;
-			ParseBlocks(interfaces.collision, keyValues, solidBlocks, fluidBlocks);
-			bodies.hulls = HullsOf(state, island.Collision(), solidBlocks, solids, solidCount);
+			MaterialTable materials;
+			ParseBlocks(interfaces.collision, keyValues, solidBlocks, fluidBlocks, materials);
+			bodies.hulls = HullsOf(state, island.Collision(), solidBlocks, solids, solidCount, materials);
 
 			// a client's physics is in its frame, and moves with it
 			auto origin = island.Origin() - engine::ClientFrame().value_or(math::Vector3d{});
@@ -550,6 +632,7 @@ namespace gmx::vphysics
 			state.bodies.clear();
 			state.retired.clear();
 			state.hulls.clear();
+			state.slots.reset();
 			state.worldEntity = nullptr;
 			state.environment = environment;
 		}

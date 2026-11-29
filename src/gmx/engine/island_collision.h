@@ -26,6 +26,9 @@ namespace gmx::engine
 	/// Exclusive while the displacement globals point at an island. Stock world traces hold it shared
 	std::shared_mutex& DisplacementLock();
 
+	/// The main map's world vcollide_t, as IslandCollision::WorldCollide gives an island's. Null without one
+	const std::byte* MainWorldCollide();
+
 	/// A brush as the planes of a physics hull, the way vbsp makes one: its sides but the bevels, each a normal and a
 	/// distance
 	struct HullBrush
