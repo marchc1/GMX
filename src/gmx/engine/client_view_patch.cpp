@@ -156,6 +156,21 @@ namespace gmx::engine
 		Current().worldListsDrawn = drawn;
 	}
 
+	std::optional<std::array<FrustumPlane, 6>> ViewFrustum()
+	{
+		const auto* frustum = Current().frustum;
+		if (!frustum)
+			return std::nullopt;
+		std::array<FrustumPlane, FrustumPlanes> planes;
+		for (int i = 0; i < FrustumPlanes; ++i)
+		{
+			const auto* plane = frustum + i * PlaneSize;
+			std::memcpy(&planes[i].normal, plane, sizeof(float) * 3);
+			std::memcpy(&planes[i].distance, plane + PlaneDistance, sizeof(float));
+		}
+		return planes;
+	}
+
 	namespace
 	{
 

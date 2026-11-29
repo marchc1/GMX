@@ -1,8 +1,11 @@
 #pragma once
 
+#include "gmx/math/vector.h"
 #include "gmx/patching/patch.h"
 
+#include <array>
 #include <cstdint>
+#include <optional>
 
 // The client works relative to its frame (engine/double_queries.h), and its renderables and view ask the BSP where
 // they are with points in that frame. The BSP has them as world points instead.
@@ -21,6 +24,15 @@ namespace gmx::engine
 	/// After the map's world lists are drawn, in the same view and passes. flags are DrawWorldLists'
 	using WorldListsDrawnFn = void (*)(unsigned long flags);
 	void OnWorldListsDrawn(WorldListsDrawnFn drawn);
+
+	struct FrustumPlane
+	{
+		math::Vector3f normal;
+		float distance = 0.0f;
+	};
+
+	/// g_Frustum, the view's, in the frame's coordinates. A point is inside where normal . point >= distance for all six
+	std::optional<std::array<FrustumPlane, 6>> ViewFrustum();
 
 	struct ClientViewSites
 	{

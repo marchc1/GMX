@@ -129,6 +129,9 @@ namespace gmx::client
 			void* material = nullptr;
 			void* mesh = nullptr;
 			int page = WhiteLightmapPage;
+			/// In the map's coordinates
+			math::Vector3f mins;
+			math::Vector3f maxs;
 		};
 
 		/// One island map's meshes, pages and materials
@@ -144,6 +147,7 @@ namespace gmx::client
 			std::shared_ptr<MapGraphics> graphics;
 			math::Vector3d origin;
 			int turns = 0;
+			partition::Bounds bounds;
 		};
 
 		struct State
@@ -390,11 +394,49 @@ namespace gmx::client
 				}
 				Virtual<void (*)(void*)>(material, MaterialAddRefSlot)(material);
 				auto* made = MakeMesh(*context, material, batch);
-				graphics->batches.push_back({material, made, batch.page});
+				Batch drawn{material, made, batch.page};
+				if (!batch.vertices.empty())
+				{
+					drawn.mins = drawn.maxs = batch.vertices.front().position;
+					for (const auto& vertex : batch.vertices)
+					{
+						drawn.mins = {std::min(drawn.mins.x, vertex.position.x), std::min(drawn.mins.y, vertex.position.y),
+							std::min(drawn.mins.z, vertex.position.z)};
+						drawn.maxs = {std::max(drawn.maxs.x, vertex.position.x), std::max(drawn.maxs.y, vertex.position.y),
+							std::max(drawn.maxs.z, vertex.position.z)};
+					}
+				}
+				graphics->batches.push_back(drawn);
 			}
 			Log::Info("island {}: {} faces in {} meshes, {} lightmap pages, {} translucent batches not drawn", map, mesh->faces,
 				graphics->batches.size(), graphics->pages.size(), translucent);
 			return graphics;
+		}
+
+		/// Whether any of the box is inside every plane
+		bool InView(const std::array<engine::FrustumPlane, 6>& frustum, const math::Vector3d& mins, const math::Vector3d& maxs)
+		{
+			for (const auto& plane : frustum)
+			{
+				math::Vector3d corner{plane.normal.x >= 0.0f ? maxs.x : mins.x, plane.normal.y >= 0.0f ? maxs.y : mins.y,
+					plane.normal.z >= 0.0f ? maxs.z : mins.z};
+				if (math::Dot(math::Vector3d(plane.normal), corner) < plane.distance)
+					return false;
+			}
+			return true;
+		}
+
+		/// A box in the map's coordinates turned about z as a placement turns it
+		std::pair<math::Vector3d, math::Vector3d> Turned(const math::Vector3f& mins, const math::Vector3f& maxs, int turns)
+		{
+			auto turn = [turns](math::Vector3d v) {
+				for (int i = 0; i < ((turns % 4) + 4) % 4; ++i)
+					v = {-v.y, v.x, v.z};
+				return v;
+			};
+			auto a = turn(math::Vector3d(mins));
+			auto b = turn(math::Vector3d(maxs));
+			return {{std::min(a.x, b.x), std::min(a.y, b.y), std::min(a.z, b.z)}, {std::max(a.x, b.x), std::max(a.y, b.y), std::max(a.z, b.z)}};
 		}
 
 		void Draw(unsigned long flags)
@@ -407,34 +449,61 @@ namespace gmx::client
 				return;
 			auto* c = *context;
 			auto frame = engine::ClientFrame().value_or(math::Vector3d{});
+			auto frustum = engine::ViewFrustum();
 			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
-			for (const auto& placement : state.placements)
+
+			// each map's batches drawn once for all its placements in view: a material is bound once
+			std::vector<const Placement*> inView;
+			std::vector<const Placement*> batchInView;
+			for (const auto& [map, graphics] : state.maps)
 			{
-				Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
-				auto offset = placement.origin - frame;
-				Virtual<void (*)(void*, float, float, float)>(c, TranslateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
-					static_cast<float>(offset.z));
-				if (placement.turns % 4 != 0)
+				inView.clear();
+				for (const auto& placement : state.placements)
 				{
-					double angle = 1.5707963267948966 * placement.turns;
-					auto cos = static_cast<float>(std::cos(angle));
-					auto sin = static_cast<float>(std::sin(angle));
-					// matrix3x4_t, about z
-					float rotation[3][4] = {{cos, -sin, 0.0f, 0.0f}, {sin, cos, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f}};
-					Virtual<void (*)(void*, const float*)>(c, MultMatrixSlot)(c, &rotation[0][0]);
+					if (placement.graphics == graphics &&
+						(!frustum || InView(*frustum, placement.bounds.min - frame, placement.bounds.max - frame)))
+						inView.push_back(&placement);
 				}
-				for (const auto& batch : placement.graphics->batches)
+				if (inView.empty())
+					continue;
+				for (const auto& batch : graphics->batches)
 				{
 					if (!batch.mesh)
 						continue;
+					batchInView.clear();
+					for (const auto* placement : inView)
+					{
+						auto [mins, maxs] = Turned(batch.mins, batch.maxs, placement->turns);
+						auto offset = placement->origin - frame;
+						if (!frustum || InView(*frustum, mins + offset, maxs + offset))
+							batchInView.push_back(placement);
+					}
+					if (batchInView.empty())
+						continue;
 					Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, batch.material, nullptr);
 					if (batch.page >= 0)
-						Virtual<void (*)(void*, void*)>(c, BindLightmapTextureSlot)(c, placement.graphics->pages[static_cast<std::size_t>(batch.page)]);
+						Virtual<void (*)(void*, void*)>(c, BindLightmapTextureSlot)(c, graphics->pages[static_cast<std::size_t>(batch.page)]);
 					else
 						Virtual<void (*)(void*, int)>(c, BindLightmapPageSlot)(c, WhiteLightmapPage);
-					Virtual<void (*)(void*, int, int)>(batch.mesh, DrawSlot)(batch.mesh, -1, 0);
+					for (const auto* placement : batchInView)
+					{
+						auto offset = placement->origin - frame;
+						Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
+						Virtual<void (*)(void*, float, float, float)>(c, TranslateSlot)(c, static_cast<float>(offset.x),
+							static_cast<float>(offset.y), static_cast<float>(offset.z));
+						if (placement->turns % 4 != 0)
+						{
+							double angle = 1.5707963267948966 * placement->turns;
+							auto cos = static_cast<float>(std::cos(angle));
+							auto sin = static_cast<float>(std::sin(angle));
+							// matrix3x4_t, about z
+							float rotation[3][4] = {{cos, -sin, 0.0f, 0.0f}, {sin, cos, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f}};
+							Virtual<void (*)(void*, const float*)>(c, MultMatrixSlot)(c, &rotation[0][0]);
+						}
+						Virtual<void (*)(void*, int, int)>(batch.mesh, DrawSlot)(batch.mesh, -1, 0);
+						Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
+					}
 				}
-				Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
 			}
 		}
 	}
@@ -493,7 +562,7 @@ namespace gmx::client
 					known = state.maps.emplace(map, std::move(*loaded)).first;
 				}
 				used.insert(map);
-				placements.push_back({known->second, island->Origin(), island->QuarterTurns()});
+				placements.push_back({known->second, island->Origin(), island->QuarterTurns(), island->Bounds()});
 			}
 		}
 		state.placements = std::move(placements);
