@@ -95,6 +95,7 @@ add_library(gmx STATIC
 	gmx/vphysics/vphysics_binary.cpp
 	gmx/vphysics/vphysics_patch.cpp
 	gmx/world/boxes.cpp
+	gmx/world/chunk_table.cpp
 	gmx/world/chunks.cpp
 	gmx/world/flat_ground.cpp
 	gmx/world/generator_registry.cpp

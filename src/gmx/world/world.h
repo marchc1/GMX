@@ -22,13 +22,15 @@ namespace gmxbsp
 }
 
 // A GMX map's world: island zero (the BSP itself) inside the core box, and its layers' content around it.
-// The world lump holds one gmx_world block (seed, chunksize), then a gmx_layer block per layer (generator, name,
+// The world lump holds one gmx_world block (seed, chunksize, range), then a gmx_layer block per layer (generator, name,
 // reads, and the generator's settings) and a gmx_island block per placed island
 
 namespace gmx::world
 {
 	inline constexpr int WorldLump = gmxbsp::WorldLump;
 	inline constexpr double DefaultChunkSize = 8192.0;
+	/// The full-detail range of a map without range or fog
+	inline constexpr double DefaultRange = 16384.0;
 
 	struct Layer
 	{
@@ -44,6 +46,8 @@ namespace gmx::world
 		std::string map;
 		std::uint64_t seed = 0;
 		double chunkSize = DefaultChunkSize;
+		/// How far around a player chunks load at full detail: gmx_world's range, or else the map's fog end
+		double range = DefaultRange;
 		std::vector<Layer> layers;
 		/// Inside it the world is the BSP's
 		partition::Bounds core;
