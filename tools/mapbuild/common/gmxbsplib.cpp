@@ -758,7 +758,7 @@ namespace gmxbsp
 		}
 
 		bool WidenAmbient( const RawLump &l, const RawLump &index, const std::vector<Leaf> &leafs, std::vector<LeafAmbientIndex> &outIndex,
-			std::vector<LeafAmbientLighting> &out, int lump, std::string *error )
+			std::vector<LeafAmbientLighting> &out, int lump, bool skipOld, std::string *error )
 		{
 			std::vector<stock::AmbientIndex> idx;
 			if ( !StockRecords( index.data, idx, lump == LeafAmbientLightingLump ? LeafAmbientIndexLump : LeafAmbientIndexHdrLump, error ) )
@@ -769,7 +769,14 @@ namespace gmxbsp
 			if ( l.data.empty() )
 				return true;
 			if ( l.version != 1 )
+			{
+				if ( skipOld )
+				{
+					outIndex.clear();
+					return true;
+				}
 				return Fail( error, "%s version %d: the old per-leaf ambient format isn't supported", LumpName( lump ), l.version );
+			}
 			if ( idx.size() != leafs.size() )
 				return Fail( error, "%s: %zu index entries for %zu leafs", LumpName( lump ), idx.size(), leafs.size() );
 			std::vector<stock::AmbientLighting> s;
@@ -796,7 +803,7 @@ namespace gmxbsp
 			return true;
 		}
 
-		bool WidenStockLump( Map &m, int lump, std::string *error )
+		bool WidenStockLump( Map &m, int lump, const LoadOptions &options, std::string *error )
 		{
 			const Bytes &d = m.stock[lump].data;
 			switch ( lump )
@@ -1036,9 +1043,11 @@ namespace gmxbsp
 				// with the samples
 				return true;
 			case LeafAmbientLightingLump:
-				return WidenAmbient( m.stock[lump], m.stock[LeafAmbientIndexLump], m.leafs, m.leafAmbientIndex, m.leafAmbientLighting, lump, error );
+				return WidenAmbient( m.stock[lump], m.stock[LeafAmbientIndexLump], m.leafs, m.leafAmbientIndex, m.leafAmbientLighting, lump,
+					options.skipUnwidened, error );
 			case LeafAmbientLightingHdrLump:
-				return WidenAmbient( m.stock[lump], m.stock[LeafAmbientIndexHdrLump], m.leafs, m.leafAmbientIndexHdr, m.leafAmbientLightingHdr, lump, error );
+				return WidenAmbient( m.stock[lump], m.stock[LeafAmbientIndexHdrLump], m.leafs, m.leafAmbientIndexHdr, m.leafAmbientLightingHdr, lump,
+					options.skipUnwidened, error );
 			case LeafWaterDataLump:
 			{
 				std::vector<stock::LeafWaterData> s;
@@ -1120,7 +1129,7 @@ namespace gmxbsp
 		}
 
 		// Stock game lumps: absolute file offsets
-		bool WidenStockGameLumps( Map &m, const std::uint8_t *file, std::size_t fileSize, std::string *error )
+		bool WidenStockGameLumps( Map &m, const std::uint8_t *file, std::size_t fileSize, const LoadOptions &options, std::string *error )
 		{
 			const Bytes &d = m.stock[GameLump].data;
 			if ( d.empty() )
@@ -1145,7 +1154,11 @@ namespace gmxbsp
 				if ( g.id == StaticPropsId )
 				{
 					if ( g.version != 10 )
+					{
+						if ( options.skipUnwidened )
+							continue;
 						return Fail( error, "sprp version %d: only GMod's version 10 widens", g.version );
+					}
 					Reader p( payload );
 					std::int32_t n = 0, nl = 0, np = 0;
 					std::vector<std::uint16_t> leaves;
@@ -1184,7 +1197,11 @@ namespace gmxbsp
 				else if ( g.id == DetailPropsId && !payload.empty() )
 				{
 					if ( g.version != 4 )
+					{
+						if ( options.skipUnwidened )
+							continue;
 						return Fail( error, "dprp version %d: only version 4 widens", g.version );
+					}
 					Reader p( payload );
 					std::int32_t nm = 0, ns = 0, np = 0;
 					std::vector<stock::DetailProp> props;
@@ -1226,7 +1243,7 @@ namespace gmxbsp
 			return true;
 		}
 
-		bool LoadStock( const std::uint8_t *f, std::size_t size, Map &m, std::string *error )
+		bool LoadStock( const std::uint8_t *f, std::size_t size, Map &m, const LoadOptions &options, std::string *error )
 		{
 			if ( size < StockHeaderSize )
 				return Fail( error, "file too small for a BSP header" );
@@ -1256,7 +1273,7 @@ namespace gmxbsp
 			if ( !m.stock[63].data.empty() )
 				return Fail( error, "DISP_MULTIBLEND (lump 63) isn't supported" );
 			// leafs first: the ambient samples are fractions of their boxes
-			if ( !WidenStockLump( m, LeafsLump, error ) )
+			if ( !WidenStockLump( m, LeafsLump, options, error ) )
 				return false;
 			for ( int i = 0; i < StockLumps; i++ )
 			{
@@ -1265,10 +1282,10 @@ namespace gmxbsp
 				m.stockVersions[i] = m.stock[i].version;
 				if ( i == GameLump || i == LeafsLump )
 					continue;
-				if ( !WidenStockLump( m, i, error ) )
+				if ( !WidenStockLump( m, i, options, error ) )
 					return false;
 			}
-			if ( !WidenStockGameLumps( m, f, size, error ) )
+			if ( !WidenStockGameLumps( m, f, size, options, error ) )
 				return false;
 			for ( int i = 0; i < StockLumps; i++ )
 			{
@@ -1998,24 +2015,24 @@ namespace gmxbsp
 		return Detect( head, got );
 	}
 
-	bool LoadMemory( const void *data, std::size_t size, Map &map, std::string *error )
+	bool LoadMemory( const void *data, std::size_t size, Map &map, std::string *error, const LoadOptions &options )
 	{
 		map = Map();
 		const std::uint8_t *f = static_cast<const std::uint8_t *>( data );
 		switch ( Detect( data, size ) )
 		{
 		case Format::Gmx: return LoadGmx( f, size, map, error );
-		case Format::Stock: return LoadStock( f, size, map, error );
+		case Format::Stock: return LoadStock( f, size, map, options, error );
 		default: return Fail( error, "not a VBSP file" );
 		}
 	}
 
-	bool Load( const char *path, Map &map, std::string *error )
+	bool Load( const char *path, Map &map, std::string *error, const LoadOptions &options )
 	{
 		Bytes b;
 		if ( !ReadFile( path, b, error ) )
 			return false;
-		return LoadMemory( b.data(), b.size(), map, error );
+		return LoadMemory( b.data(), b.size(), map, error, options );
 	}
 
 	bool WriteMemory( const Map &map, Bytes &out, std::string *error )

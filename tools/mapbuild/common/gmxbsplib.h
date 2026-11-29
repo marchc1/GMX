@@ -172,8 +172,15 @@ namespace gmxbsp
 	Format Detect(const void *data, std::size_t size);
 	Format DetectFile(const char *path);
 
-	bool Load(const char *path, Map &map, std::string *error = nullptr);
-	bool LoadMemory(const void *data, std::size_t size, Map &map, std::string *error = nullptr);
+	struct LoadOptions
+	{
+		/// Leave out what this library can't widen (the old per-leaf ambient lighting, static and detail props at other
+		/// versions) instead of failing: for reading what's needed from any stock map
+		bool skipUnwidened = false;
+	};
+
+	bool Load(const char *path, Map &map, std::string *error = nullptr, const LoadOptions &options = {});
+	bool LoadMemory(const void *data, std::size_t size, Map &map, std::string *error = nullptr, const LoadOptions &options = {});
 
 	bool Write(const char *path, const Map &map, std::string *error = nullptr);
 	bool WriteMemory(const Map &map, Bytes &out, std::string *error = nullptr);
