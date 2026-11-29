@@ -21,6 +21,7 @@ namespace gmx::engine
 		inline constexpr std::ptrdiff_t BoxBrushes = 0x80;
 		inline constexpr std::ptrdiff_t Planes = 0x90;
 		inline constexpr std::ptrdiff_t NodeCount = 0x98;
+		inline constexpr std::ptrdiff_t Nodes = 0xa0;
 		inline constexpr std::ptrdiff_t LeafCount = 0xa8;
 		inline constexpr std::ptrdiff_t Leafs = 0xb0;
 		inline constexpr std::ptrdiff_t LeafBrushes = 0xc8;
@@ -46,8 +47,12 @@ namespace gmx::engine
 		inline constexpr std::ptrdiff_t LeafBrushCount = 10;
 		/// cbrush_t: contents, side count (-1 for a box brush), first side or box brush
 		inline constexpr std::size_t BrushSize = 12;
-		/// cbrushside_t: the plane first
+		/// cnode_t: plane, children (negative for a leaf)
+		inline constexpr std::size_t NodeSize = 16;
+		inline constexpr std::ptrdiff_t NodeChildren = 8;
+		/// cbrushside_t: plane, surface, whether it's a bevel
 		inline constexpr std::size_t BrushSideSize = 16;
+		inline constexpr std::ptrdiff_t BrushSideBevel = 0xa;
 		/// cboxbrush_t: mins, then maxs 16 bytes in
 		inline constexpr std::size_t BoxBrushSize = 48;
 		/// cmodel_t: mins, maxs, origin, head node, vcollide

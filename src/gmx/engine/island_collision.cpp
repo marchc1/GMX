@@ -422,6 +422,90 @@ namespace gmx::engine
 		return models + bsp::ModelCollide;
 	}
 
+	std::vector<HullBrush> IslandCollision::WorldBrushes(int contents) const
+	{
+		const auto* data = bsp_.get();
+		const auto* models = Get<const std::byte*>(data, bsp::Models);
+		const auto* nodes = Get<const std::byte*>(data, bsp::Nodes);
+		const auto* leafs = Get<const std::byte*>(data, bsp::Leafs);
+		const auto* leafBrushes = Get<const std::uint16_t*>(data, bsp::LeafBrushes);
+		const auto* brushes = Get<const std::byte*>(data, bsp::Brushes);
+		const auto* sides = Get<const std::byte*>(data, bsp::BrushSides);
+		const auto* boxes = Get<const std::byte*>(data, bsp::BoxBrushes);
+		auto nodeCount = Get<int>(data, bsp::NodeCount);
+		auto leafCount = Get<int>(data, bsp::LeafCount);
+		if (!models || Get<int>(data, bsp::ModelCount) < 1 || !nodes || !leafs || !leafBrushes || !brushes)
+			return {};
+
+		// VisitLeaves_r: every brush in a leaf under the world's head node
+		std::vector<bool> inWorld(static_cast<std::size_t>(brushCount_), false);
+		std::vector<int> open{Get<int>(models, bsp::ModelHeadNode)};
+		while (!open.empty())
+		{
+			auto node = open.back();
+			open.pop_back();
+			if (node < 0)
+			{
+				auto leaf = -1 - node;
+				if (leaf >= leafCount)
+					continue;
+				const auto* record = leafs + static_cast<std::ptrdiff_t>(leaf) * bsp::LeafSize;
+				auto first = Get<std::uint16_t>(record, bsp::LeafFirstBrush);
+				auto count = Get<std::uint16_t>(record, bsp::LeafBrushCount);
+				for (int i = 0; i < count; ++i)
+				{
+					auto brush = leafBrushes[first + i];
+					if (brush < inWorld.size())
+						inWorld[brush] = true;
+				}
+				continue;
+			}
+			if (node >= nodeCount)
+				continue;
+			const auto* record = nodes + static_cast<std::ptrdiff_t>(node) * bsp::NodeSize;
+			open.push_back(Get<int>(record, bsp::NodeChildren));
+			open.push_back(Get<int>(record, bsp::NodeChildren + 4));
+		}
+
+		std::vector<HullBrush> found;
+		for (int b = 0; b < brushCount_; ++b)
+		{
+			const auto* brush = brushes + static_cast<std::ptrdiff_t>(b) * bsp::BrushSize;
+			if (!inWorld[static_cast<std::size_t>(b)] || !(Get<int>(brush, 0) & contents))
+				continue;
+			HullBrush hull{b, {}};
+			auto sideCount = Get<int>(brush, 4);
+			auto index = Get<int>(brush, 8);
+			if (sideCount == -1)
+			{
+				// a box: its six sides
+				const auto* box = boxes + static_cast<std::ptrdiff_t>(index) * bsp::BoxBrushSize;
+				for (int axis = 0; axis < 3; ++axis)
+				{
+					float normal[3] = {};
+					normal[axis] = 1.0f;
+					hull.planes.insert(hull.planes.end(), {normal[0], normal[1], normal[2], Get<float>(box, 0x10 + axis * 4)});
+					hull.planes.insert(hull.planes.end(), {-normal[0], -normal[1], -normal[2], -Get<float>(box, axis * 4)});
+				}
+			}
+			else
+			{
+				for (int i = 0; i < sideCount; ++i)
+				{
+					const auto* side = sides + (static_cast<std::ptrdiff_t>(index) + i) * bsp::BrushSideSize;
+					if (Get<std::uint16_t>(side, bsp::BrushSideBevel))
+						continue;
+					const auto* plane = Get<const std::byte*>(side, 0);
+					hull.planes.insert(hull.planes.end(), {Get<float>(plane, 0), Get<float>(plane, 4), Get<float>(plane, 8),
+						Get<float>(plane, 0xc)});
+				}
+			}
+			if (!hull.planes.empty())
+				found.push_back(std::move(hull));
+		}
+		return found;
+	}
+
 	int IslandCollision::Contents(const math::Vector3f& at) const
 	{
 		const auto& binary = Current().binary;

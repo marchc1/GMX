@@ -26,6 +26,14 @@ namespace gmx::engine
 	/// Exclusive while the displacement globals point at an island. Stock world traces hold it shared
 	std::shared_mutex& DisplacementLock();
 
+	/// A brush as the planes of a physics hull, the way vbsp makes one: its sides but the bevels, each a normal and a
+	/// distance
+	struct HullBrush
+	{
+		int index = 0;
+		std::vector<float> planes;
+	};
+
 	class IslandCollision
 	{
 	public:
@@ -49,6 +57,10 @@ namespace gmx::engine
 
 		/// The world model's vcollide_t (solid count, solids, key values), loaded with its collision. Null without one
 		const std::byte* WorldCollide() const;
+
+		/// The brushes in the world model's leaves with any of contents, by index, as vbsp collects them for its
+		/// physics. Opened brushes have none
+		std::vector<HullBrush> WorldBrushes(int contents) const;
 
 	private:
 		IslandCollision() = default;

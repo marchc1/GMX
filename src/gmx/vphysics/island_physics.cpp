@@ -10,12 +10,14 @@
 #include "gmx/vphysics/vphysics_patch.h"
 #include "gmx/world/island_generators.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <set>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -39,6 +41,21 @@ namespace gmx::vphysics
 		constexpr std::ptrdiff_t FluidSurfaceProp = 4;
 		constexpr std::ptrdiff_t FluidPlane = 0x208;
 		constexpr std::ptrdiff_t FluidCurrent = 0x218;
+		// IPhysicsCollision
+		constexpr int ConvexFromPlanesSlot = 2;
+		constexpr int SetConvexGameDataSlot = 5;
+		constexpr int ConvertConvexToCollideSlot = 14;
+		constexpr int CreateQueryModelSlot = 42;
+		constexpr int DestroyQueryModelSlot = 43;
+		// ICollisionQuery
+		constexpr int ConvexCountSlot = 1;
+		constexpr int TriangleCountSlot = 2;
+		constexpr int ConvexGameDataSlot = 3;
+		constexpr int TriangleVertsSlot = 4;
+		constexpr int TriangleMaterialSlot = 6;
+		constexpr int SetTriangleMaterialSlot = 7;
+		/// VPHYSICS_MERGE: vbsp merges hull points closer than this
+		constexpr float HullMerge = 0.01f;
 
 		using KeyParserCreateFn = void* (*)(void* collision, const char* keyValues);
 		using KeyParserDestroyFn = void (*)(void* collision, void* parser);
@@ -67,10 +84,30 @@ namespace gmx::vphysics
 			unsigned int contents = 0;
 		};
 
+		/// An island map's world solids rebuilt from its brushes, by solid index, shared by its placements
+		class Hulls
+		{
+		public:
+			explicit Hulls(void* collision) : collision_(collision) {}
+			~Hulls()
+			{
+				for (auto& [index, collide] : solids)
+					Virtual<void (*)(void*, void*)>(collision_, DestroyCollideSlot)(collision_, collide);
+			}
+			Hulls(const Hulls&) = delete;
+			Hulls& operator=(const Hulls&) = delete;
+
+			std::map<int, void*> solids;
+
+		private:
+			void* collision_;
+		};
+
 		struct Bodies
 		{
 			/// Keeps the island's collision, which the objects are made from
 			std::shared_ptr<const world::CollisionPiece> piece;
+			std::shared_ptr<Hulls> hulls;
 			std::vector<void*> objects;
 			std::vector<void*> fluids;
 		};
@@ -80,6 +117,7 @@ namespace gmx::vphysics
 			void* environment = nullptr;
 			void* worldEntity = nullptr;
 			std::map<const world::CollisionPiece*, Bodies> bodies;
+			std::map<const engine::IslandCollision*, std::weak_ptr<Hulls>> hulls;
 		};
 
 		State& Current()
@@ -96,6 +134,104 @@ namespace gmx::vphysics
 			return value;
 		}
 
+		/// A triangle's outward normal, from its points clockwise
+		math::Vector3d TriangleNormal(const float* points)
+		{
+			math::Vector3d a{points[0], points[1], points[2]};
+			math::Vector3d b{points[3], points[4], points[5]};
+			math::Vector3d c{points[6], points[7], points[8]};
+			return math::Normalized(math::Cross(c - a, b - a));
+		}
+
+		/// Each triangle of the rebuilt solid takes the material of the shipped solid's triangle from the same brush that
+		/// faces most the same way. Gives how many rebuilt hulls have no brush in the shipped solid
+		int CopyMaterials(void* collision, void* shipped, void* rebuilt)
+		{
+			int unmatched = 0;
+			auto* from = Virtual<void* (*)(void*, void*)>(collision, CreateQueryModelSlot)(collision, shipped);
+			auto* to = Virtual<void* (*)(void*, void*)>(collision, CreateQueryModelSlot)(collision, rebuilt);
+			if (from && to)
+			{
+				auto convexCount = [](void* query) { return Virtual<int (*)(void*)>(query, ConvexCountSlot)(query); };
+				auto triangleCount = [](void* query, int convex) {
+					return Virtual<int (*)(void*, int)>(query, TriangleCountSlot)(query, convex);
+				};
+				auto brushOf = [](void* query, int convex) {
+					return Virtual<unsigned (*)(void*, int)>(query, ConvexGameDataSlot)(query, convex);
+				};
+				auto normalOf = [](void* query, int convex, int triangle) {
+					float points[9];
+					Virtual<void (*)(void*, int, int, float*)>(query, TriangleVertsSlot)(query, convex, triangle, points);
+					return TriangleNormal(points);
+				};
+				std::map<unsigned, int> shippedConvex;
+				for (int i = 0, count = convexCount(from); i < count; ++i)
+					shippedConvex.emplace(brushOf(from, i), i);
+				for (int i = 0, count = convexCount(to); i < count; ++i)
+				{
+					auto found = shippedConvex.find(brushOf(to, i));
+					if (found == shippedConvex.end())
+					{
+						++unmatched;
+						continue;
+					}
+					auto source = found->second;
+					auto sourceTriangles = triangleCount(from, source);
+					for (int t = 0, triangles = triangleCount(to, i); t < triangles; ++t)
+					{
+						auto normal = normalOf(to, i, t);
+						int best = -1;
+						double bestDot = -2.0;
+						for (int u = 0; u < sourceTriangles; ++u)
+						{
+							auto dot = math::Dot(normal, normalOf(from, source, u));
+							if (dot > bestDot)
+							{
+								bestDot = dot;
+								best = u;
+							}
+						}
+						if (best < 0)
+							continue;
+						auto material = Virtual<int (*)(void*, int, int)>(from, TriangleMaterialSlot)(from, source, best);
+						Virtual<void (*)(void*, int, int, int)>(to, SetTriangleMaterialSlot)(to, i, t, material);
+					}
+				}
+			}
+			if (from)
+				Virtual<void (*)(void*, void*)>(collision, DestroyQueryModelSlot)(collision, from);
+			if (to)
+				Virtual<void (*)(void*, void*)>(collision, DestroyQueryModelSlot)(collision, to);
+			return unmatched;
+		}
+
+		/// ConvertWorldBrushesToPhysCollide: a hull per brush with the contents, from its planes, the brush's index as its
+		/// game data. Sky and 3D skybox brushes are empty in the island's collision, so they're left out
+		void* BuildSolid(void* collision, const engine::IslandCollision& island, int contents, void* shipped, int& hullCount,
+			int& unmatched)
+		{
+			std::vector<void*> convexes;
+			for (auto& brush : island.WorldBrushes(contents))
+			{
+				auto* convex = Virtual<void* (*)(void*, float*, int, float)>(collision, ConvexFromPlanesSlot)(collision,
+					brush.planes.data(), static_cast<int>(brush.planes.size() / 4), HullMerge);
+				if (!convex)
+					continue;
+				Virtual<void (*)(void*, void*, unsigned)>(collision, SetConvexGameDataSlot)(collision, convex,
+					static_cast<unsigned>(brush.index));
+				convexes.push_back(convex);
+			}
+			hullCount = static_cast<int>(convexes.size());
+			if (convexes.empty())
+				return nullptr;
+			// it frees the convexes
+			auto* collide = Virtual<void* (*)(void*, void**, int)>(collision, ConvertConvexToCollideSlot)(collision, convexes.data(),
+				static_cast<int>(convexes.size()));
+			if (collide && shipped)
+				unmatched += CopyMaterials(collision, shipped, collide);
+			return collide;
+		}
+
 		void Destroy(void* environment, Bodies& bodies)
 		{
 			for (auto* fluid : bodies.fluids)
@@ -106,9 +242,84 @@ namespace gmx::vphysics
 			bodies.objects.clear();
 		}
 
-		Bodies Make(const State& state, const std::shared_ptr<const world::CollisionPiece>& piece, const engine::IslandPiece& island)
+		struct SolidBlock
 		{
-			Bodies bodies{piece, {}, {}};
+			int index = 0;
+			unsigned contents = 0;
+		};
+
+		struct FluidBlock
+		{
+			alignas(16) std::byte data[FluidSize]{};
+		};
+
+		/// The world's solids and fluids from its vcollide's key values
+		void ParseBlocks(void* collision, const char* keyValues, std::vector<SolidBlock>& solids, std::vector<FluidBlock>& fluids)
+		{
+			auto* parser = Virtual<KeyParserCreateFn>(collision, KeyParserCreateSlot)(collision, keyValues);
+			if (!parser)
+				return;
+			while (!Virtual<FinishedFn>(parser, FinishedSlot)(parser))
+			{
+				std::string_view block = Virtual<BlockNameFn>(parser, BlockNameSlot)(parser);
+				if (block == "solid" || block == "staticsolid")
+				{
+					alignas(16) std::byte solid[SolidSize]{};
+					SolidKeys keys;
+					Virtual<ParseFn>(parser, ParseSolidSlot)(parser, solid, &keys);
+					solids.push_back({Get<int>(solid, 0), keys.contents});
+				}
+				else if (block == "fluid")
+				{
+					auto& fluid = fluids.emplace_back();
+					Virtual<ParseFn>(parser, ParseFluidSlot)(parser, fluid.data, nullptr);
+				}
+				else
+					Virtual<SkipBlockFn>(parser, SkipBlockSlot)(parser);
+			}
+			Virtual<KeyParserDestroyFn>(collision, KeyParserDestroySlot)(collision, parser);
+		}
+
+		/// The island map's solids rebuilt without its sky and 3D skybox, once for all its placements
+		std::shared_ptr<Hulls> HullsOf(State& state, const engine::IslandCollision& island, std::span<const SolidBlock> blocks,
+			void* const* shipped, int solidCount)
+		{
+			if (auto known = state.hulls.find(&island); known != state.hulls.end())
+			{
+				if (auto hulls = known->second.lock())
+					return hulls;
+			}
+			auto* collision = PhysicsInterfaces().collision;
+			auto hulls = std::make_shared<Hulls>(collision);
+			auto start = std::chrono::steady_clock::now();
+			int built = 0;
+			int stock = 0;
+			int unmatched = 0;
+			for (const auto& block : blocks)
+			{
+				if (block.index < 0 || block.index >= solidCount)
+					continue;
+				int count = 0;
+				if (auto* collide = BuildSolid(collision, island, static_cast<int>(block.contents), shipped[block.index], count,
+						unmatched))
+					hulls->solids.emplace(block.index, collide);
+				built += count;
+				if (auto* query = Virtual<void* (*)(void*, void*)>(collision, CreateQueryModelSlot)(collision, shipped[block.index]))
+				{
+					stock += Virtual<int (*)(void*)>(query, ConvexCountSlot)(query);
+					Virtual<void (*)(void*, void*)>(collision, DestroyQueryModelSlot)(collision, query);
+				}
+			}
+			auto took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+			Log::Info("island {}: {} hulls in {} solids rebuilt from its brushes in {:.0f} ms, the map's own have {} ({} of ours not in"
+				" them)", island.Map(), built, hulls->solids.size(), took, stock, unmatched);
+			state.hulls[&island] = hulls;
+			return hulls;
+		}
+
+		Bodies Make(State& state, const std::shared_ptr<const world::CollisionPiece>& piece, const engine::IslandPiece& island)
+		{
+			Bodies bodies{piece, nullptr, {}, {}};
 			const auto* collide = island.Collision().WorldCollide();
 			if (!collide)
 				return bodies;
@@ -120,6 +331,11 @@ namespace gmx::vphysics
 
 			const auto& interfaces = PhysicsInterfaces();
 			auto* environment = state.environment;
+			std::vector<SolidBlock> solidBlocks;
+			std::vector<FluidBlock> fluidBlocks;
+			ParseBlocks(interfaces.collision, keyValues, solidBlocks, fluidBlocks);
+			bodies.hulls = HullsOf(state, island.Collision(), solidBlocks, solids, solidCount);
+
 			// a client's physics is in its frame, and moves with it
 			auto origin = island.Origin() - engine::ClientFrame().value_or(math::Vector3d{});
 			Vector3f position{static_cast<float>(origin.x), static_cast<float>(origin.y), static_cast<float>(origin.z)};
@@ -129,13 +345,13 @@ namespace gmx::vphysics
 			};
 			int world = surface("default");
 
-			auto make = [&](int index, int material, const char* name) -> void* {
-				if (index < 0 || index >= solidCount || !solids[index])
+			auto make = [&](const void* solid, int material, const char* name) -> void* {
+				if (!solid)
 					return nullptr;
 				ObjectParams params;
 				params.name = name;
 				params.gameData = state.worldEntity;
-				auto* object = Virtual<CreatePolyObjectFn>(environment, CreatePolyObjectStaticSlot)(environment, solids[index], material,
+				auto* object = Virtual<CreatePolyObjectFn>(environment, CreatePolyObjectStaticSlot)(environment, solid, material,
 					&position, &angles, &params);
 				if (!object)
 					return nullptr;
@@ -149,55 +365,39 @@ namespace gmx::vphysics
 				return object;
 			};
 
-			make(0, world, "gmx island");
-			auto* parser = Virtual<KeyParserCreateFn>(interfaces.collision, KeyParserCreateSlot)(interfaces.collision, keyValues);
-			if (!parser)
-				return bodies;
-			while (!Virtual<FinishedFn>(parser, FinishedSlot)(parser))
+			for (const auto& block : solidBlocks)
 			{
-				std::string_view block = Virtual<BlockNameFn>(parser, BlockNameSlot)(parser);
-				if (block == "solid" || block == "staticsolid")
-				{
-					alignas(16) std::byte solid[SolidSize]{};
-					SolidKeys keys;
-					Virtual<ParseFn>(parser, ParseSolidSlot)(parser, solid, &keys);
-					auto index = Get<int>(solid, 0);
-					// the first is the world's, made already
-					if (index == 0)
-						continue;
-					if (auto* object = make(index, world, "gmx island"))
-						Virtual<SetContentsFn>(object, SetContentsSlot)(object, keys.contents);
-				}
-				else if (block == "fluid")
-				{
-					alignas(16) std::byte fluid[FluidSize]{};
-					Virtual<ParseFn>(parser, ParseFluidSlot)(parser, fluid, nullptr);
-					auto index = Get<int>(fluid, 0);
-					auto* object = index > 0 ? make(index, surface(reinterpret_cast<const char*>(fluid + FluidSurfaceProp)), "gmx island fluid")
-											 : nullptr;
-					if (!object)
-						continue;
-					// the controller takes its plane in world space, as the object is now
-					float plane[4];
-					float current[3];
-					std::memcpy(plane, fluid + FluidPlane, sizeof(plane));
-					std::memcpy(current, fluid + FluidCurrent, sizeof(current));
-					auto turns = island.QuarterTurns();
-					auto normal = world::QuarterTurned({plane[0], plane[1], plane[2]}, turns);
-					auto velocity = world::QuarterTurned({current[0], current[1], current[2]}, turns);
-					float worldPlane[4] = {static_cast<float>(normal.x), static_cast<float>(normal.y), static_cast<float>(normal.z),
-						static_cast<float>(plane[3] + math::Dot(normal, origin))};
-					float worldCurrent[3] = {static_cast<float>(velocity.x), static_cast<float>(velocity.y), static_cast<float>(velocity.z)};
-					std::memcpy(fluid + FluidPlane, worldPlane, sizeof(worldPlane));
-					std::memcpy(fluid + FluidCurrent, worldCurrent, sizeof(worldCurrent));
-					if (auto* controller = Virtual<CreateFluidControllerFn>(environment, CreateFluidControllerSlot)(environment, object,
-							fluid + FluidPlane))
-						bodies.fluids.push_back(controller);
-				}
-				else
-					Virtual<SkipBlockFn>(parser, SkipBlockSlot)(parser);
+				auto rebuilt = bodies.hulls->solids.find(block.index);
+				if (rebuilt == bodies.hulls->solids.end())
+					continue;
+				if (auto* object = make(rebuilt->second, world, "gmx island"))
+					Virtual<SetContentsFn>(object, SetContentsSlot)(object, block.contents);
 			}
-			Virtual<KeyParserDestroyFn>(interfaces.collision, KeyParserDestroySlot)(interfaces.collision, parser);
+			for (auto& fluid : fluidBlocks)
+			{
+				auto index = Get<int>(fluid.data, 0);
+				if (index <= 0 || index >= solidCount)
+					continue;
+				auto* object = make(solids[index], surface(reinterpret_cast<const char*>(fluid.data + FluidSurfaceProp)), "gmx island fluid");
+				if (!object)
+					continue;
+				// the controller takes its plane in world space, as the object is now
+				float plane[4];
+				float current[3];
+				std::memcpy(plane, fluid.data + FluidPlane, sizeof(plane));
+				std::memcpy(current, fluid.data + FluidCurrent, sizeof(current));
+				auto turns = island.QuarterTurns();
+				auto normal = world::QuarterTurned({plane[0], plane[1], plane[2]}, turns);
+				auto velocity = world::QuarterTurned({current[0], current[1], current[2]}, turns);
+				float worldPlane[4] = {static_cast<float>(normal.x), static_cast<float>(normal.y), static_cast<float>(normal.z),
+					static_cast<float>(plane[3] + math::Dot(normal, origin))};
+				float worldCurrent[3] = {static_cast<float>(velocity.x), static_cast<float>(velocity.y), static_cast<float>(velocity.z)};
+				std::memcpy(fluid.data + FluidPlane, worldPlane, sizeof(worldPlane));
+				std::memcpy(fluid.data + FluidCurrent, worldCurrent, sizeof(worldCurrent));
+				if (auto* controller = Virtual<CreateFluidControllerFn>(environment, CreateFluidControllerSlot)(environment, object,
+						fluid.data + FluidPlane))
+					bodies.fluids.push_back(controller);
+			}
 			return bodies;
 		}
 	}
@@ -213,6 +413,7 @@ namespace gmx::vphysics
 		{
 			// a gone environment took its objects with it
 			state.bodies.clear();
+			state.hulls.clear();
 			state.worldEntity = nullptr;
 			state.environment = environment;
 		}
