@@ -31,6 +31,7 @@ namespace gmx::world
 		/// dtexdata_t: reflectivity, name string table index, width, height, view width, view height
 		constexpr std::size_t TexdataSize = 32;
 		constexpr std::size_t TexdataName = 12;
+		constexpr std::size_t TexdataReflectivity = 0;
 
 		constexpr std::int32_t SurfSky2d = 0x2;
 		constexpr std::int32_t SurfSky = 0x4;
@@ -274,7 +275,8 @@ namespace gmx::world
 
 		// batches by material, page, and the face's first cluster
 		std::map<std::tuple<std::string, int, std::int32_t>, std::vector<std::size_t>> open;
-		auto batchFor = [&](const std::string& material, int page, bool bumped, std::int32_t cluster) -> IslandBatch& {
+		auto batchFor = [&](const std::string& material, const math::Vector3f& reflectivity, int page, bool bumped,
+							std::int32_t cluster) -> IslandBatch& {
 			auto& list = open[{material, page, cluster}];
 			if (list.empty() || mesh.batches[list.back()].vertices.size() > BatchVertices)
 			{
@@ -283,6 +285,7 @@ namespace gmx::world
 				batch.material = material;
 				batch.page = page;
 				batch.bumped = bumped;
+				batch.reflectivity = reflectivity;
 				constexpr double Unset = 1e300;
 				batch.bounds = {{Unset, Unset, Unset}, {-Unset, -Unset, -Unset}};
 			}
@@ -317,7 +320,10 @@ namespace gmx::world
 			}
 
 			auto first = clusters[info.index].empty() || !options.splitClusters ? -1 : *clusters[info.index].begin();
-			auto& batch = batchFor(material, page, info.bumped, first);
+			const auto& texdata = map.stock[TexdataLump].data;
+			auto at = static_cast<std::size_t>(texinfo.texdata) * TexdataSize + TexdataReflectivity;
+			math::Vector3f reflectivity{At<float>(texdata, at), At<float>(texdata, at + 4), At<float>(texdata, at + 8)};
+			auto& batch = batchFor(material, reflectivity, page, info.bumped, first);
 			for (auto cluster : clusters[info.index])
 			{
 				if (!std::ranges::binary_search(batch.clusters, cluster))
@@ -393,5 +399,55 @@ namespace gmx::world
 			++mesh.faces;
 		}
 		return mesh;
+	}
+
+	IslandMesh FarMeshOf(const IslandMesh& mesh, const std::vector<bool>& drawn, const std::string& material)
+	{
+		IslandMesh far;
+		far.faces = mesh.faces;
+		auto gamma = [](float linear) {
+			auto value = std::pow(std::clamp(linear, 0.0f, 1.0f), 1.0f / 2.2f) * 255.0f;
+			return static_cast<std::uint32_t>(std::clamp(std::lround(value), 0l, 255l));
+		};
+		auto lightAt = [&](const IslandBatch& batch, const IslandVertex& vertex) -> math::Vector3f {
+			if (batch.page < 0 || static_cast<std::size_t>(batch.page) >= mesh.pages.size())
+				return {1.0f, 1.0f, 1.0f};
+			const auto& page = mesh.pages[static_cast<std::size_t>(batch.page)];
+			auto x = std::clamp(static_cast<int>(vertex.lightmap[0] * static_cast<float>(page.width)), 0, page.width - 1);
+			auto y = std::clamp(static_cast<int>(vertex.lightmap[1] * static_cast<float>(page.height)), 0, page.height - 1);
+			return page.texels[static_cast<std::size_t>(y) * static_cast<std::size_t>(page.width) + static_cast<std::size_t>(x)];
+		};
+
+		for (std::size_t b = 0; b < mesh.batches.size(); ++b)
+		{
+			if (b >= drawn.size() || !drawn[b])
+				continue;
+			const auto& batch = mesh.batches[b];
+			if (far.batches.empty() || far.batches.back().vertices.size() + batch.vertices.size() > BatchVertices)
+			{
+				auto& next = far.batches.emplace_back();
+				next.material = material;
+				constexpr double Unset = 1e300;
+				next.bounds = {{Unset, Unset, Unset}, {-Unset, -Unset, -Unset}};
+			}
+			auto& out = far.batches.back();
+			auto start = static_cast<std::uint16_t>(out.vertices.size());
+			for (const auto& vertex : batch.vertices)
+			{
+				auto light = lightAt(batch, vertex);
+				auto colour = vertex;
+				colour.color = 0xff000000u | (gamma(batch.reflectivity.x * light.x) << 16) | (gamma(batch.reflectivity.y * light.y) << 8) |
+					gamma(batch.reflectivity.z * light.z);
+				out.vertices.push_back(colour);
+			}
+			for (auto index : batch.indices)
+				out.indices.push_back(static_cast<std::uint16_t>(start + index));
+			for (std::size_t axis = 0; axis < 3; ++axis)
+			{
+				out.bounds.min[axis] = std::min(out.bounds.min[axis], batch.bounds.min[axis]);
+				out.bounds.max[axis] = std::max(out.bounds.max[axis], batch.bounds.max[axis]);
+			}
+		}
+		return far;
 	}
 }

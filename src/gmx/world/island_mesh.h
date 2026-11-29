@@ -32,11 +32,15 @@ namespace gmx::world
 		float lightmap[2] = {};
 		/// Page s from one bumped lightmap to the next
 		float bumpOffset = 0.0f;
+		/// 0xAARRGGBB
+		std::uint32_t color = 0xffffffff;
 	};
 
 	struct IslandBatch
 	{
 		std::string material;
+		/// The texture's average colour, linear, as vrad bounces light off it
+		math::Vector3f reflectivity{1.0f, 1.0f, 1.0f};
 		/// -1 for faces without a lightmap, drawn fully lit
 		int page = -1;
 		bool bumped = false;
@@ -73,4 +77,8 @@ namespace gmx::world
 	};
 
 	std::expected<IslandMesh, std::string> BuildIslandMesh(const gmxbsp::Map& map, const IslandMeshOptions& options = {});
+
+	/// The island from far away: drawn batches merged into as few as fit 16-bit indices, all in material, each vertex
+	/// coloured with its texture's average colour in its light (gamma 2.2). No pages
+	IslandMesh FarMeshOf(const IslandMesh& mesh, const std::vector<bool>& drawn, const std::string& material);
 }

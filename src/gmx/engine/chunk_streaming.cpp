@@ -2,6 +2,7 @@
 
 #include "gmx/engine/island_collision.h"
 #include "gmx/log.h"
+#include "gmx/world/island_catalog.h"
 #include "gmx/world/world.h"
 
 #include <atomic>
@@ -108,6 +109,17 @@ namespace gmx::engine
 		auto loaded = state.loaded.load();
 		if (!loaded || loaded->chunks != chunks)
 			state.loaded.store(std::make_shared<const Loaded>(Loaded{world, std::move(chunks)}));
+	}
+
+	std::expected<std::filesystem::path, std::string> IslandMapPath(std::string_view map)
+	{
+		auto& state = Current();
+		std::vector<std::filesystem::path> folders;
+		{
+			std::scoped_lock lock(state.mutex);
+			folders = state.mapFolders;
+		}
+		return world::MapFolderCatalog(std::move(folders)).PathOf(map);
 	}
 
 	std::shared_ptr<const world::ChunkSnapshot> LoadedChunks()

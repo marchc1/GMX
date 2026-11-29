@@ -3,7 +3,10 @@
 #include "gmx/math/vector.h"
 #include "gmx/world/chunk_table.h"
 
+#include <expected>
 #include <filesystem>
+#include <string>
+#include <string_view>
 #include <memory>
 #include <vector>
 
@@ -25,4 +28,7 @@ namespace gmx::engine
 
 	/// The chunks loaded for the current world, or null without one. Any thread
 	std::shared_ptr<const world::ChunkSnapshot> LoadedChunks();
+
+	/// Where an island's map is, in the maps folders. Any thread
+	std::expected<std::filesystem::path, std::string> IslandMapPath(std::string_view map);
 }

@@ -90,3 +90,36 @@ TEST(IslandMesh, LightmapsPastTheLargestPageGoOnSeveral)
 		EXPECT_EQ(page.height, 1024);
 	}
 }
+
+TEST(IslandMesh, FarMeshIsFewColouredBatches)
+{
+	auto path = BigCity();
+	if (!path)
+		GTEST_SKIP() << "GMX_MAPS_DIR isn't set or has no gm_bigcity.bsp";
+	gmxbsp::Map map;
+	std::string error;
+	ASSERT_TRUE(gmxbsp::Load(path->string().c_str(), map, &error, {.skipUnwidened = true})) << error;
+
+	auto mesh = BuildIslandMesh(map);
+	ASSERT_TRUE(mesh) << mesh.error();
+	std::vector<bool> drawn(mesh->batches.size(), true);
+	auto distant = FarMeshOf(*mesh, drawn, "debug/debugvertexcolor");
+	std::size_t vertices = 0;
+	for (const auto& batch : mesh->batches)
+		vertices += batch.vertices.size();
+	std::size_t farVertices = 0;
+	bool coloured = false;
+	ASSERT_LE(distant.batches.size(), 4u);
+	for (const auto& batch : distant.batches)
+	{
+		EXPECT_EQ(batch.material, "debug/debugvertexcolor");
+		EXPECT_LE(batch.vertices.size(), 65535u);
+		farVertices += batch.vertices.size();
+		for (auto index : batch.indices)
+			ASSERT_LT(index, batch.vertices.size());
+		for (const auto& vertex : batch.vertices)
+			coloured = coloured || (vertex.color != 0xffffffffu && (vertex.color & 0xffffffu) != 0u);
+	}
+	EXPECT_EQ(farVertices, vertices);
+	EXPECT_TRUE(coloured);
+}

@@ -20,12 +20,15 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <format>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <span>
+#include <tuple>
 #include <vector>
 #include <windows.h>
 
@@ -150,6 +153,16 @@ namespace gmx::client
 			std::vector<Batch> batches;
 		};
 
+		/// An island map up close, and from past the loaded chunks
+		struct IslandGraphics
+		{
+			std::shared_ptr<Graphics> full;
+			std::shared_ptr<Graphics> distant;
+		};
+
+		/// Opaque and unlit, coloured by its vertices: what islands past the loaded chunks are drawn with
+		constexpr const char* DistantMaterial = "debug/debugvertexcolor";
+
 		/// Loaded chunks in one cell of this detail are drawn as one
 		constexpr int NearDetail = 2;
 		/// Past the loaded chunks, cells of this detail
@@ -169,6 +182,7 @@ namespace gmx::client
 		struct FarCell
 		{
 			std::vector<world::Brush> brushes;
+			std::vector<world::IslandPlacement> islands;
 			std::vector<world::ChunkKey> cutBy;
 			std::shared_ptr<Graphics> graphics;
 			partition::Bounds bounds;
@@ -214,7 +228,7 @@ namespace gmx::client
 			void* hardware = nullptr;
 			void* fileSystem = nullptr;
 			std::shared_ptr<const world::World> world;
-			std::map<std::string, std::shared_ptr<Graphics>, std::less<>> maps;
+			std::map<std::string, IslandGraphics, std::less<>> maps;
 			std::shared_ptr<const world::ChunkSnapshot> snapshot;
 			std::map<world::ChunkKey, NearGroup> nearGroups;
 			std::map<world::ChunkKey, FarCell> farCells;
@@ -362,10 +376,7 @@ namespace gmx::client
 				if (auto* at = attribute(DescNormalSize, DescNormal, v))
 					std::memcpy(at, &vertex.normal, sizeof(vertex.normal));
 				if (auto* at = attribute(DescColorSize, DescColor, v))
-				{
-					std::uint32_t white = 0xffffffff;
-					std::memcpy(at, &white, sizeof(white));
-				}
+					std::memcpy(at, &vertex.color, sizeof(vertex.color));
 				float base[2] = {vertex.base[0] / width, vertex.base[1] / height};
 				float bump[2] = {vertex.bumpOffset, 0.0f};
 				const float* coords[3] = {base, vertex.lightmap, bump};
@@ -464,10 +475,18 @@ namespace gmx::client
 			return graphics;
 		}
 
-		std::expected<std::shared_ptr<Graphics>, std::string> LoadIsland(State& state, const engine::IslandCollision& island)
+		void Release(State& state, IslandGraphics& graphics)
 		{
-			const auto& map = island.Map();
-			auto file = island.File().string();
+			for (auto* form : {graphics.full.get(), graphics.distant.get()})
+			{
+				if (form)
+					Release(state, *form);
+			}
+		}
+
+		std::expected<IslandGraphics, std::string> LoadIsland(State& state, const std::string& map, const std::filesystem::path& path)
+		{
+			auto file = path.string();
 			// its materials and the cubemaps they use are in its pakfile
 			if (!state.mounted.contains(map) && state.fileSystem)
 			{
@@ -484,13 +503,48 @@ namespace gmx::client
 			if (!mesh)
 				return std::unexpected(mesh.error());
 			int translucent = 0;
-			auto graphics = Upload(state, *mesh, translucent);
-			if (!graphics)
-				return graphics;
-			Log::Info("island {}: {} faces in {} meshes ({} translucent), {} lightmap pages of {}x{}", map, mesh->faces,
-				(*graphics)->batches.size(), translucent, (*graphics)->pages.size(), mesh->pages.empty() ? 0 : mesh->pages[0].width,
-				mesh->pages.empty() ? 0 : mesh->pages[0].height);
-			return graphics;
+			auto full = Upload(state, *mesh, translucent);
+			if (!full)
+				return std::unexpected(full.error());
+
+			// from far away, the batches drawn opaque up close
+			std::vector<bool> opaque;
+			for (const auto& batch : mesh->batches)
+			{
+				auto* material = Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(state.materials, FindMaterialSlot)(
+					state.materials, batch.material.c_str(), "World textures", true, nullptr);
+				opaque.push_back(material && !Virtual<bool (*)(void*)>(material, IsTranslucentSlot)(material));
+			}
+			auto farMesh = world::FarMeshOf(*mesh, opaque, DistantMaterial);
+			int unused = 0;
+			auto distant = Upload(state, farMesh, unused);
+			if (!distant)
+			{
+				Release(state, **full);
+				return std::unexpected(distant.error());
+			}
+			Log::Info("island {}: {} faces in {} meshes ({} translucent), {} lightmap pages of {}x{}, {} meshes from far away", map,
+				mesh->faces, (*full)->batches.size(), translucent, (*full)->pages.size(), mesh->pages.empty() ? 0 : mesh->pages[0].width,
+				mesh->pages.empty() ? 0 : mesh->pages[0].height, (*distant)->batches.size());
+			return IslandGraphics{std::move(*full), std::move(*distant)};
+		}
+
+		/// The map's graphics, loaded the first time: null if it can't be
+		const IslandGraphics* IslandOf(State& state, const std::string& map, const std::function<std::expected<std::filesystem::path, std::string>()>& path)
+		{
+			if (state.failed.contains(map))
+				return nullptr;
+			if (auto known = state.maps.find(map); known != state.maps.end())
+				return &known->second;
+			auto file = path();
+			auto loaded = file ? LoadIsland(state, map, *file) : std::unexpected(file.error());
+			if (!loaded)
+			{
+				Log::Warning("island {}: not drawn: {}", map, loaded.error());
+				state.failed.insert(map);
+				return nullptr;
+			}
+			return &state.maps.emplace(map, std::move(*loaded)).first->second;
 		}
 
 		/// Faces drawn from origin, lit by the world's sky
@@ -617,7 +671,13 @@ namespace gmx::client
 			state.stats.placements += static_cast<long long>(inView.size());
 			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
 
-			// opaque: each graphics' batches once for all its placements in view, so a material is bound once
+			auto distance = [&](const Placement* placement) {
+				auto center = (placement->bounds.min + placement->bounds.max) * 0.5 - frame;
+				return math::Dot(center - view, center - view);
+			};
+			// opaque, nearest first so what's behind is mostly hidden already. Each graphics' batches once for all its
+			// placements in view, so a material is bound once
+			std::sort(inView.begin(), inView.end(), [&](const Placement* a, const Placement* b) { return distance(a) < distance(b); });
 			std::vector<const Graphics*> shown;
 			for (const auto* placement : inView)
 			{
@@ -646,10 +706,6 @@ namespace gmx::client
 			}
 
 			// translucent: the farthest placement first
-			auto distance = [&](const Placement* placement) {
-				auto center = (placement->bounds.min + placement->bounds.max) * 0.5 - frame;
-				return math::Dot(center - view, center - view);
-			};
 			std::sort(inView.begin(), inView.end(), [&](const Placement* a, const Placement* b) { return distance(a) > distance(b); });
 			for (const auto* placement : inView)
 			{
@@ -780,7 +836,10 @@ namespace gmx::client
 				{
 					auto generated = world::GenerateChunk(world, key, FarDetail);
 					for (auto& layer : generated.layers)
+					{
 						std::ranges::move(layer.brushes, std::back_inserter(cell.brushes));
+						std::ranges::move(layer.islands, std::back_inserter(cell.islands));
+					}
 					cell.bounds = generated.request.bounds;
 				}
 
@@ -839,7 +898,7 @@ namespace gmx::client
 			{
 				state.placements.clear();
 				for (auto& [map, graphics] : state.maps)
-					Release(state, *graphics);
+					Release(state, graphics);
 				state.maps.clear();
 				state.failed.clear();
 				ReleaseChunks(state);
@@ -848,6 +907,8 @@ namespace gmx::client
 
 			std::vector<Placement> placements;
 			std::set<std::string, std::less<>> used;
+			// islands up close: the loaded chunks'
+			std::set<std::pair<std::string, std::tuple<double, double, double>>> close;
 			auto chunks = engine::LoadedChunks();
 			if (chunks)
 			{
@@ -857,22 +918,15 @@ namespace gmx::client
 					if (!island)
 						continue;
 					const auto& map = island->Collision().Map();
-					if (state.failed.contains(map))
+					const auto* graphics = IslandOf(state, map, [&] {
+						return std::expected<std::filesystem::path, std::string>(island->Collision().File());
+					});
+					if (!graphics)
 						continue;
-					auto known = state.maps.find(map);
-					if (known == state.maps.end())
-					{
-						auto loaded = LoadIsland(state, island->Collision());
-						if (!loaded)
-						{
-							Log::Warning("island {}: not drawn: {}", map, loaded.error());
-							state.failed.insert(map);
-							continue;
-						}
-						known = state.maps.emplace(map, std::move(*loaded)).first;
-					}
 					used.insert(map);
-					placements.push_back({known->second, island->Origin(), island->QuarterTurns(), island->Bounds()});
+					const auto& origin = island->Origin();
+					close.insert({map, {origin.x, origin.y, origin.z}});
+					placements.push_back({graphics->full, origin, island->QuarterTurns(), island->Bounds()});
 				}
 			}
 			if (state.world && chunks)
@@ -902,6 +956,23 @@ namespace gmx::client
 					if (cell.graphics)
 						placements.push_back({cell.graphics, cell.bounds.min, 0, cell.bounds});
 				}
+
+				// islands past the loaded chunks, once each however many far cells they overlap
+				std::set<std::string, std::less<>> distant;
+				for (const auto& [key, cell] : state.farCells)
+				{
+					for (const auto& island : cell.islands)
+					{
+						if (!distant.insert(island.id).second ||
+							close.contains({island.map, {island.origin.x, island.origin.y, island.origin.z}}))
+							continue;
+						const auto* graphics = IslandOf(state, island.map, [&] { return engine::IslandMapPath(island.map); });
+						if (!graphics)
+							continue;
+						used.insert(island.map);
+						placements.push_back({graphics->distant, island.origin, island.quarterTurns, island.bounds});
+					}
+				}
 			}
 			state.placements = std::move(placements);
 			for (auto it = state.maps.begin(); it != state.maps.end();)
@@ -911,7 +982,7 @@ namespace gmx::client
 					++it;
 					continue;
 				}
-				Release(state, *it->second);
+				Release(state, it->second);
 				it = state.maps.erase(it);
 			}
 		}
