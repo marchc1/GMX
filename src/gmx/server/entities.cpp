@@ -24,6 +24,8 @@ namespace gmx::server
 	{
 		/// vphysics goes through float metres and float 39.37, a couple of float steps all told
 		constexpr double FloatSteps = 4.0;
+		/// ...and through the mass centre's float offset, which is off by more than a small coordinate's steps
+		constexpr double MinimumStep = 1.0 / 256.0;
 
 		constexpr std::uint8_t MoveTypeVPhysics = 6;
 		constexpr std::int32_t DirtyAbsTransform = 1 << 11;
@@ -32,7 +34,7 @@ namespace gmx::server
 		{
 			if (!std::isfinite(game) || !std::isfinite(value))
 				return false;
-			double step = std::nextafter(std::abs(game), INFINITY) - std::abs(game);
+			double step = std::max(static_cast<double>(std::nextafter(std::abs(game), INFINITY) - std::abs(game)), MinimumStep);
 			return std::abs(static_cast<double>(game) - value) <= FloatSteps * step;
 		}
 	}
