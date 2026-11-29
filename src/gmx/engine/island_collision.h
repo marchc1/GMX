@@ -44,6 +44,8 @@ namespace gmx::engine
 		int Contents(const math::Vector3f& point) const;
 
 		const std::string& Map() const { return map_; }
+		/// The map on disk it was loaded from
+		const std::filesystem::path& File() const { return file_; }
 
 		/// The world model's vcollide_t (solid count, solids, key values), loaded with its collision. Null without one
 		const std::byte* WorldCollide() const;
@@ -62,6 +64,7 @@ namespace gmx::engine
 		};
 
 		std::string map_;
+		std::filesystem::path file_;
 		std::unique_ptr<std::byte[]> bsp_;
 		std::vector<std::unique_ptr<std::byte[]>> memory_;
 		Displacements displacements_;

@@ -247,6 +247,7 @@ namespace gmx::engine
 
 		std::shared_ptr<IslandCollision> island(new IslandCollision());
 		island->map_ = map;
+		island->file_ = file;
 		island->bsp_ = std::make_unique<std::byte[]>(bsp::Size);
 		auto* data = island->bsp_.get();
 		// the loader puts the entity text in a CUtlBuffer, which needs what its constructor set: its flags, overflow

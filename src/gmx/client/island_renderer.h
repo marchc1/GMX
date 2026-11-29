@@ -1,0 +1,18 @@
+#pragma once
+
+#include <expected>
+#include <string>
+
+// Loaded islands drawn by GMX, after the map's own world lists. Each island map's faces become static meshes, one per
+// material and lightmap page, with lightmap pages GMX makes from the map's baked lighting through the material system
+// (bound as the user lightmap). Every placement draws them at its origin. A map's meshes are made the first time one of
+// its islands loads near this client and kept while any of them is loaded. Its pakfile is mounted for its materials.
+// Not drawn yet: displacements, water, translucent faces, decals and overlays; no vis or culling
+
+namespace gmx::client
+{
+	std::expected<void, std::string> InstallIslandRenderer();
+
+	/// Main thread, after the chunks update
+	void UpdateIslandRenderer();
+}

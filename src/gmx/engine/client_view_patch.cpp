@@ -141,6 +141,7 @@ namespace gmx::engine
 			std::atomic<bool> searched = false;
 			std::mutex mutex;
 			std::unordered_map<const std::byte*, LeafList> lists;
+			std::atomic<WorldListsDrawnFn> worldListsDrawn = nullptr;
 		};
 
 		State& Current()
@@ -148,6 +149,15 @@ namespace gmx::engine
 			static State state;
 			return state;
 		}
+	}
+
+	void OnWorldListsDrawn(WorldListsDrawnFn drawn)
+	{
+		Current().worldListsDrawn = drawn;
+	}
+
+	namespace
+	{
 
 		math::Vector3d DoubleAt(const float* v)
 		{
@@ -463,7 +473,12 @@ namespace gmx::engine
 				*(static_cast<std::byte*>(list) + state.skyVisible) = std::byte{1};
 			auto* context = moved ? RenderContext() : nullptr;
 			if (!context)
-				return state.drawWorldLists(self, list, flags, waterZAdjust, extra);
+			{
+				state.drawWorldLists(self, list, flags, waterZAdjust, extra);
+				if (auto drawn = state.worldListsDrawn.load())
+					drawn(flags);
+				return;
+			}
 
 			// the map's surfaces are in world space, the view in the frame's
 			using ModeFn = void (*)(void* self, int mode);
@@ -479,6 +494,8 @@ namespace gmx::engine
 			reinterpret_cast<MatrixFn>(vtable[PopMatrixSlot])(context);
 			using ReleaseFn = int (*)(void* self);
 			reinterpret_cast<ReleaseFn>(vtable[ReleaseSlot])(context);
+			if (auto drawn = state.worldListsDrawn.load())
+				drawn(flags);
 		}
 
 		/// What the view sees of the map: the leaves its origins are really in decide

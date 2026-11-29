@@ -18,6 +18,10 @@
 
 namespace gmx::engine
 {
+	/// After the map's world lists are drawn, in the same view and passes. flags are DrawWorldLists'
+	using WorldListsDrawnFn = void (*)(unsigned long flags);
+	void OnWorldListsDrawn(WorldListsDrawnFn drawn);
+
 	struct ClientViewSites
 	{
 		/// CM_PointLeafnum

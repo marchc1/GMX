@@ -1,6 +1,7 @@
 #include "gmx/client/client_frame_patch.h"
 
 #include "gmx/client/client_binary.h"
+#include "gmx/client/island_renderer.h"
 #include "gmx/engine/chunk_streaming.h"
 #include "gmx/vphysics/island_physics.h"
 #include "gmx/engine/double_queries.h"
@@ -409,6 +410,7 @@ namespace gmx::client
 			engine::SetViewer(nullptr, position);
 			engine::UpdateChunks();
 			vphysics::UpdateIslandPhysics();
+			UpdateIslandRenderer();
 			std::optional<std::pair<math::Vector3d, math::Vector3d>> map;
 			if (auto bounds = engine::MapBounds())
 				map = std::pair{bounds->min, bounds->max};
@@ -494,6 +496,8 @@ namespace gmx::client
 			return std::unexpected(binary.error());
 		auto& state = Current();
 		state.binary = *binary;
+		if (auto renderer = InstallIslandRenderer(); !renderer)
+			return renderer;
 		state.image = image;
 		Log::Info("client frame: m_vecOrigin +{:#x}, m_vecAbsOrigin +{:#x}, move parent +{:#x}", binary->localOrigin,
 			binary->absOrigin, binary->moveParent);

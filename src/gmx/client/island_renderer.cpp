@@ -1,0 +1,511 @@
+#include "gmx/client/island_renderer.h"
+
+#include "gmx/engine/chunk_streaming.h"
+#include "gmx/engine/client_view_patch.h"
+#include "gmx/engine/double_queries.h"
+#include "gmx/engine/island_collision.h"
+#include "gmx/log.h"
+#include "gmx/world/island_mesh.h"
+#include "gmx/world/world.h"
+
+#include "gmxbsplib.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <format>
+#include <map>
+#include <memory>
+#include <set>
+#include <vector>
+#include <windows.h>
+
+namespace gmx::client
+{
+	namespace
+	{
+		// Slots in 2026.09.17
+
+		// IMaterialSystem
+		constexpr const char* MaterialSystemVersion = "VMaterialSystem080";
+		constexpr int FindMaterialSlot = 71;
+		constexpr int GetRenderContextSlot = 98;
+		/// CreateNamedTextureFromBitsEx(name, group, width, height, mips, format, size, bits, flags), which copies the bits
+		constexpr int CreateTextureFromBitsSlot = 127;
+		// IMaterialSystemHardwareConfig
+		constexpr const char* HardwareConfigVersion = "MaterialSystemHardwareConfig012";
+		constexpr int GetHdrTypeSlot = 54;
+		// IMatRenderContext, which GMod builds without IRefCounted
+		constexpr int BeginRenderSlot = 0;
+		constexpr int EndRenderSlot = 1;
+		constexpr int BindSlot = 7;
+		constexpr int BindLightmapPageSlot = 8;
+		constexpr int MatrixModeSlot = 18;
+		constexpr int PushMatrixSlot = 19;
+		constexpr int PopMatrixSlot = 20;
+		constexpr int MultMatrixSlot = 23;
+		constexpr int TranslateSlot = 34;
+		constexpr int CreateStaticMeshSlot = 52;
+		constexpr int DestroyStaticMeshSlot = 53;
+		/// Binds the texture as lightmap page -3, the user's
+		constexpr int BindLightmapTextureSlot = 108;
+		// IMesh
+		constexpr int DrawSlot = 13;
+		constexpr int LockMeshSlot = 18;
+		constexpr int UnlockMeshSlot = 21;
+		// IMaterial
+		constexpr int MappingWidthSlot = 4;
+		constexpr int MappingHeightSlot = 5;
+		constexpr int MaterialAddRefSlot = 12;
+		constexpr int MaterialReleaseSlot = 13;
+		constexpr int IsTranslucentSlot = 17;
+		constexpr int VertexFormatSlot = 20;
+		// ITexture
+		constexpr int TextureAddRefSlot = 10;
+		constexpr int TextureReleaseSlot = 11;
+		// IFileSystem
+		constexpr const char* FileSystemVersion = "VFileSystem022";
+		constexpr int AddSearchPathSlot = 7;
+		constexpr int AddToTail = 1;
+
+		constexpr int MaterialModel = 10;
+		constexpr int WhiteLightmapPage = -1;
+		/// VERTEX_FORMAT_COMPRESSED, which WorldStaticMeshCreate clears
+		constexpr std::uint64_t CompressedVertices = 0x400;
+		constexpr std::uint64_t VertexPosition = 0x1;
+		/// DRAWWORLDLISTS_DRAW_SHADOWDEPTH
+		constexpr unsigned long ShadowDepthPass = 0x40;
+		// ImageFormat
+		constexpr int Rgba8888 = 0;
+		constexpr int Rgba16161616F = 24;
+		constexpr int Rgba16161616 = 25;
+		// TEXTUREFLAGS: clamped, no mips or LOD, and sRGB for LDR as the engine's own pages
+		constexpr int TextureFlags = 0x4 | 0x8 | 0x100 | 0x200;
+		constexpr int SrgbFlag = 0x40;
+
+		// MeshDesc_t: per attribute a stride, then pointers; IndexDesc_t after
+		constexpr std::ptrdiff_t DescPositionSize = 0x00;
+		constexpr std::ptrdiff_t DescNormalSize = 0x0c;
+		constexpr std::ptrdiff_t DescColorSize = 0x10;
+		constexpr std::ptrdiff_t DescTexCoordSize = 0x18;
+		constexpr std::ptrdiff_t DescTangentSSize = 0x38;
+		constexpr std::ptrdiff_t DescTangentTSize = 0x3c;
+		constexpr std::ptrdiff_t DescPosition = 0x58;
+		constexpr std::ptrdiff_t DescNormal = 0x70;
+		constexpr std::ptrdiff_t DescColor = 0x78;
+		constexpr std::ptrdiff_t DescTexCoord = 0x88;
+		constexpr std::ptrdiff_t DescTangentS = 0xc8;
+		constexpr std::ptrdiff_t DescTangentT = 0xd0;
+		constexpr std::ptrdiff_t DescFirstVertex = 0xe8;
+		constexpr std::ptrdiff_t DescIndices = 0xf0;
+		constexpr std::ptrdiff_t DescIndexSize = 0x100;
+		constexpr std::size_t DescSize = 0x108;
+
+		template <class Fn>
+		Fn Virtual(void* object, int slot)
+		{
+			return reinterpret_cast<Fn>((*static_cast<void***>(object))[slot]);
+		}
+
+		template <class T>
+		T Get(const std::byte* base, std::ptrdiff_t offset)
+		{
+			T value;
+			std::memcpy(&value, base + offset, sizeof(T));
+			return value;
+		}
+
+		void* Interface(const char* module, const char* version)
+		{
+			using CreateInterfaceFn = void* (*)(const char* name, int* code);
+			auto* handle = GetModuleHandleA(module);
+			auto create = handle ? reinterpret_cast<CreateInterfaceFn>(GetProcAddress(handle, "CreateInterface")) : nullptr;
+			return create ? create(version, nullptr) : nullptr;
+		}
+
+		struct Batch
+		{
+			void* material = nullptr;
+			void* mesh = nullptr;
+			int page = WhiteLightmapPage;
+		};
+
+		/// One island map's meshes, pages and materials
+		struct MapGraphics
+		{
+			std::string map;
+			std::vector<void*> pages;
+			std::vector<Batch> batches;
+		};
+
+		struct Placement
+		{
+			std::shared_ptr<MapGraphics> graphics;
+			math::Vector3d origin;
+			int turns = 0;
+		};
+
+		struct State
+		{
+			void* materials = nullptr;
+			void* hardware = nullptr;
+			void* fileSystem = nullptr;
+			std::shared_ptr<const world::World> world;
+			std::map<std::string, std::shared_ptr<MapGraphics>, std::less<>> maps;
+			std::set<std::string, std::less<>> mounted;
+			std::set<std::string, std::less<>> failed;
+			std::vector<Placement> placements;
+		};
+
+		State& Current()
+		{
+			static State state;
+			return state;
+		}
+
+		/// BeginRender and EndRender around what's done with it
+		class RenderContext
+		{
+		public:
+			explicit RenderContext(void* materials)
+				: context_(Virtual<void* (*)(void*)>(materials, GetRenderContextSlot)(materials))
+			{
+				if (context_)
+					Virtual<void (*)(void*)>(context_, BeginRenderSlot)(context_);
+			}
+			~RenderContext()
+			{
+				if (context_)
+					Virtual<void (*)(void*)>(context_, EndRenderSlot)(context_);
+			}
+			RenderContext(const RenderContext&) = delete;
+			RenderContext& operator=(const RenderContext&) = delete;
+
+			void* operator*() const { return context_; }
+			explicit operator bool() const { return context_ != nullptr; }
+
+		private:
+			void* context_;
+		};
+
+		std::uint16_t Half(float value)
+		{
+			auto bits = std::bit_cast<std::uint32_t>(value);
+			std::uint32_t sign = (bits >> 16) & 0x8000;
+			int exponent = static_cast<int>((bits >> 23) & 0xff) - 127 + 15;
+			std::uint32_t mantissa = bits & 0x7fffff;
+			if (exponent <= 0)
+				return static_cast<std::uint16_t>(sign);
+			if (exponent >= 31)
+				return static_cast<std::uint16_t>(sign | 0x7bff);
+			return static_cast<std::uint16_t>(sign | (exponent << 10) | (mantissa >> 13));
+		}
+
+		/// The page as the engine fills its own: LDR through lineartolightmap (gamma 2.2, overbright 2), HDR integer
+		/// scaled by 1/16, HDR float as it is
+		std::vector<std::byte> PageBits(const world::LightmapPage& page, int hdrType, int& format)
+		{
+			std::vector<std::byte> bits;
+			if (hdrType == 0)
+			{
+				format = Rgba8888;
+				bits.resize(page.texels.size() * 4);
+				auto encode = [](float linear) {
+					auto index = std::clamp(static_cast<int>(linear * 1024.0f), 0, 4095);
+					auto value = std::round(std::pow(index / 1024.0f, 1.0f / 2.2f) * 255.0f * 0.5f);
+					return static_cast<std::byte>(std::clamp(static_cast<int>(value), 0, 255));
+				};
+				for (std::size_t i = 0; i < page.texels.size(); ++i)
+				{
+					const auto& texel = page.texels[i];
+					bits[i * 4 + 0] = encode(texel.x);
+					bits[i * 4 + 1] = encode(texel.y);
+					bits[i * 4 + 2] = encode(texel.z);
+					bits[i * 4 + 3] = std::byte{255};
+				}
+				return bits;
+			}
+			bits.resize(page.texels.size() * 8);
+			auto* out = reinterpret_cast<std::uint16_t*>(bits.data());
+			if (hdrType == 1)
+			{
+				format = Rgba16161616;
+				auto encode = [](float linear) {
+					return static_cast<std::uint16_t>(std::clamp(std::round(linear / 16.0f * 65535.0f), 0.0f, 65535.0f));
+				};
+				for (std::size_t i = 0; i < page.texels.size(); ++i)
+				{
+					const auto& texel = page.texels[i];
+					out[i * 4 + 0] = encode(texel.x);
+					out[i * 4 + 1] = encode(texel.y);
+					out[i * 4 + 2] = encode(texel.z);
+					out[i * 4 + 3] = 65535;
+				}
+				return bits;
+			}
+			format = Rgba16161616F;
+			for (std::size_t i = 0; i < page.texels.size(); ++i)
+			{
+				const auto& texel = page.texels[i];
+				out[i * 4 + 0] = Half(texel.x);
+				out[i * 4 + 1] = Half(texel.y);
+				out[i * 4 + 2] = Half(texel.z);
+				out[i * 4 + 3] = Half(1.0f);
+			}
+			return bits;
+		}
+
+		void Put(std::byte* base, std::ptrdiff_t offset, const void* value, std::size_t size)
+		{
+			std::memcpy(base + offset, value, size);
+		}
+
+		/// A batch into a static mesh in the material's own vertex format
+		void* MakeMesh(void* context, void* material, const world::IslandBatch& batch)
+		{
+			// the mapping size precaches the material, which its vertex format needs
+			float width = static_cast<float>(std::max(1, Virtual<int (*)(void*)>(material, MappingWidthSlot)(material)));
+			float height = static_cast<float>(std::max(1, Virtual<int (*)(void*)>(material, MappingHeightSlot)(material)));
+			auto format = Virtual<std::uint64_t (*)(void*)>(material, VertexFormatSlot)(material) & ~CompressedVertices;
+			if (!(format & VertexPosition))
+				return nullptr;
+			auto* mesh = Virtual<void* (*)(void*, std::uint64_t, const char*, void*)>(context, CreateStaticMeshSlot)(context, format,
+				"World Verts", material);
+			if (!mesh)
+				return nullptr;
+			auto vertices = static_cast<int>(batch.vertices.size());
+			auto indices = static_cast<int>(batch.indices.size());
+			alignas(16) std::byte desc[DescSize]{};
+			Virtual<void (*)(void*, int, int, void*)>(mesh, LockMeshSlot)(mesh, vertices, indices, desc);
+
+			// a missing attribute has stride 0 and points at a scratch buffer
+			auto attribute = [&](std::ptrdiff_t sizeAt, std::ptrdiff_t pointerAt, int vertex) -> std::byte* {
+				auto stride = Get<int>(desc, sizeAt);
+				auto* pointer = Get<std::byte*>(desc, pointerAt);
+				return stride > 0 && pointer ? pointer + static_cast<std::ptrdiff_t>(vertex) * stride : nullptr;
+			};
+			for (int v = 0; v < vertices; ++v)
+			{
+				const auto& vertex = batch.vertices[static_cast<std::size_t>(v)];
+				if (auto* at = attribute(DescPositionSize, DescPosition, v))
+					std::memcpy(at, &vertex.position, sizeof(vertex.position));
+				if (auto* at = attribute(DescNormalSize, DescNormal, v))
+					std::memcpy(at, &vertex.normal, sizeof(vertex.normal));
+				if (auto* at = attribute(DescColorSize, DescColor, v))
+				{
+					std::uint32_t white = 0xffffffff;
+					std::memcpy(at, &white, sizeof(white));
+				}
+				float base[2] = {vertex.base[0] / width, vertex.base[1] / height};
+				float bump[2] = {vertex.bumpOffset, 0.0f};
+				const float* coords[3] = {base, vertex.lightmap, bump};
+				for (int i = 0; i < 3; ++i)
+				{
+					if (auto* at = attribute(DescTexCoordSize + i * 4, DescTexCoord + i * 8, v))
+						std::memcpy(at, coords[i], sizeof(float) * 2);
+				}
+				if (auto* at = attribute(DescTangentSSize, DescTangentS, v))
+					std::memcpy(at, &vertex.tangentS, sizeof(vertex.tangentS));
+				if (auto* at = attribute(DescTangentTSize, DescTangentT, v))
+					std::memcpy(at, &vertex.tangentT, sizeof(vertex.tangentT));
+			}
+			auto first = Get<int>(desc, DescFirstVertex);
+			auto* out = Get<std::uint16_t*>(desc, DescIndices);
+			auto indexStride = static_cast<int>(Get<std::uint8_t>(desc, DescIndexSize));
+			for (int i = 0; out && indexStride > 0 && i < indices; ++i)
+				out[i * indexStride] = static_cast<std::uint16_t>(batch.indices[static_cast<std::size_t>(i)] + first);
+			Virtual<void (*)(void*, int, int, void*)>(mesh, UnlockMeshSlot)(mesh, vertices, indices, desc);
+			return mesh;
+		}
+
+		void Release(State& state, MapGraphics& graphics)
+		{
+			RenderContext context(state.materials);
+			for (auto& batch : graphics.batches)
+			{
+				if (batch.mesh && context)
+					Virtual<void (*)(void*, void*)>(*context, DestroyStaticMeshSlot)(*context, batch.mesh);
+				Virtual<void (*)(void*)>(batch.material, MaterialReleaseSlot)(batch.material);
+			}
+			for (auto* page : graphics.pages)
+				Virtual<void (*)(void*)>(page, TextureReleaseSlot)(page);
+			graphics.batches.clear();
+			graphics.pages.clear();
+		}
+
+		std::expected<std::shared_ptr<MapGraphics>, std::string> Load(State& state, const engine::IslandCollision& island)
+		{
+			const auto& map = island.Map();
+			auto file = island.File().string();
+			// its materials and the cubemaps they use are in its pakfile
+			if (!state.mounted.contains(map) && state.fileSystem)
+			{
+				Virtual<void (*)(void*, const char*, const char*, int)>(state.fileSystem, AddSearchPathSlot)(state.fileSystem, file.c_str(),
+					"GAME", AddToTail);
+				state.mounted.insert(map);
+			}
+
+			gmxbsp::Map bsp;
+			std::string error;
+			if (!gmxbsp::Load(file.c_str(), bsp, &error, {.skipUnwidened = true}))
+				return std::unexpected(error);
+			int hdrType = state.hardware ? Virtual<int (*)(void*)>(state.hardware, GetHdrTypeSlot)(state.hardware) : 0;
+			auto mesh = world::BuildIslandMesh(bsp, {.hdr = hdrType != 0, .splitClusters = false});
+			if (!mesh)
+				return std::unexpected(mesh.error());
+
+			auto graphics = std::make_shared<MapGraphics>();
+			graphics->map = map;
+			RenderContext context(state.materials);
+			if (!context)
+				return std::unexpected("no render context");
+			for (std::size_t i = 0; i < mesh->pages.size(); ++i)
+			{
+				const auto& page = mesh->pages[i];
+				int format = Rgba8888;
+				auto bits = PageBits(page, hdrType, format);
+				auto name = std::format("gmx/islands/{}/lightmap{}", map, i);
+				int flags = TextureFlags | (hdrType == 0 ? SrgbFlag : 0);
+				auto* texture = Virtual<void* (*)(void*, const char*, const char*, int, int, int, int, int, std::byte*, int)>(state.materials,
+					CreateTextureFromBitsSlot)(state.materials, name.c_str(), "Lightmaps", page.width, page.height, 1, format,
+					static_cast<int>(bits.size()), bits.data(), flags);
+				if (!texture)
+					return std::unexpected(std::format("lightmap page {} wasn't made", i));
+				Virtual<void (*)(void*)>(texture, TextureAddRefSlot)(texture);
+				graphics->pages.push_back(texture);
+			}
+
+			int translucent = 0;
+			for (const auto& batch : mesh->batches)
+			{
+				auto* material = Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(state.materials, FindMaterialSlot)(
+					state.materials, batch.material.c_str(), "World textures", true, nullptr);
+				if (!material)
+					continue;
+				if (Virtual<bool (*)(void*)>(material, IsTranslucentSlot)(material))
+				{
+					++translucent;
+					continue;
+				}
+				Virtual<void (*)(void*)>(material, MaterialAddRefSlot)(material);
+				auto* made = MakeMesh(*context, material, batch);
+				graphics->batches.push_back({material, made, batch.page});
+			}
+			Log::Info("island {}: {} faces in {} meshes, {} lightmap pages, {} translucent batches not drawn", map, mesh->faces,
+				graphics->batches.size(), graphics->pages.size(), translucent);
+			return graphics;
+		}
+
+		void Draw(unsigned long flags)
+		{
+			auto& state = Current();
+			if ((flags & ShadowDepthPass) || state.placements.empty() || !state.materials)
+				return;
+			RenderContext context(state.materials);
+			if (!context)
+				return;
+			auto* c = *context;
+			auto frame = engine::ClientFrame().value_or(math::Vector3d{});
+			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
+			for (const auto& placement : state.placements)
+			{
+				Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
+				auto offset = placement.origin - frame;
+				Virtual<void (*)(void*, float, float, float)>(c, TranslateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
+					static_cast<float>(offset.z));
+				if (placement.turns % 4 != 0)
+				{
+					double angle = 1.5707963267948966 * placement.turns;
+					auto cos = static_cast<float>(std::cos(angle));
+					auto sin = static_cast<float>(std::sin(angle));
+					// matrix3x4_t, about z
+					float rotation[3][4] = {{cos, -sin, 0.0f, 0.0f}, {sin, cos, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f}};
+					Virtual<void (*)(void*, const float*)>(c, MultMatrixSlot)(c, &rotation[0][0]);
+				}
+				for (const auto& batch : placement.graphics->batches)
+				{
+					if (!batch.mesh)
+						continue;
+					Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, batch.material, nullptr);
+					if (batch.page >= 0)
+						Virtual<void (*)(void*, void*)>(c, BindLightmapTextureSlot)(c, placement.graphics->pages[static_cast<std::size_t>(batch.page)]);
+					else
+						Virtual<void (*)(void*, int)>(c, BindLightmapPageSlot)(c, WhiteLightmapPage);
+					Virtual<void (*)(void*, int, int)>(batch.mesh, DrawSlot)(batch.mesh, -1, 0);
+				}
+				Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
+			}
+		}
+	}
+
+	std::expected<void, std::string> InstallIslandRenderer()
+	{
+		engine::OnWorldListsDrawn(&Draw);
+		return {};
+	}
+
+	void UpdateIslandRenderer()
+	{
+		auto& state = Current();
+		if (!state.materials)
+		{
+			state.materials = Interface("materialsystem.dll", MaterialSystemVersion);
+			state.hardware = Interface("shaderapidx9.dll", HardwareConfigVersion);
+			state.fileSystem = Interface("filesystem_stdio.dll", FileSystemVersion);
+			if (!state.materials)
+				return;
+		}
+
+		auto world = world::CurrentWorld();
+		if (world != state.world)
+		{
+			state.placements.clear();
+			for (auto& [map, graphics] : state.maps)
+				Release(state, *graphics);
+			state.maps.clear();
+			state.failed.clear();
+			state.world = world;
+		}
+
+		std::vector<Placement> placements;
+		std::set<std::string, std::less<>> used;
+		if (auto chunks = engine::LoadedChunks())
+		{
+			for (const auto& piece : chunks->pieces)
+			{
+				const auto* island = dynamic_cast<const engine::IslandPiece*>(piece.get());
+				if (!island)
+					continue;
+				const auto& map = island->Collision().Map();
+				if (state.failed.contains(map))
+					continue;
+				auto known = state.maps.find(map);
+				if (known == state.maps.end())
+				{
+					auto loaded = Load(state, island->Collision());
+					if (!loaded)
+					{
+						Log::Warning("island {}: not drawn: {}", map, loaded.error());
+						state.failed.insert(map);
+						continue;
+					}
+					known = state.maps.emplace(map, std::move(*loaded)).first;
+				}
+				used.insert(map);
+				placements.push_back({known->second, island->Origin(), island->QuarterTurns()});
+			}
+		}
+		state.placements = std::move(placements);
+		for (auto it = state.maps.begin(); it != state.maps.end();)
+		{
+			if (used.contains(it->first))
+			{
+				++it;
+				continue;
+			}
+			Release(state, *it->second);
+			it = state.maps.erase(it);
+		}
+	}
+}
