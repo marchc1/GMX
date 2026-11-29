@@ -1,5 +1,6 @@
 #include "gmx/server/entities_patch.h"
 
+#include "gmx/engine/chunk_streaming.h"
 #include "gmx/engine/origin_encoding_patch.h"
 
 #include "gmx/hooking/detour.h"
@@ -10,6 +11,7 @@
 #include "gmx/mirror/divergence_report.h"
 #include "gmx/platform/process.h"
 #include "gmx/platform/rtti.h"
+#include "gmx/server/datadesc.h"
 #include "gmx/server/entities.h"
 #include "gmx/server/entity_frame.h"
 #include "gmx/server/ground_physics.h"
@@ -21,6 +23,7 @@
 #include "gmx/vphysics/vphysics_patch.h"
 
 #include <charconv>
+#include <cstring>
 #include <cmath>
 #include <chrono>
 #include <limits>
@@ -44,6 +47,9 @@ namespace gmx::server
 		using Clock = std::chrono::steady_clock;
 		constexpr auto ReportInterval = std::chrono::seconds(30);
 
+		/// MAX_PLAYERS
+		constexpr int MaxPlayers = 128;
+
 		struct State
 		{
 			ServerBinary binary;
@@ -61,6 +67,8 @@ namespace gmx::server
 
 			Clock::time_point nextReport{};
 			std::size_t reportedDivergences = 0;
+			/// m_iClassname, a string_t
+			std::ptrdiff_t classname = 0;
 		};
 
 		State& Current()
@@ -371,10 +379,29 @@ namespace gmx::server
 				Log::Info("mirror:   {}", line);
 		}
 
+		/// Every player, bots too, is what chunks load around. Players are the edicts after the world
+		void SetViewers(State& state)
+		{
+			if (!state.classname || !state.entities)
+				return;
+			for (int index = 1; index <= MaxPlayers; ++index)
+			{
+				auto* entity = state.entities->FromIndex(index);
+				if (!entity)
+					continue;
+				const char* classname;
+				std::memcpy(&classname, entity + state.classname, sizeof(classname));
+				if (classname && std::strcmp(classname, "player") == 0)
+					engine::SetViewer(entity, state.entities->Origin(entity));
+			}
+		}
+
 		void GameFrameHook(void* gameDll, bool simulating)
 		{
 			auto& state = Current();
 			state.originalGameFrame(gameDll, simulating);
+			SetViewers(state);
+			engine::UpdateChunks();
 			UpdateGroundPhysics();
 			if (!state.tracing)
 				return;
@@ -414,6 +441,10 @@ namespace gmx::server
 		state.binary = *binary;
 		state.entities.emplace(*binary);
 		state.tracing = platform::HasLaunchOption(TraceWritesOption);
+		if (auto classname = FindDataDescOffset(image, "m_iClassname", FieldType::String))
+			state.classname = *classname;
+		else
+			Log::Warning("entities: no m_iClassname, chunks don't load around players: {}", classname.error());
 
 		for (auto hooked : {
 				 Hook(state, binary->onAddEntity, &OnAddEntityHook, state.originalOnAdd),

@@ -82,6 +82,49 @@ namespace gmx::engine
 		Current().arrays = arrays;
 	}
 
+	std::expected<ShellOpened, std::string> OpenShell(const ShellArrays& arrays, std::span<const std::uint32_t> skyBrushes)
+	{
+		if (!arrays.brushes || !arrays.leafs || !arrays.leafBrushes)
+			return std::unexpected("the collision data isn't loaded");
+
+		std::unordered_set<std::uint32_t> sky;
+		for (auto brush : skyBrushes)
+		{
+			if (brush >= arrays.brushCount)
+				continue;
+			auto* record = arrays.brushes + brush * BrushSize;
+			if (!(Field<std::int32_t>(record, 0) & ContentsSolid))
+				return std::unexpected(std::format("sky brush {} isn't solid in the collision data", brush));
+			sky.insert(brush);
+		}
+		for (auto brush : sky)
+		{
+			std::int32_t empty = 0;
+			std::memcpy(arrays.brushes + brush * BrushSize, &empty, sizeof(empty));
+		}
+
+		ShellOpened opened{.brushes = sky.size()};
+		for (std::uint32_t i = 0; i < arrays.leafCount; ++i)
+		{
+			auto* leaf = arrays.leafs + i * LeafSize;
+			auto first = Field<std::uint16_t>(leaf, LeafFirstBrush);
+			auto count = Field<std::uint16_t>(leaf, LeafBrushCount);
+			bool touched = false;
+			std::int32_t contents = 0;
+			for (std::uint32_t b = 0; b < count; ++b)
+			{
+				auto brush = arrays.leafBrushes[first + b];
+				touched = touched || sky.contains(brush);
+				contents |= Field<std::int32_t>(arrays.brushes + brush * BrushSize, 0);
+			}
+			if (!touched)
+				continue;
+			std::memcpy(leaf, &contents, sizeof(contents));
+			++opened.leaves;
+		}
+		return opened;
+	}
+
 	void OpenIslandShell(const world::World& world)
 	{
 		auto& state = Current();
@@ -93,47 +136,16 @@ namespace gmx::engine
 			return;
 		state.opened = loads;
 
-		auto* brushes = ReadAt<std::byte*>(state.arrays.brushes);
-		auto* leafs = ReadAt<std::byte*>(state.arrays.leafs);
-		auto* leafBrushes = ReadAt<std::uint16_t*>(state.arrays.leafBrushes);
-		if (!brushes || !leafs || !leafBrushes)
-			return Log::Warning("map {}: the collision data isn't loaded, its sky stays solid", world.map);
-
-		std::unordered_set<std::uint32_t> sky;
-		for (auto brush : world.skyBrushes)
-		{
-			if (brush >= world.brushCount)
-				continue;
-			auto* record = brushes + brush * BrushSize;
-			if (!(Field<std::int32_t>(record, 0) & ContentsSolid))
-				return Log::Warning("map {}: sky brush {} isn't solid in the collision data, its sky stays solid", world.map, brush);
-			sky.insert(brush);
-		}
-		for (auto brush : sky)
-		{
-			std::int32_t empty = 0;
-			std::memcpy(brushes + brush * BrushSize, &empty, sizeof(empty));
-		}
-
-		int changedLeaves = 0;
-		for (std::uint32_t i = 0; i < world.leafCount; ++i)
-		{
-			auto* leaf = leafs + i * LeafSize;
-			auto first = Field<std::uint16_t>(leaf, LeafFirstBrush);
-			auto count = Field<std::uint16_t>(leaf, LeafBrushCount);
-			bool touched = false;
-			std::int32_t contents = 0;
-			for (std::uint32_t b = 0; b < count; ++b)
-			{
-				auto brush = leafBrushes[first + b];
-				touched = touched || sky.contains(brush);
-				contents |= Field<std::int32_t>(brushes + brush * BrushSize, 0);
-			}
-			if (!touched)
-				continue;
-			std::memcpy(leaf, &contents, sizeof(contents));
-			++changedLeaves;
-		}
-		Log::Info("map {}: opened its shell, {} sky brushes and {} leaves", world.map, sky.size(), changedLeaves);
+		ShellArrays arrays{
+			.leafs = ReadAt<std::byte*>(state.arrays.leafs),
+			.leafCount = world.leafCount,
+			.leafBrushes = ReadAt<std::uint16_t*>(state.arrays.leafBrushes),
+			.brushes = ReadAt<std::byte*>(state.arrays.brushes),
+			.brushCount = world.brushCount,
+		};
+		auto opened = OpenShell(arrays, world.skyBrushes);
+		if (!opened)
+			return Log::Warning("map {}: {}, its sky stays solid", world.map, opened.error());
+		Log::Info("map {}: opened its shell, {} sky brushes and {} leaves", world.map, opened->brushes, opened->leaves);
 	}
 }

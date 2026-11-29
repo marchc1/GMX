@@ -1,6 +1,7 @@
 #include "gmx/client/client_frame_patch.h"
 
 #include "gmx/client/client_binary.h"
+#include "gmx/engine/chunk_streaming.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/engine/map_bounds.h"
 #include "gmx/engine/origin_encoding_patch.h"
@@ -404,6 +405,8 @@ namespace gmx::client
 			auto* abs = Virtual<GetAbsOriginFn>(player, GetAbsOriginSlot)(player);
 			auto position = math::Vector3d(*abs) + *frame;
 			state.player = position;
+			engine::SetViewer(nullptr, position);
+			engine::UpdateChunks();
 			std::optional<std::pair<math::Vector3d, math::Vector3d>> map;
 			if (auto bounds = engine::MapBounds())
 				map = std::pair{bounds->min, bounds->max};

@@ -1,6 +1,7 @@
 #include "gmx/engine/map_files_patch.h"
 
 #include "gmx/engine/bsp_header.h"
+#include "gmx/engine/chunk_streaming.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
 #include "gmx/platform/rtti.h"
@@ -227,6 +228,7 @@ namespace gmx::engine
 			std::vector<std::filesystem::path> mapFolders;
 			for (const auto& folder : ModFolders(fileSystem))
 				mapFolders.push_back(folder / "maps");
+			SetMapFolders(mapFolders);
 			world::MapFolderCatalog islands(std::move(mapFolders));
 			if (auto world = world::WorldOf(name, map, &islands))
 				converted.world = std::move(*world);

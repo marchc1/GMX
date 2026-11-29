@@ -1,7 +1,11 @@
 #include "gmx/engine/trace_patch.h"
 
+#include "gmx/engine/chunk_streaming.h"
+#include "gmx/engine/collision_binary.h"
 #include "gmx/engine/double_queries.h"
+#include "gmx/engine/island_collision.h"
 #include "gmx/engine/island_shell.h"
+#include "gmx/log.h"
 #include "gmx/engine/map_bounds.h"
 #include "gmx/engine/partition_patch.h"
 #include "gmx/world/world.h"
@@ -14,7 +18,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
+#include <shared_mutex>
 #include <format>
 #include <optional>
 #include <tuple>
@@ -67,6 +73,11 @@ namespace gmx::engine
 		constexpr std::ptrdiff_t TraceContents = 0x30;
 		constexpr std::ptrdiff_t TraceAllSolid = 0x36;
 		constexpr std::ptrdiff_t TraceStartSolid = 0x37;
+		constexpr std::ptrdiff_t TraceFractionLeftSolid = 0x38;
+		/// csurface_t at 0x40
+		constexpr std::ptrdiff_t TraceSurfaceEnd = 0x50;
+		/// What CM_BoxTrace fills
+		constexpr std::size_t IslandTraceSize = 0x68;
 
 		constexpr std::uint8_t PlaneZ = 2;
 		constexpr int ContentsSolid = 1;
@@ -239,17 +250,127 @@ namespace gmx::engine
 			PutTrace(trace, start + DoubleAt(ray, RayStartOffset), delta, 0.0);
 		}
 
+		/// (x, y) -> (-y, x) per turn, counter-clockwise from above
+		math::Vector3d Turned(const math::Vector3d& v, int quarterTurns)
+		{
+			switch (((quarterTurns % 4) + 4) % 4)
+			{
+			case 1:
+				return {-v.y, v.x, v.z};
+			case 2:
+				return {-v.x, -v.y, v.z};
+			case 3:
+				return {v.y, -v.x, v.z};
+			default:
+				return v;
+			}
+		}
+
+		/// PlaneTypeForNormal and SignbitsForPlane
+		void PutPlaneKind(std::byte* trace, const math::Vector3d& normal)
+		{
+			std::uint8_t type = 3;
+			double largest = 0.0;
+			for (std::size_t axis = 0; axis < 3; ++axis)
+			{
+				double size = std::abs(normal[axis]);
+				if (size == 1.0)
+				{
+					type = static_cast<std::uint8_t>(axis);
+					break;
+				}
+				if (size > largest)
+				{
+					largest = size;
+					type = static_cast<std::uint8_t>(3 + axis);
+				}
+			}
+			auto signs = static_cast<std::uint8_t>((normal.x < 0.0 ? 1 : 0) | (normal.y < 0.0 ? 2 : 0) | (normal.z < 0.0 ? 4 : 0));
+			Put(trace, TracePlaneType, type);
+			Put(trace, TracePlaneSigns, signs);
+		}
+
+		/// The islands' part, where it's nearer than what's found so far. Each is traced in its own coordinates
+		void TraceIslands(const std::byte* ray, int mask, std::byte* trace, const math::Vector3d& start, const math::Vector3d& delta,
+			const partition::Bounds& swept)
+		{
+			auto chunks = LoadedChunks();
+			if (!chunks || chunks->pieces.empty())
+				return;
+			auto startPos = start + DoubleAt(ray, RayStartOffset);
+			chunks->ForEachPieceTouching(swept, [&](const auto& piece) {
+				const auto* island = dynamic_cast<const IslandPiece*>(&piece);
+				if (!island)
+					return;
+				int turns = island->QuarterTurns();
+				alignas(16) std::byte local[RaySize];
+				RayFrom(ray, Turned(start - island->Origin(), -turns), Turned(delta, -turns), local);
+				if (turns % 2 != 0)
+				{
+					auto extents = DoubleAt(ray, RayExtents);
+					Put(local, RayExtents, mirror::Narrow(math::Vector3d{extents.y, extents.x, extents.z}));
+				}
+				Put(local, RayStartOffset, mirror::Narrow(Turned(DoubleAt(ray, RayStartOffset), -turns)));
+
+				alignas(16) std::byte hit[IslandTraceSize];
+				island->Collision().Trace(local, mask, hit);
+				bool startSolid = Get<bool>(hit, TraceStartSolid);
+				bool allSolid = Get<bool>(hit, TraceAllSolid);
+				bool wasStartSolid = Get<bool>(trace, TraceStartSolid);
+				if (startSolid)
+					Put(trace, TraceStartSolid, true);
+				if (allSolid)
+					Put(trace, TraceAllSolid, true);
+				if (Get<float>(hit, TraceFraction) >= Get<float>(trace, TraceFraction) && !allSolid)
+				{
+					// starting in one of its brushes: that brush's plane and contents, as CM_BoxTrace gives them
+					if (startSolid && !wasStartSolid)
+					{
+						std::memcpy(trace + TraceNormal, hit + TraceNormal, TraceFraction - TraceNormal);
+						std::memcpy(trace + TraceContents, hit + TraceContents, sizeof(std::int32_t));
+						auto normal = Turned(DoubleAt(hit, TraceNormal), turns);
+						if (turns != 0)
+						{
+							Put(trace, TraceNormal, mirror::Narrow(normal));
+							PutPlaneKind(trace, normal);
+						}
+						PutTrace(trace, startPos, delta, math::Dot(normal, island->Origin()));
+					}
+					return;
+				}
+				// the island's plane, fraction, contents and surface
+				std::memcpy(trace + TraceNormal, hit + TraceNormal, TraceAllSolid - TraceNormal);
+				std::memcpy(trace + TraceFractionLeftSolid, hit + TraceFractionLeftSolid, TraceSurfaceEnd - TraceFractionLeftSolid);
+				auto normal = Turned(DoubleAt(hit, TraceNormal), turns);
+				if (turns != 0)
+				{
+					Put(trace, TraceNormal, mirror::Narrow(normal));
+					PutPlaneKind(trace, normal);
+				}
+				PutTrace(trace, startPos, delta, math::Dot(normal, island->Origin()));
+			});
+		}
+
 		void BoxTraceHook(const std::byte* ray, int headNode, int mask, bool computeEndpoint, std::byte* trace)
 		{
 			auto& state = Current();
 			if (state.client && !FrameOrigin())
+			{
+				std::shared_lock lock(DisplacementLock());
 				return state.originalBoxTrace(ray, headNode, mask, computeEndpoint, trace);
+			}
 			auto world = headNode == 0 ? world::CurrentWorld() : nullptr;
 			if (world)
 				OpenIslandShell(*world);
 			math::Vector3d start, delta;
 			auto swept = SweptBox(ray, start, delta);
-			TraceBsp(ray, headNode, mask, computeEndpoint, trace, start, delta, swept);
+			{
+				// the map's displacements, never an island's
+				std::shared_lock lock(DisplacementLock());
+				TraceBsp(ray, headNode, mask, computeEndpoint, trace, start, delta, swept);
+			}
+			if (world)
+				TraceIslands(ray, mask, trace, start, delta, swept);
 			if (world && world->ground && (mask & ContentsSolid))
 				TraceGround(*world, ray, trace, start, delta);
 		}
@@ -284,6 +405,13 @@ namespace gmx::engine
 			int contents = BspContents(point, headNode, at);
 			if (world && world->ground && world->ground->Solid(at))
 				contents |= ContentsSolid;
+			if (auto chunks = world ? LoadedChunks() : nullptr)
+			{
+				chunks->ForEachPieceTouching({at, at}, [&](const auto& piece) {
+					if (const auto* island = dynamic_cast<const IslandPiece*>(&piece))
+						contents |= island->Collision().Contents(mirror::Narrow(Turned(at - island->Origin(), -island->QuarterTurns())));
+				});
+			}
 			return contents;
 		}
 
@@ -362,6 +490,10 @@ namespace gmx::engine
 		if (!arrays)
 			return std::unexpected(arrays.error());
 		SetCollisionArrays(*arrays);
+		if (auto collision = CollisionBinary::Locate(image, sites->boxTrace, sites->pointContents); !collision)
+			Log::Warning("islands: no collision: {}", collision.error());
+		else if (auto installed = InstallIslandCollision(*collision); !installed)
+			Log::Warning("islands: no collision: {}", installed.error());
 
 		auto& state = Current();
 		state.clearTrace = reinterpret_cast<ClearTraceFn>(sites->clearTrace);

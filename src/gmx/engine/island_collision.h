@@ -1,0 +1,108 @@
+#pragma once
+
+#include "gmx/engine/collision_binary.h"
+#include "gmx/math/vector.h"
+#include "gmx/world/chunk_table.h"
+#include "gmx/world/island_catalog.h"
+
+#include <cstddef>
+#include <expected>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <vector>
+
+// A stock map's collision loaded beside the main map's: its own CCollisionBSPData, filled by the engine's loader into
+// GMX's memory, and traced by the engine's own walkers in the map's coordinates.
+// The loader puts what it allocates on the hunk, which is only freed when the level changes, so while an island loads
+// its allocations go to the island instead. Displacement collision lives in three globals: they point at an island
+// only while it loads, is traced or is freed, under the displacement lock
+
+namespace gmx::engine
+{
+	/// Exclusive while the displacement globals point at an island. Stock world traces hold it shared
+	std::shared_mutex& DisplacementLock();
+
+	class IslandCollision
+	{
+	public:
+		~IslandCollision();
+		IslandCollision(const IslandCollision&) = delete;
+		IslandCollision& operator=(const IslandCollision&) = delete;
+
+		/// file is the map on disk, for its sky brushes. Main thread, outside a map load
+		static std::expected<std::shared_ptr<IslandCollision>, std::string> Load(const std::string& map,
+			const std::filesystem::path& file);
+
+		/// A Ray_t in the island's coordinates into a trace_t, the way CM_BoxTrace fills one
+		void Trace(const std::byte* ray, int mask, std::byte* trace) const;
+
+		/// What CM_PointContents gives for a point in the island's coordinates
+		int Contents(const math::Vector3f& point) const;
+
+		const std::string& Map() const { return map_; }
+
+	private:
+		IslandCollision() = default;
+
+		friend void* IslandHunkAlloc(std::size_t size);
+
+		struct Displacements
+		{
+			int count = 0;
+			void* trees = nullptr;
+			void* bounds = nullptr;
+			int treeCount = 0;
+		};
+
+		std::string map_;
+		std::unique_ptr<std::byte[]> bsp_;
+		std::vector<std::unique_ptr<std::byte[]>> memory_;
+		Displacements displacements_;
+		int brushCount_ = 0;
+	};
+
+	/// An island's collision placed in the world
+	class IslandPiece final : public world::CollisionPiece
+	{
+	public:
+		IslandPiece(std::shared_ptr<const IslandCollision> collision, const world::IslandPlacement& placement)
+			: collision_(std::move(collision)), origin_(placement.origin), turns_(placement.quarterTurns), bounds_(placement.bounds)
+		{
+		}
+
+		const partition::Bounds& Bounds() const override { return bounds_; }
+		const IslandCollision& Collision() const { return *collision_; }
+		const math::Vector3d& Origin() const { return origin_; }
+		int QuarterTurns() const { return turns_; }
+
+	private:
+		std::shared_ptr<const IslandCollision> collision_;
+		math::Vector3d origin_;
+		int turns_;
+		partition::Bounds bounds_;
+	};
+
+	/// Island pieces, each map's collision loaded once and shared by its placements
+	class IslandPieces final : public world::PieceSource
+	{
+	public:
+		explicit IslandPieces(std::vector<std::filesystem::path> mapFolders) : catalog_(std::move(mapFolders)) {}
+
+		std::expected<std::shared_ptr<const world::CollisionPiece>, std::string> IslandCollision(
+			const world::IslandPlacement& island) override;
+
+	private:
+		world::MapFolderCatalog catalog_;
+		std::map<std::string, std::weak_ptr<const engine::IslandCollision>, std::less<>> loaded_;
+	};
+
+	/// Hooks the hunk and the displacement physics while islands load
+	std::expected<void, std::string> InstallIslandCollision(const CollisionBinary& binary);
+
+	/// While the engine's map loader is open: islands can't load then
+	bool MapLoading();
+}

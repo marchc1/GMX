@@ -16,9 +16,12 @@ add_library(gmx STATIC
 	gmx/client/world_objects.cpp
 	gmx/client/showpos_patch.cpp
 	gmx/engine/partition_binary.cpp
+	gmx/engine/chunk_streaming.cpp
 	gmx/engine/client_view_patch.cpp
+	gmx/engine/collision_binary.cpp
 	gmx/engine/double_queries.cpp
 	gmx/engine/handshake_patch.cpp
+	gmx/engine/island_collision.cpp
 	gmx/engine/island_shell.cpp
 	gmx/engine/level_switch_patch.cpp
 	gmx/engine/map_bounds.cpp

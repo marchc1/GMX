@@ -1,0 +1,517 @@
+#include "gmx/engine/island_collision.h"
+
+#include "gmx/engine/island_shell.h"
+#include "gmx/hooking/detour.h"
+#include "gmx/log.h"
+#include "gmx/memory/code.h"
+
+#include <algorithm>
+#include <array>
+#include <cfloat>
+#include <cstring>
+#include <format>
+#include <tuple>
+
+namespace gmx::engine
+{
+	namespace
+	{
+		using BspFn = void (*)(void* bsp);
+		using LoadFn = bool (*)(const char* name, void* bsp);
+		using HelperInitFn = void (*)(void* model, const char* name);
+		using HelperShutdownFn = void (*)();
+		using HunkAllocFn = void* (*)(int size, bool clear);
+		using HunkAllocNameFn = void* (*)(int size, const char* name, bool clear);
+		using CreateDispPhysicsFn = void (*)(void* lump, int size);
+		using FreeTreesFn = void (*)(void* trees);
+		using CollideUnloadFn = void (*)(void* self, void* collide);
+		using MemFreeFn = void (*)(void* self, void* memory);
+		using UnsweptFn = void (*)(void* info, const std::byte* ray, int head, int mask);
+		using WalkFn = void (*)(void* info, int num, float p1f, float p2f, const float* p1, const float* p2);
+		using PointLeafFn = int (*)(void* bsp, const float* point, int head);
+
+		// Ray_t
+		constexpr std::ptrdiff_t RayStart = 0x0;
+		constexpr std::ptrdiff_t RayDelta = 0x10;
+		constexpr std::ptrdiff_t RayExtents = 0x30;
+		constexpr std::ptrdiff_t RayIsRay = 0x40;
+		constexpr std::ptrdiff_t RayIsSwept = 0x41;
+		// trace_t
+		constexpr std::ptrdiff_t TraceFraction = 0x2c;
+		constexpr std::ptrdiff_t TraceSurface = 0x40;
+		constexpr std::size_t SurfaceSize = 0x10;
+
+		struct State
+		{
+			CollisionBinary binary;
+			std::vector<Detour> detours;
+			HunkAllocFn originalAlloc = nullptr;
+			HunkAllocNameFn originalAllocName = nullptr;
+			CreateDispPhysicsFn originalCreateDispPhysics = nullptr;
+			std::shared_mutex displacements;
+		};
+
+		State& Current()
+		{
+			static State state;
+			return state;
+		}
+
+		thread_local IslandCollision* loading = nullptr;
+
+		template <class T>
+		T Get(const std::byte* base, std::ptrdiff_t offset)
+		{
+			T value;
+			std::memcpy(&value, base + offset, sizeof(T));
+			return value;
+		}
+
+		template <class T>
+		void Put(std::byte* base, std::ptrdiff_t offset, const T& value)
+		{
+			std::memcpy(base + offset, &value, sizeof(T));
+		}
+
+		template <class Fn>
+		Fn Virtual(void* object, int slot)
+		{
+			return reinterpret_cast<Fn>((*static_cast<void***>(object))[slot]);
+		}
+
+		template <class Fn>
+		Fn At(std::uintptr_t address)
+		{
+			return reinterpret_cast<Fn>(address);
+		}
+
+		void* HunkAllocHook(int size, bool clear);
+		void* HunkAllocNameHook(int size, const char* name, bool clear);
+
+		void CreateDispPhysicsHook(void* lump, int size)
+		{
+			// an island's displacement physics doesn't go in the map's virtual terrain
+			if (loading)
+				return;
+			Current().originalCreateDispPhysics(lump, size);
+		}
+
+		/// A TraceInfo_t of this thread's, with brush and displacement counters sized for whichever island it traces
+		struct OwnTraceInfo
+		{
+			alignas(16) std::byte info[traceinfo::Size]{};
+			std::vector<int> brushes;
+			std::vector<int> displacements;
+
+			OwnTraceInfo() { Put(info, traceinfo::CheckDepth, -1); }
+
+			void Fit(std::size_t brushCount, std::size_t displacementCount)
+			{
+				bool cleared = false;
+				if (brushes.size() < brushCount)
+				{
+					brushes.assign(brushCount, 0);
+					cleared = true;
+				}
+				if (displacements.size() < std::max<std::size_t>(displacementCount, 1))
+				{
+					displacements.assign(std::max<std::size_t>(displacementCount, 1), 0);
+					cleared = true;
+				}
+				if (!cleared)
+					return;
+				for (int depth = 0; depth < 2; ++depth)
+				{
+					Vector(traceinfo::BrushCounters + depth * traceinfo::CounterStride, brushes);
+					Vector(traceinfo::DispCounters + depth * traceinfo::CounterStride, displacements);
+				}
+			}
+
+			/// BeginTrace's check count, at depth 0
+			void Begin()
+			{
+				Put(info, traceinfo::CheckDepth, 0);
+				auto count = Get<int>(info, traceinfo::Count) + 1;
+				if (count == 0)
+				{
+					count = 1;
+					std::ranges::fill(brushes, 0);
+					std::ranges::fill(displacements, 0);
+				}
+				Put(info, traceinfo::Count, count);
+			}
+
+			void End() { Put(info, traceinfo::CheckDepth, -1); }
+
+		private:
+			/// CUtlVector<int>: memory, allocation count, grow size, size, elements
+			void Vector(std::ptrdiff_t at, std::vector<int>& values)
+			{
+				auto count = static_cast<int>(values.size());
+				Put(info, at, values.data());
+				Put(info, at + 0x8, count);
+				Put(info, at + 0xc, 0);
+				Put(info, at + 0x10, count);
+				Put(info, at + 0x18, values.data());
+			}
+		};
+
+		OwnTraceInfo& Own()
+		{
+			thread_local OwnTraceInfo own;
+			return own;
+		}
+
+		struct DisplacementGlobals
+		{
+			int count = 0;
+			void* trees = nullptr;
+			void* bounds = nullptr;
+			int treeCount = 0;
+		};
+
+		DisplacementGlobals ReadDisplacements()
+		{
+			const auto& binary = Current().binary;
+			return {ReadAt<int>(binary.dispCount), ReadAt<void*>(binary.dispTrees), ReadAt<void*>(binary.dispBounds),
+				ReadAt<int>(binary.dispTreeCount)};
+		}
+
+		void WriteDisplacements(const DisplacementGlobals& globals)
+		{
+			const auto& binary = Current().binary;
+			std::memcpy(reinterpret_cast<void*>(binary.dispCount), &globals.count, sizeof(int));
+			std::memcpy(reinterpret_cast<void*>(binary.dispTrees), &globals.trees, sizeof(void*));
+			std::memcpy(reinterpret_cast<void*>(binary.dispBounds), &globals.bounds, sizeof(void*));
+			std::memcpy(reinterpret_cast<void*>(binary.dispTreeCount), &globals.treeCount, sizeof(int));
+		}
+
+		/// IsPointInBox
+		bool InBox(const float* point, const std::byte* mins, const std::byte* maxs)
+		{
+			for (std::ptrdiff_t axis = 0; axis < 3; ++axis)
+			{
+				if (point[axis] > Get<float>(maxs, axis * 4) || point[axis] < Get<float>(mins, axis * 4))
+					return false;
+			}
+			return true;
+		}
+	}
+
+	void* IslandHunkAlloc(std::size_t size)
+	{
+		// the hunk gives 16-byte aligned, cleared memory
+		auto block = std::make_unique<std::byte[]>(size + 16);
+		auto address = (reinterpret_cast<std::uintptr_t>(block.get()) + 15) & ~std::uintptr_t{15};
+		loading->memory_.push_back(std::move(block));
+		return reinterpret_cast<void*>(address);
+	}
+
+	namespace
+	{
+		void* HunkAllocHook(int size, bool clear)
+		{
+			if (loading)
+				return IslandHunkAlloc(static_cast<std::size_t>(std::max(size, 0)));
+			return Current().originalAlloc(size, clear);
+		}
+
+		void* HunkAllocNameHook(int size, const char* name, bool clear)
+		{
+			if (loading)
+				return IslandHunkAlloc(static_cast<std::size_t>(std::max(size, 0)));
+			return Current().originalAllocName(size, name, clear);
+		}
+	}
+
+	std::shared_mutex& DisplacementLock()
+	{
+		return Current().displacements;
+	}
+
+	bool MapLoading()
+	{
+		const auto& binary = Current().binary;
+		return binary.helperOpen && ReadAt<int>(binary.helperOpen) != 0;
+	}
+
+	std::expected<std::shared_ptr<IslandCollision>, std::string> IslandCollision::Load(const std::string& map,
+		const std::filesystem::path& file)
+	{
+		auto& state = Current();
+		const auto& binary = state.binary;
+		if (!binary.bspData)
+			return std::unexpected("island collision isn't installed");
+		if (ReadAt<int>(binary.helperOpen) != 0)
+			return std::unexpected("a map is loading");
+
+		std::shared_ptr<IslandCollision> island(new IslandCollision());
+		island->map_ = map;
+		island->bsp_ = std::make_unique<std::byte[]>(bsp::Size);
+		auto* data = island->bsp_.get();
+		// the loader puts the entity text in a CUtlBuffer, which needs what its constructor set: its flags, overflow
+		// functions and byte swapper, the same in every one
+		const auto* live = reinterpret_cast<const std::byte*>(binary.bspData);
+		std::memcpy(data + bsp::EntityFlags, live + bsp::EntityFlags, bsp::EntityTab - bsp::EntityFlags);
+		std::memcpy(data + bsp::EntityOverflow, live + bsp::EntityOverflow, bsp::EntityFile - bsp::EntityOverflow);
+
+		auto name = std::format("maps/{}.bsp", map);
+		{
+			std::unique_lock lock(state.displacements);
+			auto main = ReadDisplacements();
+			WriteDisplacements({});
+			loading = island.get();
+			At<BspFn>(binary.preLoad)(data);
+			At<HelperInitFn>(binary.helperInit)(nullptr, name.c_str());
+			At<LoadFn>(binary.load)(name.c_str(), data);
+			At<HelperShutdownFn>(binary.helperShutdown)();
+			bool loaded = Get<int>(data, bsp::NodeCount) > 0 && Get<std::byte*>(data, bsp::Leafs);
+			if (loaded)
+			{
+				At<BspFn>(binary.dispTreeLeafnum)(data);
+				auto portals = Get<int>(data, bsp::PortalOpenCount);
+				if (auto* open = Get<std::byte*>(data, bsp::PortalOpen); open && portals > 0)
+					std::memset(open, 0, static_cast<std::size_t>(portals));
+				At<BspFn>(binary.floodAreas)(data);
+			}
+			loading = nullptr;
+			auto own = ReadDisplacements();
+			island->displacements_ = {own.count, own.trees, own.bounds, own.treeCount};
+			WriteDisplacements(main);
+			if (!loaded)
+				return std::unexpected(std::format("{} has no collision", name));
+		}
+		island->brushCount_ = Get<int>(data, bsp::BrushCount);
+
+		auto sky = world::StockMapSkyOf(file);
+		if (!sky)
+			Log::Warning("island {}: {}, its sky stays solid", map, sky.error());
+		else if (sky->brushCount != static_cast<std::uint32_t>(island->brushCount_))
+			Log::Warning("island {}: {} has {} brushes, the engine loaded {}, its sky stays solid", map, file.string(),
+				sky->brushCount, island->brushCount_);
+		else
+		{
+			ShellArrays arrays{
+				.leafs = Get<std::byte*>(data, bsp::Leafs),
+				.leafCount = static_cast<std::uint32_t>(Get<int>(data, bsp::LeafCount)),
+				.leafBrushes = Get<const std::uint16_t*>(data, bsp::LeafBrushes),
+				.brushes = Get<std::byte*>(data, bsp::Brushes),
+				.brushCount = static_cast<std::uint32_t>(island->brushCount_),
+			};
+			auto opened = OpenShell(arrays, sky->brushes);
+			if (!opened)
+				Log::Warning("island {}: {}, its sky stays solid", map, opened.error());
+			else
+				Log::Info("island {}: opened its shell, {} sky brushes and {} leaves", map, opened->brushes, opened->leaves);
+		}
+		Log::Info("island {}: collision loaded, {} brushes, {} displacements, {} blocks", map, island->brushCount_,
+			island->displacements_.count, island->memory_.size());
+		return island;
+	}
+
+	IslandCollision::~IslandCollision()
+	{
+		if (!bsp_)
+			return;
+		auto& state = Current();
+		const auto& binary = state.binary;
+		auto* data = bsp_.get();
+		auto* physics = ReadAt<void*>(binary.physCollision);
+		auto* models = Get<std::byte*>(data, bsp::Models);
+		auto modelCount = Get<int>(data, bsp::ModelCount);
+		if (physics && models)
+		{
+			for (int i = 0; i < modelCount; ++i)
+				Virtual<CollideUnloadFn>(physics, binary.collideUnloadSlot)(physics, models + i * bsp::ModelSize + bsp::ModelCollide);
+		}
+		if (auto* text = Get<void*>(data, bsp::EntityMemory))
+		{
+			// the entity text's CUtlBuffer, which tier0 allocated
+			auto* memAlloc = *ReadAt<void**>(binary.memAllocImport);
+			Virtual<MemFreeFn>(memAlloc, binary.memFreeSlot)(memAlloc, text);
+		}
+		if (displacements_.trees)
+		{
+			std::unique_lock lock(state.displacements);
+			auto main = ReadDisplacements();
+			WriteDisplacements({displacements_.count, displacements_.trees, displacements_.bounds, displacements_.treeCount});
+			At<FreeTreesFn>(binary.freeDispTrees)(displacements_.trees);
+			WriteDisplacements(main);
+		}
+		Log::Info("island {}: collision freed", map_);
+	}
+
+	void IslandCollision::Trace(const std::byte* ray, int mask, std::byte* trace) const
+	{
+		const auto& state = Current();
+		const auto& binary = state.binary;
+		auto& own = Own();
+		own.Fit(static_cast<std::size_t>(brushCount_) + 1, static_cast<std::size_t>(displacements_.count));
+		auto* info = own.info;
+		auto* data = bsp_.get();
+
+		// as CM_BoxTrace starts one
+		std::memset(info + traceinfo::Trace, 0, traceinfo::TraceSize);
+		Put(info, traceinfo::Trace + TraceFraction, 1.0f);
+		std::memcpy(info + traceinfo::Trace + TraceSurface, reinterpret_cast<const void*>(binary.emptySurface), SurfaceSize);
+		Put(info, traceinfo::Bsp, data);
+		if (Get<int>(data, bsp::NodeCount) == 0)
+		{
+			std::memcpy(trace, info + traceinfo::Trace, traceinfo::TraceSize);
+			return;
+		}
+		std::memset(info + traceinfo::DispStab, 0, 16);
+		Put(info, traceinfo::Contents, mask);
+		std::array<float, 3> start, delta, extents;
+		std::memcpy(start.data(), ray + RayStart, sizeof(start));
+		std::memcpy(delta.data(), ray + RayDelta, sizeof(delta));
+		std::memcpy(extents.data(), ray + RayExtents, sizeof(extents));
+		std::array<float, 3> end, mins, inverse;
+		for (std::size_t axis = 0; axis < 3; ++axis)
+		{
+			end[axis] = start[axis] + delta[axis];
+			mins[axis] = -extents[axis];
+			inverse[axis] = delta[axis] != 0.0f ? 1.0f / delta[axis] : FLT_MAX;
+		}
+		Put(info, traceinfo::Start, start);
+		Put(info, traceinfo::End, end);
+		Put(info, traceinfo::Mins, mins);
+		Put(info, traceinfo::Maxs, extents);
+		Put(info, traceinfo::Extents, extents);
+		Put(info, traceinfo::Delta, delta);
+		Put(info, traceinfo::InvDelta, inverse);
+		auto isRay = Get<std::uint8_t>(ray, RayIsRay);
+		auto isSwept = Get<std::uint8_t>(ray, RayIsSwept);
+		Put(info, traceinfo::IsPoint, isRay);
+		Put(info, traceinfo::IsSwept, isSwept);
+
+		auto walk = [&] {
+			own.Begin();
+			if (!isSwept)
+				At<UnsweptFn>(binary.unsweptTrace)(info, ray, 0, mask);
+			else
+			{
+				auto* from = reinterpret_cast<const float*>(info + traceinfo::Start);
+				auto* to = reinterpret_cast<const float*>(info + traceinfo::End);
+				At<WalkFn>(isRay ? binary.rayWalk : binary.boxWalk)(info, 0, 0.0f, 1.0f, from, to);
+			}
+			own.End();
+		};
+		if (displacements_.count > 0)
+		{
+			// the walkers test displacements through the globals
+			std::unique_lock lock(Current().displacements);
+			auto main = ReadDisplacements();
+			WriteDisplacements({main.count, displacements_.trees, displacements_.bounds, main.treeCount});
+			walk();
+			WriteDisplacements(main);
+		}
+		else
+			walk();
+		std::memcpy(trace, info + traceinfo::Trace, traceinfo::TraceSize);
+	}
+
+	int IslandCollision::Contents(const math::Vector3f& at) const
+	{
+		const auto& binary = Current().binary;
+		auto* data = bsp_.get();
+		if (Get<int>(data, bsp::NodeCount) == 0)
+			return 0;
+		const float point[3] = {at.x, at.y, at.z};
+		auto leaf = At<PointLeafFn>(binary.pointLeaf)(data, point, 0);
+		const auto* record = Get<std::byte*>(data, bsp::Leafs) + static_cast<std::ptrdiff_t>(leaf) * bsp::LeafSize;
+		auto contents = Get<int>(record, 0);
+		auto first = Get<std::uint16_t>(record, bsp::LeafFirstBrush);
+		auto count = Get<std::uint16_t>(record, bsp::LeafBrushCount);
+		const auto* leafBrushes = Get<const std::uint16_t*>(data, bsp::LeafBrushes);
+		const auto* brushes = Get<std::byte*>(data, bsp::Brushes);
+		const auto* sides = Get<std::byte*>(data, bsp::BrushSides);
+		const auto* boxes = Get<std::byte*>(data, bsp::BoxBrushes);
+		// CM_PointContents: the leaf's contents, and every brush in it the point is inside
+		for (int i = 0; i < count; ++i)
+		{
+			const auto* brush = brushes + leafBrushes[first + i] * bsp::BrushSize;
+			auto brushContents = Get<int>(brush, 0);
+			auto sideCount = Get<int>(brush, 4);
+			auto index = Get<int>(brush, 8);
+			bool inside;
+			if (sideCount == -1)
+			{
+				const auto* box = boxes + static_cast<std::ptrdiff_t>(index) * bsp::BoxBrushSize;
+				inside = InBox(point, box, box + 0x10);
+			}
+			else if (sideCount == 0)
+				inside = false;
+			else if (sideCount < 0)
+				inside = true;
+			else
+			{
+				inside = true;
+				for (int s = 0; s < sideCount && inside; ++s)
+				{
+					const auto* plane = Get<const std::byte*>(sides, (static_cast<std::ptrdiff_t>(index) + s) * bsp::BrushSideSize);
+					float d = point[1] * Get<float>(plane, 4);
+					d += point[0] * Get<float>(plane, 0);
+					d += point[2] * Get<float>(plane, 8);
+					d -= Get<float>(plane, 0xc);
+					inside = !(d > 0.0f);
+				}
+			}
+			if (inside)
+				contents |= brushContents;
+		}
+		return contents;
+	}
+
+	std::expected<std::shared_ptr<const world::CollisionPiece>, std::string> IslandPieces::IslandCollision(
+		const world::IslandPlacement& island)
+	{
+		std::shared_ptr<const engine::IslandCollision> collision;
+		if (auto known = loaded_.find(island.map); known != loaded_.end())
+			collision = known->second.lock();
+		if (!collision)
+		{
+			auto path = catalog_.PathOf(island.map);
+			if (!path)
+				return std::unexpected(std::format("{}: {}", island.map, path.error()));
+			auto loaded = engine::IslandCollision::Load(island.map, *path);
+			if (!loaded)
+				return std::unexpected(std::format("{}: {}", island.map, loaded.error()));
+			collision = std::move(*loaded);
+			loaded_[island.map] = collision;
+		}
+		return std::make_shared<IslandPiece>(std::move(collision), island);
+	}
+
+	std::expected<void, std::string> InstallIslandCollision(const CollisionBinary& binary)
+	{
+		auto& state = Current();
+		state.binary = binary;
+		for (auto [target, hook, original] : {
+				 std::tuple{binary.hunkAlloc, reinterpret_cast<void*>(&HunkAllocHook), reinterpret_cast<void**>(&state.originalAlloc)},
+				 std::tuple{binary.hunkAllocName, reinterpret_cast<void*>(&HunkAllocNameHook),
+					 reinterpret_cast<void**>(&state.originalAllocName)},
+				 std::tuple{binary.createDispPhysics, reinterpret_cast<void*>(&CreateDispPhysicsHook),
+					 reinterpret_cast<void**>(&state.originalCreateDispPhysics)},
+			 })
+		{
+			auto detour = Detour::Create(reinterpret_cast<void*>(target), hook);
+			if (!detour)
+			{
+				state.detours.clear();
+				return std::unexpected(detour.error());
+			}
+			*original = detour->Original<void*>();
+			state.detours.push_back(std::move(*detour));
+		}
+		for (auto& detour : state.detours)
+		{
+			if (auto enabled = detour.Enable(); !enabled)
+			{
+				state.detours.clear();
+				return enabled;
+			}
+		}
+		return {};
+	}
+}

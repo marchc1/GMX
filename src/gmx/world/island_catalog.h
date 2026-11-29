@@ -18,6 +18,16 @@ namespace gmx::world
 	/// Reads only what StockMapBounds needs
 	std::expected<partition::Bounds, std::string> StockMapBoundsOf(const std::filesystem::path& file);
 
+	struct StockMapSky
+	{
+		/// Brushes with sky on a side, by index
+		std::vector<std::uint32_t> brushes;
+		std::uint32_t brushCount = 0;
+	};
+
+	/// The brushes sealing a stock map: any with a sky side
+	std::expected<StockMapSky, std::string> StockMapSkyOf(const std::filesystem::path& file);
+
 	/// Maps in folders, as <folder>/<map>.bsp, first folder first
 	class MapFolderCatalog final : public IslandCatalog
 	{
@@ -25,6 +35,8 @@ namespace gmx::world
 		explicit MapFolderCatalog(std::vector<std::filesystem::path> folders) : folders_(std::move(folders)) {}
 
 		std::expected<partition::Bounds, std::string> BoundsOf(std::string_view map) const override;
+
+		std::expected<std::filesystem::path, std::string> PathOf(std::string_view map) const;
 
 	private:
 		std::vector<std::filesystem::path> folders_;

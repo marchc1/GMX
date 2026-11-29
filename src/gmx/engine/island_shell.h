@@ -2,8 +2,10 @@
 
 #include "gmx/world/world.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <span>
 #include <string>
 
 // A map placed in an open world drops the sky brushes that seal it: they're only there because vbsp needs a sealed
@@ -24,6 +26,25 @@ namespace gmx::engine
 	};
 
 	void SetCollisionArrays(const CollisionArrays& arrays);
+
+	/// One map's collision arrays
+	struct ShellArrays
+	{
+		std::byte* leafs = nullptr;
+		std::uint32_t leafCount = 0;
+		const std::uint16_t* leafBrushes = nullptr;
+		std::byte* brushes = nullptr;
+		std::uint32_t brushCount = 0;
+	};
+
+	struct ShellOpened
+	{
+		std::size_t brushes = 0;
+		int leaves = 0;
+	};
+
+	/// Empties the sky brushes and gives the leaves that held them their other brushes' contents
+	std::expected<ShellOpened, std::string> OpenShell(const ShellArrays& arrays, std::span<const std::uint32_t> skyBrushes);
 
 	/// Opens the shell of the map the world belongs to, once per loaded map
 	void OpenIslandShell(const world::World& world);
