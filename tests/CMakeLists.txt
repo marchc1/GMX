@@ -27,6 +27,7 @@ add_executable(gmx_tests
 	vphysics/broadphase_tests.cpp
 	vphysics/constraint_frames_tests.cpp
 	vphysics/fast_impact_tests.cpp
+	world/brush_faces_tests.cpp
 	world/chunk_table_tests.cpp
 	world/generator_tests.cpp
 	world/island_mesh_tests.cpp
