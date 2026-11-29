@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <unordered_set>
 
 namespace gmx::world
@@ -30,8 +31,9 @@ namespace gmx::world
 		auto chunk = std::make_shared<LoadedChunk>();
 		chunk->key = key;
 		chunk->level = LoadLevel::Full;
-		for (const auto& layer : generated.layers)
+		for (auto& layer : generated.layers)
 		{
+			std::ranges::move(layer.brushes, std::back_inserter(chunk->brushes));
 			for (const auto& island : layer.islands)
 			{
 				if (failed_.contains(island.id))

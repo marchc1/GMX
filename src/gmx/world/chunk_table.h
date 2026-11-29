@@ -49,6 +49,8 @@ namespace gmx::world
 		ChunkKey key;
 		LoadLevel level = LoadLevel::None;
 		std::vector<std::shared_ptr<const CollisionPiece>> collision;
+		/// Every layer's, in world space
+		std::vector<Brush> brushes;
 	};
 
 	/// What's loaded at one moment. Never changes once made, so traces on any thread can hold one
