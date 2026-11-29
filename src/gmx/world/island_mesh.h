@@ -13,9 +13,9 @@ namespace gmxbsp
 	struct Map;
 }
 
-// What GMX draws of an island: its world faces as triangle batches, one material and one lightmap page each, with the
-// vis clusters they're in, and the lightmap pages packed from the map's baked lighting. In the island's own
-// coordinates. Displacements, water and the 3D skybox's faces aren't in it
+// What GMX draws of an island: its world faces and displacements as triangle batches, one material and one lightmap
+// page each, with the vis clusters they're in, and the lightmap pages packed from the map's baked lighting. In the
+// island's own coordinates. Water and the 3D skybox's faces aren't in it
 
 namespace gmx::world
 {

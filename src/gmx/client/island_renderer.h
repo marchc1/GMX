@@ -15,7 +15,7 @@
 // each texture's average colour in the baked light.
 // Placements and batches outside the view's frustum are skipped. No vis. Opaque placements are drawn nearest first, the
 // translucent faces after them, the farthest placement first.
-// Not drawn yet: island displacements, water, decals and overlays.
+// Not drawn yet: island water, decals and overlays.
 // -gmx_island_stats logs per frame averages every few seconds (draws, binds, cities in view, time drawing and
 // updating). -gmx_no_island_draw loads islands without drawing them
 

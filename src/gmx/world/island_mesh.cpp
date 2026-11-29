@@ -5,6 +5,7 @@
 #include "gmxbsplib.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cctype>
 #include <cstring>
@@ -25,6 +26,7 @@ namespace gmx::world
 		constexpr int LightingLump = 8;
 		constexpr int SurfedgesLump = 13;
 		constexpr int VertNormalsLump = 30;
+		constexpr int DispVertsLump = 33;
 		constexpr int TexdataStringDataLump = 43;
 		constexpr int TexdataStringTableLump = 44;
 		constexpr int LightingHdrLump = 53;
@@ -32,6 +34,8 @@ namespace gmx::world
 		constexpr std::size_t TexdataSize = 32;
 		constexpr std::size_t TexdataName = 12;
 		constexpr std::size_t TexdataReflectivity = 0;
+		/// CDispVert: the offset's direction, its length, and the blend alpha (0 to 255)
+		constexpr std::size_t DispVertSize = 20;
 
 		constexpr std::int32_t SurfSky2d = 0x2;
 		constexpr std::int32_t SurfSky = 0x4;
@@ -174,6 +178,77 @@ namespace gmx::world
 			bool bumped;
 			bool lit;
 		};
+
+		/// A face's points in its edges' order
+		std::vector<math::Vector3d> FacePoints(const gmxbsp::Map& map, const gmxbsp::Face& face, const gmxbsp::Bytes& surfedges)
+		{
+			std::vector<math::Vector3d> points;
+			for (int e = 0; e < face.numedges; ++e)
+			{
+				auto edge = At<std::int32_t>(surfedges, static_cast<std::size_t>(face.firstedge + e) * 4);
+				const auto& record = map.edges[static_cast<std::size_t>(std::abs(edge))];
+				const auto& p = map.vertexes[static_cast<std::size_t>(edge >= 0 ? record.v[0] : record.v[1])].point;
+				points.push_back({p[0], p[1], p[2]});
+			}
+			return points;
+		}
+
+		/// A displacement's base quad as CCoreDispSurface has it: from the corner nearest its start position
+		/// (FindSurfPointStartIndex, AdjustSurfPointData)
+		std::array<math::Vector3d, 4> DisplacementCorners(const std::vector<math::Vector3d>& points, const gmxbsp::DispInfo& disp)
+		{
+			math::Vector3d start{disp.startPosition[0], disp.startPosition[1], disp.startPosition[2]};
+			std::size_t first = 0;
+			double nearest = 1e300;
+			for (std::size_t i = 0; i < 4; ++i)
+			{
+				auto d = points[i] - start;
+				if (auto distance = math::Dot(d, d); distance < nearest)
+				{
+					nearest = distance;
+					first = i;
+				}
+			}
+			return {points[first], points[(first + 1) % 4], points[(first + 2) % 4], points[(first + 3) % 4]};
+		}
+
+		/// CCoreDispInfo::CalcNormalFromEdges: the average normal of the triangles around a vertex. grid[column * size + row]
+		math::Vector3d DisplacementNormal(const std::vector<math::Vector3d>& grid, int size, int row, int column)
+		{
+			auto at = [&](int c, int r) -> const math::Vector3d& { return grid[static_cast<std::size_t>(c * size + r)]; };
+			math::Vector3d sum{};
+			int count = 0;
+			// the normal of from, a, b: (b - from) x (a - from)
+			auto add = [&](const math::Vector3d& from, const math::Vector3d& a, const math::Vector3d& b) {
+				sum += math::Normalized(math::Cross(b - from, a - from));
+				++count;
+			};
+			bool left = row > 0;
+			bool right = row < size - 1;
+			bool down = column > 0;
+			bool up = column < size - 1;
+			if (right && up)
+			{
+				add(at(column, row), at(column + 1, row), at(column, row + 1));
+				add(at(column, row + 1), at(column + 1, row), at(column + 1, row + 1));
+			}
+			if (left && up)
+			{
+				add(at(column, row - 1), at(column + 1, row - 1), at(column, row));
+				add(at(column, row), at(column + 1, row - 1), at(column + 1, row));
+			}
+			if (left && down)
+			{
+				add(at(column - 1, row - 1), at(column, row - 1), at(column - 1, row));
+				add(at(column - 1, row), at(column, row - 1), at(column, row));
+			}
+			if (right && down)
+			{
+				add(at(column - 1, row), at(column, row), at(column - 1, row + 1));
+				add(at(column - 1, row + 1), at(column, row), at(column, row + 1));
+			}
+			return count > 0 ? sum * (1.0 / count) : math::Vector3d{0.0, 0.0, 1.0};
+		}
 	}
 
 	std::expected<IslandMesh, std::string> BuildIslandMesh(const gmxbsp::Map& map, const IslandMeshOptions& options)
@@ -217,8 +292,24 @@ namespace gmx::world
 		for (auto i = static_cast<std::size_t>(world.firstface); i < static_cast<std::size_t>(world.firstface + world.numfaces) && i < faces.size(); ++i)
 		{
 			const auto& face = faces[i];
-			if (face.texinfo < 0 || static_cast<std::size_t>(face.texinfo) >= map.texinfo.size() || face.dispinfo >= 0 || face.numedges < 3)
+			if (face.texinfo < 0 || static_cast<std::size_t>(face.texinfo) >= map.texinfo.size() || face.numedges < 3)
 				continue;
+			if (face.dispinfo >= 0)
+			{
+				if (static_cast<std::size_t>(face.dispinfo) >= map.dispInfo.size() || face.numedges != 4)
+					continue;
+				// leaves don't list displacements: the leaf at its middle
+				math::Vector3d middle{};
+				for (const auto& point : FacePoints(map, face, surfedges))
+					middle += point * 0.25;
+				auto leaf = LeafAt(map, middle);
+				if (leaf >= 0 && static_cast<std::size_t>(leaf) < map.leafs.size())
+				{
+					if (map.leafs[leaf].cluster >= 0)
+						clusters[i].insert(map.leafs[leaf].cluster);
+					outsideSkybox[i] = map.leafs[leaf].area != skybox || skybox < 0;
+				}
+			}
 			const auto& info = map.texinfo[face.texinfo];
 			if ((info.flags & NotDrawn) || !outsideSkybox[i])
 				continue;
@@ -339,6 +430,97 @@ namespace gmx::world
 			auto tAxis = math::Normalized({texinfo.textureVecs[1][0], texinfo.textureVecs[1][1], texinfo.textureVecs[1][2]});
 			bool backwards = math::Dot(math::Vector3d(planeNormal), math::Cross(sAxis, tAxis)) > 0.0;
 			auto start = static_cast<std::uint16_t>(batch.vertices.size());
+			auto basis = [&](IslandVertex& vertex) {
+				// TangentSpaceComputeBasis
+				math::Vector3d normal(vertex.normal);
+				auto tangentS = math::Normalized(math::Cross(normal, tAxis));
+				auto tangentT = math::Normalized(math::Cross(tangentS, normal));
+				vertex.tangentS = Narrow(backwards ? -tangentS : tangentS);
+				vertex.tangentT = Narrow(tangentT);
+			};
+			auto grow = [&](const math::Vector3d& p) {
+				for (std::size_t axis = 0; axis < 3; ++axis)
+				{
+					batch.bounds.min[axis] = std::min(batch.bounds.min[axis], p[axis]);
+					batch.bounds.max[axis] = std::max(batch.bounds.max[axis], p[axis]);
+				}
+			};
+
+			if (face.dispinfo >= 0)
+			{
+				// CCoreDispInfo: a grid over the base quad, each vertex pushed out by its offset. The texture coordinates
+				// are the flat grid's and the lightmap stretches over the whole grid (CalcLuxelCoords, CalcDispSurfCoords)
+				const auto& disp = map.dispInfo[static_cast<std::size_t>(face.dispinfo)];
+				const auto& verts = map.stock[DispVertsLump].data;
+				int size = (1 << std::clamp(disp.power, 0, 4)) + 1;
+				auto firstVert = static_cast<std::size_t>(std::max(disp.dispVertStart, 0));
+				if ((firstVert + static_cast<std::size_t>(size * size)) * DispVertSize > verts.size())
+					continue;
+				auto corners = DisplacementCorners(FacePoints(map, face, surfedges), disp);
+				double step = 1.0 / (size - 1);
+				std::vector<math::Vector3d> flat(static_cast<std::size_t>(size * size));
+				std::vector<math::Vector3d> grid(flat.size());
+				for (int i = 0; i < size; ++i)
+				{
+					auto left = corners[0] + (corners[1] - corners[0]) * (i * step);
+					auto right = corners[3] + (corners[2] - corners[3]) * (i * step);
+					for (int j = 0; j < size; ++j)
+					{
+						auto n = static_cast<std::size_t>(i * size + j);
+						auto offset = (firstVert + n) * DispVertSize;
+						math::Vector3d direction{At<float>(verts, offset), At<float>(verts, offset + 4), At<float>(verts, offset + 8)};
+						flat[n] = left + (right - left) * (j * step);
+						grid[n] = flat[n] + direction * At<float>(verts, offset + 12);
+					}
+				}
+				for (int i = 0; i < size; ++i)
+				{
+					for (int j = 0; j < size; ++j)
+					{
+						auto n = static_cast<std::size_t>(i * size + j);
+						IslandVertex vertex;
+						vertex.position = Narrow(grid[n]);
+						vertex.normal = Narrow(math::Normalized(DisplacementNormal(grid, size, j, i)));
+						basis(vertex);
+						for (int axis = 0; axis < 2; ++axis)
+						{
+							const auto* t = texinfo.textureVecs[axis];
+							vertex.base[axis] = static_cast<float>(flat[n].x * t[0] + flat[n].y * t[1] + flat[n].z * t[2] + t[3]);
+						}
+						if (page >= 0)
+						{
+							double luxel[2] = {0.5 + face.lightmapSize[0] * j * step, 0.5 + face.lightmapSize[1] * i * step};
+							vertex.lightmap[0] = static_cast<float>((offsetX + luxel[0]) / pageWidth);
+							vertex.lightmap[1] = static_cast<float>((offsetY + luxel[1]) / pageHeight);
+							vertex.bumpOffset = static_cast<float>(face.lightmapSize[0] + 1) / static_cast<float>(pageWidth);
+						}
+						else
+						{
+							vertex.lightmap[0] = 0.5f;
+							vertex.lightmap[1] = 0.5f;
+						}
+						auto alpha = std::clamp(std::lround(At<float>(verts, (firstVert + n) * DispVertSize + 16)), 0l, 255l);
+						vertex.color = (static_cast<std::uint32_t>(alpha) << 24) | 0xffffffu;
+						grow(grid[n]);
+						batch.vertices.push_back(vertex);
+					}
+				}
+				// GenerateCollisionSurface's triangles: the diagonal flips with the index's parity
+				for (int i = 0; i < size - 1; ++i)
+				{
+					for (int j = 0; j < size - 1; ++j)
+					{
+						int n = i * size + j;
+						auto quad = n % 2 == 1 ? std::array<int, 6>{n, n + size, n + 1, n + 1, n + size, n + size + 1}
+											   : std::array<int, 6>{n, n + size, n + size + 1, n, n + size + 1, n + 1};
+						for (auto index : quad)
+							batch.indices.push_back(static_cast<std::uint16_t>(start + index));
+					}
+				}
+				++mesh.faces;
+				continue;
+			}
+
 			for (int e = 0; e < face.numedges; ++e)
 			{
 				auto edge = At<std::int32_t>(surfedges, static_cast<std::size_t>(face.firstedge + e) * 4);
@@ -355,12 +537,7 @@ namespace gmx::world
 					if ((n + 1) * 12 <= vertNormals.size())
 						vertex.normal = {At<float>(vertNormals, n * 12), At<float>(vertNormals, n * 12 + 4), At<float>(vertNormals, n * 12 + 8)};
 				}
-				// TangentSpaceComputeBasis
-				math::Vector3d normal(vertex.normal);
-				auto tangentS = math::Normalized(math::Cross(normal, tAxis));
-				auto tangentT = math::Normalized(math::Cross(tangentS, normal));
-				vertex.tangentS = Narrow(backwards ? -tangentS : tangentS);
-				vertex.tangentT = Narrow(tangentT);
+				basis(vertex);
 				for (int axis = 0; axis < 2; ++axis)
 				{
 					const auto* t = texinfo.textureVecs[axis];
@@ -382,11 +559,7 @@ namespace gmx::world
 					vertex.lightmap[0] = 0.5f;
 					vertex.lightmap[1] = 0.5f;
 				}
-				for (std::size_t axis = 0; axis < 3; ++axis)
-				{
-					batch.bounds.min[axis] = std::min(batch.bounds.min[axis], p[axis]);
-					batch.bounds.max[axis] = std::max(batch.bounds.max[axis], p[axis]);
-				}
+				grow({p[0], p[1], p[2]});
 				batch.vertices.push_back(vertex);
 			}
 			// a convex polygon: a fan
