@@ -149,6 +149,9 @@ namespace gmx::platform
 		if (installed.exchange(true))
 			return std::unexpected("watchpoints are already installed");
 
+		// hits the last set recorded and nobody took
+		state.read = state.written.load();
+		state.dropped = 0;
 		state.thread = GetCurrentThreadId();
 		state.handler = AddVectoredExceptionHandler(1, &OnException);
 		if (!state.handler)
