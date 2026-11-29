@@ -21,6 +21,7 @@
 #include <optional>
 #include <unordered_map>
 #include <vector>
+#include <windows.h>
 
 namespace gmx::engine
 {
@@ -44,6 +45,36 @@ namespace gmx::engine
 		constexpr const char* BuildWorldListsPattern = "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 30 0F B6 7C 24 78";
 		constexpr const char* DrawWorldListsPattern = "4C 8B 4C 24 28 48 8B CA 41 8B D0 0F 28 D3 E9";
 
+		// R_RecursiveWorldNode (0x1800f7210 in 2026.09.17) culling a node: R_CullNode(&g_Frustum, node, &clipFlags)
+		constexpr const char* FrustumPattern = "4C 8D 84 24 80 00 00 00 48 8B D3 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 0F 85";
+		constexpr std::size_t FrustumDisplacement = 14;
+		// Frustum_t: six cplane_t, each its normal then its distance
+		constexpr int FrustumPlanes = 6;
+		constexpr std::ptrdiff_t PlaneSize = 0x14;
+		constexpr std::ptrdiff_t PlaneDistance = 0xC;
+
+		// IMaterialSystem::GetRenderContext; IMatRenderContext's AddRef, Release, MatrixMode, PushMatrix, PopMatrix,
+		// Translate (R_DrawWorldLists uses them, 0x1800fdc90 in 2026.09.17)
+		constexpr const char* MaterialSystemVersion = "VMaterialSystem080";
+		constexpr int GetRenderContextSlot = 98;
+		constexpr int AddRefSlot = 0;
+		constexpr int ReleaseSlot = 1;
+		constexpr int MatrixModeSlot = 18;
+		constexpr int PushMatrixSlot = 19;
+		constexpr int PopMatrixSlot = 20;
+		constexpr int TranslateSlot = 34;
+		constexpr int MaterialModel = 10;
+
+		// Map_VisSetup(worldmodel, count, origins, forceNoVis, flags) (0x1801e9b70 in 2026.09.17), and in it the loop over
+		// the origins: CM_PointLeafnum(origin), then its contents and cluster
+		constexpr const char* VisSetupPattern = "44 88 4C 24 20 56 41 54 41 55 41 56 41 57 48 83 EC 20 4C 8B 74 24 70 B8";
+		constexpr const char* VisSetupLeafPattern = "48 63 C6 48 8D 0C 40 49 8D 0C 8F E8";
+		constexpr std::size_t VisSetupReach = 0x100;
+
+		// CVRenderView::GetVisibleFogVolume(eye, info), forwarding to the renderer's (0x1800f6a40 in 2026.09.17)
+		constexpr int GetVisibleFogVolumeSlot = 10;
+		constexpr const char* GetVisibleFogVolumePattern = "48 8B CA 49 8B D0 E9";
+
 		// CEngineClient::IsSkyboxVisibleFromPoint
 		constexpr int SkyboxVisibleSlot = 92;
 		constexpr const char* SkyboxVisiblePattern = "48 83 EC 28 48 8B 05 ?? ?? ?? ?? 80 78 49 01 74 ?? 48 8B CA E8";
@@ -61,8 +92,7 @@ namespace gmx::engine
 		constexpr std::ptrdiff_t RayExtents = 0x30;
 		constexpr std::size_t RaySize = 0x50;
 
-		// DRAWWORLDLISTS_DRAW_SKYBOX, and R_DrawWorldLists drawing the sky with it only if the list saw sky
-		constexpr unsigned long DrawSkybox = 0x10;
+		// R_DrawWorldLists drawing the sky with DRAWWORLDLISTS_DRAW_SKYBOX only if the list saw sky
 		constexpr const char* SkyVisiblePattern = "41 F6 C6 10 0F 84 ?? ?? ?? ?? 41 80 BC 24 ?? ?? ?? ?? 00";
 		constexpr std::size_t SkyVisibleDisplacement = 14;
 
@@ -97,6 +127,13 @@ namespace gmx::engine
 			SkyboxVisibleFn skyboxVisible = nullptr;
 			InitFn init = nullptr;
 			PointContentsFn pointContents = nullptr;
+			/// g_Frustum, what the world's nodes are culled against
+			std::byte* frustum = nullptr;
+			std::atomic<void*> materials = nullptr;
+			using FogVolumeFn = void (*)(const float* eye, void* info);
+			using VisSetupFn = void (*)(void* world, int count, const float* origins, bool forceNoVis, unsigned* flags);
+			VisSetupFn visSetup = nullptr;
+			FogVolumeFn fogVolume = nullptr;
 			/// CWorldRenderList: whether sky is in view
 			std::ptrdiff_t skyVisible = 0;
 			/// The open leaf, -1 until found for this map
@@ -197,6 +234,10 @@ namespace gmx::engine
 			return enumerate(enumerator, leaf, context);
 		}
 
+		/// While the view's own leaf is asked for (what it sees, the world's lists, the water): the view is where it is, which
+		/// outside the map is solid, as in stock. The open leaf is somewhere inside the map, with its own water and view
+		thread_local bool stockLeaves = false;
+
 		int PointLeafHook(const float* point)
 		{
 			auto& state = Current();
@@ -204,7 +245,7 @@ namespace gmx::engine
 			if (!frame)
 				return state.pointLeaf(point);
 			auto world = DoubleAt(point) + *frame;
-			if (InOpenSpace(world))
+			if (!stockLeaves && InOpenSpace(world))
 			{
 				if (int leaf = OpenLeaf(); leaf >= 0)
 					return leaf;
@@ -297,13 +338,67 @@ namespace gmx::engine
 			std::memcpy(base + offset, &value, sizeof(T));
 		}
 
+		float* ViewOriginOf(void* self)
+		{
+			using ViewOriginFn = const float* (*)(void* self);
+			return const_cast<float*>((*reinterpret_cast<ViewOriginFn**>(self))[ViewOriginSlot](self));
+		}
+
+		/// The view's origin and g_Frustum in world space for as long as it lives, as the map's surfaces are
+		class WorldView
+		{
+		public:
+			WorldView(float* view, std::byte* frustum, const math::Vector3d& frame) : view_(view), frustum_(frustum)
+			{
+				std::memcpy(savedView_.data(), view_, sizeof(savedView_));
+				auto moved = mirror::Narrow(DoubleAt(view_) + frame);
+				std::memcpy(view_, &moved, sizeof(moved));
+				for (int i = 0; frustum_ && i < FrustumPlanes; ++i)
+				{
+					auto* plane = frustum_ + i * PlaneSize;
+					savedDistances_[i] = Get<float>(plane, PlaneDistance);
+					Put(plane, PlaneDistance, static_cast<float>(savedDistances_[i] + math::Dot(DoubleAt(reinterpret_cast<const float*>(plane)), frame)));
+				}
+			}
+
+			~WorldView()
+			{
+				std::memcpy(view_, savedView_.data(), sizeof(savedView_));
+				for (int i = 0; frustum_ && i < FrustumPlanes; ++i)
+					Put(frustum_ + i * PlaneSize, PlaneDistance, savedDistances_[i]);
+			}
+
+			WorldView(const WorldView&) = delete;
+			WorldView& operator=(const WorldView&) = delete;
+
+		private:
+			float* view_;
+			std::byte* frustum_;
+			std::array<float, 3> savedView_{};
+			std::array<float, FrustumPlanes> savedDistances_{};
+		};
+
 		void BuildWorldListsHook(void* self, void* list, std::byte* info, int forceViewLeaf, const void* visData, bool shadowDepth,
 			float* waterHeight)
 		{
 			auto& state = Current();
-			state.buildWorldLists(self, list, info, forceViewLeaf, visData, shadowDepth, waterHeight);
 			auto frame = ClientFrame();
-			if (!frame || !info)
+			if (!frame)
+				return state.buildWorldLists(self, list, info, forceViewLeaf, visData, shadowDepth, waterHeight);
+			auto* view = ViewOriginOf(self);
+			bool moved = !IsZero(*frame);
+			bool outside = InOpenSpace(DoubleAt(view) + *frame);
+			stockLeaves = true;
+			if (moved)
+			{
+				WorldView world(view, state.frustum, *frame);
+				QueryFrame absolute(math::Vector3d{});
+				state.buildWorldLists(self, list, info, forceViewLeaf, visData, shadowDepth, waterHeight);
+			}
+			else
+				state.buildWorldLists(self, list, info, forceViewLeaf, visData, shadowDepth, waterHeight);
+			stockLeaves = false;
+			if (!info)
 				return;
 			int open = OpenLeaf();
 			if (open < 0)
@@ -312,30 +407,19 @@ namespace gmx::engine
 			int count = Get<int>(info, InfoLeafCount);
 			auto* leaves = Get<const std::uint16_t*>(info, InfoLeaves);
 			auto* fog = Get<const std::int16_t*>(info, InfoLeafFog);
-			bool far = !IsZero(*frame);
-			if (!far)
-			{
-				// from inside a stock map it's stock, the 3D skybox's view included: that one is always inside.
-				// A GMX world's island is open all around, so what's out there is in view from inside it too
-				using ViewOriginFn = const float* (*)(void* self);
-				auto view = DoubleAt((*reinterpret_cast<ViewOriginFn**>(self))[ViewOriginSlot](self));
-				if (!world::CurrentWorld() && !InOpenSpace(view))
-					return;
-				if (std::find(leaves, leaves + count, static_cast<std::uint16_t>(open)) != leaves + count)
-					return;
-			}
+			// from inside a stock map it's stock, the 3D skybox's view included: that one is always inside.
+			// A GMX world's island is open all around, so what's out there is in view from inside it too
+			if (!moved && !outside && !world::CurrentWorld())
+				return;
+			if (std::find(leaves, leaves + count, static_cast<std::uint16_t>(open)) != leaves + count)
+				return;
 
 			std::scoped_lock lock(state.mutex);
 			auto& buffers = state.lists[info];
 			auto& newLeaves = buffers.leaves;
 			auto& newFog = buffers.fog;
-			newLeaves.clear();
-			newFog.clear();
-			if (!far)
-			{
-				newLeaves.assign(leaves, leaves + count);
-				newFog.assign(fog, fog + count);
-			}
+			newLeaves.assign(leaves, leaves + count);
+			newFog.assign(fog, fog + count);
 			newLeaves.push_back(static_cast<std::uint16_t>(open));
 			newFog.push_back(-1);
 			Put<int>(info, InfoLeafCount, static_cast<int>(newLeaves.size()));
@@ -343,23 +427,76 @@ namespace gmx::engine
 			Put(info, InfoLeafFog, newFog.data());
 		}
 
+		/// The material system's render context, AddRef'd. Null before the material system is up
+		void* RenderContext()
+		{
+			auto& state = Current();
+			auto* materials = state.materials.load();
+			if (!materials)
+			{
+				using CreateInterfaceFn = void* (*)(const char* name, int* code);
+				auto* module = GetModuleHandleA("materialsystem.dll");
+				auto create = module ? reinterpret_cast<CreateInterfaceFn>(GetProcAddress(module, "CreateInterface")) : nullptr;
+				materials = create ? create(MaterialSystemVersion, nullptr) : nullptr;
+				state.materials = materials;
+			}
+			if (!materials)
+				return nullptr;
+			using GetRenderContextFn = void* (*)(void* self);
+			auto* context = (*reinterpret_cast<GetRenderContextFn**>(materials))[GetRenderContextSlot](materials);
+			if (context)
+			{
+				using AddRefFn = int (*)(void* self);
+				(*reinterpret_cast<AddRefFn**>(context))[AddRefSlot](context);
+			}
+			return context;
+		}
+
 		void DrawWorldListsHook(void* self, void* list, unsigned long flags, float waterZAdjust, std::uintptr_t extra)
 		{
 			auto& state = Current();
 			auto frame = ClientFrame();
-			bool far = frame && !IsZero(*frame);
-			if (far)
-				flags &= DrawSkybox;
+			bool moved = frame && !IsZero(*frame);
 			// it's the map's surfaces that say whether sky is in view, and there are none out here
-			bool open = far;
-			if (frame && !far)
-			{
-				using ViewOriginFn = const float* (*)(void* self);
-				open = InOpenSpace(DoubleAt((*reinterpret_cast<ViewOriginFn**>(self))[ViewOriginSlot](self)));
-			}
+			bool open = frame && InOpenSpace(DoubleAt(ViewOriginOf(self)) + *frame);
 			if (open && list && state.skyVisible)
 				*(static_cast<std::byte*>(list) + state.skyVisible) = std::byte{1};
+			auto* context = moved ? RenderContext() : nullptr;
+			if (!context)
+				return state.drawWorldLists(self, list, flags, waterZAdjust, extra);
+
+			// the map's surfaces are in world space, the view in the frame's
+			using ModeFn = void (*)(void* self, int mode);
+			using MatrixFn = void (*)(void* self);
+			using TranslateFn = void (*)(void* self, float x, float y, float z);
+			auto vtable = *reinterpret_cast<void***>(context);
+			auto offset = mirror::Narrow(-*frame);
+			reinterpret_cast<ModeFn>(vtable[MatrixModeSlot])(context, MaterialModel);
+			reinterpret_cast<MatrixFn>(vtable[PushMatrixSlot])(context);
+			reinterpret_cast<TranslateFn>(vtable[TranslateSlot])(context, offset.x, offset.y, offset.z);
 			state.drawWorldLists(self, list, flags, waterZAdjust, extra);
+			reinterpret_cast<ModeFn>(vtable[MatrixModeSlot])(context, MaterialModel);
+			reinterpret_cast<MatrixFn>(vtable[PopMatrixSlot])(context);
+			using ReleaseFn = int (*)(void* self);
+			reinterpret_cast<ReleaseFn>(vtable[ReleaseSlot])(context);
+		}
+
+		/// What the view sees of the map: the leaves its origins are really in decide
+		void VisSetupHook(void* world, int count, const float* origins, bool forceNoVis, unsigned* flags)
+		{
+			auto& state = Current();
+			stockLeaves = true;
+			state.visSetup(world, count, origins, forceNoVis, flags);
+			stockLeaves = false;
+		}
+
+		/// Which water the view is in or sees: the leaf it's really in decides
+		void FogVolumeHook(const float* eye, void* info)
+		{
+			auto& state = Current();
+			stockLeaves = true;
+			state.fogVolume(eye, info);
+			stockLeaves = false;
 		}
 
 		int SkyboxVisibleHook(void* self, const float* point)
@@ -437,6 +574,27 @@ namespace gmx::engine
 		sites.buildWorldLists = *build;
 		sites.drawWorldLists = *draw;
 
+		auto visSetup = Signature::Parse(VisSetupPattern);
+		auto visLeaf = Signature::Parse(VisSetupLeafPattern);
+		if (!visSetup || !visLeaf)
+			return std::unexpected("Map_VisSetup signatures don't parse");
+		auto visAt = visSetup->FindUnique(image.code);
+		if (!visAt)
+			return std::unexpected(std::format("Map_VisSetup: {}", visAt.error()));
+		auto code = reinterpret_cast<std::uintptr_t>(image.code.data());
+		auto leafAt = visLeaf->FindUnique({image.code.data() + *visAt, VisSetupReach});
+		if (!leafAt || CallTarget(code + *visAt + *leafAt + visLeaf->Size() - 1).value_or(0) != sites.pointLeaf)
+			return std::unexpected("Map_VisSetup doesn't look up its origins' leaves as expected");
+		sites.visSetup = code + *visAt;
+
+		auto renderView = platform::FindVTable(image, "CVRenderView");
+		if (!renderView)
+			return std::unexpected(renderView.error());
+		auto fogForward = Slot(*renderView, GetVisibleFogVolumeSlot, GetVisibleFogVolumePattern, "CVRenderView::GetVisibleFogVolume");
+		if (!fogForward)
+			return std::unexpected(fogForward.error());
+		sites.fogVolume = RelativeTarget(*fogForward + Signature::Parse(GetVisibleFogVolumePattern)->Size());
+
 		auto client = platform::FindVTable(image, "CEngineClient");
 		if (!client)
 			return std::unexpected(client.error());
@@ -462,6 +620,14 @@ namespace gmx::engine
 		if (!sky)
 			return std::unexpected(std::format("R_DrawWorldLists' sky test: {}", sky.error()));
 		sites.skyVisible = ReadAt<std::int32_t>(reinterpret_cast<std::uintptr_t>(image.code.data()) + *sky + SkyVisibleDisplacement);
+
+		auto frustumPattern = Signature::Parse(FrustumPattern);
+		if (!frustumPattern)
+			return std::unexpected(frustumPattern.error());
+		auto frustum = frustumPattern->FindUnique(image.code);
+		if (!frustum)
+			return std::unexpected(std::format("R_RecursiveWorldNode's frustum: {}", frustum.error()));
+		sites.frustum = RelativeTarget(reinterpret_cast<std::uintptr_t>(image.code.data()) + *frustum + FrustumDisplacement);
 		return sites;
 	}
 
@@ -472,6 +638,7 @@ namespace gmx::engine
 			return std::unexpected(sites.error());
 		auto& state = Current();
 		state.skyVisible = sites->skyVisible;
+		state.frustum = reinterpret_cast<std::byte*>(sites->frustum);
 		// through the trace patch's hook, which leaves a thread frame at the origin alone
 		state.pointContents = reinterpret_cast<PointContentsFn>(sites->pointContents);
 
@@ -491,6 +658,8 @@ namespace gmx::engine
 				 hook(sites->buildWorldLists, reinterpret_cast<void*>(&BuildWorldListsHook), reinterpret_cast<void**>(&state.buildWorldLists)),
 				 hook(sites->drawWorldLists, reinterpret_cast<void*>(&DrawWorldListsHook), reinterpret_cast<void**>(&state.drawWorldLists)),
 				 hook(sites->skyboxVisible, reinterpret_cast<void*>(&SkyboxVisibleHook), reinterpret_cast<void**>(&state.skyboxVisible)),
+				 hook(sites->fogVolume, reinterpret_cast<void*>(&FogVolumeHook), reinterpret_cast<void**>(&state.fogVolume)),
+				 hook(sites->visSetup, reinterpret_cast<void*>(&VisSetupHook), reinterpret_cast<void**>(&state.visSetup)),
 				 hook(sites->partitionInit, reinterpret_cast<void*>(&InitHook), reinterpret_cast<void**>(&state.init)),
 			 })
 		{

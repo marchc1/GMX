@@ -1,6 +1,5 @@
 #include "gmx/client/ground_renderer.h"
 
-#include "gmx/engine/double_queries.h"
 #include "gmx/log.h"
 #include "gmx/lua/lua_calls_patch.h"
 #include "gmx/lua/userdata.h"
@@ -270,11 +269,9 @@ return ground
 		auto camera = Camera(api, L);
 		if (!surface || !camera)
 			return;
-		auto frame = engine::ClientFrame().value_or(math::Vector3d{});
-		// the island is only drawn while the frame is at the origin, and then its own ground is there
-		bool islandDrawn = frame.x == 0.0 && frame.y == 0.0 && frame.z == 0.0;
+		// the island has its own ground
 		const auto& island = world->interior;
-		Rect hole = islandDrawn ? Rect{island.min.x, island.min.y, island.max.x, island.max.y} : Rect{0.0, 0.0, 0.0, 0.0};
+		Rect hole{island.min.x, island.min.y, island.max.x, island.max.y};
 		auto pieces = Pieces(*camera, hole);
 
 		// texture coordinates stay small near the camera: whole periods come off, the same for every piece

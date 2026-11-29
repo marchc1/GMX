@@ -11,7 +11,10 @@
 // over it, which far renderables go into and get their light and fog from.
 // From inside a stock map it's stock. From outside, or anywhere on a GMX world, the open leaf is drawn too, and the 3D
 // skybox is drawn as the 2D one. On a GMX world, past the island's sky walls is out there too.
-// A frame away from the origin is far from the map: the map's surfaces and leaves aren't drawn there, only the sky
+// What the view sees, the map's own lists and the water it sees are worked out with the view in the leaf it's really
+// in: outside the map that's solid, as in stock, so all of the map is in view and there's no water.
+// With the frame away from the origin, the map's surfaces are still in world space: its lists are built with the view
+// and the frustum moved out by the frame, and drawn moved back by it
 
 namespace gmx::engine
 {
@@ -28,12 +31,18 @@ namespace gmx::engine
 		std::uintptr_t drawWorldLists = 0;
 		/// CEngineClient::IsSkyboxVisibleFromPoint
 		std::uintptr_t skyboxVisible = 0;
+		/// The renderer's GetVisibleFogVolume
+		std::uintptr_t fogVolume = 0;
+		/// Map_VisSetup
+		std::uintptr_t visSetup = 0;
 		/// CSpatialPartition::Init, for the map's bounds
 		std::uintptr_t partitionInit = 0;
 		/// CM_PointContents
 		std::uintptr_t pointContents = 0;
 		/// CWorldRenderList's "sky is in view"
 		std::ptrdiff_t skyVisible = 0;
+		/// g_Frustum
+		std::uintptr_t frustum = 0;
 
 		static std::expected<ClientViewSites, std::string> Locate(const ModuleImage& image);
 	};
