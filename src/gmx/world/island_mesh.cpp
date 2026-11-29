@@ -45,6 +45,7 @@ namespace gmx::world
 		constexpr int BumpedLightmaps = 4;
 		/// Under the 16-bit index limit, with room for a face
 		constexpr std::size_t BatchVertices = 60000;
+		constexpr int MinPageSize = 128;
 
 		template <class T>
 		T At(const gmxbsp::Bytes& bytes, std::size_t offset)
@@ -127,20 +128,20 @@ namespace gmx::world
 		class PagePacker
 		{
 		public:
-			explicit PagePacker(int size) : size_(size) {}
+			PagePacker(int width, int height) : width_(width), height_(height) {}
 
 			/// Page, x, y; nullopt when the block can't fit a page at all
 			std::optional<std::tuple<int, int, int>> Place(int width, int height)
 			{
-				if (width > size_ || height > size_)
+				if (width > width_ || height > height_)
 					return std::nullopt;
-				if (pages_ == 0 || x_ + width > size_)
+				if (pages_ == 0 || x_ + width > width_)
 				{
 					x_ = 0;
 					y_ += row_;
 					row_ = 0;
 				}
-				if (pages_ == 0 || y_ + height > size_)
+				if (pages_ == 0 || y_ + height > height_)
 				{
 					++pages_;
 					x_ = 0;
@@ -156,7 +157,8 @@ namespace gmx::world
 			int Pages() const { return pages_; }
 
 		private:
-			int size_;
+			int width_;
+			int height_;
 			int pages_ = 0;
 			int x_ = 0;
 			int y_ = 0;
@@ -225,29 +227,49 @@ namespace gmx::world
 			drawn.push_back({i, width, face.lightmapSize[1] + 1, bumped, lit});
 		}
 
-		// biggest first packs tighter
+		// tallest first packs rows tighter
 		std::vector<FaceInfo> order = drawn;
-		std::ranges::stable_sort(order, [](const FaceInfo& a, const FaceInfo& b) { return a.height * a.width > b.height * b.width; });
-		PagePacker packer(options.pageSize);
+		std::ranges::stable_sort(order, [](const FaceInfo& a, const FaceInfo& b) {
+			return a.height != b.height ? a.height > b.height : a.width > b.width;
+		});
+		auto pack = [&](int width, int height, std::map<std::size_t, std::tuple<int, int, int>>& placed) -> std::expected<int, std::string> {
+			PagePacker packer(width, height);
+			placed.clear();
+			for (const auto& face : order)
+			{
+				if (!face.lit)
+					continue;
+				auto at = packer.Place(face.width, face.height);
+				if (!at)
+					return std::unexpected(std::format("face {}'s lightmap ({}x{}) doesn't fit a {}x{} page", face.index, face.width,
+						face.height, width, height));
+				placed.emplace(face.index, *at);
+			}
+			return packer.Pages();
+		};
+		// the smallest page that holds them all, wider before taller; past the largest, as many of those as it takes
+		int pageWidth = MinPageSize;
+		int pageHeight = MinPageSize;
 		std::map<std::size_t, std::tuple<int, int, int>> placed;
-		for (const auto& face : order)
+		auto pages = pack(pageWidth, pageHeight, placed);
+		while ((!pages || *pages > 1) && (pageWidth < options.maxPageSize || pageHeight < options.maxPageSize))
 		{
-			if (!face.lit)
-				continue;
-			auto at = packer.Place(face.width, face.height);
-			if (!at)
-				return std::unexpected(std::format("face {}'s lightmap ({}x{}) doesn't fit a {} page", face.index, face.width,
-					face.height, options.pageSize));
-			placed.emplace(face.index, *at);
+			if (pageWidth <= pageHeight && pageWidth < options.maxPageSize)
+				pageWidth *= 2;
+			else
+				pageHeight *= 2;
+			pages = pack(pageWidth, pageHeight, placed);
 		}
+		if (!pages)
+			return std::unexpected(pages.error());
 
 		IslandMesh mesh;
-		mesh.pages.resize(static_cast<std::size_t>(packer.Pages()));
+		mesh.pages.resize(static_cast<std::size_t>(*pages));
 		for (auto& page : mesh.pages)
 		{
-			page.width = options.pageSize;
-			page.height = options.pageSize;
-			page.texels.assign(static_cast<std::size_t>(options.pageSize) * options.pageSize, {});
+			page.width = pageWidth;
+			page.height = pageHeight;
+			page.texels.assign(static_cast<std::size_t>(pageWidth) * pageHeight, {});
 		}
 
 		// batches by material, page, and the face's first cluster
@@ -290,7 +312,7 @@ namespace gmx::world
 						for (int x = 0; x < w; ++x)
 						{
 							auto sample = static_cast<std::size_t>(face.lightofs) + 4 * static_cast<std::size_t>((m * h + y) * w + x);
-							texels[static_cast<std::size_t>(offsetY + y) * options.pageSize + offsetX + m * w + x] = Sample(lighting, sample);
+							texels[static_cast<std::size_t>(offsetY + y) * pageWidth + offsetX + m * w + x] = Sample(lighting, sample);
 						}
 			}
 
@@ -345,9 +367,9 @@ namespace gmx::world
 					{
 						const auto* l = texinfo.lightmapVecs[axis];
 						double luxel = p[0] * l[0] + p[1] * l[1] + p[2] * l[2] + l[3] - static_cast<double>(face.lightmapMins[axis]) + 0.5;
-						vertex.lightmap[axis] = static_cast<float>(((axis == 0 ? offsetX : offsetY) + luxel) / options.pageSize);
+						vertex.lightmap[axis] = static_cast<float>(((axis == 0 ? offsetX : offsetY) + luxel) / (axis == 0 ? pageWidth : pageHeight));
 					}
-					vertex.bumpOffset = static_cast<float>(face.lightmapSize[0] + 1) / static_cast<float>(options.pageSize);
+					vertex.bumpOffset = static_cast<float>(face.lightmapSize[0] + 1) / static_cast<float>(pageWidth);
 				}
 				else
 				{

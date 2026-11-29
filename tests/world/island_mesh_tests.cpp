@@ -42,7 +42,9 @@ TEST(IslandMesh, BigCityFacesBatchesAndPages)
 		auto mesh = BuildIslandMesh(map, {.hdr = hdr});
 		ASSERT_TRUE(mesh) << mesh.error();
 		EXPECT_GT(mesh->faces, 20000u);
-		EXPECT_FALSE(mesh->pages.empty());
+		ASSERT_EQ(mesh->pages.size(), 1u);
+		EXPECT_LE(mesh->pages[0].width, 4096);
+		EXPECT_LE(mesh->pages[0].height, mesh->pages[0].width);
 		bool lit = false;
 		for (const auto& page : mesh->pages)
 		{
@@ -67,5 +69,24 @@ TEST(IslandMesh, BigCityFacesBatchesAndPages)
 				ASSERT_LT(vertex.position.z, 3137.0f) << batch.material;
 			}
 		}
+	}
+}
+
+TEST(IslandMesh, LightmapsPastTheLargestPageGoOnSeveral)
+{
+	auto path = BigCity();
+	if (!path)
+		GTEST_SKIP() << "GMX_MAPS_DIR isn't set or has no gm_bigcity.bsp";
+	gmxbsp::Map map;
+	std::string error;
+	ASSERT_TRUE(gmxbsp::Load(path->string().c_str(), map, &error, {.skipUnwidened = true})) << error;
+
+	auto mesh = BuildIslandMesh(map, {.maxPageSize = 1024});
+	ASSERT_TRUE(mesh) << mesh.error();
+	EXPECT_GT(mesh->pages.size(), 1u);
+	for (const auto& page : mesh->pages)
+	{
+		EXPECT_EQ(page.width, 1024);
+		EXPECT_EQ(page.height, 1024);
 	}
 }

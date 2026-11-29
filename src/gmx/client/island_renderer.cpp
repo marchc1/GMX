@@ -434,8 +434,9 @@ namespace gmx::client
 				}
 				graphics->batches.push_back(drawn);
 			}
-			Log::Info("island {}: {} faces in {} meshes ({} translucent), {} lightmap pages", map, mesh->faces,
-				graphics->batches.size(), translucent, graphics->pages.size());
+			Log::Info("island {}: {} faces in {} meshes ({} translucent), {} lightmap pages of {}x{}", map, mesh->faces,
+				graphics->batches.size(), translucent, graphics->pages.size(), mesh->pages.empty() ? 0 : mesh->pages[0].width,
+				mesh->pages.empty() ? 0 : mesh->pages[0].height);
 			return graphics;
 		}
 

@@ -66,7 +66,8 @@ namespace gmx::world
 	{
 		/// The HDR lighting lump where the map has one
 		bool hdr = false;
-		int pageSize = 1024;
+		/// Lightmaps go on one page, the smallest power of two that holds them, up to this on a side; past it on several
+		int maxPageSize = 4096;
 		/// A batch per vis cluster too, for drawing with vis; without, a batch per material and page
 		bool splitClusters = true;
 	};
