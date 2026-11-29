@@ -107,12 +107,9 @@ namespace gmx::world
 			return -1;
 		}
 
-		math::Vector3f Normalized(const double* v)
+		math::Vector3f Narrow(const math::Vector3d& v)
 		{
-			double length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-			if (length == 0.0)
-				return {};
-			return {static_cast<float>(v[0] / length), static_cast<float>(v[1] / length), static_cast<float>(v[2] / length)};
+			return {static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z)};
 		}
 
 		/// ColorRGBExp32 to linear light
@@ -297,7 +294,7 @@ namespace gmx::world
 						}
 			}
 
-			auto first = clusters[info.index].empty() ? -1 : *clusters[info.index].begin();
+			auto first = clusters[info.index].empty() || !options.splitClusters ? -1 : *clusters[info.index].begin();
 			auto& batch = batchFor(material, page, info.bumped, first);
 			for (auto cluster : clusters[info.index])
 			{
@@ -309,6 +306,10 @@ namespace gmx::world
 			math::Vector3f planeNormal{static_cast<float>(plane.normal[0]), static_cast<float>(plane.normal[1]), static_cast<float>(plane.normal[2])};
 			if (face.side)
 				planeNormal = {-planeNormal.x, -planeNormal.y, -planeNormal.z};
+			// TangentSpaceSurfaceSetup: the texture's axes, and whether it's mapped backwards
+			auto sAxis = math::Normalized({texinfo.textureVecs[0][0], texinfo.textureVecs[0][1], texinfo.textureVecs[0][2]});
+			auto tAxis = math::Normalized({texinfo.textureVecs[1][0], texinfo.textureVecs[1][1], texinfo.textureVecs[1][2]});
+			bool backwards = math::Dot(math::Vector3d(planeNormal), math::Cross(sAxis, tAxis)) > 0.0;
 			auto start = static_cast<std::uint16_t>(batch.vertices.size());
 			for (int e = 0; e < face.numedges; ++e)
 			{
@@ -326,8 +327,12 @@ namespace gmx::world
 					if ((n + 1) * 12 <= vertNormals.size())
 						vertex.normal = {At<float>(vertNormals, n * 12), At<float>(vertNormals, n * 12 + 4), At<float>(vertNormals, n * 12 + 8)};
 				}
-				vertex.tangentS = Normalized(texinfo.textureVecs[0]);
-				vertex.tangentT = Normalized(texinfo.textureVecs[1]);
+				// TangentSpaceComputeBasis
+				math::Vector3d normal(vertex.normal);
+				auto tangentS = math::Normalized(math::Cross(normal, tAxis));
+				auto tangentT = math::Normalized(math::Cross(tangentS, normal));
+				vertex.tangentS = Narrow(backwards ? -tangentS : tangentS);
+				vertex.tangentT = Narrow(tangentT);
 				for (int axis = 0; axis < 2; ++axis)
 				{
 					const auto* t = texinfo.textureVecs[axis];

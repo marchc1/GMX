@@ -23,7 +23,7 @@ namespace gmx::world
 	{
 		math::Vector3f position;
 		math::Vector3f normal;
-		/// The texture's s and t axes on the face, normalized
+		/// The basis the engine gives world surfaces (TangentSpaceComputeBasis): s across the normal and t, then t
 		math::Vector3f tangentS;
 		math::Vector3f tangentT;
 		/// In texels: divided by the material's mapping size when drawn
@@ -67,6 +67,8 @@ namespace gmx::world
 		/// The HDR lighting lump where the map has one
 		bool hdr = false;
 		int pageSize = 1024;
+		/// A batch per vis cluster too, for drawing with vis; without, a batch per material and page
+		bool splitClusters = true;
 	};
 
 	std::expected<IslandMesh, std::string> BuildIslandMesh(const gmxbsp::Map& map, const IslandMeshOptions& options = {});
