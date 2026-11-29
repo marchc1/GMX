@@ -25,6 +25,7 @@ add_library(gmx STATIC
 	gmx/engine/map_files_patch.cpp
 	gmx/engine/origin_encoding_patch.cpp
 	gmx/engine/partition_patch.cpp
+	gmx/engine/sky_light_patch.cpp
 	gmx/engine/pvs_patch.cpp
 	gmx/engine/trace_patch.cpp
 	gmx/fatal.cpp
