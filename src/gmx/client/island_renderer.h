@@ -9,7 +9,9 @@
 // its islands loads near this client and kept while any of them is loaded. Its pakfile is mounted for its materials.
 // Placements and batches outside the view's frustum are skipped. No vis. Translucent faces come after the opaque ones,
 // the farthest placement first.
-// Not drawn yet: displacements, water, decals and overlays
+// Not drawn yet: displacements, water, decals and overlays.
+// -gmx_island_stats logs per frame averages every few seconds (draws, binds, cities in view, time drawing and
+// updating). -gmx_no_island_draw loads islands without drawing them
 
 namespace gmx::client
 {

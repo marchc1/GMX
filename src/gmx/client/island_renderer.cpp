@@ -5,6 +5,7 @@
 #include "gmx/engine/double_queries.h"
 #include "gmx/engine/island_collision.h"
 #include "gmx/log.h"
+#include "gmx/platform/process.h"
 #include "gmx/world/island_mesh.h"
 #include "gmx/world/world.h"
 
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -151,8 +153,34 @@ namespace gmx::client
 			partition::Bounds bounds;
 		};
 
+		/// With -gmx_island_stats: per frame averages, logged every few seconds
+		struct Stats
+		{
+			bool on = false;
+			std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+			int frames = 0;
+			int passes = 0;
+			long long draws = 0;
+			long long binds = 0;
+			long long placements = 0;
+			double drawMs = 0.0;
+			double updateMs = 0.0;
+		};
+
+		constexpr std::string_view StatsOption = "-gmx_island_stats";
+		/// Islands load as usual but aren't drawn
+		constexpr std::string_view HiddenOption = "-gmx_no_island_draw";
+		constexpr double StatsSeconds = 5.0;
+
+		double MillisecondsSince(std::chrono::steady_clock::time_point start)
+		{
+			return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+		}
+
 		struct State
 		{
+			Stats stats;
+			bool hidden = false;
 			void* materials = nullptr;
 			void* hardware = nullptr;
 			void* fileSystem = nullptr;
@@ -439,6 +467,7 @@ namespace gmx::client
 
 		void Bind(void* c, const MapGraphics& graphics, const Batch& batch)
 		{
+			++Current().stats.binds;
 			Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, batch.material, nullptr);
 			if (batch.page >= 0)
 				Virtual<void (*)(void*, void*)>(c, BindLightmapTextureSlot)(c, graphics.pages[static_cast<std::size_t>(batch.page)]);
@@ -449,6 +478,7 @@ namespace gmx::client
 		/// The mesh with the model matrix moved to the placement, relative to the frame
 		void DrawPlaced(void* c, const Placement& placement, const math::Vector3d& frame, void* mesh)
 		{
+			++Current().stats.draws;
 			auto offset = placement.origin - frame;
 			Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
 			Virtual<void (*)(void*, float, float, float)>(c, TranslateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
@@ -466,7 +496,20 @@ namespace gmx::client
 			Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
 		}
 
+		void DrawIslands(unsigned long flags, const math::Vector3d& view);
+
 		void Draw(unsigned long flags, const math::Vector3d& view)
+		{
+			auto& state = Current();
+			if (state.hidden)
+				return;
+			auto start = std::chrono::steady_clock::now();
+			DrawIslands(flags, view);
+			++state.stats.passes;
+			state.stats.drawMs += MillisecondsSince(start);
+		}
+
+		void DrawIslands(unsigned long flags, const math::Vector3d& view)
 		{
 			auto& state = Current();
 			if ((flags & ShadowDepthPass) || state.placements.empty() || !state.materials)
@@ -494,6 +537,7 @@ namespace gmx::client
 			}
 			if (inView.empty())
 				return;
+			state.stats.placements += static_cast<long long>(inView.size());
 			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
 
 			// opaque: each map's batches once for all its placements in view, so a material is bound once
@@ -539,71 +583,104 @@ namespace gmx::client
 
 	std::expected<void, std::string> InstallIslandRenderer()
 	{
+		auto& state = Current();
+		state.stats.on = platform::HasLaunchOption(StatsOption);
+		state.hidden = platform::HasLaunchOption(HiddenOption);
+		if (state.hidden)
+			Log::Info("{}: islands aren't drawn", HiddenOption);
 		engine::OnWorldListsDrawn(&Draw);
 		return {};
+	}
+
+	namespace
+	{
+		void UpdateIslands(State& state)
+		{
+			if (!state.materials)
+			{
+				state.materials = Interface("materialsystem.dll", MaterialSystemVersion);
+				state.hardware = Interface("shaderapidx9.dll", HardwareConfigVersion);
+				state.fileSystem = Interface("filesystem_stdio.dll", FileSystemVersion);
+				if (!state.materials)
+					return;
+			}
+
+			auto world = world::CurrentWorld();
+			if (world != state.world)
+			{
+				state.placements.clear();
+				for (auto& [map, graphics] : state.maps)
+					Release(state, *graphics);
+				state.maps.clear();
+				state.failed.clear();
+				state.world = world;
+			}
+
+			std::vector<Placement> placements;
+			std::set<std::string, std::less<>> used;
+			if (auto chunks = engine::LoadedChunks())
+			{
+				for (const auto& piece : chunks->pieces)
+				{
+					const auto* island = dynamic_cast<const engine::IslandPiece*>(piece.get());
+					if (!island)
+						continue;
+					const auto& map = island->Collision().Map();
+					if (state.failed.contains(map))
+						continue;
+					auto known = state.maps.find(map);
+					if (known == state.maps.end())
+					{
+						auto loaded = Load(state, island->Collision());
+						if (!loaded)
+						{
+							Log::Warning("island {}: not drawn: {}", map, loaded.error());
+							state.failed.insert(map);
+							continue;
+						}
+						known = state.maps.emplace(map, std::move(*loaded)).first;
+					}
+					used.insert(map);
+					placements.push_back({known->second, island->Origin(), island->QuarterTurns(), island->Bounds()});
+				}
+			}
+			state.placements = std::move(placements);
+			for (auto it = state.maps.begin(); it != state.maps.end();)
+			{
+				if (used.contains(it->first))
+				{
+					++it;
+					continue;
+				}
+				Release(state, *it->second);
+				it = state.maps.erase(it);
+			}
+		}
+
+		void LogStats(Stats& stats)
+		{
+			++stats.frames;
+			auto elapsed = MillisecondsSince(stats.since);
+			if (elapsed < StatsSeconds * 1000.0)
+				return;
+			double frames = stats.frames;
+			Log::Info("island stats: {:.2f} ms a frame ({:.0f} FPS), {:.1f} passes, {:.0f} draws, {:.0f} binds, {:.1f} cities in view a "
+				"pass, draw {:.2f} ms, update {:.2f} ms", elapsed / frames, frames * 1000.0 / elapsed, stats.passes / frames,
+				static_cast<double>(stats.draws) / frames, static_cast<double>(stats.binds) / frames,
+				stats.passes > 0 ? static_cast<double>(stats.placements) / stats.passes : 0.0, stats.drawMs / frames,
+				stats.updateMs / frames);
+			stats = Stats{.on = true};
+		}
 	}
 
 	void UpdateIslandRenderer()
 	{
 		auto& state = Current();
-		if (!state.materials)
-		{
-			state.materials = Interface("materialsystem.dll", MaterialSystemVersion);
-			state.hardware = Interface("shaderapidx9.dll", HardwareConfigVersion);
-			state.fileSystem = Interface("filesystem_stdio.dll", FileSystemVersion);
-			if (!state.materials)
-				return;
-		}
-
-		auto world = world::CurrentWorld();
-		if (world != state.world)
-		{
-			state.placements.clear();
-			for (auto& [map, graphics] : state.maps)
-				Release(state, *graphics);
-			state.maps.clear();
-			state.failed.clear();
-			state.world = world;
-		}
-
-		std::vector<Placement> placements;
-		std::set<std::string, std::less<>> used;
-		if (auto chunks = engine::LoadedChunks())
-		{
-			for (const auto& piece : chunks->pieces)
-			{
-				const auto* island = dynamic_cast<const engine::IslandPiece*>(piece.get());
-				if (!island)
-					continue;
-				const auto& map = island->Collision().Map();
-				if (state.failed.contains(map))
-					continue;
-				auto known = state.maps.find(map);
-				if (known == state.maps.end())
-				{
-					auto loaded = Load(state, island->Collision());
-					if (!loaded)
-					{
-						Log::Warning("island {}: not drawn: {}", map, loaded.error());
-						state.failed.insert(map);
-						continue;
-					}
-					known = state.maps.emplace(map, std::move(*loaded)).first;
-				}
-				used.insert(map);
-				placements.push_back({known->second, island->Origin(), island->QuarterTurns(), island->Bounds()});
-			}
-		}
-		state.placements = std::move(placements);
-		for (auto it = state.maps.begin(); it != state.maps.end();)
-		{
-			if (used.contains(it->first))
-			{
-				++it;
-				continue;
-			}
-			Release(state, *it->second);
-			it = state.maps.erase(it);
-		}
+		auto start = std::chrono::steady_clock::now();
+		UpdateIslands(state);
+		if (!state.stats.on)
+			return;
+		state.stats.updateMs += MillisecondsSince(start);
+		LogStats(state.stats);
 	}
 }
