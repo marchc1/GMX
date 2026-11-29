@@ -377,6 +377,9 @@ namespace gmx::engine
 			partition::Bounds here{at, at};
 			if (map && headNode == 0 && !partition::Overlaps(here, *map) && !partition::Overlaps(here, StockWorld))
 				return 0;
+			// on a GMX world, past island zero's interior is open space, its sealing sky walls and all
+			if (auto world = world::CurrentWorld(); world && headNode == 0 && !partition::Contains(world->interior, at))
+				return 0;
 			if (!MovedFrame())
 				return state.originalPointContents(point, headNode);
 			auto absolute = mirror::Narrow(at);
