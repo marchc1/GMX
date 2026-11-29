@@ -122,8 +122,9 @@ namespace gmx::client
 
 		// engine.dll
 
-		// S_AllocChannel's static channels from MAX_DYNAMIC_CHANNELS: lea rcx, [channels[i].sfx] (0x180039830)
+		// S_AllocChannel's static channels from MAX_DYNAMIC_CHANNELS: mov eax, 64, then lea rcx, [channels[64].sfx] (0x180039830)
 		constexpr const char* ChannelsPattern = "B8 40 00 00 00 3B D0 7E ?? 48 8D 0D ?? ?? ?? ?? 48 39 39";
+		constexpr std::size_t FirstStaticChannel = 1;
 		constexpr std::size_t ChannelsDisplacement = 12;
 		// against MAX_CHANNELS, then mov [total_channels], edx (0x180039852)
 		constexpr const char* TotalChannelsPattern =
@@ -498,7 +499,9 @@ namespace gmx::client
 		auto channels = FindIn(image.code, ChannelsPattern, "S_AllocChannel");
 		if (!channels)
 			return std::unexpected(channels.error());
-		state.channels = reinterpret_cast<std::byte*>(RelativeTarget(code + *channels + ChannelsDisplacement) - ChannelSfx);
+		auto firstStatic = ReadAt<std::int32_t>(code + *channels + FirstStaticChannel);
+		state.channels = reinterpret_cast<std::byte*>(RelativeTarget(code + *channels + ChannelsDisplacement) - ChannelSfx) -
+			static_cast<std::ptrdiff_t>(firstStatic) * ChannelSize;
 		auto total = FindIn(image.code, TotalChannelsPattern, "S_AllocChannel");
 		if (!total)
 			return std::unexpected(total.error());
