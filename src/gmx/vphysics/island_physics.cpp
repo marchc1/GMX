@@ -10,6 +10,7 @@
 #include "gmx/vphysics/vphysics_patch.h"
 #include "gmx/world/island_generators.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -41,6 +42,9 @@ namespace gmx::vphysics
 		constexpr std::ptrdiff_t FluidSurfaceProp = 4;
 		constexpr std::ptrdiff_t FluidPlane = 0x208;
 		constexpr std::ptrdiff_t FluidCurrent = 0x218;
+		// IPhysicsEnvironment
+		constexpr int IsCollisionModelUsedSlot = 55;
+		using IsCollisionModelUsedFn = bool (*)(void* environment, void* collide);
 		// IPhysicsCollision
 		constexpr int ConvexFromPlanesSlot = 2;
 		constexpr int SetConvexGameDataSlot = 5;
@@ -110,6 +114,8 @@ namespace gmx::vphysics
 			std::shared_ptr<Hulls> hulls;
 			std::vector<void*> objects;
 			std::vector<void*> fluids;
+			/// What the objects were made from
+			std::vector<void*> collides;
 		};
 
 		struct State
@@ -118,6 +124,8 @@ namespace gmx::vphysics
 			void* worldEntity = nullptr;
 			std::map<const world::CollisionPiece*, Bodies> bodies;
 			std::map<const engine::IslandCollision*, std::weak_ptr<Hulls>> hulls;
+			/// Destroyed, but kept until the environment's dead objects no longer use their collides
+			std::vector<Bodies> retired;
 		};
 
 		State& Current()
@@ -319,7 +327,7 @@ namespace gmx::vphysics
 
 		Bodies Make(State& state, const std::shared_ptr<const world::CollisionPiece>& piece, const engine::IslandPiece& island)
 		{
-			Bodies bodies{piece, nullptr, {}, {}};
+			Bodies bodies{piece, nullptr, {}, {}, {}};
 			const auto* collide = island.Collision().WorldCollide();
 			if (!collide)
 				return bodies;
@@ -362,6 +370,7 @@ namespace gmx::vphysics
 					DoublePhysicsObjects()->SetPosition(static_cast<GamePhysicsObject*>(object), origin,
 						{0.0f, angles.y, 0.0f}, true);
 				bodies.objects.push_back(object);
+				bodies.collides.push_back(const_cast<void*>(solid));
 				return object;
 			};
 
@@ -413,12 +422,20 @@ namespace gmx::vphysics
 		{
 			// a gone environment took its objects with it
 			state.bodies.clear();
+			state.retired.clear();
 			state.hulls.clear();
 			state.worldEntity = nullptr;
 			state.environment = environment;
 		}
 		if (!environment)
 			return;
+
+		// with the delete queue on (the server's), a destroyed object stays in the world until the queue is cleaned up
+		std::erase_if(state.retired, [&](const Bodies& bodies) {
+			return std::ranges::none_of(bodies.collides, [&](void* collide) {
+				return Virtual<IsCollisionModelUsedFn>(environment, IsCollisionModelUsedSlot)(environment, collide);
+			});
+		});
 
 		auto chunks = engine::LoadedChunks();
 		std::map<const world::CollisionPiece*, std::shared_ptr<const world::CollisionPiece>> wanted;
@@ -438,6 +455,7 @@ namespace gmx::vphysics
 				continue;
 			}
 			Destroy(environment, it->second);
+			state.retired.push_back(std::move(it->second));
 			it = state.bodies.erase(it);
 		}
 		if (wanted.size() == state.bodies.size())
