@@ -87,6 +87,10 @@ return ground
 			/// Texture coordinates come off in steps of this, so the base and detail textures both stay continuous
 			double period = 1.0;
 			bool failed = false;
+			const world::World* holesWorld = nullptr;
+			double holesX = 0.0;
+			double holesY = 0.0;
+			std::vector<Rect> holes;
 		};
 
 		State& Current()
@@ -168,7 +172,7 @@ return ground
 				out.push_back({mx0, hole.y1, mx1, a.y1});
 		}
 
-		std::vector<Rect> Pieces(const math::Vector3d& camera, const Rect& hole)
+		std::vector<Rect> Pieces(const math::Vector3d& camera, const std::vector<Rect>& holes)
 		{
 			double cx = std::floor(camera.x / Tile) * Tile;
 			double cy = std::floor(camera.y / Tile) * Tile;
@@ -184,10 +188,38 @@ return ground
 			tiles.push_back({grid.x0, grid.y0 - Reach, grid.x1, grid.y0});
 			tiles.push_back({grid.x0, grid.y1, grid.x1, grid.y1 + Reach});
 
-			std::vector<Rect> pieces;
-			for (const auto& tile : tiles)
-				Subtract(tile, hole, pieces);
-			return pieces;
+			for (const auto& hole : holes)
+			{
+				std::vector<Rect> pieces;
+				for (const auto& tile : tiles)
+					Subtract(tile, hole, pieces);
+				tiles = std::move(pieces);
+			}
+			return tiles;
+		}
+
+		/// The island's interior and what other layers clear of the ground in range of the camera's tile
+		const std::vector<Rect>& Holes(const world::World& world, const math::Vector3d& camera, double height)
+		{
+			auto& state = Current();
+			double cx = std::floor(camera.x / Tile) * Tile;
+			double cy = std::floor(camera.y / Tile) * Tile;
+			if (state.holesWorld == &world && state.holesX == cx && state.holesY == cy)
+				return state.holes;
+			state.holesWorld = &world;
+			state.holesX = cx;
+			state.holesY = cy;
+			state.holes.clear();
+			const auto& island = world.interior;
+			state.holes.push_back({island.min.x, island.min.y, island.max.x, island.max.y});
+			double reach = world.range + Tile;
+			partition::Bounds region{{cx - reach, cy - reach, height}, {cx + reach, cy + reach, height}};
+			for (const auto& hole : world::GroundHoles(world, region))
+			{
+				if (hole.min.z <= height && hole.max.z >= height)
+					state.holes.push_back({hole.min.x, hole.min.y, hole.max.x, hole.max.y});
+			}
+			return state.holes;
 		}
 
 		void PushNumber(const lua::Api& api, lua::lua_State* L, double value)
@@ -269,10 +301,7 @@ return ground
 		auto camera = Camera(api, L);
 		if (!surface || !camera)
 			return;
-		// the island has its own ground
-		const auto& island = world->interior;
-		Rect hole{island.min.x, island.min.y, island.max.x, island.max.y};
-		auto pieces = Pieces(*camera, hole);
+		auto pieces = Pieces(*camera, Holes(*world, *camera, surface->height));
 
 		// texture coordinates stay small near the camera: whole periods come off, the same for every piece
 		double baseU = std::floor(surface->u.At(*camera) / state.width / state.period) * state.period;
