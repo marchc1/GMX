@@ -29,6 +29,7 @@ add_executable(gmx_tests
 	vphysics/fast_impact_tests.cpp
 	world/chunk_table_tests.cpp
 	world/generator_tests.cpp
+	world/island_mesh_tests.cpp
 	world/world_tests.cpp
 )
 

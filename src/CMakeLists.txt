@@ -106,6 +106,7 @@ add_library(gmx STATIC
 	gmx/world/generator_registry.cpp
 	gmx/world/island_catalog.cpp
 	gmx/world/island_generators.cpp
+	gmx/world/island_mesh.cpp
 	gmx/world/keyvalue_text.cpp
 	gmx/world/sky_light.cpp
 	gmx/world/world.cpp

@@ -1,0 +1,73 @@
+#pragma once
+
+#include "gmx/math/vector.h"
+#include "gmx/partition/spatial_grid.h"
+
+#include <cstdint>
+#include <expected>
+#include <string>
+#include <vector>
+
+namespace gmxbsp
+{
+	struct Map;
+}
+
+// What GMX draws of an island: its world faces as triangle batches, one material and one lightmap page each, with the
+// vis clusters they're in, and the lightmap pages packed from the map's baked lighting. In the island's own
+// coordinates. Displacements, water and the 3D skybox's faces aren't in it
+
+namespace gmx::world
+{
+	struct IslandVertex
+	{
+		math::Vector3f position;
+		math::Vector3f normal;
+		/// The texture's s and t axes on the face, normalized
+		math::Vector3f tangentS;
+		math::Vector3f tangentT;
+		/// In texels: divided by the material's mapping size when drawn
+		float base[2] = {};
+		/// On the page
+		float lightmap[2] = {};
+		/// Page s from one bumped lightmap to the next
+		float bumpOffset = 0.0f;
+	};
+
+	struct IslandBatch
+	{
+		std::string material;
+		/// -1 for faces without a lightmap, drawn fully lit
+		int page = -1;
+		bool bumped = false;
+		std::vector<IslandVertex> vertices;
+		std::vector<std::uint16_t> indices;
+		/// Sorted. The batch is visible when any is
+		std::vector<std::int32_t> clusters;
+		partition::Bounds bounds;
+	};
+
+	/// Linear light, the lightmap's value of 1 being full brightness
+	struct LightmapPage
+	{
+		int width = 0;
+		int height = 0;
+		std::vector<math::Vector3f> texels;
+	};
+
+	struct IslandMesh
+	{
+		std::vector<LightmapPage> pages;
+		std::vector<IslandBatch> batches;
+		std::size_t faces = 0;
+	};
+
+	struct IslandMeshOptions
+	{
+		/// The HDR lighting lump where the map has one
+		bool hdr = false;
+		int pageSize = 1024;
+	};
+
+	std::expected<IslandMesh, std::string> BuildIslandMesh(const gmxbsp::Map& map, const IslandMeshOptions& options = {});
+}

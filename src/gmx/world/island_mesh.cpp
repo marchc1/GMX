@@ -1,0 +1,370 @@
+#include "gmx/world/island_mesh.h"
+
+#include "gmx/world/keyvalue_text.h"
+
+#include "gmxbsplib.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cctype>
+#include <cstring>
+#include <format>
+#include <map>
+#include <optional>
+#include <set>
+#include <span>
+#include <tuple>
+
+namespace gmx::world
+{
+	namespace
+	{
+		// stock lumps kept as bytes
+		constexpr int EntitiesLump = 0;
+		constexpr int TexdataLump = 2;
+		constexpr int LightingLump = 8;
+		constexpr int SurfedgesLump = 13;
+		constexpr int VertNormalsLump = 30;
+		constexpr int TexdataStringDataLump = 43;
+		constexpr int TexdataStringTableLump = 44;
+		constexpr int LightingHdrLump = 53;
+		/// dtexdata_t: reflectivity, name string table index, width, height, view width, view height
+		constexpr std::size_t TexdataSize = 32;
+		constexpr std::size_t TexdataName = 12;
+
+		constexpr std::int32_t SurfSky2d = 0x2;
+		constexpr std::int32_t SurfSky = 0x4;
+		constexpr std::int32_t SurfTrigger = 0x40;
+		constexpr std::int32_t SurfNoDraw = 0x80;
+		constexpr std::int32_t SurfHint = 0x100;
+		constexpr std::int32_t SurfSkip = 0x200;
+		constexpr std::int32_t SurfNoLight = 0x400;
+		constexpr std::int32_t SurfBumpLight = 0x800;
+		constexpr std::int32_t NotDrawn = SurfSky2d | SurfSky | SurfTrigger | SurfNoDraw | SurfHint | SurfSkip;
+		/// NUM_BUMP_VECTS + 1
+		constexpr int BumpedLightmaps = 4;
+		/// Under the 16-bit index limit, with room for a face
+		constexpr std::size_t BatchVertices = 60000;
+
+		template <class T>
+		T At(const gmxbsp::Bytes& bytes, std::size_t offset)
+		{
+			T value{};
+			if (offset + sizeof(T) <= bytes.size())
+				std::memcpy(&value, bytes.data() + offset, sizeof(T));
+			return value;
+		}
+
+		std::string TextOf(const gmxbsp::Bytes& data)
+		{
+			std::string text(reinterpret_cast<const char*>(data.data()), data.size());
+			if (auto end = text.find('\0'); end != std::string::npos)
+				text.resize(end);
+			return text;
+		}
+
+		std::string MaterialOf(const gmxbsp::Map& map, std::int32_t texdata)
+		{
+			const auto& data = map.stock[TexdataLump].data;
+			auto nameIndex = At<std::int32_t>(data, static_cast<std::size_t>(texdata) * TexdataSize + TexdataName);
+			auto offset = At<std::int32_t>(map.stock[TexdataStringTableLump].data, static_cast<std::size_t>(nameIndex) * 4);
+			const auto& names = map.stock[TexdataStringDataLump].data;
+			if (offset < 0 || static_cast<std::size_t>(offset) >= names.size())
+				return {};
+			std::string name(reinterpret_cast<const char*>(names.data()) + offset);
+			std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			return name;
+		}
+
+		/// The leaf a point is in, down the map's tree
+		int LeafAt(const gmxbsp::Map& map, const math::Vector3d& point)
+		{
+			int node = map.models.empty() ? 0 : map.models[0].headnode;
+			while (node >= 0 && static_cast<std::size_t>(node) < map.nodes.size())
+			{
+				const auto& n = map.nodes[node];
+				const auto& plane = map.planes[n.planenum];
+				double d = plane.normal[0] * point.x + plane.normal[1] * point.y + plane.normal[2] * point.z - plane.dist;
+				node = n.children[d >= 0.0 ? 0 : 1];
+			}
+			return -1 - node;
+		}
+
+		/// The 3D skybox's area: where its sky_camera is
+		int SkyboxArea(const gmxbsp::Map& map)
+		{
+			for (const auto& entity : ParseKeyValueBlocks(TextOf(map.stock[EntitiesLump].data)))
+			{
+				if (entity.Get("classname") != "sky_camera")
+					continue;
+				auto origin = NumbersIn(entity.Get("origin").value_or(""));
+				if (origin.size() != 3)
+					continue;
+				auto leaf = LeafAt(map, {origin[0], origin[1], origin[2]});
+				if (leaf >= 0 && static_cast<std::size_t>(leaf) < map.leafs.size())
+					return map.leafs[leaf].area;
+			}
+			return -1;
+		}
+
+		math::Vector3f Normalized(const double* v)
+		{
+			double length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+			if (length == 0.0)
+				return {};
+			return {static_cast<float>(v[0] / length), static_cast<float>(v[1] / length), static_cast<float>(v[2] / length)};
+		}
+
+		/// ColorRGBExp32 to linear light
+		math::Vector3f Sample(const gmxbsp::Bytes& lighting, std::size_t offset)
+		{
+			auto r = At<std::uint8_t>(lighting, offset);
+			auto g = At<std::uint8_t>(lighting, offset + 1);
+			auto b = At<std::uint8_t>(lighting, offset + 2);
+			auto exponent = At<std::int8_t>(lighting, offset + 3);
+			float scale = std::ldexp(1.0f, exponent) / 255.0f;
+			return {r * scale, g * scale, b * scale};
+		}
+
+		/// Rows of blocks, filled top to bottom, a page at a time
+		class PagePacker
+		{
+		public:
+			explicit PagePacker(int size) : size_(size) {}
+
+			/// Page, x, y; nullopt when the block can't fit a page at all
+			std::optional<std::tuple<int, int, int>> Place(int width, int height)
+			{
+				if (width > size_ || height > size_)
+					return std::nullopt;
+				if (pages_ == 0 || x_ + width > size_)
+				{
+					x_ = 0;
+					y_ += row_;
+					row_ = 0;
+				}
+				if (pages_ == 0 || y_ + height > size_)
+				{
+					++pages_;
+					x_ = 0;
+					y_ = 0;
+					row_ = 0;
+				}
+				std::tuple<int, int, int> at{pages_ - 1, x_, y_};
+				x_ += width;
+				row_ = std::max(row_, height);
+				return at;
+			}
+
+			int Pages() const { return pages_; }
+
+		private:
+			int size_;
+			int pages_ = 0;
+			int x_ = 0;
+			int y_ = 0;
+			int row_ = 0;
+		};
+
+		struct FaceInfo
+		{
+			std::size_t index;
+			int width;
+			int height;
+			bool bumped;
+			bool lit;
+		};
+	}
+
+	std::expected<IslandMesh, std::string> BuildIslandMesh(const gmxbsp::Map& map, const IslandMeshOptions& options)
+	{
+		if (map.models.empty())
+			return std::unexpected("the map has no world model");
+		bool hdr = options.hdr && !map.facesHdr.empty() && !map.stock[LightingHdrLump].data.empty();
+		const auto& faces = hdr ? map.facesHdr : map.faces;
+		const auto& lighting = map.stock[hdr ? LightingHdrLump : LightingLump].data;
+		const auto& surfedges = map.stock[SurfedgesLump].data;
+		const auto& vertNormals = map.stock[VertNormalsLump].data;
+
+		// each face's clusters, and whether any leaf outside the 3D skybox holds it
+		auto skybox = SkyboxArea(map);
+		std::vector<std::set<std::int32_t>> clusters(faces.size());
+		std::vector<bool> outsideSkybox(faces.size(), false);
+		for (const auto& leaf : map.leafs)
+		{
+			for (std::uint32_t i = 0; i < leaf.numleaffaces; ++i)
+			{
+				auto face = map.leafFaces[leaf.firstleafface + i];
+				if (face >= faces.size())
+					continue;
+				if (leaf.cluster >= 0)
+					clusters[face].insert(leaf.cluster);
+				if (leaf.area != skybox || skybox < 0)
+					outsideSkybox[face] = true;
+			}
+		}
+
+		// vertex normals are handed out a face at a time, in face order, one per vertex
+		std::vector<std::size_t> firstNormal(faces.size(), 0);
+		for (std::size_t i = 0, next = 0; i < faces.size(); ++i)
+		{
+			firstNormal[i] = next;
+			next += static_cast<std::size_t>(std::max(faces[i].numedges, 0));
+		}
+
+		const auto& world = map.models[0];
+		std::vector<FaceInfo> drawn;
+		for (auto i = static_cast<std::size_t>(world.firstface); i < static_cast<std::size_t>(world.firstface + world.numfaces) && i < faces.size(); ++i)
+		{
+			const auto& face = faces[i];
+			if (face.texinfo < 0 || static_cast<std::size_t>(face.texinfo) >= map.texinfo.size() || face.dispinfo >= 0 || face.numedges < 3)
+				continue;
+			const auto& info = map.texinfo[face.texinfo];
+			if ((info.flags & NotDrawn) || !outsideSkybox[i])
+				continue;
+			bool lit = !(info.flags & SurfNoLight) && face.lightofs >= 0 && face.styles[0] != 255;
+			bool bumped = lit && (info.flags & SurfBumpLight);
+			int width = (face.lightmapSize[0] + 1) * (bumped ? BumpedLightmaps : 1);
+			drawn.push_back({i, width, face.lightmapSize[1] + 1, bumped, lit});
+		}
+
+		// biggest first packs tighter
+		std::vector<FaceInfo> order = drawn;
+		std::ranges::stable_sort(order, [](const FaceInfo& a, const FaceInfo& b) { return a.height * a.width > b.height * b.width; });
+		PagePacker packer(options.pageSize);
+		std::map<std::size_t, std::tuple<int, int, int>> placed;
+		for (const auto& face : order)
+		{
+			if (!face.lit)
+				continue;
+			auto at = packer.Place(face.width, face.height);
+			if (!at)
+				return std::unexpected(std::format("face {}'s lightmap ({}x{}) doesn't fit a {} page", face.index, face.width,
+					face.height, options.pageSize));
+			placed.emplace(face.index, *at);
+		}
+
+		IslandMesh mesh;
+		mesh.pages.resize(static_cast<std::size_t>(packer.Pages()));
+		for (auto& page : mesh.pages)
+		{
+			page.width = options.pageSize;
+			page.height = options.pageSize;
+			page.texels.assign(static_cast<std::size_t>(options.pageSize) * options.pageSize, {});
+		}
+
+		// batches by material, page, and the face's first cluster
+		std::map<std::tuple<std::string, int, std::int32_t>, std::vector<std::size_t>> open;
+		auto batchFor = [&](const std::string& material, int page, bool bumped, std::int32_t cluster) -> IslandBatch& {
+			auto& list = open[{material, page, cluster}];
+			if (list.empty() || mesh.batches[list.back()].vertices.size() > BatchVertices)
+			{
+				list.push_back(mesh.batches.size());
+				auto& batch = mesh.batches.emplace_back();
+				batch.material = material;
+				batch.page = page;
+				batch.bumped = bumped;
+				constexpr double Unset = 1e300;
+				batch.bounds = {{Unset, Unset, Unset}, {-Unset, -Unset, -Unset}};
+			}
+			return mesh.batches[list.back()];
+		};
+
+		for (const auto& info : drawn)
+		{
+			const auto& face = faces[info.index];
+			const auto& texinfo = map.texinfo[face.texinfo];
+			auto material = MaterialOf(map, texinfo.texdata);
+			int page = -1;
+			int offsetX = 0;
+			int offsetY = 0;
+			if (auto found = placed.find(info.index); found != placed.end())
+				std::tie(page, offsetX, offsetY) = found->second;
+
+			// its lightmaps, style 0: one, or four side by side when bumped
+			if (page >= 0)
+			{
+				auto& texels = mesh.pages[static_cast<std::size_t>(page)].texels;
+				int w = face.lightmapSize[0] + 1;
+				int h = face.lightmapSize[1] + 1;
+				int maps = info.bumped ? BumpedLightmaps : 1;
+				for (int m = 0; m < maps; ++m)
+					for (int y = 0; y < h; ++y)
+						for (int x = 0; x < w; ++x)
+						{
+							auto sample = static_cast<std::size_t>(face.lightofs) + 4 * static_cast<std::size_t>((m * h + y) * w + x);
+							texels[static_cast<std::size_t>(offsetY + y) * options.pageSize + offsetX + m * w + x] = Sample(lighting, sample);
+						}
+			}
+
+			auto first = clusters[info.index].empty() ? -1 : *clusters[info.index].begin();
+			auto& batch = batchFor(material, page, info.bumped, first);
+			for (auto cluster : clusters[info.index])
+			{
+				if (!std::ranges::binary_search(batch.clusters, cluster))
+					batch.clusters.insert(std::ranges::upper_bound(batch.clusters, cluster), cluster);
+			}
+
+			const auto& plane = map.planes[face.planenum];
+			math::Vector3f planeNormal{static_cast<float>(plane.normal[0]), static_cast<float>(plane.normal[1]), static_cast<float>(plane.normal[2])};
+			if (face.side)
+				planeNormal = {-planeNormal.x, -planeNormal.y, -planeNormal.z};
+			auto start = static_cast<std::uint16_t>(batch.vertices.size());
+			for (int e = 0; e < face.numedges; ++e)
+			{
+				auto edge = At<std::int32_t>(surfedges, static_cast<std::size_t>(face.firstedge + e) * 4);
+				const auto& edgeRecord = map.edges[static_cast<std::size_t>(std::abs(edge))];
+				const auto& p = map.vertexes[static_cast<std::size_t>(edge >= 0 ? edgeRecord.v[0] : edgeRecord.v[1])].point;
+
+				IslandVertex vertex;
+				vertex.position = {static_cast<float>(p[0]), static_cast<float>(p[1]), static_cast<float>(p[2])};
+				vertex.normal = planeNormal;
+				auto normalIndex = firstNormal[info.index] + static_cast<std::size_t>(e);
+				if (normalIndex < map.vertNormalIndices.size())
+				{
+					auto n = map.vertNormalIndices[normalIndex];
+					if ((n + 1) * 12 <= vertNormals.size())
+						vertex.normal = {At<float>(vertNormals, n * 12), At<float>(vertNormals, n * 12 + 4), At<float>(vertNormals, n * 12 + 8)};
+				}
+				vertex.tangentS = Normalized(texinfo.textureVecs[0]);
+				vertex.tangentT = Normalized(texinfo.textureVecs[1]);
+				for (int axis = 0; axis < 2; ++axis)
+				{
+					const auto* t = texinfo.textureVecs[axis];
+					vertex.base[axis] = static_cast<float>(p[0] * t[0] + p[1] * t[1] + p[2] * t[2] + t[3]);
+				}
+				if (page >= 0)
+				{
+					// SurfComputeLightmapCoordinate: the luxel, then its offset into the page
+					for (int axis = 0; axis < 2; ++axis)
+					{
+						const auto* l = texinfo.lightmapVecs[axis];
+						double luxel = p[0] * l[0] + p[1] * l[1] + p[2] * l[2] + l[3] - static_cast<double>(face.lightmapMins[axis]) + 0.5;
+						vertex.lightmap[axis] = static_cast<float>(((axis == 0 ? offsetX : offsetY) + luxel) / options.pageSize);
+					}
+					vertex.bumpOffset = static_cast<float>(face.lightmapSize[0] + 1) / static_cast<float>(options.pageSize);
+				}
+				else
+				{
+					vertex.lightmap[0] = 0.5f;
+					vertex.lightmap[1] = 0.5f;
+				}
+				for (std::size_t axis = 0; axis < 3; ++axis)
+				{
+					batch.bounds.min[axis] = std::min(batch.bounds.min[axis], p[axis]);
+					batch.bounds.max[axis] = std::max(batch.bounds.max[axis], p[axis]);
+				}
+				batch.vertices.push_back(vertex);
+			}
+			// a convex polygon: a fan
+			for (int e = 2; e < face.numedges; ++e)
+			{
+				batch.indices.push_back(start);
+				batch.indices.push_back(static_cast<std::uint16_t>(start + e - 1));
+				batch.indices.push_back(static_cast<std::uint16_t>(start + e));
+			}
+			++mesh.faces;
+		}
+		return mesh;
+	}
+}
