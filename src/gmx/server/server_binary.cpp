@@ -40,6 +40,23 @@ namespace gmx::server
 		/// How far into the function each warning is used
 		constexpr std::size_t FunctionReach = 0x400;
 
+		// CBaseEntity::CalcAbsolutePosition (0x1802dacd0 in 2026.09.17): returns unless m_iEFlags has
+		// EFL_DIRTY_ABSTRANSFORM (bit 11)
+		constexpr const char* CalcAbsolutePositionPattern =
+			"4C 8B DC 53 48 81 EC 90 00 00 00 48 8B D9 8B 89 ?? ?? ?? ?? 8B C1 C1 E8 0B A8 01 0F 84";
+		constexpr std::size_t CalcAbsoluteFlagsDisplacement = 16;
+		// in it: AngleMatrix(m_angRotation, m_vecOrigin, m_rgflCoordinateFrame)
+		constexpr const char* LocalMatrixPattern = "48 8D B3 ?? ?? ?? ?? 4D 89 73 F0 48 8B CE 4D 89 7B E8 E8";
+		constexpr std::size_t LocalRotationDisplacement = 3;
+		constexpr std::size_t AngleMatrixCall = 18;
+		// then ConcatTransforms(GetParentToWorldTransform(scratch), m_rgflCoordinateFrame, tmp)
+		constexpr const char* ParentMatrixPattern =
+			"48 8D 54 24 50 48 8B CB E8 ?? ?? ?? ?? 48 8B C8 4C 8D 44 24 20 48 8D 93 ?? ?? ?? ?? E8";
+		constexpr std::size_t ParentToWorldCall = 8;
+		constexpr std::size_t ConcatTransformsCall = 28;
+		/// How far into CalcAbsolutePosition those are
+		constexpr std::size_t CalcAbsoluteReach = 0x100;
+
 		std::expected<std::uintptr_t, std::string> FindUniqueIn(std::span<const std::byte> code, const char* pattern, const char* what)
 		{
 			auto signature = Signature::Parse(pattern);
@@ -178,6 +195,11 @@ namespace gmx::server
 				return std::unexpected(std::format("CBaseEntity::m_hMoveParent: {}", moveParent.error()));
 			binary.moveParentOffset = *moveParent;
 
+			auto parentAttachment = FindDataDescOffset(image, "m_iParentAttachment", FieldType::Unchecked);
+			if (!parentAttachment)
+				return std::unexpected(std::format("CBaseEntity::m_iParentAttachment: {}", parentAttachment.error()));
+			binary.parentAttachmentOffset = *parentAttachment;
+
 			auto initLuaClasses = FindUniqueIn(image.code, InitLuaClassesPattern, "InitLuaClasses");
 			if (!initLuaClasses)
 				return std::unexpected(initLuaClasses.error());
@@ -192,6 +214,29 @@ namespace gmx::server
 			if (!ReferencesString(image, *vphysicsUpdate, VPhysicsUpdateWarning))
 				return std::unexpected("CBaseEntity::VPhysicsUpdate doesn't warn about vphysics positions as expected");
 			binary.vphysicsUpdate = *vphysicsUpdate;
+
+			auto calcAbsolute = FindUniqueIn(image.code, CalcAbsolutePositionPattern, "CBaseEntity::CalcAbsolutePosition");
+			if (!calcAbsolute)
+				return std::unexpected(calcAbsolute.error());
+			if (ReadAt<std::int32_t>(*calcAbsolute + CalcAbsoluteFlagsDisplacement) != static_cast<std::int32_t>(binary.engineFlagsOffset))
+				return std::unexpected("CBaseEntity::CalcAbsolutePosition doesn't test m_iEFlags");
+			std::span<const std::byte> calcAbsoluteBody{reinterpret_cast<const std::byte*>(*calcAbsolute), CalcAbsoluteReach};
+			auto localMatrix = FindUniqueIn(calcAbsoluteBody, LocalMatrixPattern, "CBaseEntity::CalcAbsolutePosition's AngleMatrix");
+			if (!localMatrix)
+				return std::unexpected(localMatrix.error());
+			auto parentMatrix = FindUniqueIn(calcAbsoluteBody, ParentMatrixPattern, "CBaseEntity::CalcAbsolutePosition's ConcatTransforms");
+			if (!parentMatrix)
+				return std::unexpected(parentMatrix.error());
+			auto angleMatrix = CallTarget(*localMatrix + AngleMatrixCall);
+			auto parentToWorld = CallTarget(*parentMatrix + ParentToWorldCall);
+			auto concat = CallTarget(*parentMatrix + ConcatTransformsCall);
+			if (!angleMatrix || !parentToWorld || !concat)
+				return std::unexpected("CBaseEntity::CalcAbsolutePosition doesn't call what it should");
+			binary.calcAbsolutePosition = *calcAbsolute;
+			binary.localAnglesOffset = ReadAt<std::int32_t>(*localMatrix + LocalRotationDisplacement);
+			binary.angleMatrix = *angleMatrix;
+			binary.parentToWorldTransform = *parentToWorld;
+			binary.concatTransforms = *concat;
 
 			return binary;
 		}

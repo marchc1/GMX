@@ -4,6 +4,8 @@
 
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
+#include "gmx/math/matrix.h"
+#include "gmx/math/transform.h"
 #include "gmx/mirror/divergence_monitor.h"
 #include "gmx/mirror/divergence_report.h"
 #include "gmx/platform/process.h"
@@ -34,6 +36,10 @@ namespace gmx::server
 		using GameFrameFn = void (*)(void* gameDll, bool simulating);
 		using VPhysicsUpdateFn = void (*)(std::byte* entity, void* physics);
 		using GetBaseEntityFn = std::byte* (*)(void* handleEntity);
+		using CalcAbsolutePositionFn = void (*)(std::byte* entity);
+		using ParentToWorldFn = const math::Matrix3x4f* (*)(std::byte* entity, math::Matrix3x4f* scratch);
+		using AngleMatrixFn = void (*)(const float* angles, const math::Vector3f* position, math::Matrix3x4f* matrix);
+		using ConcatTransformsFn = void (*)(const math::Matrix3x4f* a, const math::Matrix3x4f* b, math::Matrix3x4f* out);
 
 		using Clock = std::chrono::steady_clock;
 		constexpr auto ReportInterval = std::chrono::seconds(30);
@@ -50,6 +56,7 @@ namespace gmx::server
 			EntityListFn originalOnRemove = nullptr;
 			GameFrameFn originalGameFrame = nullptr;
 			VPhysicsUpdateFn originalVPhysicsUpdate = nullptr;
+			CalcAbsolutePositionFn originalCalcAbsolutePosition = nullptr;
 			std::vector<Detour> detours;
 
 			Clock::time_point nextReport{};
@@ -124,6 +131,65 @@ namespace gmx::server
 			// parented and unreasonable positions don't take the physics position
 			if (SameWithinFloat(*state.entities->AbsOrigin(entity), pose.position))
 				state.entities->AcceptOrigin(entity, pose.position);
+		}
+
+		/// Where a child's float origin is about to be worked out from its parent's float matrix, the same float, and
+		/// the double from its parent's double. An attachment's matrix comes from the parent's bones, so for that the
+		/// parent is put in an entity frame around its double first
+		std::optional<std::pair<math::Vector3f, math::Vector3d>> ChildOrigin(std::byte* entity)
+		{
+			auto& state = Current();
+			auto& entities = *state.entities;
+			const auto& binary = state.binary;
+			auto* parent = entities.FromHandle(*reinterpret_cast<const std::uint32_t*>(entity + binary.moveParentOffset));
+			if (!parent || !entities.Origins().Tracks(entities.AbsOrigin(parent)))
+				return std::nullopt;
+
+			auto parentToWorld = reinterpret_cast<ParentToWorldFn>(binary.parentToWorldTransform);
+			const auto* local = reinterpret_cast<const math::Vector3f*>(entity + binary.localOriginOffset);
+			math::Matrix3x4f scratch;
+
+			math::Matrix3x4d parentDouble;
+			if (*reinterpret_cast<const std::uint8_t*>(entity + binary.parentAttachmentOffset) == 0)
+				parentDouble = entities.ToWorld(parent);
+			else
+			{
+				// first: leaving the frame sets the bones up again, which the game's own pass then reads
+				auto origin = entities.Origin(parent);
+				EntityFrame frame(entities, origin);
+				if (!frame.Place(parent))
+					return std::nullopt;
+				parentDouble = math::Matrix3x4d::FromFloat(*parentToWorld(entity, &scratch));
+				parentDouble.SetOrigin(parentDouble.Origin() + origin);
+			}
+			auto value = math::VectorTransform(math::Vector3d(*local), parentDouble);
+
+			math::Matrix3x4f localMatrix;
+			math::Matrix3x4f world;
+			reinterpret_cast<AngleMatrixFn>(binary.angleMatrix)(reinterpret_cast<const float*>(entity + binary.localAnglesOffset), local,
+				&localMatrix);
+			reinterpret_cast<ConcatTransformsFn>(binary.concatTransforms)(parentToWorld(entity, &scratch), &localMatrix, &world);
+			math::Vector3f written{world.m[0][3], world.m[1][3], world.m[2][3]};
+			if (!SameWithinFloat(written, value))
+				return std::nullopt;
+			return std::pair{written, value};
+		}
+
+		/// A child's origin is worked out from its parent's float matrix, which far out is a coarse step off its double
+		void CalcAbsolutePositionHook(std::byte* entity)
+		{
+			auto& state = Current();
+			auto& entities = *state.entities;
+			// in an entity frame the floats are relative to it, and it takes care of them
+			auto* frame = EntityFrame::Active();
+			bool framed = frame && !frame->Suspended();
+			if (!framed && entities.AbsTransformDirty(entity) && entities.HasParent(entity) &&
+				entities.Origins().Tracks(entities.AbsOrigin(entity)))
+			{
+				if (auto child = ChildOrigin(entity))
+					entities.ExpectOrigin(entity, child->first, child->second);
+			}
+			state.originalCalcAbsolutePosition(entity);
 		}
 
 		/// A physics object is being made for an entity, at its float origin through float metres. Most code sets
@@ -354,6 +420,7 @@ namespace gmx::server
 				 Hook(state, binary->onRemoveEntity, &OnRemoveEntityHook, state.originalOnRemove),
 				 Hook(state, binary->gameFrame, &GameFrameHook, state.originalGameFrame),
 				 Hook(state, binary->vphysicsUpdate, &VPhysicsUpdateHook, state.originalVPhysicsUpdate),
+				 Hook(state, binary->calcAbsolutePosition, &CalcAbsolutePositionHook, state.originalCalcAbsolutePosition),
 			 })
 		{
 			if (!hooked)
