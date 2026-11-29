@@ -4,6 +4,7 @@
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
 #include "gmx/platform/rtti.h"
+#include "gmx/world/island_catalog.h"
 
 #include "gmxbsplib.h"
 
@@ -145,27 +146,30 @@ namespace gmx::engine
 			return data;
 		}
 
-		std::filesystem::path CacheFolder(void* fileSystem)
+		/// The MOD search path's folders, in order. The list also holds VPKs
+		std::vector<std::filesystem::path> ModFolders(void* fileSystem)
 		{
 			char paths[8192] = {};
 			Slot<GetSearchPathFn>(fileSystem, GetSearchPathSlot)(fileSystem, "MOD", false, paths, sizeof(paths));
-			// the first folder: the list also holds VPKs
 			std::string_view list(paths);
-			std::filesystem::path folder;
+			std::vector<std::filesystem::path> folders;
 			while (!list.empty())
 			{
 				auto end = list.find(';');
 				std::filesystem::path entry(list.substr(0, end));
 				std::error_code error;
 				if (!entry.empty() && std::filesystem::is_directory(entry, error))
-				{
-					folder = entry;
-					break;
-				}
+					folders.push_back(entry);
 				list = end == std::string_view::npos ? std::string_view{} : list.substr(end + 1);
 			}
+			return folders;
+		}
+
+		std::filesystem::path CacheFolder(void* fileSystem)
+		{
+			auto folders = ModFolders(fileSystem);
 			// not a maps folder: the stock copies aren't maps to redirect themselves
-			return folder / "cache" / "gmx";
+			return (folders.empty() ? std::filesystem::path{} : folders.front()) / "cache" / "gmx";
 		}
 
 		std::expected<std::string, std::string> WriteStock(void* fileSystem, const std::string& name, std::uint64_t hash,
@@ -220,7 +224,11 @@ namespace gmx::engine
 			}
 
 			Converted converted{data.size(), hash, *path, nullptr};
-			if (auto world = world::WorldOf(name, map))
+			std::vector<std::filesystem::path> mapFolders;
+			for (const auto& folder : ModFolders(fileSystem))
+				mapFolders.push_back(folder / "maps");
+			world::MapFolderCatalog islands(std::move(mapFolders));
+			if (auto world = world::WorldOf(name, map, &islands))
 				converted.world = std::move(*world);
 			else
 				Log::Warning("map {}: no world: {}", name, world.error());

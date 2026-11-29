@@ -221,7 +221,7 @@ return ground
 	{
 		auto& state = Current();
 		auto world = world::CurrentWorld();
-		if (!world || state.failed)
+		if (!world || !world->ground || state.failed)
 			return;
 		bool hdr = HdrEnabled(api, L);
 		if (world == state.prepared && hdr == state.hdr)
@@ -263,7 +263,7 @@ return ground
 	{
 		auto& state = Current();
 		auto world = world::CurrentWorld();
-		if (depth || skybox3d || !world || world != state.prepared || state.failed)
+		if (depth || skybox3d || !world || !world->ground || world != state.prepared || state.failed)
 			return;
 		auto surface = world->ground->SurfaceIn({-1e300, -1e300, -1e300}, {1e300, 1e300, 1e300});
 		auto camera = Camera(api, L);

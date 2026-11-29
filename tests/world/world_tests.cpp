@@ -137,13 +137,18 @@ TEST(World, FlatWorldFromItsLump)
 {
 	gmxbsp::Map map;
 	map.gmxLumps[WorldLump].data = Text(
+		"{\n\"classname\" \"gmx_world\"\n}\n"
 		"{\n\"generator\" \"flat\"\n\"height\" \"-12800\"\n\"material\" \"gm_construct/flatgrass\"\n"
-		"\"uaxis\" \"[0.7071 0.7071 0 256] 0.25\"\n\"classname\" \"gmx_world\"\n}\n");
+		"\"uaxis\" \"[0.7071 0.7071 0 256] 0.25\"\n\"classname\" \"gmx_layer\"\n}\n");
 	map.stock[0].data = Text(FlatgrassSun);
 	map.coreMins[0] = map.coreMins[1] = -15872.0;
 	map.coreMaxs[0] = map.coreMaxs[1] = 15872.0;
-	auto world = WorldOf("gmx_test", map);
+	auto world = WorldOf("gmx_test", map, nullptr);
 	ASSERT_TRUE(world) << world.error();
+	ASSERT_EQ((*world)->layers.size(), 1u);
+	EXPECT_EQ((*world)->layers[0].name, "layer1");
+	EXPECT_EQ((*world)->chunkSize, 8192.0);
+	ASSERT_TRUE((*world)->ground);
 	auto surface = (*world)->ground->SurfaceIn({-1.0, -1.0, -20000.0}, {1.0, 1.0, 0.0});
 	ASSERT_TRUE(surface);
 	EXPECT_EQ(surface->height, -12800.0);
@@ -155,8 +160,9 @@ TEST(World, FlatWorldFromItsLump)
 TEST(World, UnknownGeneratorIsRefused)
 {
 	gmxbsp::Map map;
-	map.gmxLumps[WorldLump].data = Text("{\n\"generator\" \"mountains\"\n\"classname\" \"gmx_world\"\n}\n");
-	auto world = WorldOf("gmx_test", map);
+	map.gmxLumps[WorldLump].data =
+		Text("{\n\"classname\" \"gmx_world\"\n}\n{\n\"generator\" \"mountains\"\n\"classname\" \"gmx_layer\"\n}\n");
+	auto world = WorldOf("gmx_test", map, nullptr);
 	ASSERT_FALSE(world);
 	EXPECT_NE(world.error().find("mountains"), std::string::npos);
 }

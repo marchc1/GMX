@@ -1,0 +1,72 @@
+#pragma once
+
+#include "gmx/world/generator_registry.h"
+
+#include <array>
+#include <cstdint>
+
+namespace gmx::world
+{
+	/// The bounds of a map's world model at origin, turned counter-clockwise by quarter turns about z
+	partition::Bounds PlacedBounds(const partition::Bounds& local, const math::Vector3d& origin, int quarterTurns);
+
+	/// "island": one map at origin
+	class IslandGenerator final : public Generator
+	{
+	public:
+		IslandGenerator(std::string map, math::Vector3d origin, int quarterTurns, const partition::Bounds& local);
+
+		Occupancy OccupancyIn(const partition::Bounds& region) const override;
+		void StampsIn(const ChunkRequest& request, std::vector<Stamp>& stamps) const override;
+		void Generate(const ChunkRequest& request, std::span<const Stamp> stamps, const LayerReads& reads,
+			ChunkContent& content) const override;
+
+	private:
+		IslandPlacement placement_;
+	};
+
+	/// "island_grid": one map at start + index * spacing, for indices 0 to count - 1 on each axis, or every index where
+	/// count is 0
+	class IslandGridGenerator final : public Generator
+	{
+	public:
+		struct Settings
+		{
+			std::string map;
+			math::Vector3d origin;
+			math::Vector3d spacing;
+			std::array<std::int64_t, 3> count{1, 1, 1};
+			int quarterTurns = 0;
+		};
+
+		IslandGridGenerator(Settings settings, const partition::Bounds& local);
+
+		Occupancy OccupancyIn(const partition::Bounds& region) const override;
+		void StampsIn(const ChunkRequest& request, std::vector<Stamp>& stamps) const override;
+		void Generate(const ChunkRequest& request, std::span<const Stamp> stamps, const LayerReads& reads,
+			ChunkContent& content) const override;
+
+	private:
+		struct Range
+		{
+			std::array<std::int64_t, 3> first;
+			std::array<std::int64_t, 3> last;
+		};
+
+		/// The cells whose island overlaps region, if any
+		std::optional<Range> CellsIn(const partition::Bounds& region) const;
+		IslandPlacement At(std::int64_t x, std::int64_t y, std::int64_t z) const;
+
+		Settings settings_;
+		/// The island at the grid's origin, turned
+		partition::Bounds turned_;
+	};
+
+	/// map, origin, turns
+	std::expected<std::unique_ptr<Generator>, std::string> MakeIslandGenerator(const KeyValues& settings,
+		const GeneratorContext& context);
+
+	/// map, spacing, and optionally start, count and turns
+	std::expected<std::unique_ptr<Generator>, std::string> MakeIslandGridGenerator(const KeyValues& settings,
+		const GeneratorContext& context);
+}

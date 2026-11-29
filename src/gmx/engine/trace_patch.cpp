@@ -250,7 +250,7 @@ namespace gmx::engine
 			math::Vector3d start, delta;
 			auto swept = SweptBox(ray, start, delta);
 			TraceBsp(ray, headNode, mask, computeEndpoint, trace, start, delta, swept);
-			if (world && (mask & ContentsSolid))
+			if (world && world->ground && (mask & ContentsSolid))
 				TraceGround(*world, ray, trace, start, delta);
 		}
 	}
@@ -282,7 +282,7 @@ namespace gmx::engine
 				OpenIslandShell(*world);
 			auto at = DoublePoint(point);
 			int contents = BspContents(point, headNode, at);
-			if (world && world->ground->Solid(at))
+			if (world && world->ground && world->ground->Solid(at))
 				contents |= ContentsSolid;
 			return contents;
 		}

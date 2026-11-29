@@ -1,11 +1,10 @@
 #include "gmx/world/world.h"
 
-#include "gmx/world/flat_ground.h"
-
 #include "gmxbsplib.h"
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cstring>
 #include <format>
 #include <span>
@@ -19,7 +18,7 @@ namespace gmx::world
 		constexpr std::int32_t SurfSky = 0x4;
 
 		/// dbrush_t
-		struct Brush
+		struct MapBrush
 		{
 			std::int32_t firstSide;
 			std::int32_t sideCount;
@@ -33,34 +32,80 @@ namespace gmx::world
 			return end == std::string_view::npos ? text : text.substr(0, end);
 		}
 
-		std::expected<std::unique_ptr<Ground>, std::string> GroundOf(const KeyValues& settings)
+		constexpr double MaxChunkSize = 1073741824.0;
+
+		/// Names split on spaces and commas
+		std::vector<std::string_view> NamesIn(std::string_view text)
 		{
-			auto generator = settings.Get("generator").value_or("");
-			if (generator == "flat")
+			std::vector<std::string_view> names;
+			std::size_t at = 0;
+			while (at < text.size())
 			{
-				auto height = settings.Number("height");
-				if (!height)
-					return std::unexpected("gmx_world: the flat generator needs a height");
-				GroundSurface surface{*height, std::string(settings.Get("material").value_or(""))};
-				if (auto prop = settings.Get("surfaceprop"))
-					surface.surfaceProp = std::string(*prop);
-				for (auto [key, axis] : {std::pair{"uaxis", &surface.u}, std::pair{"vaxis", &surface.v}})
-				{
-					auto text = settings.Get(key);
-					if (!text)
-						continue;
-					auto parsed = TextureAxis::Parse(*text);
-					if (!parsed)
-						return std::unexpected(std::format("gmx_world: {} \"{}\" isn't \"[x y z shift] scale\"", key, *text));
-					*axis = *parsed;
-				}
-				return std::make_unique<FlatGround>(std::move(surface));
+				auto start = text.find_first_not_of(" ,\t", at);
+				if (start == std::string_view::npos)
+					break;
+				auto end = text.find_first_of(" ,\t", start);
+				names.push_back(text.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start));
+				at = end == std::string_view::npos ? text.size() : end;
 			}
-			return std::unexpected(std::format("gmx_world: unknown generator \"{}\"", generator));
+			return names;
+		}
+
+		std::expected<std::vector<Layer>, std::string> LayersOf(std::span<const KeyValues> blocks, const GeneratorContext& context,
+			const GeneratorRegistry& registry)
+		{
+			std::vector<Layer> layers;
+			for (const auto& block : blocks)
+			{
+				auto classname = block.Get("classname").value_or("");
+				std::string_view generator;
+				if (classname == "gmx_layer")
+					generator = block.Get("generator").value_or("");
+				else if (classname == "gmx_island")
+					generator = "island";
+				else
+					continue;
+
+				Layer layer;
+				layer.name = block.Get("name") ? std::string(*block.Get("name")) : std::format("layer{}", layers.size() + 1);
+				auto where = std::format("{} \"{}\"", classname, layer.name);
+				for (const auto& other : layers)
+				{
+					if (other.name == layer.name)
+						return std::unexpected(std::format("{}: the name is taken", where));
+				}
+				for (auto read : NamesIn(block.Get("reads").value_or("")))
+				{
+					auto earlier = std::ranges::find(layers, read, &Layer::name);
+					if (earlier == layers.end())
+						return std::unexpected(std::format("{}: reads \"{}\", which isn't an earlier layer", where, read));
+					layer.reads.push_back(static_cast<std::size_t>(earlier - layers.begin()));
+				}
+				auto made = registry.Make(generator, block, context);
+				if (!made)
+					return std::unexpected(std::format("{}: {}", where, made.error()));
+				layer.generator = std::move(*made);
+				layers.push_back(std::move(layer));
+			}
+			return layers;
+		}
+
+		std::expected<void, std::string> ReadWorldSettings(const KeyValues& block, World& world)
+		{
+			if (auto text = block.Get("seed"))
+			{
+				auto [end, error] = std::from_chars(text->data(), text->data() + text->size(), world.seed);
+				if (error != std::errc{} || end != text->data() + text->size())
+					return std::unexpected(std::format("gmx_world: seed \"{}\" isn't a whole number from 0 to 2^64 - 1", *text));
+			}
+			world.chunkSize = block.Number("chunksize").value_or(DefaultChunkSize);
+			if (!(world.chunkSize >= 1.0 && world.chunkSize <= MaxChunkSize))
+				return std::unexpected(std::format("gmx_world: chunksize {} isn't from 1 to 2^30", world.chunkSize));
+			return {};
 		}
 
 		/// A brush's bounds, from its axial sides
-		std::optional<partition::Bounds> BoundsOf(const gmxbsp::Map& map, const Brush& brush)
+		std::optional<partition::Bounds> BoundsOf(const gmxbsp::Map& map, const MapBrush& brush)
 		{
 			constexpr double Unset = 1e300;
 			math::Vector3d lo{-Unset, -Unset, -Unset};
@@ -89,10 +134,10 @@ namespace gmx::world
 			return partition::Bounds{lo, hi};
 		}
 
-		Brush BrushAt(const gmxbsp::Map& map, std::size_t index)
+		MapBrush BrushAt(const gmxbsp::Map& map, std::size_t index)
 		{
-			Brush brush;
-			std::memcpy(&brush, map.stock[BrushesLump].data.data() + index * sizeof(Brush), sizeof(Brush));
+			MapBrush brush;
+			std::memcpy(&brush, map.stock[BrushesLump].data.data() + index * sizeof(MapBrush), sizeof(MapBrush));
 			return brush;
 		}
 
@@ -125,7 +170,7 @@ namespace gmx::world
 		{
 			const auto& raw = map.stock[BrushesLump].data;
 			std::vector<std::uint32_t> sky;
-			for (std::size_t i = 0; i < raw.size() / sizeof(Brush); ++i)
+			for (std::size_t i = 0; i < raw.size() / sizeof(MapBrush); ++i)
 			{
 				auto brush = BrushAt(map, i);
 				for (std::int32_t s = brush.firstSide; s < brush.firstSide + brush.sideCount; ++s)
@@ -156,28 +201,33 @@ namespace gmx::world
 		}
 	}
 
-	std::expected<std::shared_ptr<World>, std::string> WorldOf(std::string_view mapName, const gmxbsp::Map& map)
+	std::expected<std::shared_ptr<World>, std::string> WorldOf(std::string_view mapName, const gmxbsp::Map& map,
+		const IslandCatalog* islands, const GeneratorRegistry& registry)
 	{
-		auto settings = ParseKeyValueBlocks(TextOf(map.gmxLumps[WorldLump].data));
-		const KeyValues* base = nullptr;
-		for (const auto& block : settings)
-		{
-			if (block.Get("classname") == "gmx_world")
-				base = &block;
-		}
-		if (!base)
+		auto blocks = ParseKeyValueBlocks(TextOf(map.gmxLumps[WorldLump].data));
+		auto base = std::ranges::find(blocks, std::optional<std::string_view>("gmx_world"),
+			[](const KeyValues& block) { return block.Get("classname"); });
+		if (base == blocks.end())
 			return std::unexpected("no gmx_world in the world lump");
-		auto ground = GroundOf(*base);
-		if (!ground)
-			return std::unexpected(ground.error());
 
 		auto world = std::make_shared<World>();
 		world->map = std::string(mapName);
+		if (auto read = ReadWorldSettings(*base, *world); !read)
+			return std::unexpected(read.error());
+		auto layers = LayersOf(blocks, GeneratorContext{islands}, registry);
+		if (!layers)
+			return std::unexpected(layers.error());
+		world->layers = std::move(*layers);
+		for (const auto& layer : world->layers)
+		{
+			world->ground = layer.generator->AsGround();
+			if (world->ground)
+				break;
+		}
 		world->core = {{map.coreMins[0], map.coreMins[1], map.coreMins[2]}, {map.coreMaxs[0], map.coreMaxs[1], map.coreMaxs[2]}};
-		world->ground = std::move(*ground);
 		world->skyBrushes = SkyBrushes(map);
 		world->interior = InteriorOf(map, world->core, world->skyBrushes);
-		world->brushCount = static_cast<std::uint32_t>(map.stock[BrushesLump].data.size() / sizeof(Brush));
+		world->brushCount = static_cast<std::uint32_t>(map.stock[BrushesLump].data.size() / sizeof(MapBrush));
 		world->leafCount = static_cast<std::uint32_t>(map.leafs.size());
 		auto entities = ParseKeyValueBlocks(TextOf(map.stock[0].data));
 		world->skyLdr = SkyLightOf(entities, false);

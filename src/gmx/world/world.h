@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gmx/partition/spatial_grid.h"
+#include "gmx/world/generator_registry.h"
 #include "gmx/world/ground.h"
 #include "gmx/world/keyvalue_text.h"
 #include "gmx/world/sky_light.h"
@@ -20,20 +21,36 @@ namespace gmxbsp
 	struct Map;
 }
 
-// A GMX map's world: its island (the BSP itself) inside the core box, and the ground its generator makes around it
+// A GMX map's world: island zero (the BSP itself) inside the core box, and its layers' content around it.
+// The world lump holds one gmx_world block (seed, chunksize), then a gmx_layer block per layer (generator, name,
+// reads, and the generator's settings) and a gmx_island block per placed island
 
 namespace gmx::world
 {
 	inline constexpr int WorldLump = gmxbsp::WorldLump;
+	inline constexpr double DefaultChunkSize = 8192.0;
+
+	struct Layer
+	{
+		/// Unique in the world. "layer<n>" (from 1) unless the block names it
+		std::string name;
+		/// Earlier layers whose content it sees, by index
+		std::vector<std::size_t> reads;
+		std::unique_ptr<Generator> generator;
+	};
 
 	struct World
 	{
 		std::string map;
+		std::uint64_t seed = 0;
+		double chunkSize = DefaultChunkSize;
+		std::vector<Layer> layers;
 		/// Inside it the world is the BSP's
 		partition::Bounds core;
 		/// Inside the core's sky walls, where the island has its own ground
 		partition::Bounds interior;
-		std::unique_ptr<Ground> ground;
+		/// The first layer's that answers ground queries, if any does
+		const Ground* ground = nullptr;
 		/// Brushes with sky on a side: the island's shell, which the open world replaces
 		std::vector<std::uint32_t> skyBrushes;
 		std::uint32_t brushCount = 0;
@@ -42,7 +59,9 @@ namespace gmx::world
 		std::optional<SkyLight> skyHdr;
 	};
 
-	std::expected<std::shared_ptr<World>, std::string> WorldOf(std::string_view mapName, const gmxbsp::Map& map);
+	/// Generators come from registry; islands' maps are looked up in islands
+	std::expected<std::shared_ptr<World>, std::string> WorldOf(std::string_view mapName, const gmxbsp::Map& map,
+		const IslandCatalog* islands, const GeneratorRegistry& registry = BuiltInGenerators());
 
 	/// The world of the map loaded now, if it's a GMX map with one
 	std::shared_ptr<const World> CurrentWorld();

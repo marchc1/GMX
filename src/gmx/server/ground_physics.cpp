@@ -204,7 +204,7 @@ namespace gmx::server
 			state.environment = environment;
 			state.world = world;
 		}
-		if (!environment || !world)
+		if (!environment || !world || !world->ground)
 			return;
 		auto surface = world->ground->SurfaceIn({-1e300, -1e300, -1e300}, {1e300, 1e300, 1e300});
 		if (!surface)
