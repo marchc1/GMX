@@ -9,8 +9,8 @@
 #include <string>
 
 // A map placed in an open world drops the sky brushes that seal it: they're only there because vbsp needs a sealed
-// map. In the engine's collision data (the CM's brushes and leaves) they become empty, so traces and point contents
-// pass through them onto the world's ground
+// map. A stock map placed as an island drops its 3D skybox too, which isn't drawn. In the engine's collision data (the
+// CM's brushes and leaves) they become empty, so traces and point contents pass through them onto the world's ground
 
 namespace gmx::engine
 {
@@ -43,8 +43,10 @@ namespace gmx::engine
 		int leaves = 0;
 	};
 
-	/// Empties the sky brushes and gives the leaves that held them their other brushes' contents
-	std::expected<ShellOpened, std::string> OpenShell(const ShellArrays& arrays, std::span<const std::uint32_t> skyBrushes);
+	/// Empties the sky brushes and the 3D skybox's, and gives the leaves that held them their other brushes' contents.
+	/// Sky brushes have to be solid, the skybox's can be anything
+	std::expected<ShellOpened, std::string> OpenShell(const ShellArrays& arrays, std::span<const std::uint32_t> skyBrushes,
+		std::span<const std::uint32_t> skyboxBrushes = {});
 
 	/// Opens the shell of the map the world belongs to, once per loaded map
 	void OpenIslandShell(const world::World& world);

@@ -22,10 +22,12 @@ namespace gmx::world
 	{
 		/// Brushes with sky on a side, by index
 		std::vector<std::uint32_t> brushes;
+		/// The 3D skybox's brushes: any touching a leaf in its sky_camera's area. Sorted
+		std::vector<std::uint32_t> skybox;
 		std::uint32_t brushCount = 0;
 	};
 
-	/// The brushes sealing a stock map: any with a sky side
+	/// The brushes sealing a stock map (any with a sky side) and its 3D skybox's
 	std::expected<StockMapSky, std::string> StockMapSkyOf(const std::filesystem::path& file);
 
 	/// Maps in folders, as <folder>/<map>.bsp, first folder first

@@ -299,11 +299,12 @@ namespace gmx::engine
 				.brushes = Get<std::byte*>(data, bsp::Brushes),
 				.brushCount = static_cast<std::uint32_t>(island->brushCount_),
 			};
-			auto opened = OpenShell(arrays, sky->brushes);
+			auto opened = OpenShell(arrays, sky->brushes, sky->skybox);
 			if (!opened)
 				Log::Warning("island {}: {}, its sky stays solid", map, opened.error());
 			else
-				Log::Info("island {}: opened its shell, {} sky brushes and {} leaves", map, opened->brushes, opened->leaves);
+				Log::Info("island {}: opened its shell, {} sky and 3D skybox brushes and {} leaves", map, opened->brushes,
+					opened->leaves);
 		}
 		Log::Info("island {}: collision loaded, {} brushes, {} displacements, {} blocks", map, island->brushCount_,
 			island->displacements_.count, island->memory_.size());

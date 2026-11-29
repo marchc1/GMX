@@ -82,7 +82,8 @@ namespace gmx::engine
 		Current().arrays = arrays;
 	}
 
-	std::expected<ShellOpened, std::string> OpenShell(const ShellArrays& arrays, std::span<const std::uint32_t> skyBrushes)
+	std::expected<ShellOpened, std::string> OpenShell(const ShellArrays& arrays, std::span<const std::uint32_t> skyBrushes,
+		std::span<const std::uint32_t> skyboxBrushes)
 	{
 		if (!arrays.brushes || !arrays.leafs || !arrays.leafBrushes)
 			return std::unexpected("the collision data isn't loaded");
@@ -96,6 +97,11 @@ namespace gmx::engine
 			if (!(Field<std::int32_t>(record, 0) & ContentsSolid))
 				return std::unexpected(std::format("sky brush {} isn't solid in the collision data", brush));
 			sky.insert(brush);
+		}
+		for (auto brush : skyboxBrushes)
+		{
+			if (brush < arrays.brushCount)
+				sky.insert(brush);
 		}
 		for (auto brush : sky)
 		{
