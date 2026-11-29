@@ -1,9 +1,11 @@
 #include "gmx/server/ground_physics.h"
 
 #include "gmx/log.h"
-#include "gmx/platform/rtti.h"
 #include "gmx/vphysics/constraint_frames.h"
 #include "gmx/vphysics/physics_object_double.h"
+#include "gmx/mirror/mirror.h"
+#include "gmx/vphysics/static_objects.h"
+#include "gmx/world/boxes.h"
 #include "gmx/vphysics/vphysics_patch.h"
 #include "gmx/world/world.h"
 
@@ -13,7 +15,7 @@
 #include <map>
 #include <memory>
 #include <set>
-#include <windows.h>
+#include <vector>
 
 namespace gmx::server
 {
@@ -28,49 +30,8 @@ namespace gmx::server
 		/// Server frames a tile stays after nothing needs it
 		constexpr int KeepFrames = 132;
 
-		// IPhysics (after IAppSystem's 5), IPhysicsEnvironment, IPhysicsCollision, IPhysicsSurfaceProps, IPhysicsObject
-		constexpr int GetActiveEnvironmentByIndexSlot = 7;
-		constexpr int CreatePolyObjectStaticSlot = 8;
-		constexpr int DestroyObjectSlot = 10;
-		constexpr int GetObjectListSlot = 47;
-		constexpr int DestroyCollideSlot = 16;
-		constexpr int BBoxToCollideSlot = 29;
-		constexpr int GetSurfaceIndexSlot = 3;
-		constexpr int IsStaticSlot = 1;
-		constexpr int GetGameDataSlot = 17;
-
-		struct Vector3f
-		{
-			float x, y, z;
-		};
-
-		/// objectparams_t
-		struct ObjectParams
-		{
-			Vector3f* massCenterOverride = nullptr;
-			float mass = 1.0f;
-			float inertia = 1.0f;
-			float damping = 0.0f;
-			float rotDamping = 0.0f;
-			float rotInertiaLimit = 0.0f;
-			const char* name = "gmx ground";
-			void* gameData = nullptr;
-			float volume = 0.0f;
-			float dragCoefficient = 1.0f;
-			bool enableCollisions = true;
-		};
-
-		using CreateInterfaceFn = void* (*)(const char* name, int* code);
-		using GetEnvironmentFn = void* (*)(void* physics, int index);
-		using CreatePolyObjectFn = void* (*)(void* environment, const void* collide, int material, const Vector3f* position,
-			const Vector3f* angles, ObjectParams* params);
-		using DestroyObjectFn = void (*)(void* environment, void* object);
-		using GetObjectListFn = void* const* (*)(const void* environment, int* count);
 		using DestroyCollideFn = void (*)(void* collision, void* collide);
-		using BBoxToCollideFn = void* (*)(void* collision, const Vector3f* mins, const Vector3f* maxs);
-		using GetSurfaceIndexFn = int (*)(const void* props, const char* name);
-		using IsStaticFn = bool (*)(const void* object);
-		using GetGameDataFn = void* (*)(const void* object);
+		using BBoxToCollideFn = void* (*)(void* collision, const vphysics::Vector3f* mins, const vphysics::Vector3f* maxs);
 
 		struct TileKey
 		{
@@ -82,15 +43,15 @@ namespace gmx::server
 
 		struct Tile
 		{
-			void* object = nullptr;
+			bool made = false;
+			std::vector<void*> objects;
+			/// For pieces of a tile around holes. Whole tiles share the state's
+			std::vector<void*> collides;
 			int lastNeeded = 0;
 		};
 
 		struct State
 		{
-			void* physics = nullptr;
-			void* collision = nullptr;
-			void* surfaceProps = nullptr;
 			void* environment = nullptr;
 			std::shared_ptr<const world::World> world;
 			void* collide = nullptr;
@@ -106,59 +67,36 @@ namespace gmx::server
 			return state;
 		}
 
-		template <class Fn>
-		Fn Virtual(const void* object, int slot)
+		void DestroyCollide(void* collide)
 		{
-			return reinterpret_cast<Fn>((*static_cast<void* const* const*>(object))[slot]);
+			auto* collision = vphysics::PhysicsInterfaces().collision;
+			vphysics::Virtual<DestroyCollideFn>(collision, vphysics::DestroyCollideSlot)(collision, collide);
 		}
 
-		bool Connect(State& state)
-		{
-			if (state.physics)
-				return true;
-			auto module = GetModuleHandleW(L"vphysics.dll");
-			auto create = module ? reinterpret_cast<CreateInterfaceFn>(GetProcAddress(module, "CreateInterface")) : nullptr;
-			if (!create)
-				return false;
-			state.physics = create("VPhysics031", nullptr);
-			state.collision = create("VPhysicsCollision007", nullptr);
-			state.surfaceProps = create("VPhysicsSurfaceProps001", nullptr);
-			if (!state.physics || !state.collision || !state.surfaceProps)
-			{
-				Log::Warning("ground physics: vphysics' interfaces aren't there");
-				state.physics = nullptr;
-				return false;
-			}
-			return true;
-		}
-
-		/// Drops what belongs to the last world. Its objects only need destroying if their environment is still there
-		void Forget(State& state, bool environmentAlive)
+		/// Its objects only need destroying if their environment is still there
+		void DestroyTile(void* environment, Tile& tile, bool environmentAlive)
 		{
 			if (environmentAlive)
 			{
-				for (auto& [key, tile] : state.tiles)
-					Virtual<DestroyObjectFn>(state.environment, DestroyObjectSlot)(state.environment, tile.object);
+				for (auto* object : tile.objects)
+					vphysics::Virtual<vphysics::DestroyObjectFn>(environment, vphysics::DestroyObjectSlot)(environment, object);
 			}
-			state.tiles.clear();
-			if (state.collide)
-				Virtual<DestroyCollideFn>(state.collision, DestroyCollideSlot)(state.collision, state.collide);
-			state.collide = nullptr;
-			state.worldEntity = nullptr;
+			for (auto* collide : tile.collides)
+				DestroyCollide(collide);
+			tile.objects.clear();
+			tile.collides.clear();
 		}
 
-		/// The world entity, from the map's own static objects
-		void* FindWorldEntity(void* const* objects, int count)
+		/// Drops what belongs to the last world
+		void Forget(State& state, bool environmentAlive)
 		{
-			for (int i = 0; i < count; ++i)
-			{
-				if (!Virtual<IsStaticFn>(objects[i], IsStaticSlot)(objects[i]))
-					continue;
-				auto* data = Virtual<GetGameDataFn>(objects[i], GetGameDataSlot)(objects[i]);
-				if (data && platform::ClassNameOf(data) == "CWorld")
-					return data;
-			}
-			return nullptr;
+			for (auto& [key, tile] : state.tiles)
+				DestroyTile(state.environment, tile, environmentAlive);
+			state.tiles.clear();
+			if (state.collide)
+				DestroyCollide(state.collide);
+			state.collide = nullptr;
+			state.worldEntity = nullptr;
 		}
 
 		math::Vector3d PositionOf(void* object)
@@ -175,28 +113,61 @@ namespace gmx::server
 			return x0 >= island.min.x && x0 + TileSize <= island.max.x && y0 >= island.min.y && y0 + TileSize <= island.max.y;
 		}
 
-		void* MakeTile(State& state, const TileKey& key, double height)
+		void* MakeObject(State& state, void* collide, const math::Vector3d& centre)
 		{
-			math::Vector3d centre{(static_cast<double>(key.x) + 0.5) * TileSize, (static_cast<double>(key.y) + 0.5) * TileSize, height};
-			Vector3f position{static_cast<float>(centre.x), static_cast<float>(centre.y), static_cast<float>(centre.z)};
-			Vector3f angles{0.0f, 0.0f, 0.0f};
-			ObjectParams params;
+			vphysics::Vector3f position{static_cast<float>(centre.x), static_cast<float>(centre.y), static_cast<float>(centre.z)};
+			vphysics::Vector3f angles{0.0f, 0.0f, 0.0f};
+			vphysics::ObjectParams params;
+			params.name = "gmx ground";
 			params.gameData = state.worldEntity;
-			auto* object = Virtual<CreatePolyObjectFn>(state.environment, CreatePolyObjectStaticSlot)(state.environment,
-				state.collide, state.material, &position, &angles, &params);
+			auto* object = vphysics::Virtual<vphysics::CreatePolyObjectFn>(state.environment, vphysics::CreatePolyObjectStaticSlot)(state.environment,
+				collide, state.material, &position, &angles, &params);
 			// made through float metres: far out it lands where the double says
 			if (object && vphysics::IsFar(centre))
 				vphysics::DoublePhysicsObjects()->SetPosition(static_cast<vphysics::GamePhysicsObject*>(object), centre, {}, true);
 			return object;
+		}
+
+		/// The tile's box under the ground, less what other layers clear
+		void MakeTile(State& state, const world::World& world, const TileKey& key, double height, Tile& tile)
+		{
+			tile.made = true;
+			math::Vector3d centre{(static_cast<double>(key.x) + 0.5) * TileSize, (static_cast<double>(key.y) + 0.5) * TileSize, height};
+			partition::Bounds box{{centre.x - TileSize / 2, centre.y - TileSize / 2, height - Depth},
+				{centre.x + TileSize / 2, centre.y + TileSize / 2, height}};
+			auto holes = world::GroundHoles(world, box);
+			if (holes.empty())
+			{
+				if (auto* object = MakeObject(state, state.collide, centre))
+					tile.objects.push_back(object);
+				return;
+			}
+			auto* collision = vphysics::PhysicsInterfaces().collision;
+			for (const auto& piece : world::SubtractAll({box}, holes))
+			{
+				auto middle = (piece.min + piece.max) * 0.5;
+				auto mins = mirror::Narrow(piece.min - middle);
+				auto maxs = mirror::Narrow(piece.max - middle);
+				vphysics::Vector3f lo{mins.x, mins.y, mins.z};
+				vphysics::Vector3f hi{maxs.x, maxs.y, maxs.z};
+				auto* collide = vphysics::Virtual<BBoxToCollideFn>(collision, vphysics::BBoxToCollideSlot)(collision, &lo, &hi);
+				if (!collide)
+					continue;
+				tile.collides.push_back(collide);
+				if (auto* object = MakeObject(state, collide, middle))
+					tile.objects.push_back(object);
+			}
 		}
 	}
 
 	void UpdateGroundPhysics()
 	{
 		auto& state = Current();
-		if (!vphysics::DoublePhysicsObjects() || !Connect(state))
+		const auto& interfaces = vphysics::PhysicsInterfaces();
+		if (!vphysics::DoublePhysicsObjects() || !interfaces.physics)
 			return;
-		auto* environment = Virtual<GetEnvironmentFn>(state.physics, GetActiveEnvironmentByIndexSlot)(state.physics, 0);
+		auto* environment = vphysics::Virtual<vphysics::GetEnvironmentFn>(interfaces.physics, vphysics::GetActiveEnvironmentByIndexSlot)(
+			interfaces.physics, 0);
 		auto world = world::CurrentWorld();
 		if (environment != state.environment || world != state.world)
 		{
@@ -211,17 +182,17 @@ namespace gmx::server
 			return;
 
 		int count = 0;
-		auto* const* objects = Virtual<GetObjectListFn>(environment, GetObjectListSlot)(environment, &count);
+		auto* const* objects = vphysics::Virtual<vphysics::GetObjectListFn>(environment, vphysics::GetObjectListSlot)(environment, &count);
 		if (!state.worldEntity)
 		{
-			state.worldEntity = FindWorldEntity(objects, count);
+			state.worldEntity = vphysics::FindWorldEntity(objects, count);
 			if (!state.worldEntity)
 				return;
-			Vector3f mins{static_cast<float>(-TileSize / 2), static_cast<float>(-TileSize / 2), static_cast<float>(-Depth)};
-			Vector3f maxs{static_cast<float>(TileSize / 2), static_cast<float>(TileSize / 2), 0.0f};
-			state.collide = Virtual<BBoxToCollideFn>(state.collision, BBoxToCollideSlot)(state.collision, &mins, &maxs);
-			state.material = std::max(0, Virtual<GetSurfaceIndexFn>(state.surfaceProps, GetSurfaceIndexSlot)(state.surfaceProps,
-				surface->surfaceProp.c_str()));
+			vphysics::Vector3f mins{static_cast<float>(-TileSize / 2), static_cast<float>(-TileSize / 2), static_cast<float>(-Depth)};
+			vphysics::Vector3f maxs{static_cast<float>(TileSize / 2), static_cast<float>(TileSize / 2), 0.0f};
+			state.collide = vphysics::Virtual<BBoxToCollideFn>(interfaces.collision, vphysics::BBoxToCollideSlot)(interfaces.collision, &mins, &maxs);
+			state.material = std::max(0, vphysics::Virtual<vphysics::GetSurfaceIndexFn>(interfaces.surfaceProps, vphysics::GetSurfaceIndexSlot)(
+				interfaces.surfaceProps, surface->surfaceProp.c_str()));
 			Log::Info("ground physics: on, {} ground", surface->surfaceProp);
 		}
 		if (!state.collide)
@@ -232,7 +203,7 @@ namespace gmx::server
 		std::set<TileKey> needed;
 		for (int i = 0; i < count; ++i)
 		{
-			if (Virtual<IsStaticFn>(objects[i], IsStaticSlot)(objects[i]))
+			if (vphysics::Virtual<vphysics::IsStaticFn>(objects[i], vphysics::IsStaticSlot)(objects[i]))
 				continue;
 			auto position = PositionOf(objects[i]);
 			if (position.z > surface->height + Above || position.z < surface->height - Below)
@@ -252,20 +223,19 @@ namespace gmx::server
 		for (const auto& key : needed)
 		{
 			auto& tile = state.tiles[key];
-			if (!tile.object)
-				tile.object = MakeTile(state, key, surface->height);
+			if (!tile.made)
+				MakeTile(state, *world, key, surface->height, tile);
 			tile.lastNeeded = state.frame;
 		}
 
 		for (auto it = state.tiles.begin(); it != state.tiles.end();)
 		{
-			if (state.frame - it->second.lastNeeded <= KeepFrames && it->second.object)
+			if (state.frame - it->second.lastNeeded <= KeepFrames)
 			{
 				++it;
 				continue;
 			}
-			if (it->second.object)
-				Virtual<DestroyObjectFn>(environment, DestroyObjectSlot)(environment, it->second.object);
+			DestroyTile(environment, it->second, true);
 			it = state.tiles.erase(it);
 		}
 	}

@@ -19,6 +19,7 @@
 #include "gmx/mirror/mirror.h"
 #include "gmx/vphysics/constraint_frames.h"
 #include "gmx/vphysics/creation_patch.h"
+#include "gmx/vphysics/island_physics.h"
 #include "gmx/vphysics/position_patch.h"
 #include "gmx/vphysics/vphysics_patch.h"
 
@@ -402,6 +403,7 @@ namespace gmx::server
 			state.originalGameFrame(gameDll, simulating);
 			SetViewers(state);
 			engine::UpdateChunks();
+			vphysics::UpdateIslandPhysics();
 			UpdateGroundPhysics();
 			if (!state.tracing)
 				return;

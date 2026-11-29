@@ -45,6 +45,9 @@ namespace gmx::engine
 
 		const std::string& Map() const { return map_; }
 
+		/// The world model's vcollide_t (solid count, solids, key values), loaded with its collision. Null without one
+		const std::byte* WorldCollide() const;
+
 	private:
 		IslandCollision() = default;
 

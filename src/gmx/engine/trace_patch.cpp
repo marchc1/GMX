@@ -8,6 +8,7 @@
 #include "gmx/log.h"
 #include "gmx/engine/map_bounds.h"
 #include "gmx/engine/partition_patch.h"
+#include "gmx/world/island_generators.h"
 #include "gmx/world/world.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/memory/code.h"
@@ -235,6 +236,13 @@ namespace gmx::engine
 			const math::Vector3d& delta)
 		{
 			auto hit = world.ground->Trace(start, delta, DoubleAt(ray, RayExtents));
+			if (hit.startSolid || hit.fraction < 1.0)
+			{
+				// where another layer cleared the ground, there's none to hit
+				auto at = start + delta * (hit.startSolid ? 0.0 : hit.fraction);
+				if (gmx::world::GroundCleared(world, {at.x, at.y, hit.distance}))
+					return;
+			}
 			if (hit.startSolid)
 				Put(trace, TraceStartSolid, true);
 			if (hit.allSolid)
@@ -248,22 +256,6 @@ namespace gmx::engine
 			Put(trace, TracePlaneSigns, std::uint8_t{0});
 			Put(trace, TraceContents, ContentsSolid);
 			PutTrace(trace, start + DoubleAt(ray, RayStartOffset), delta, 0.0);
-		}
-
-		/// (x, y) -> (-y, x) per turn, counter-clockwise from above
-		math::Vector3d Turned(const math::Vector3d& v, int quarterTurns)
-		{
-			switch (((quarterTurns % 4) + 4) % 4)
-			{
-			case 1:
-				return {-v.y, v.x, v.z};
-			case 2:
-				return {-v.x, -v.y, v.z};
-			case 3:
-				return {v.y, -v.x, v.z};
-			default:
-				return v;
-			}
 		}
 
 		/// PlaneTypeForNormal and SignbitsForPlane
@@ -304,13 +296,13 @@ namespace gmx::engine
 					return;
 				int turns = island->QuarterTurns();
 				alignas(16) std::byte local[RaySize];
-				RayFrom(ray, Turned(start - island->Origin(), -turns), Turned(delta, -turns), local);
+				RayFrom(ray, gmx::world::QuarterTurned(start - island->Origin(), -turns), gmx::world::QuarterTurned(delta, -turns), local);
 				if (turns % 2 != 0)
 				{
 					auto extents = DoubleAt(ray, RayExtents);
 					Put(local, RayExtents, mirror::Narrow(math::Vector3d{extents.y, extents.x, extents.z}));
 				}
-				Put(local, RayStartOffset, mirror::Narrow(Turned(DoubleAt(ray, RayStartOffset), -turns)));
+				Put(local, RayStartOffset, mirror::Narrow(gmx::world::QuarterTurned(DoubleAt(ray, RayStartOffset), -turns)));
 
 				alignas(16) std::byte hit[IslandTraceSize];
 				island->Collision().Trace(local, mask, hit);
@@ -328,7 +320,7 @@ namespace gmx::engine
 					{
 						std::memcpy(trace + TraceNormal, hit + TraceNormal, TraceFraction - TraceNormal);
 						std::memcpy(trace + TraceContents, hit + TraceContents, sizeof(std::int32_t));
-						auto normal = Turned(DoubleAt(hit, TraceNormal), turns);
+						auto normal = gmx::world::QuarterTurned(DoubleAt(hit, TraceNormal), turns);
 						if (turns != 0)
 						{
 							Put(trace, TraceNormal, mirror::Narrow(normal));
@@ -341,7 +333,7 @@ namespace gmx::engine
 				// the island's plane, fraction, contents and surface
 				std::memcpy(trace + TraceNormal, hit + TraceNormal, TraceAllSolid - TraceNormal);
 				std::memcpy(trace + TraceFractionLeftSolid, hit + TraceFractionLeftSolid, TraceSurfaceEnd - TraceFractionLeftSolid);
-				auto normal = Turned(DoubleAt(hit, TraceNormal), turns);
+				auto normal = gmx::world::QuarterTurned(DoubleAt(hit, TraceNormal), turns);
 				if (turns != 0)
 				{
 					Put(trace, TraceNormal, mirror::Narrow(normal));
@@ -403,13 +395,13 @@ namespace gmx::engine
 				OpenIslandShell(*world);
 			auto at = DoublePoint(point);
 			int contents = BspContents(point, headNode, at);
-			if (world && world->ground && world->ground->Solid(at))
+			if (world && world->ground && world->ground->Solid(at) && !gmx::world::GroundCleared(*world, at))
 				contents |= ContentsSolid;
 			if (auto chunks = world ? LoadedChunks() : nullptr)
 			{
 				chunks->ForEachPieceTouching({at, at}, [&](const auto& piece) {
 					if (const auto* island = dynamic_cast<const IslandPiece*>(&piece))
-						contents |= island->Collision().Contents(mirror::Narrow(Turned(at - island->Origin(), -island->QuarterTurns())));
+						contents |= island->Collision().Contents(mirror::Narrow(gmx::world::QuarterTurned(at - island->Origin(), -island->QuarterTurns())));
 				});
 			}
 			return contents;

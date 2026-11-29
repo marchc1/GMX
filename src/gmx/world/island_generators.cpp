@@ -72,6 +72,21 @@ namespace gmx::world
 		return {box.min + origin, box.max + origin};
 	}
 
+	math::Vector3d QuarterTurned(const math::Vector3d& v, int quarterTurns)
+	{
+		switch (((quarterTurns % 4) + 4) % 4)
+		{
+		case 1:
+			return {-v.y, v.x, v.z};
+		case 2:
+			return {-v.x, -v.y, v.z};
+		case 3:
+			return {v.y, -v.x, v.z};
+		default:
+			return v;
+		}
+	}
+
 	IslandGenerator::IslandGenerator(std::string map, math::Vector3d origin, int quarterTurns, const partition::Bounds& local)
 	{
 		placement_.map = std::move(map);

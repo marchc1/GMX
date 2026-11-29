@@ -411,6 +411,15 @@ namespace gmx::engine
 		std::memcpy(trace, info + traceinfo::Trace, traceinfo::TraceSize);
 	}
 
+	const std::byte* IslandCollision::WorldCollide() const
+	{
+		const auto* data = bsp_.get();
+		const auto* models = Get<const std::byte*>(data, bsp::Models);
+		if (!models || Get<int>(data, bsp::ModelCount) < 1)
+			return nullptr;
+		return models + bsp::ModelCollide;
+	}
+
 	int IslandCollision::Contents(const math::Vector3f& at) const
 	{
 		const auto& binary = Current().binary;

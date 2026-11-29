@@ -10,6 +10,9 @@ namespace gmx::world
 	/// The bounds of a map's world model at origin, turned counter-clockwise by quarter turns about z
 	partition::Bounds PlacedBounds(const partition::Bounds& local, const math::Vector3d& origin, int quarterTurns);
 
+	/// v turned counter-clockwise about z, seen from above: (x, y) -> (-y, x) per turn. Negative turns go back
+	math::Vector3d QuarterTurned(const math::Vector3d& v, int quarterTurns);
+
 	/// "island": one map at origin
 	class IslandGenerator final : public Generator
 	{

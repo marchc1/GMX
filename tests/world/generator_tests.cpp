@@ -333,6 +333,13 @@ TEST(WorldLayers, ACityGridOnFlatGround)
 		top = top || BoxOf(brush).max.z == -11000.0;
 	EXPECT_TRUE(top);
 	EXPECT_EQ(OccupancyOf(**world, {{14000.0, 0.0, 100.0}, {14100.0, 100.0, 200.0}}), Occupancy::Empty);
+
+	// what answers ground queries outside chunks sees the same holes
+	EXPECT_TRUE(GroundCleared(**world, {0.0, 0.0, -11000.0}));
+	EXPECT_FALSE(GroundCleared(**world, {14000.0, 0.0, -11000.0}));
+	EXPECT_FALSE(GroundCleared(**world, {0.0, 0.0, -14000.0}));
+	auto holes = GroundHoles(**world, {{10000.0, -100.0, -12000.0}, {20000.0, 100.0, -11000.0}});
+	EXPECT_EQ(holes.size(), 2u);
 }
 
 TEST(WorldLayers, IslandEntitiesAreLayers)

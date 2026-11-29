@@ -55,6 +55,7 @@ namespace gmx::world
 		partition::Bounds interior;
 		/// The first layer's that answers ground queries, if any does
 		const Ground* ground = nullptr;
+		std::size_t groundLayer = 0;
 		/// Brushes with sky on a side: the island's shell, which the open world replaces
 		std::vector<std::uint32_t> skyBrushes;
 		std::uint32_t brushCount = 0;
@@ -66,6 +67,12 @@ namespace gmx::world
 	/// Generators come from registry; islands' maps are looked up in islands
 	std::expected<std::shared_ptr<World>, std::string> WorldOf(std::string_view mapName, const gmxbsp::Map& map,
 		const IslandCatalog* islands, const GeneratorRegistry& registry = BuiltInGenerators());
+
+	/// The regions other layers clear of the ground layer's ground in region: under islands, for one
+	std::vector<partition::Bounds> GroundHoles(const World& world, const partition::Bounds& region);
+
+	/// Whether the ground layer has no ground at point because another layer cleared it
+	bool GroundCleared(const World& world, const math::Vector3d& point);
 
 	/// The world of the map loaded now, if it's a GMX map with one
 	std::shared_ptr<const World> CurrentWorld();

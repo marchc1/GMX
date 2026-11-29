@@ -218,9 +218,10 @@ namespace gmx::world
 		if (!layers)
 			return std::unexpected(layers.error());
 		world->layers = std::move(*layers);
-		for (const auto& layer : world->layers)
+		for (std::size_t i = 0; i < world->layers.size(); ++i)
 		{
-			world->ground = layer.generator->AsGround();
+			world->ground = world->layers[i].generator->AsGround();
+			world->groundLayer = i;
 			if (world->ground)
 				break;
 		}
@@ -251,6 +252,36 @@ namespace gmx::world
 			}
 		}
 		return world;
+	}
+
+	std::vector<partition::Bounds> GroundHoles(const World& world, const partition::Bounds& region)
+	{
+		ChunkRequest request;
+		request.bounds = region;
+		request.seed = world.seed;
+		std::vector<Stamp> stamps;
+		for (std::size_t i = 0; i < world.layers.size(); ++i)
+		{
+			if (i != world.groundLayer)
+				world.layers[i].generator->StampsIn(request, stamps);
+		}
+		std::vector<partition::Bounds> holes;
+		for (const auto& stamp : stamps)
+		{
+			if (stamp.kind == Stamp::Kind::Clear && partition::Overlaps(stamp.region, region))
+				holes.push_back(stamp.region);
+		}
+		return holes;
+	}
+
+	bool GroundCleared(const World& world, const math::Vector3d& point)
+	{
+		for (const auto& hole : GroundHoles(world, {point, point}))
+		{
+			if (partition::Contains(hole, point))
+				return true;
+		}
+		return false;
 	}
 
 	std::shared_ptr<const World> CurrentWorld()
