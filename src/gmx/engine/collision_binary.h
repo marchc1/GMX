@@ -38,6 +38,9 @@ namespace gmx::engine
 		inline constexpr std::ptrdiff_t EntityOverflow = 0x148;
 		inline constexpr std::ptrdiff_t EntityFile = 0x160;
 		inline constexpr std::ptrdiff_t AreaPortalCount = 0x278;
+		/// map_surfaces, a csurface_t per texdata (CollisionBSPData_Load indexes it so at 0x18018ae6b), and how many
+		inline constexpr std::ptrdiff_t SurfaceCount = 0x298;
+		inline constexpr std::ptrdiff_t Surfaces = 0x2a8;
 		inline constexpr std::ptrdiff_t PortalOpenCount = 0x2b4;
 		inline constexpr std::ptrdiff_t PortalOpen = 0x2b8;
 
@@ -50,6 +53,9 @@ namespace gmx::engine
 		/// cnode_t: plane, children (negative for a leaf)
 		inline constexpr std::size_t NodeSize = 16;
 		inline constexpr std::ptrdiff_t NodeChildren = 8;
+		/// csurface_t: name, surface data index, flags
+		inline constexpr std::size_t SurfaceSize = 16;
+		inline constexpr std::ptrdiff_t SurfaceProps = 8;
 		/// cbrushside_t: plane, surface, whether it's a bevel
 		inline constexpr std::size_t BrushSideSize = 16;
 		inline constexpr std::ptrdiff_t BrushSideBevel = 0xa;

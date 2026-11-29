@@ -62,6 +62,9 @@ namespace gmx::engine
 		/// physics. Opened brushes have none
 		std::vector<HullBrush> WorldBrushes(int contents) const;
 
+		/// A texdata's surface data index, as the loader looked up its material's $surfaceprop. -1 past the end
+		int SurfaceProp(int texdata) const;
+
 	private:
 		IslandCollision() = default;
 

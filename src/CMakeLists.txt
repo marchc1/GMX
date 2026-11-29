@@ -103,6 +103,7 @@ add_library(gmx STATIC
 	gmx/world/brush_faces.cpp
 	gmx/world/chunk_table.cpp
 	gmx/world/chunks.cpp
+	gmx/world/displacement_grid.cpp
 	gmx/world/face_mesh.cpp
 	gmx/world/flat_ground.cpp
 	gmx/world/generator_registry.cpp

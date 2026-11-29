@@ -8,7 +8,11 @@
 #include "gmx/vphysics/physics_object_double.h"
 #include "gmx/vphysics/static_objects.h"
 #include "gmx/vphysics/vphysics_patch.h"
+#include "gmx/world/displacement_grid.h"
 #include "gmx/world/island_generators.h"
+#include "gmx/world/island_mesh.h"
+
+#include "gmxbsplib.h"
 
 #include <algorithm>
 #include <chrono>
@@ -19,6 +23,8 @@
 #include <memory>
 #include <set>
 #include <span>
+#include <string>
+#include <tuple>
 #include <string_view>
 #include <vector>
 
@@ -48,6 +54,10 @@ namespace gmx::vphysics
 		// IPhysicsCollision
 		constexpr int ConvexFromPlanesSlot = 2;
 		constexpr int SetConvexGameDataSlot = 5;
+		constexpr int PolysoupCreateSlot = 10;
+		constexpr int PolysoupDestroySlot = 11;
+		constexpr int PolysoupAddTriangleSlot = 12;
+		constexpr int ConvertPolysoupToCollideSlot = 13;
 		constexpr int ConvertConvexToCollideSlot = 14;
 		constexpr int CreateQueryModelSlot = 42;
 		constexpr int DestroyQueryModelSlot = 43;
@@ -60,6 +70,15 @@ namespace gmx::vphysics
 		constexpr int SetTriangleMaterialSlot = 7;
 		/// VPHYSICS_MERGE: vbsp merges hull points closer than this
 		constexpr float HullMerge = 0.01f;
+		// IPhysicsSurfaceProps
+		constexpr int SurfacePropCountSlot = 2;
+		constexpr int GetPropNameSlot = 7;
+		/// Well under the 24-bit size of a polysoup's compact surface (152 bytes a triangle)
+		constexpr std::size_t SoupTriangles = 40000;
+		/// vphysics drops a triangle smaller than 7.75e-4 square inches with a warning
+		constexpr double SmallestTriangle = 1e-3;
+		/// CONTENTS_SOLID, for a displacement without contents
+		constexpr unsigned SolidContents = 0x1;
 
 		using KeyParserCreateFn = void* (*)(void* collision, const char* keyValues);
 		using KeyParserDestroyFn = void (*)(void* collision, void* parser);
@@ -88,7 +107,16 @@ namespace gmx::vphysics
 			unsigned int contents = 0;
 		};
 
-		/// An island map's world solids rebuilt from its brushes, by solid index, shared by its placements
+		/// Displacement triangles of one surface and contents
+		struct DisplacementSolid
+		{
+			void* collide = nullptr;
+			int surfaceProp = 0;
+			unsigned contents = 0;
+		};
+
+		/// An island map's world solids rebuilt from its brushes, by solid index, and its displacements, shared by its
+		/// placements
 		class Hulls
 		{
 		public:
@@ -97,11 +125,14 @@ namespace gmx::vphysics
 			{
 				for (auto& [index, collide] : solids)
 					Virtual<void (*)(void*, void*)>(collision_, DestroyCollideSlot)(collision_, collide);
+				for (auto& displacement : displacements)
+					Virtual<void (*)(void*, void*)>(collision_, DestroyCollideSlot)(collision_, displacement.collide);
 			}
 			Hulls(const Hulls&) = delete;
 			Hulls& operator=(const Hulls&) = delete;
 
 			std::map<int, void*> solids;
+			std::vector<DisplacementSolid> displacements;
 
 		private:
 			void* collision_;
@@ -240,6 +271,93 @@ namespace gmx::vphysics
 			return collide;
 		}
 
+		/// The map's displacements as triangle soups, with the triangles CM_CreateDispPhysCollide gives each, grouped by
+		/// surface and contents. Those of the 3D skybox and those flagged without physics are left out
+		std::vector<DisplacementSolid> BuildDisplacements(void* collision, void* surfaceProps, const engine::IslandCollision& island,
+			int& triangleCount)
+		{
+			triangleCount = 0;
+			gmxbsp::Map map;
+			std::string error;
+			if (!gmxbsp::Load(island.File().string().c_str(), map, &error, {.skipUnwidened = true}))
+			{
+				Log::Warning("island {}: no displacement physics: {}", island.Map(), error);
+				return {};
+			}
+			if (map.dispInfo.empty() || map.models.empty())
+				return {};
+
+			auto skybox = world::SkyboxArea(map);
+			auto propCount = Virtual<int (*)(void*)>(surfaceProps, SurfacePropCountSlot)(surfaceProps);
+			std::map<std::tuple<int, unsigned>, std::vector<math::Vector3d>> groups;
+			const auto& model = map.models[0];
+			for (auto i = model.firstface; i < model.firstface + model.numfaces && static_cast<std::size_t>(i) < map.faces.size(); ++i)
+			{
+				const auto& face = map.faces[static_cast<std::size_t>(i)];
+				auto grid = world::DisplacementOf(map, face);
+				if (!grid || (grid->flags & world::DisplacementNoPhysics))
+					continue;
+				math::Vector3d middle{};
+				for (const auto& point : world::FacePoints(map, face))
+					middle += point * 0.25;
+				auto leaf = world::LeafAt(map, middle);
+				if (skybox >= 0 && leaf >= 0 && static_cast<std::size_t>(leaf) < map.leafs.size() && map.leafs[leaf].area == skybox)
+					continue;
+				int prop = -1;
+				if (face.texinfo >= 0 && static_cast<std::size_t>(face.texinfo) < map.texinfo.size())
+					prop = island.SurfaceProp(map.texinfo[static_cast<std::size_t>(face.texinfo)].texdata);
+				if (prop < 0 || prop >= propCount)
+					prop = 0;
+				auto contents = static_cast<unsigned>(map.dispInfo[static_cast<std::size_t>(face.dispinfo)].contents);
+				auto& points = groups[{prop, contents ? contents : SolidContents}];
+				auto indices = world::DisplacementTriangles(grid->size);
+				for (std::size_t t = 0; t + 2 < indices.size(); t += 3)
+				{
+					const auto& a = grid->positions[static_cast<std::size_t>(indices[t])];
+					const auto& b = grid->positions[static_cast<std::size_t>(indices[t + 1])];
+					const auto& c = grid->positions[static_cast<std::size_t>(indices[t + 2])];
+					if (math::Length(math::Cross(b - a, c - a)) * 0.5 < SmallestTriangle)
+						continue;
+					points.insert(points.end(), {a, b, c});
+				}
+			}
+
+			std::vector<DisplacementSolid> solids;
+			for (const auto& [key, points] : groups)
+			{
+				auto [prop, contents] = key;
+				for (std::size_t first = 0; first < points.size(); first += SoupTriangles * 3)
+				{
+					auto* soup = Virtual<void* (*)(void*)>(collision, PolysoupCreateSlot)(collision);
+					if (!soup)
+						continue;
+					auto last = std::min(points.size(), first + SoupTriangles * 3);
+					for (auto t = first; t + 2 < last; t += 3)
+					{
+						Vector3f corners[3];
+						for (std::size_t k = 0; k < 3; ++k)
+						{
+							const auto& p = points[t + k];
+							corners[k] = {static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z)};
+						}
+						// material 0: the object's own
+						Virtual<void (*)(void*, void*, const Vector3f&, const Vector3f&, const Vector3f&, int)>(collision,
+							PolysoupAddTriangleSlot)(collision, soup, corners[0], corners[1], corners[2], 0);
+					}
+					auto* collide = Virtual<void* (*)(void*, void*, bool)>(collision, ConvertPolysoupToCollideSlot)(collision, soup, false);
+					Virtual<void (*)(void*, void*)>(collision, PolysoupDestroySlot)(collision, soup);
+					if (!collide)
+						continue;
+					solids.push_back({collide, prop, contents});
+					triangleCount += static_cast<int>((last - first) / 3);
+				}
+			}
+			for (const auto& solid : solids)
+				Log::Info("island {}: displacements with surface {}, contents {:#x}", island.Map(),
+					Virtual<const char* (*)(void*, int)>(surfaceProps, GetPropNameSlot)(surfaceProps, solid.surfaceProp), solid.contents);
+			return solids;
+		}
+
 		void Destroy(void* environment, Bodies& bodies)
 		{
 			for (auto* fluid : bodies.fluids)
@@ -318,9 +436,12 @@ namespace gmx::vphysics
 					Virtual<void (*)(void*, void*)>(collision, DestroyQueryModelSlot)(collision, query);
 				}
 			}
+			int triangles = 0;
+			hulls->displacements = BuildDisplacements(collision, PhysicsInterfaces().surfaceProps, island, triangles);
 			auto took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-			Log::Info("island {}: {} hulls in {} solids rebuilt from its brushes in {:.0f} ms, the map's own have {} ({} of ours not in"
-				" them)", island.Map(), built, hulls->solids.size(), took, stock, unmatched);
+			Log::Info("island {}: {} hulls in {} solids rebuilt from its brushes, {} displacement triangles in {} solids, in {:.0f} ms;"
+				" the map's own have {} hulls ({} of ours not in them)", island.Map(), built, hulls->solids.size(), triangles,
+				hulls->displacements.size(), took, stock, unmatched);
 			state.hulls[&island] = hulls;
 			return hulls;
 		}
@@ -381,6 +502,11 @@ namespace gmx::vphysics
 					continue;
 				if (auto* object = make(rebuilt->second, world, "gmx island"))
 					Virtual<SetContentsFn>(object, SetContentsSlot)(object, block.contents);
+			}
+			for (const auto& displacement : bodies.hulls->displacements)
+			{
+				if (auto* object = make(displacement.collide, displacement.surfaceProp, "gmx island displacement"))
+					Virtual<SetContentsFn>(object, SetContentsSlot)(object, displacement.contents);
 			}
 			for (auto& fluid : fluidBlocks)
 			{

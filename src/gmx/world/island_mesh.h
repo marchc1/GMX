@@ -78,6 +78,12 @@ namespace gmx::world
 
 	std::expected<IslandMesh, std::string> BuildIslandMesh(const gmxbsp::Map& map, const IslandMeshOptions& options = {});
 
+	/// The leaf a point is in, down the world model's tree
+	int LeafAt(const gmxbsp::Map& map, const math::Vector3d& point);
+
+	/// The 3D skybox's area, where its sky_camera is. -1 without one
+	int SkyboxArea(const gmxbsp::Map& map);
+
 	/// The island from far away: drawn batches merged into as few as fit 16-bit indices, all in material, each vertex
 	/// coloured with its texture's average colour in its light (gamma 2.2). No pages
 	IslandMesh FarMeshOf(const IslandMesh& mesh, const std::vector<bool>& drawn, const std::string& material);

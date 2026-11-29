@@ -422,6 +422,15 @@ namespace gmx::engine
 		return models + bsp::ModelCollide;
 	}
 
+	int IslandCollision::SurfaceProp(int texdata) const
+	{
+		const auto* data = bsp_.get();
+		const auto* surfaces = Get<const std::byte*>(data, bsp::Surfaces);
+		if (!surfaces || texdata < 0 || texdata >= Get<int>(data, bsp::SurfaceCount))
+			return -1;
+		return Get<std::int16_t>(surfaces + static_cast<std::ptrdiff_t>(texdata) * bsp::SurfaceSize, bsp::SurfaceProps);
+	}
+
 	std::vector<HullBrush> IslandCollision::WorldBrushes(int contents) const
 	{
 		const auto* data = bsp_.get();
