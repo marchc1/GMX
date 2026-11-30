@@ -1,0 +1,44 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  win64:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+
+      # CMakePresets.json asks for CMake 4
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "^4.0.0"
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure
+        run: cmake --preset windows
+
+      - name: Build
+        run: cmake --build --preset windows-release
+
+      # tests that need the game's binaries skip themselves
+      - name: Test
+        run: ctest --preset windows-release
+
+      - name: Lay out packages
+        run: cmake --build --preset windows-release --target packages
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win64-launcher
+          path: build/windows/packages/win64-launcher
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win64-dedicated
+          path: build/windows/packages/win64-dedicated
