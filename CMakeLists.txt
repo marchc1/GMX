@@ -14,7 +14,7 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# The release build is RelWithDebInfo: full inlining and whole-program optimization, with debug info
+# The release build is RelWithDebInfo: full inlining and whole-program optimization (GMX_LTCG), with debug info
 if(MSVC)
 	foreach(flags CMAKE_C_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_RELWITHDEBINFO)
 		string(REPLACE "/Ob1" "/Ob2" ${flags} "${${flags}}")
@@ -24,7 +24,10 @@ if(MSVC)
 		string(APPEND ${flags} " /OPT:REF /OPT:ICF")
 	endforeach()
 endif()
-set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
+option(GMX_LTCG "Whole-program optimization in the release build: faster code, much slower links" ON)
+if(GMX_LTCG)
+	set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
+endif()
 
 option(GMX_BUILD_TESTS "Build the test suite" ON)
 option(GMX_AVX2 "Build the GMX library with AVX2 and FMA" ON)
