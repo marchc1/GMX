@@ -22,6 +22,7 @@
 #include <array>
 #include <iterator>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -178,6 +179,9 @@ namespace gmx::client
 
 		/// -gmx_relight: islands are lit again even under their own sky
 		constexpr std::string_view RelightOption = "-gmx_relight";
+		/// -gmx_light_threads N: how many threads light an island, below normal priority
+		constexpr std::string_view LightThreadsOption = "-gmx_light_threads";
+		constexpr int DefaultLightThreads = 2;
 
 		/// An island map up close, and from past the loaded chunks
 		struct IslandGraphics
@@ -600,17 +604,21 @@ namespace gmx::client
 			for (auto& page : mesh.pages)
 				page.texels.clear();
 			auto job = std::make_shared<RelightJob>();
+			int threads = DefaultLightThreads;
+			if (auto value = platform::LaunchOptionValue(LightThreadsOption))
+			{
+				int asked = 0;
+				if (std::from_chars(value->data(), value->data() + value->size(), asked).ec == std::errc{} && asked > 0)
+					threads = asked;
+			}
 			job->thread = std::jthread([job = job.get(), map, bsp = std::move(bsp), mesh = std::move(mesh), sky = *worldSky, hdr,
-										   probes = std::move(probes)] {
+										   probes = std::move(probes), threads] {
 				auto below = [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); };
 				below();
 				auto start = std::chrono::steady_clock::now();
 				world::IslandRelighter relighter(*bsp, mesh, hdr);
-				// two cores left to the game
-				unsigned cores = std::thread::hardware_concurrency();
-				int threads = cores > 2 ? static_cast<int>(cores - 2) : 1;
 				int pass = 0;
-				for (const auto& quality : {world::CoarseRelight, world::RelightQuality{30, 162, 32}})
+				for (const auto& quality : {world::CoarseRelight, world::FineRelight})
 				{
 					auto lit = relighter.Light(sky, quality, threads, job->stop, probes, below);
 					if (!lit)

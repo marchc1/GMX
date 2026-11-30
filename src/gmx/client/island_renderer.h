@@ -26,7 +26,8 @@ namespace gmx::world
 // translucent faces after them, the farthest placement first.
 // Under a world sky other than its own, an island map is lit again on worker threads (world/relight.h), a coarse pass
 // then a fine one, and its pages and its models' ambient light are swapped in as each pass lands. Until then it shows
-// its own bake. -gmx_relight lights islands again under their own sky too.
+// its own bake. -gmx_relight lights islands again under their own sky too. -gmx_light_threads N sets the threads, 2
+// by default.
 // Islands placed while the map runs (engine/chunk_streaming.h) are drawn as the world's own are, and a preview of one
 // can be drawn see-through.
 // Not drawn yet: island water, decals and overlays.
