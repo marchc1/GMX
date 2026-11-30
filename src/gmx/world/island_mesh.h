@@ -51,12 +51,22 @@ namespace gmx::world
 		partition::Bounds bounds;
 	};
 
+	/// A bumped face's lightmaps on a page: the flat one at x, y, then its three bump basis lightmaps to its right
+	struct BumpedLightmap
+	{
+		int x = 0;
+		int y = 0;
+		int width = 0;
+		int height = 0;
+	};
+
 	/// Linear light, the lightmap's value of 1 being full brightness
 	struct LightmapPage
 	{
 		int width = 0;
 		int height = 0;
 		std::vector<math::Vector3f> texels;
+		std::vector<BumpedLightmap> bumped;
 	};
 
 	struct IslandMesh

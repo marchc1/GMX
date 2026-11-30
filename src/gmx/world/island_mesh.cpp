@@ -326,6 +326,8 @@ namespace gmx::world
 				int w = face.lightmapSize[0] + 1;
 				int h = face.lightmapSize[1] + 1;
 				int maps = info.bumped ? BumpedLightmaps : 1;
+				if (info.bumped)
+					mesh.pages[static_cast<std::size_t>(page)].bumped.push_back({offsetX, offsetY, w, h});
 				for (int m = 0; m < maps; ++m)
 					for (int y = 0; y < h; ++y)
 						for (int x = 0; x < w; ++x)

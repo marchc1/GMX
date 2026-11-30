@@ -15,6 +15,7 @@
 #include "gmxbsplib.h"
 
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <bit>
 #include <chrono>
@@ -285,8 +286,79 @@ namespace gmx::client
 			return static_cast<std::uint16_t>(sign | (exponent << 10) | (mantissa >> 13));
 		}
 
-		/// The page as the engine fills its own: LDR through lineartolightmap (gamma 2.2, overbright 2), HDR integer
-		/// scaled by 1/16, HDR float as it is
+		/// lineartovertex: linear light to gamma 2.2, halved for overbright 2, at most 1 (BuildGammaTable)
+		float LinearToVertexLight(float linear)
+		{
+			auto index = std::clamp(static_cast<int>(std::lround(linear * 1024.0f)), 0, 4095);
+			return std::min(std::pow(index / 1024.0f, 1.0f / 2.2f) * 0.5f, 1.0f);
+		}
+
+		std::byte LightmapByte(float value)
+		{
+			return static_cast<std::byte>(std::clamp(static_cast<int>(std::lround(value * 255.0f)), 0, 255));
+		}
+
+		/// The colour clamped to 1 at its brightest channel, and to 0
+		void ColorClamp(math::Vector3f& color)
+		{
+			float brightest = std::max({color.x, color.y, color.z});
+			if (brightest > 1.0f)
+				color = {color.x / brightest, color.y / brightest, color.z / brightest};
+			color = {std::max(color.x, 0.0f), std::max(color.y, 0.0f), std::max(color.z, 0.0f)};
+		}
+
+		/// A bumped luxel's four LDR texels, as the material system writes them (LinearToBumpedLightmap,
+		/// materialsystem.dll 0x18002ae90 in 2026.09.17): the flat one gamma encoded, the three bump ones scaled so
+		/// their average is the flat one's, a too bright one giving half its excess to each of the others
+		void LinearToBumpedLightmap(const math::Vector3f& flat, std::array<math::Vector3f, 3> bumps, std::array<std::byte*, 4> out)
+		{
+			math::Vector3f goal{LinearToVertexLight(flat.x), LinearToVertexLight(flat.y), LinearToVertexLight(flat.z)};
+			math::Vector3f average{(bumps[0].x + bumps[1].x + bumps[2].x) / 3.0f, (bumps[0].y + bumps[1].y + bumps[2].y) / 3.0f,
+				(bumps[0].z + bumps[1].z + bumps[2].z) / 3.0f};
+			auto scale = [](float g, float a) { return a != 0.0f ? g / a : 0.0f; };
+			math::Vector3f correction{scale(goal.x, average.x), scale(goal.y, average.y), scale(goal.z, average.z)};
+			for (auto& bump : bumps)
+				bump = {bump.x * correction.x, bump.y * correction.y, bump.z * correction.z};
+
+			// ColorClampBumped: brightest first
+			auto brightest = [](const math::Vector3f& c) { return std::max({c.x, c.y, c.z}); };
+			float maxs[3] = {brightest(bumps[0]), brightest(bumps[1]), brightest(bumps[2])};
+			std::array<int, 3> order{0, 1, 2};
+			// vrad's order of tests: the last that holds wins a tie
+			for (auto [a, b, c] : {std::array{0, 1, 2}, std::array{0, 2, 1}, std::array{1, 0, 2}, std::array{1, 2, 0}, std::array{2, 0, 1},
+					 std::array{2, 1, 0}})
+			{
+				if (maxs[a] >= maxs[b] && maxs[b] >= maxs[c])
+					order = {a, b, c};
+			}
+			for (int i = 0; i < 3; ++i)
+			{
+				auto& color = bumps[order[i]];
+				float max = brightest(color);
+				if (max <= 1.0f)
+					continue;
+				float factor = (max - 1.0f) / max;
+				math::Vector3f excess{color.x * factor, color.y * factor, color.z * factor};
+				color = {color.x - excess.x, color.y - excess.y, color.z - excess.z};
+				for (int other : {order[(i + 1) % 3], order[(i + 2) % 3]})
+					bumps[other] = {bumps[other].x + excess.x * 0.5f, bumps[other].y + excess.y * 0.5f, bumps[other].z + excess.z * 0.5f};
+			}
+			for (auto& bump : bumps)
+				ColorClamp(bump);
+
+			out[0][0] = LightmapByte(goal.x);
+			out[0][1] = LightmapByte(goal.y);
+			out[0][2] = LightmapByte(goal.z);
+			for (int b = 0; b < 3; ++b)
+			{
+				out[b + 1][0] = LightmapByte(bumps[b].x);
+				out[b + 1][1] = LightmapByte(bumps[b].y);
+				out[b + 1][2] = LightmapByte(bumps[b].z);
+			}
+		}
+
+		/// The page as the engine fills its own: LDR through lineartolightmap (gamma 2.2, overbright 2) and bumped luxels
+		/// through LinearToBumpedLightmap, HDR integer scaled by 1/16, HDR float as it is, bumped HDR luxels rescaled
 		std::vector<std::byte> PageBits(const world::LightmapPage& page, int hdrType, int& format)
 		{
 			std::vector<std::byte> bits;
@@ -294,32 +366,64 @@ namespace gmx::client
 			{
 				format = Rgba8888;
 				bits.resize(page.texels.size() * 4);
-				auto encode = [](float linear) {
-					auto index = std::clamp(static_cast<int>(linear * 1024.0f), 0, 4095);
-					auto value = std::round(std::pow(index / 1024.0f, 1.0f / 2.2f) * 255.0f * 0.5f);
-					return static_cast<std::byte>(std::clamp(static_cast<int>(value), 0, 255));
-				};
 				for (std::size_t i = 0; i < page.texels.size(); ++i)
 				{
 					const auto& texel = page.texels[i];
-					bits[i * 4 + 0] = encode(texel.x);
-					bits[i * 4 + 1] = encode(texel.y);
-					bits[i * 4 + 2] = encode(texel.z);
+					bits[i * 4 + 0] = LightmapByte(LinearToVertexLight(texel.x));
+					bits[i * 4 + 1] = LightmapByte(LinearToVertexLight(texel.y));
+					bits[i * 4 + 2] = LightmapByte(LinearToVertexLight(texel.z));
 					bits[i * 4 + 3] = std::byte{255};
+				}
+				for (const auto& block : page.bumped)
+				{
+					for (int y = 0; y < block.height; ++y)
+						for (int x = 0; x < block.width; ++x)
+						{
+							auto at = [&](int map) {
+								return static_cast<std::size_t>(block.y + y) * static_cast<std::size_t>(page.width) +
+									static_cast<std::size_t>(block.x + map * block.width + x);
+							};
+							LinearToBumpedLightmap(page.texels[at(0)], {page.texels[at(1)], page.texels[at(2)], page.texels[at(3)]},
+								{&bits[at(0) * 4], &bits[at(1) * 4], &bits[at(2) * 4], &bits[at(3) * 4]});
+						}
 				}
 				return bits;
 			}
-			bits.resize(page.texels.size() * 8);
+			// HDR bumped luxels: the three bump texels scaled so their average is the flat one (materialsystem.dll 0x180029a90
+			// and 0x180029080 in 2026.09.17)
+			auto texels = page.texels;
+			for (const auto& block : page.bumped)
+			{
+				for (int y = 0; y < block.height; ++y)
+					for (int x = 0; x < block.width; ++x)
+					{
+						auto at = [&](int map) {
+							return static_cast<std::size_t>(block.y + y) * static_cast<std::size_t>(page.width) +
+								static_cast<std::size_t>(block.x + map * block.width + x);
+						};
+						const auto& flat = texels[at(0)];
+						auto& b1 = texels[at(1)];
+						auto& b2 = texels[at(2)];
+						auto& b3 = texels[at(3)];
+						auto scale = [](float f, float sum) { return sum != 0.0f ? f / (sum / 3.0f) : 0.0f; };
+						math::Vector3f correction{scale(flat.x, b1.x + b2.x + b3.x), scale(flat.y, b1.y + b2.y + b3.y),
+							scale(flat.z, b1.z + b2.z + b3.z)};
+						for (auto* bump : {&b1, &b2, &b3})
+							*bump = {bump->x * correction.x, bump->y * correction.y, bump->z * correction.z};
+					}
+			}
+			bits.resize(texels.size() * 8);
 			auto* out = reinterpret_cast<std::uint16_t*>(bits.data());
 			if (hdrType == 1)
 			{
 				format = Rgba16161616;
+				// x 4096, truncated (0x18003b720)
 				auto encode = [](float linear) {
-					return static_cast<std::uint16_t>(std::clamp(std::round(linear / 16.0f * 65535.0f), 0.0f, 65535.0f));
+					return static_cast<std::uint16_t>(std::max(std::min(linear * 4096.0f, 65535.0f), 0.0f));
 				};
-				for (std::size_t i = 0; i < page.texels.size(); ++i)
+				for (std::size_t i = 0; i < texels.size(); ++i)
 				{
-					const auto& texel = page.texels[i];
+					const auto& texel = texels[i];
 					out[i * 4 + 0] = encode(texel.x);
 					out[i * 4 + 1] = encode(texel.y);
 					out[i * 4 + 2] = encode(texel.z);
@@ -328,9 +432,9 @@ namespace gmx::client
 				return bits;
 			}
 			format = Rgba16161616F;
-			for (std::size_t i = 0; i < page.texels.size(); ++i)
+			for (std::size_t i = 0; i < texels.size(); ++i)
 			{
-				const auto& texel = page.texels[i];
+				const auto& texel = texels[i];
 				out[i * 4 + 0] = Half(texel.x);
 				out[i * 4 + 1] = Half(texel.y);
 				out[i * 4 + 2] = Half(texel.z);
