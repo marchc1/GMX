@@ -69,9 +69,23 @@ namespace gmx::world
 		std::vector<BumpedLightmap> bumped;
 	};
 
+	/// Where a face's lightmap is: its luxels from x, y on the page, and when bumped its three bump lightmaps to their right
+	struct FaceLightmap
+	{
+		/// In the map's faces
+		std::size_t face = 0;
+		int page = 0;
+		int x = 0;
+		int y = 0;
+		int width = 0;
+		int height = 0;
+		bool bumped = false;
+	};
+
 	struct IslandMesh
 	{
 		std::vector<LightmapPage> pages;
+		std::vector<FaceLightmap> lightmaps;
 		std::vector<IslandBatch> batches;
 		std::size_t faces = 0;
 	};

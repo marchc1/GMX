@@ -106,6 +106,18 @@ namespace gmx::world
 		return faces;
 	}
 
+	std::vector<math::Vector3d> SidePolygon(std::span<const std::pair<math::Vector3d, double>> planes, std::size_t side)
+	{
+		auto polygon = SquareOn(planes[side].first, planes[side].second);
+		for (std::size_t j = 0; j < planes.size() && !polygon.empty(); ++j)
+		{
+			if (j != side)
+				polygon = Behind(polygon, planes[j].first, planes[j].second);
+		}
+		Wind(polygon, planes[side].first);
+		return polygon;
+	}
+
 	std::vector<BrushFace> OutsideColumn(const BrushFace& face, const partition::Bounds& box)
 	{
 		// each of the column's four walls in turn: what's past it is outside, the rest goes on to the next wall
