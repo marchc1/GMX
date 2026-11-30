@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <numbers>
 #include <tuple>
 #include <thread>
@@ -101,6 +102,7 @@ namespace gmx::world
 		// texinfo flags: 2D and 3D sky
 		constexpr std::int32_t SurfSky = 0x4 | 0x2;
 		constexpr int TexdataLump = 2;
+		constexpr int VertNormalsLump = 30;
 		constexpr std::size_t TexdataSize = 32;
 		constexpr int BrushesLump = 18;
 		/// dbrush_t: first side, side count, contents
@@ -160,6 +162,39 @@ namespace gmx::world
 			auto in = centre - best;
 			double length = std::sqrt(math::Dot(in, in));
 			return length > Inset ? best + in * (Inset / length) : centre;
+		}
+
+		/// GetPhongNormal: the corners' normals blended at a point on a convex face, in the triangle of the fan from its
+		/// first corner that holds it (the nearest one when none quite does)
+		Vector3f PhongNormal(const math::Vector3d& point, const std::vector<math::Vector3d>& polygon, std::span<const Vector3f> normals,
+			const Vector3f& flat)
+		{
+			if (polygon.size() < 3 || normals.size() != polygon.size())
+				return flat;
+			float best = -std::numeric_limits<float>::max();
+			Vector3f blended = flat;
+			for (std::size_t k = 1; k + 1 < polygon.size(); ++k)
+			{
+				auto v0 = polygon[k] - polygon[0];
+				auto v1 = polygon[k + 1] - polygon[0];
+				auto v2 = point - polygon[0];
+				double d00 = math::Dot(v0, v0), d01 = math::Dot(v0, v1), d11 = math::Dot(v1, v1);
+				double d20 = math::Dot(v2, v0), d21 = math::Dot(v2, v1);
+				double denominator = d00 * d11 - d01 * d01;
+				if (std::abs(denominator) < 1e-12)
+					continue;
+				auto v = static_cast<float>((d11 * d20 - d01 * d21) / denominator);
+				auto w = static_cast<float>((d00 * d21 - d01 * d20) / denominator);
+				float u = 1.0f - v - w;
+				float worst = std::min({u, v, w});
+				if (worst <= best)
+					continue;
+				best = worst;
+				blended = Add(Add(Scale(normals[0], u), Scale(normals[k], v)), Scale(normals[k + 1], w));
+				if (worst >= 0.0f)
+					break;
+			}
+			return Dot(blended, blended) > 0.0f ? Normalized(blended) : flat;
 		}
 
 		/// x, y, z solving the three planes' equations n . p = d, by Cramer's rule
@@ -387,6 +422,15 @@ namespace gmx::world
 			lights_.push_back(light);
 		}
 
+		// vertex normals are handed out a face at a time, in face order, one per vertex
+		const auto& vertNormals = map.stock[VertNormalsLump].data;
+		std::vector<std::size_t> firstNormal(map.faces.size(), 0);
+		for (std::size_t i = 0, next = 0; i < map.faces.size(); ++i)
+		{
+			firstNormal[i] = next;
+			next += static_cast<std::size_t>(std::max(map.faces[i].numedges, 0));
+		}
+
 		for (const auto& lightmap : mesh.lightmaps)
 		{
 			const auto& face = map.faces[lightmap.face];
@@ -394,6 +438,16 @@ namespace gmx::world
 			const auto& plane = map.planes[face.planenum];
 			// a face's plane faces its way, side or not, as vrad takes it
 			math::Vector3d flat{plane.normal[0], plane.normal[1], plane.normal[2]};
+			// its corners' normals, smoothed across the faces of a curve
+			std::vector<Vector3f> cornerNormals;
+			for (int e = 0; e < face.numedges && face.dispinfo < 0; ++e)
+			{
+				auto at = firstNormal[lightmap.face] + static_cast<std::size_t>(e);
+				Vector3f normal = Narrow(flat);
+				if (at < map.vertNormalIndices.size() && (map.vertNormalIndices[at] + 1) * sizeof(Vector3f) <= vertNormals.size())
+					std::memcpy(&normal, vertNormals.data() + map.vertNormalIndices[at] * sizeof(Vector3f), sizeof(Vector3f));
+				cornerNormals.push_back(normal);
+			}
 			Vector3f s = Narrow({texinfo.textureVecs[0][0], texinfo.textureVecs[0][1], texinfo.textureVecs[0][2]});
 			Vector3f t = Narrow({texinfo.textureVecs[1][0], texinfo.textureVecs[1][1], texinfo.textureVecs[1][2]});
 			auto pageWidth = static_cast<std::size_t>(mesh.pages[static_cast<std::size_t>(lightmap.page)].width);
@@ -450,8 +504,9 @@ namespace gmx::world
 						auto position = Solve(n, d);
 						if (!position)
 							continue;
-						luxel.position = Narrow(OntoFace(*position, polygon));
-						luxel.normal = Narrow(flat);
+						auto onFace = OntoFace(*position, polygon);
+						luxel.position = Narrow(onFace);
+						luxel.normal = PhongNormal(onFace, polygon, cornerNormals, Narrow(flat));
 					}
 					if (luxel.bumped)
 						luxel.bump = BumpNormals(s, t, Narrow(flat), luxel.normal);
