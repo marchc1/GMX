@@ -10,6 +10,8 @@
 #include "gmx/partition/spatial_grid.h"
 #include "gmx/world/island_generators.h"
 #include "gmx/world/model_lighting.h"
+#include "gmx/world/sky_light.h"
+#include "gmx/world/world.h"
 
 #include <atomic>
 #include <cstring>
@@ -88,7 +90,13 @@ namespace gmx::client
 		{
 			math::Vector3d frame;
 			std::vector<Placement> placements;
+			/// On the world's own ground
+			std::optional<world::LightCube> open;
+			partition::Bounds interior;
 		};
+
+		/// What grass reflects, near enough for any ground
+		constexpr double GroundReflectivity = 0.25;
 
 		/// A replaced snapshot's lights stay alive this many updates: lighting states copied out of the cache point at them
 		constexpr int RetiredUpdates = 8;
@@ -105,6 +113,7 @@ namespace gmx::client
 			// main thread
 			std::vector<std::pair<const void*, const void*>> key;
 			std::optional<math::Vector3d> frame;
+			std::optional<world::SkyLight> sky;
 			std::deque<std::pair<std::shared_ptr<const Snapshot>, int>> retired;
 		};
 
@@ -159,7 +168,7 @@ namespace gmx::client
 			auto& state = Current();
 			const auto* vis = state.original(cache, origin, leaf, staticProp);
 			auto snapshot = state.snapshot.load();
-			if (!snapshot || snapshot->placements.empty())
+			if (!snapshot || (snapshot->placements.empty() && !snapshot->open))
 				return vis;
 			auto at = math::Vector3d{origin[0], origin[1], origin[2]} + snapshot->frame;
 			const Placement* placement = nullptr;
@@ -171,15 +180,22 @@ namespace gmx::client
 					break;
 				}
 			}
-			if (!placement)
+			if (!placement && (!snapshot->open || partition::Contains(snapshot->interior, at)))
 				return vis;
 
-			const auto& lighting = *placement->lighting;
-			auto local = world::QuarterTurned(at - placement->origin, -placement->turns);
-			int islandLeaf = lighting.LeafAt(local);
-			world::LightCube cube;
-			bool ambient = lighting.AmbientAt(islandLeaf, local, cube);
-			auto turned = world::QuarterTurned(cube, placement->turns);
+			world::LightCube turned;
+			bool ambient = true;
+			int islandLeaf = -1;
+			if (placement)
+			{
+				auto local = world::QuarterTurned(at - placement->origin, -placement->turns);
+				islandLeaf = placement->lighting->LeafAt(local);
+				world::LightCube cube;
+				ambient = placement->lighting->AmbientAt(islandLeaf, local, cube);
+				turned = world::QuarterTurned(cube, placement->turns);
+			}
+			else
+				turned = *snapshot->open;
 			auto* lightingState = cache + CacheStaticState;
 			static_assert(sizeof(turned.faces) == StateLightCount);
 			std::memcpy(lightingState, turned.faces.data(), sizeof(turned.faces));
@@ -196,10 +212,11 @@ namespace gmx::client
 			}
 
 			// the island's own lights, but its sun: the world's is used
-			int cluster = lighting.ClusterOf(islandLeaf);
-			const auto& lights = lighting.Lights();
-			for (std::size_t i = 0; i < placement->lights.size(); ++i)
+			int cluster = placement ? placement->lighting->ClusterOf(islandLeaf) : -1;
+			for (std::size_t i = 0; placement && i < placement->lights.size(); ++i)
 			{
+				const auto& lighting = *placement->lighting;
+				const auto& lights = lighting.Lights();
 				const auto& light = lights[i];
 				if (light.type == world::EmitSkylight || light.type == world::EmitSkyAmbient || light.style != 0)
 					continue;
@@ -282,11 +299,24 @@ namespace gmx::client
 				islands.emplace_back(island, std::move(lighting));
 			}
 		}
-		if (key == state.key && state.frame == frame)
+		auto sky = WorldSky();
+		auto sameSky = [](const std::optional<world::SkyLight>& a, const std::optional<world::SkyLight>& b) {
+			return a.has_value() == b.has_value() && (!a || (a->sun == b->sun && a->ambient == b->ambient && a->direction == b->direction));
+		};
+		if (key == state.key && state.frame == frame && sameSky(sky, state.sky))
 			return;
 
 		auto snapshot = std::make_shared<Snapshot>();
 		snapshot->frame = frame;
+		if (auto world = world::CurrentWorld(); world && sky)
+		{
+			auto faces = world::OpenGroundAmbient(*sky, GroundReflectivity);
+			world::LightCube cube;
+			for (std::size_t i = 0; i < 6; ++i)
+				cube.faces[i] = {static_cast<float>(faces[i].x), static_cast<float>(faces[i].y), static_cast<float>(faces[i].z)};
+			snapshot->open = cube;
+			snapshot->interior = world->interior;
+		}
 		for (auto& [island, lighting] : islands)
 		{
 			Placement placement{island->Bounds(), island->Origin(), island->QuarterTurns(), lighting, {}};
@@ -299,6 +329,7 @@ namespace gmx::client
 			state.retired.emplace_back(std::move(old), RetiredUpdates);
 		state.key = std::move(key);
 		state.frame = frame;
+		state.sky = sky;
 		// its entries are keyed by frame-relative position, and hold the old lights
 		state.initCache();
 	}

@@ -1222,6 +1222,15 @@ namespace gmx::client
 		}
 	}
 
+	std::optional<world::SkyLight> WorldSky()
+	{
+		const auto& state = Current();
+		auto world = world::CurrentWorld();
+		if (!world)
+			return std::nullopt;
+		return HdrType(state) != 0 ? world->skyHdr : world->skyLdr;
+	}
+
 	std::shared_ptr<const world::ModelLighting> IslandModelLighting(std::string_view map)
 	{
 		const auto& maps = Current().maps;

@@ -166,3 +166,25 @@ TEST(World, UnknownGeneratorIsRefused)
 	ASSERT_FALSE(world);
 	EXPECT_NE(world.error().find("mountains"), std::string::npos);
 }
+
+TEST(SkyLight, OpenGroundAmbientIsSkyAboveGroundBelow)
+{
+	SkyLight sky;
+	sky.direction = {0.0, 0.0, -1.0};
+	sky.sun = {255.0, 255.0, 255.0};
+	sky.ambient = {51.0, 102.0, 255.0};
+	auto cube = OpenGroundAmbient(sky, 0.25);
+	EXPECT_NEAR(cube[4].z, 1.0, 1e-9);
+	// the ground: sun and sky on it, a quarter reflected
+	EXPECT_NEAR(cube[5].z, 0.5, 1e-9);
+	EXPECT_NEAR(cube[0].z, 0.75, 1e-9);
+	EXPECT_NEAR(cube[0].x, (0.2 + 0.3) * 0.5, 1e-9);
+}
+
+TEST(SkyLight, SunSpreadIsItsSine)
+{
+	auto entities = ParseKeyValueBlocks("{\n\"classname\" \"light_environment\"\n\"SunSpreadAngle\" \"30\"\n\"_light\" \"255 255 255 200\"\n}\n");
+	auto sky = SkyLightOf(entities, false);
+	ASSERT_TRUE(sky);
+	EXPECT_NEAR(sky->sunSpread, 0.5, 1e-9);
+}

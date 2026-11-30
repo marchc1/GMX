@@ -110,6 +110,14 @@ namespace gmx::world
 		return std::nullopt;
 	}
 
+	std::array<math::Vector3d, 6> OpenGroundAmbient(const SkyLight& sky, double groundReflectivity)
+	{
+		auto above = sky.ambient * (1.0 / 255.0);
+		auto below = OpenGroundLight(sky, {0.0, 0.0, 1.0}) * groundReflectivity;
+		auto side = (above + below) * 0.5;
+		return {side, side, side, side, above, below};
+	}
+
 	math::Vector3d OpenGroundLight(const SkyLight& sky, const math::Vector3d& normal)
 	{
 		double facing = std::max(0.0, -math::Dot(normal, sky.direction));

@@ -4,12 +4,14 @@
 
 #include <expected>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace gmx::world
 {
 	class ModelLighting;
+	struct SkyLight;
 }
 
 // Loaded islands drawn by GMX, after the map's own world lists. Each island map's faces become static meshes, one per
@@ -38,4 +40,7 @@ namespace gmx::client
 
 	/// What lights models on a map's islands, read with its graphics. Null until they're loaded. Main thread
 	std::shared_ptr<const world::ModelLighting> IslandModelLighting(std::string_view map);
+
+	/// The current world's sun and sky, HDR or not as drawn. Main thread
+	std::optional<world::SkyLight> WorldSky();
 }

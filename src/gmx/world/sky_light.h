@@ -3,6 +3,7 @@
 #include "gmx/math/vector.h"
 #include "gmx/world/keyvalue_text.h"
 
+#include <array>
 #include <optional>
 #include <span>
 
@@ -26,4 +27,8 @@ namespace gmx::world
 
 	/// What vrad bakes into ground that sees all of the sun and sky, as a luxel's linear value
 	math::Vector3d OpenGroundLight(const SkyLight& sky, const math::Vector3d& normal);
+
+	/// Linear light from +x, -x, +y, -y, +z and -z over open ground that reflects groundReflectivity: the sky above,
+	/// the lit ground below, half of each from the sides. As vrad's leaf ambient, the sun's own light isn't in it
+	std::array<math::Vector3d, 6> OpenGroundAmbient(const SkyLight& sky, double groundReflectivity);
 }
