@@ -13,6 +13,9 @@ struct RTCSceneTy;
 
 namespace gmx::world
 {
+	/// False when embree4.dll can't be loaded. Without it, scenes are empty
+	bool RayTracingAvailable();
+
 	struct RayHit
 	{
 		float distance = 0.0f;

@@ -9,8 +9,17 @@
 #include <limits>
 #include <utility>
 
+#include <windows.h>
+
 namespace gmx::world
 {
+	bool RayTracingAvailable()
+	{
+		// delay-loaded: a missing DLL would only show up as an exception at the first call
+		static const bool loaded = LoadLibraryW(L"embree4.dll") != nullptr;
+		return loaded;
+	}
+
 	namespace
 	{
 		/// One for the process. Its own threads only build scenes
@@ -39,6 +48,8 @@ namespace gmx::world
 	RayScene::RayScene(std::span<const math::Vector3f> corners)
 		: triangles_(corners.size() / 3)
 	{
+		if (!RayTracingAvailable())
+			return;
 		auto device = Device();
 		if (!device || triangles_ == 0)
 			return;

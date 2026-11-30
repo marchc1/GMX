@@ -154,6 +154,9 @@ if(MSVC)
 endif()
 
 target_link_libraries(gmx PRIVATE minhook ws2_32 gmx_bsp embree)
+# Embree is loaded the first time an island is relit: a server never needs it
+target_link_options(gmx INTERFACE /DELAYLOAD:embree4.dll)
+target_link_libraries(gmx INTERFACE delayimp)
 gmx_configure_target(gmx)
 if(GMX_AVX2)
 	gmx_enable_avx2(gmx)
@@ -186,6 +189,7 @@ if(WIN32 AND GMX_CLIENT_DIR)
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:gmx_launcher> ${GMX_CLIENT_DIR}/bin/win64/launcher.dll
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:ghostinj> ${GMX_CLIENT_DIR}/bin/win64/gmx.dll
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_PDB_FILE:ghostinj> ${GMX_CLIENT_DIR}/bin/win64/gmx.pdb
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GMX_EMBREE_RUNTIME} ${GMX_CLIENT_DIR}/bin/win64
 		DEPENDS gmx_launcher ghostinj
 		VERBATIM
 	)
@@ -198,3 +202,21 @@ add_custom_target(deploy-dedicated
 	DEPENDS ghostinj
 	VERBATIM
 )
+
+# What a release ships, laid out as it's installed, under packages/: win64-launcher goes in the game client's folder
+# (beside the stock launcher.dll, renamed launcher_stock.dll), win64-dedicated in the dedicated server's
+if(WIN32)
+	set(launcherPackage ${CMAKE_BINARY_DIR}/packages/win64-launcher)
+	set(dedicatedPackage ${CMAKE_BINARY_DIR}/packages/win64-dedicated)
+	add_custom_target(packages
+		COMMAND ${CMAKE_COMMAND} -E rm -rf ${launcherPackage} ${dedicatedPackage}
+		COMMAND ${CMAKE_COMMAND} -E make_directory ${launcherPackage}/bin/win64/licenses/embree ${dedicatedPackage}
+		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_launcher> ${launcherPackage}/bin/win64/launcher.dll
+		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:ghostinj> ${launcherPackage}/bin/win64/gmx.dll
+		COMMAND ${CMAKE_COMMAND} -E copy ${GMX_EMBREE_RUNTIME} ${launcherPackage}/bin/win64
+		COMMAND ${CMAKE_COMMAND} -E copy ${GMX_EMBREE_NOTICES} ${launcherPackage}/bin/win64/licenses/embree
+		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:ghostinj> ${dedicatedPackage}/ghostinj.dll
+		DEPENDS gmx_launcher ghostinj
+		VERBATIM
+	)
+endif()

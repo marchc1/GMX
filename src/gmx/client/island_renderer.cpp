@@ -599,6 +599,11 @@ namespace gmx::client
 			auto own = world::SkyLightOf(world::ParseKeyValueBlocks(std::string_view(reinterpret_cast<const char*>(text.data()), text.size())), hdr);
 			if (own && SameSky(*own, *worldSky) && !platform::HasLaunchOption(RelightOption))
 				return nullptr;
+			if (!world::RayTracingAvailable())
+			{
+				Log::Warning("island {}: not relit: embree4.dll can't be loaded, so it keeps its own bake", map);
+				return nullptr;
+			}
 			// the relighter keeps the pages' shapes and the lightmaps' places, not the triangles
 			mesh.batches.clear();
 			for (auto& page : mesh.pages)

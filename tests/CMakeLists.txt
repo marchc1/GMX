@@ -69,5 +69,9 @@ add_library(gmx_test_module SHARED fixtures/test_module.cpp)
 add_dependencies(gmx_tests gmx_test_module)
 target_compile_definitions(gmx_tests PRIVATE GMX_TEST_MODULE_PATH="$<TARGET_FILE:gmx_test_module>")
 
+add_custom_command(TARGET gmx_tests POST_BUILD
+	COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GMX_EMBREE_RUNTIME} $<TARGET_FILE_DIR:gmx_tests>
+	VERBATIM)
+
 include(GoogleTest)
 gtest_discover_tests(gmx_tests)

@@ -18,37 +18,30 @@ add_library(minhook STATIC
 target_include_directories(minhook PUBLIC ${minhook_SOURCE_DIR}/include)
 target_include_directories(minhook PRIVATE ${minhook_SOURCE_DIR}/src ${minhook_SOURCE_DIR}/src/hde)
 
-# Embree traces the relighter's rays. Built in as a static library, with only triangles and single rays, for AVX2 (its
-# AVX2 kernels need its AVX ones)
-set(EMBREE_STATIC_LIB ON CACHE BOOL "" FORCE)
-set(EMBREE_TASKING_SYSTEM INTERNAL CACHE STRING "" FORCE)
-set(EMBREE_ISPC_SUPPORT OFF CACHE BOOL "" FORCE)
-set(EMBREE_TUTORIALS OFF CACHE BOOL "" FORCE)
-set(EMBREE_ZIP_MODE OFF CACHE BOOL "" FORCE)
-set(EMBREE_INSTALL_DEPENDENCIES OFF CACHE BOOL "" FORCE)
-set(EMBREE_RAY_PACKETS OFF CACHE BOOL "" FORCE)
-set(EMBREE_FILTER_FUNCTION OFF CACHE BOOL "" FORCE)
-set(EMBREE_GEOMETRY_CURVE OFF CACHE BOOL "" FORCE)
-set(EMBREE_GEOMETRY_GRID OFF CACHE BOOL "" FORCE)
-set(EMBREE_GEOMETRY_POINT OFF CACHE BOOL "" FORCE)
-set(EMBREE_GEOMETRY_QUAD OFF CACHE BOOL "" FORCE)
-set(EMBREE_GEOMETRY_SUBDIVISION OFF CACHE BOOL "" FORCE)
-set(EMBREE_GEOMETRY_USER OFF CACHE BOOL "" FORCE)
-set(EMBREE_MAX_ISA NONE CACHE STRING "" FORCE)
-set(EMBREE_ISA_SSE2 ON CACHE BOOL "" FORCE)
-set(EMBREE_ISA_SSE42 OFF CACHE BOOL "" FORCE)
-set(EMBREE_ISA_AVX ON CACHE BOOL "" FORCE)
-set(EMBREE_ISA_AVX2 ON CACHE BOOL "" FORCE)
-set(EMBREE_ISA_AVX512 OFF CACHE BOOL "" FORCE)
-set(EMBREE_TESTING_INTENSITY 0 CACHE STRING "" FORCE)
-# its CMakeLists asks for 3.1, older than CMake 4 accepts
-set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+# Embree traces the relighter's rays: Intel's release, embree4.dll and the TBB it threads with. gmx.dll delay-loads it,
+# so only a client that relights needs the DLLs
 FetchContent_Declare(
-	embree
-	URL https://github.com/RenderKit/embree/archive/refs/tags/v4.3.3.tar.gz
+	embree_prebuilt
+	URL https://github.com/RenderKit/embree/releases/download/v4.3.3/embree-4.3.3.x64.windows.zip
+	URL_HASH SHA256=d4c07f88df9f009dd84e4e9b9dcec32ad7d96f927bd88de00b721b0923d481a9
 )
-FetchContent_MakeAvailable(embree)
-unset(CMAKE_POLICY_VERSION_MINIMUM)
+FetchContent_MakeAvailable(embree_prebuilt)
+add_library(embree SHARED IMPORTED GLOBAL)
+set_target_properties(embree PROPERTIES
+	IMPORTED_LOCATION ${embree_prebuilt_SOURCE_DIR}/bin/embree4.dll
+	IMPORTED_IMPLIB ${embree_prebuilt_SOURCE_DIR}/lib/embree4.lib
+	INTERFACE_INCLUDE_DIRECTORIES ${embree_prebuilt_SOURCE_DIR}/include
+)
+set(GMX_EMBREE_RUNTIME
+	${embree_prebuilt_SOURCE_DIR}/bin/embree4.dll
+	${embree_prebuilt_SOURCE_DIR}/bin/tbb12.dll
+	${embree_prebuilt_SOURCE_DIR}/bin/tbbmalloc.dll
+	CACHE INTERNAL "")
+set(GMX_EMBREE_NOTICES
+	${embree_prebuilt_SOURCE_DIR}/doc/LICENSE.txt
+	${embree_prebuilt_SOURCE_DIR}/doc/third-party-programs.txt
+	${embree_prebuilt_SOURCE_DIR}/doc/third-party-programs-TBB.txt
+	CACHE INTERNAL "")
 
 if(GMX_BUILD_TESTS)
 	add_subdirectory(sourcesdk)
