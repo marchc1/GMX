@@ -18,10 +18,27 @@ local function Turned(mins, maxs, turns)
 	return mins, maxs
 end
 
+-- The maps the server can place, by name: { mins =, maxs = } in their own coordinates. A client gets them from the server
+Toolkit.ServerMaps = Toolkit.ServerMaps or {}
+
+local function BoundsOf(map)
+	local known = Toolkit.ServerMaps[map]
+	if known then return known.mins, known.maxs end
+	if gmx and gmx.islands then return gmx.islands.Bounds(map) end
+end
+
+-- Whether this realm has the map's .bsp, so it can draw it. Asked every frame, so kept
+local has = {}
+function Toolkit.HasMap(map)
+	if has[map] == nil then
+		has[map] = gmx ~= nil and gmx.islands ~= nil and gmx.islands.Bounds(map) ~= nil
+	end
+	return has[map]
+end
+
 -- Where an island of map goes for a click at hit: centred on it, its bottom (or its own origin) on it, raised by offset
 function Toolkit.IslandOrigin(map, hit, turns, align, offset)
-	if not gmx or not gmx.islands then return end
-	local mins, maxs = gmx.islands.Bounds(map)
+	local mins, maxs = BoundsOf(map)
 	if not mins then return end
 	mins, maxs = Turned(mins, maxs, turns)
 	local centre = (mins + maxs) * 0.5
@@ -48,6 +65,28 @@ end
 
 if SERVER then
 	util.AddNetworkString("gmx_toolkit_island")
+	util.AddNetworkString("gmx_toolkit_maps")
+
+	-- a client asks for the server's maps when its tool panel opens
+	net.Receive("gmx_toolkit_maps", function(_, ply)
+		if not gmx or not gmx.islands or not ply:IsAdmin() then return end
+		local maps = {}
+		for _, map in ipairs(gmx.islands.Maps()) do
+			local mins, maxs = gmx.islands.Bounds(map)
+			if mins then maps[#maps + 1] = {map, mins, maxs} end
+		end
+		net.Start("gmx_toolkit_maps")
+		net.WriteUInt(#maps, 16)
+		for _, entry in ipairs(maps) do
+			net.WriteString(entry[1])
+			for _, v in ipairs({entry[2], entry[3]}) do
+				net.WriteDouble(v.x)
+				net.WriteDouble(v.y)
+				net.WriteDouble(v.z)
+			end
+		end
+		net.Send(ply)
+	end)
 
 	Toolkit.NextId = Toolkit.NextId or 1
 
@@ -95,6 +134,23 @@ if SERVER then
 	end)
 	return
 end
+
+function Toolkit.RequestServerMaps()
+	net.Start("gmx_toolkit_maps")
+	net.SendToServer()
+end
+
+net.Receive("gmx_toolkit_maps", function()
+	local maps = {}
+	for _ = 1, net.ReadUInt(16) do
+		local map = net.ReadString()
+		local mins = Vector(net.ReadDouble(), net.ReadDouble(), net.ReadDouble())
+		local maxs = Vector(net.ReadDouble(), net.ReadDouble(), net.ReadDouble())
+		maps[map] = {mins = mins, maxs = maxs}
+	end
+	Toolkit.ServerMaps = maps
+	hook.Run("GMXToolkitServerMaps")
+end)
 
 net.Receive("gmx_toolkit_island", function()
 	local op = net.ReadUInt(2)

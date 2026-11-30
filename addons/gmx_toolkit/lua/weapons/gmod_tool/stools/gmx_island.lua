@@ -81,19 +81,32 @@ end
 
 if SERVER then return end
 
+-- A map this client doesn't have is shown as its box
+local outline
+
+hook.Add("PostDrawTranslucentRenderables", "gmx_island_outline", function(depth, skybox)
+	if not outline or skybox then return end
+	render.DrawWireframeBox(outline.origin, Angle(0, 0, 0), outline.mins, outline.maxs, Color(120, 200, 255), true)
+end)
+
 function TOOL:Think()
 	local map, turns, align, offset = self:Settings()
+	outline = nil
 	if not gmx or not gmx.islands or map == "" then return end
 	local trace = self:GetOwner():GetEyeTrace()
-	local origin = GMXToolkit.IslandOrigin(map, trace.HitPos, turns, align, offset)
-	if origin then
+	local origin, mins, maxs = GMXToolkit.IslandOrigin(map, trace.HitPos, turns, align, offset)
+	if origin and GMXToolkit.HasMap(map) then
 		gmx.islands.Preview(map, origin, turns)
-	else
-		gmx.islands.Preview()
+		return
+	end
+	gmx.islands.Preview()
+	if origin then
+		outline = {origin = origin, mins = mins, maxs = maxs}
 	end
 end
 
 function TOOL:Holster()
+	outline = nil
 	if gmx and gmx.islands and gmx.islands.Preview then
 		gmx.islands.Preview()
 	end
@@ -128,7 +141,9 @@ local function MapPicker(panel)
 	local selected = GetConVar("gmx_island_map")
 	local function Fill(filter)
 		grid:Clear()
-		local maps = gmx and gmx.islands and gmx.islands.Maps() or {}
+		-- the server's maps: it's what places them
+		local maps = table.GetKeys(GMXToolkit.ServerMaps)
+		table.sort(maps)
 		for _, map in ipairs(maps) do
 			if filter == "" or string.find(map:lower(), filter:lower(), 1, true) then
 				local item = grid:Add("DButton")
@@ -136,6 +151,10 @@ local function MapPicker(panel)
 				item:SetText("")
 				item:SetTooltip(map)
 				local thumbnail = ThumbnailOf(map)
+				local here = GMXToolkit.HasMap(map)
+				if not here then
+					item:SetTooltip(map .. " (not on your client: you'll see its box, not the map)")
+				end
 				item.Paint = function(self, w, h)
 					if selected:GetString() == map then
 						surface.SetDrawColor(90, 150, 230, 90)
@@ -144,9 +163,12 @@ local function MapPicker(panel)
 						surface.SetDrawColor(255, 255, 255, 25)
 						surface.DrawRect(0, 0, w, h)
 					end
-					surface.SetDrawColor(255, 255, 255)
+					surface.SetDrawColor(255, 255, 255, here and 255 or 70)
 					surface.SetMaterial(thumbnail)
 					surface.DrawTexturedRect(2, 2, w - 4, w - 4)
+					if not here then
+						draw.SimpleText("not on your client", "DermaDefault", w / 2, w / 2, color_white, TEXT_ALIGN_CENTER, TEXT_ALIGN_CENTER)
+					end
 					local name = map
 					surface.SetFont("DermaDefault")
 					while #name > 1 and surface.GetTextSize(name .. "…") > w - 4 do
@@ -162,12 +184,14 @@ local function MapPicker(panel)
 		end
 		if #maps == 0 then
 			local none = grid:Add("DLabel")
-			none:SetText(gmx and gmx.islands and "No maps in the maps folders" or "GMX isn't running")
+			none:SetText(gmx and gmx.islands and "No maps from the server yet" or "GMX isn't running")
 			none:SetDark(true)
 			none:SizeToContents()
 		end
 	end
 	search.OnChange = function(self) Fill(self:GetValue()) end
+	hook.Add("GMXToolkitServerMaps", grid, function() if IsValid(search) then Fill(search:GetValue()) end end)
+	GMXToolkit.RequestServerMaps()
 	Fill("")
 end
 
