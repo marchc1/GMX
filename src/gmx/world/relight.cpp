@@ -51,6 +51,8 @@ namespace gmx::world
 		/// With this many sky rays or more, every SkyStride-th goes first
 		constexpr std::size_t AdaptiveSkyRays = 64;
 		constexpr std::size_t SkyStride = 4;
+		/// How far a luxel looks for the inside of the brush it's buried in
+		constexpr float BuriedReach = 64.0f;
 		/// vrad's EQUAL_EPSILON
 		constexpr float Valid = 0.001f;
 		constexpr float Far = 1.0e6f;
@@ -467,6 +469,23 @@ namespace gmx::world
 		return visibility_.ClusterOf(visibility_.LeafAt({point.x, point.y, point.z}));
 	}
 
+	bool IslandRelighter::Buried(const Luxel& luxel) const
+	{
+		Vector3f tangent = Normalized(std::abs(luxel.normal.z) < 0.9f ? Cross(luxel.normal, {0, 0, 1}) : Cross(luxel.normal, {1, 0, 0}));
+		Vector3f bitangent = Cross(luxel.normal, tangent);
+		auto origin = Add(luxel.position, Scale(luxel.normal, Lift));
+		const Vector3f directions[] = {luxel.normal, Normalized(Add(luxel.normal, tangent)), Normalized(Sub(luxel.normal, tangent)),
+			Normalized(Add(luxel.normal, bitangent)), Normalized(Sub(luxel.normal, bitangent))};
+		int inside = 0;
+		for (const auto& direction : directions)
+		{
+			auto hit = scene_.Closest(origin, direction, BuriedReach);
+			if (hit && Dot(triangleNormals_[hit->triangle], direction) > 0.0f)
+				++inside;
+		}
+		return inside * 2 > static_cast<int>(std::size(directions));
+	}
+
 	bool IslandRelighter::BlocksSky(const Vector3f& origin, const Vector3f& direction, float maxDistance) const
 	{
 		if (auto shell = skyScene_.Closest(origin, direction, maxDistance))
@@ -733,6 +752,10 @@ namespace gmx::world
 			const auto& grid = grids_[luxel.grid];
 			return !quality.halfResolution || ((luxel.x % 2 == 0 || luxel.x + 1 == grid.width) && (luxel.y % 2 == 0 || luxel.y + 1 == grid.height));
 		};
+		std::call_once(buriedOnce_, [&] {
+			buried_.assign(luxels_.size(), 0);
+			parallel(luxels_.size(), [&](std::size_t i) { buried_[i] = Buried(luxels_[i]) ? 1 : 0; });
+		});
 		std::vector<std::array<Vector3f, 4>> smooth(luxels_.size());
 		parallel(luxels_.size(), [&](std::size_t i) {
 			if (worked(luxels_[i]))
@@ -763,7 +786,7 @@ namespace gmx::world
 					for (int x : xs)
 					{
 						auto at = grid.luxels[static_cast<std::size_t>(y) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(x)];
-						if (at < 0)
+						if (at < 0 || buried_[static_cast<std::size_t>(at)])
 							continue;
 						for (std::size_t m = 0; m < 4; ++m)
 							between[m] = Add(between[m], smooth[static_cast<std::size_t>(at)][m]);
@@ -783,6 +806,43 @@ namespace gmx::world
 			auto& texels = pages[static_cast<std::size_t>(luxel.page)].texels;
 			for (int m = 0; m < (luxel.bumped ? 4 : 1); ++m)
 				texels[luxel.texel + static_cast<std::size_t>(m) * luxel.stride] = Scale(light[static_cast<std::size_t>(m)], 1.0f / 255.0f);
+		});
+		if (stop)
+			return std::nullopt;
+
+		// a buried luxel can't be seen, but texture filtering blends it into the ones beside it: it takes the nearest
+		// unburied luxel's light on its face
+		parallel(luxels_.size(), [&](std::size_t i) {
+			if (!buried_[i])
+				return;
+			const auto& luxel = luxels_[i];
+			const auto& grid = grids_[luxel.grid];
+			int best = -1;
+			int bestDistance = std::numeric_limits<int>::max();
+			for (int ring = 1; ring < std::max(grid.width, grid.height) && best < 0; ++ring)
+			{
+				for (int y = luxel.y - ring; y <= luxel.y + ring; ++y)
+				{
+					for (int x = luxel.x - ring; x <= luxel.x + ring; ++x)
+					{
+						if (x < 0 || y < 0 || x >= grid.width || y >= grid.height || (std::abs(x - luxel.x) != ring && std::abs(y - luxel.y) != ring))
+							continue;
+						auto at = grid.luxels[static_cast<std::size_t>(y) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(x)];
+						int distance = (x - luxel.x) * (x - luxel.x) + (y - luxel.y) * (y - luxel.y);
+						if (at >= 0 && !buried_[static_cast<std::size_t>(at)] && distance < bestDistance)
+						{
+							best = at;
+							bestDistance = distance;
+						}
+					}
+				}
+			}
+			if (best < 0)
+				return;
+			const auto& from = luxels_[static_cast<std::size_t>(best)];
+			auto& texels = pages[static_cast<std::size_t>(luxel.page)].texels;
+			for (int m = 0; m < (luxel.bumped ? 4 : 1); ++m)
+				texels[luxel.texel + static_cast<std::size_t>(m) * luxel.stride] = texels[from.texel + static_cast<std::size_t>(m) * from.stride];
 		});
 		if (stop)
 			return std::nullopt;

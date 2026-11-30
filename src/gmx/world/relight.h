@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <vector>
@@ -148,11 +149,18 @@ namespace gmx::world
 		/// Whether something blocks a ray before it reaches the sky shell, or within maxDistance without one
 		bool BlocksSky(const math::Vector3f& origin, const math::Vector3f& direction, float maxDistance) const;
 
+		/// Whether a luxel's point is inside a brush, as where a face runs under another: most short rays from it hit
+		/// the inside of a triangle
+		bool Buried(const Luxel& luxel) const;
+
 		/// What reaches a point facing normal off the scene's triangles, by cosine-weighted rays
 		math::Vector3f Bounce(const math::Vector3f& position, const math::Vector3f& normal, const std::vector<math::Vector3f>& bounced,
 			int rays, float spin) const;
 
 		std::vector<Luxel> luxels_;
+		/// Which luxels are Buried, found the first time the map is lit
+		mutable std::vector<std::uint8_t> buried_;
+		mutable std::once_flag buriedOnce_;
 		std::vector<Grid> grids_;
 		std::vector<Source> lights_;
 		RayScene scene_;
