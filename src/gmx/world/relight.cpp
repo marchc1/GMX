@@ -46,6 +46,11 @@ namespace gmx::world
 		constexpr float Lift = 1.0f;
 		/// How far a displacement's luxels sit off the blend of its grid
 		constexpr float DisplacementLift = 4.0f;
+		/// Sun rays cast before deciding whether a luxel needs the rest
+		constexpr int FirstSunRays = 4;
+		/// With this many sky rays or more, every SkyStride-th goes first
+		constexpr std::size_t AdaptiveSkyRays = 64;
+		constexpr std::size_t SkyStride = 4;
 		/// vrad's EQUAL_EPSILON
 		constexpr float Valid = 0.001f;
 		constexpr float Far = 1.0e6f;
@@ -400,11 +405,16 @@ namespace gmx::world
 			}
 			else
 				polygon = FacePoints(map, face);
+			grids_.push_back({lightmap.width, lightmap.height,
+				std::vector<std::int32_t>(static_cast<std::size_t>(lightmap.width) * static_cast<std::size_t>(lightmap.height), -1)});
 			for (int y = 0; y < lightmap.height; ++y)
 			{
 				for (int x = 0; x < lightmap.width; ++x)
 				{
 					Luxel luxel;
+					luxel.grid = static_cast<std::uint32_t>(grids_.size() - 1);
+					luxel.x = static_cast<std::uint16_t>(x);
+					luxel.y = static_cast<std::uint16_t>(y);
 					luxel.page = lightmap.page;
 					luxel.texel = static_cast<std::size_t>(lightmap.y + y) * pageWidth + static_cast<std::size_t>(lightmap.x + x);
 					luxel.stride = static_cast<std::size_t>(lightmap.width);
@@ -444,6 +454,8 @@ namespace gmx::world
 					if (luxel.bumped)
 						luxel.bump = BumpNormals(s, t, Narrow(flat), luxel.normal);
 					luxel.cluster = ClusterAt(Add(luxel.position, Scale(luxel.normal, Lift)));
+					grids_.back().luxels[static_cast<std::size_t>(y) * static_cast<std::size_t>(lightmap.width) + static_cast<std::size_t>(x)] =
+						static_cast<std::int32_t>(luxels_.size());
 					luxels_.push_back(luxel);
 				}
 			}
@@ -476,16 +488,26 @@ namespace gmx::world
 		{
 			int samples = sky.sunSpread > 0.0 ? std::max(1, sampling.sunRays) : 1;
 			static const auto jitter = SpherePoints(30);
-			float visible = 0.0f;
-			for (int k = 0; k < samples; ++k)
-			{
+			auto sees = [&](int k) {
 				auto direction = toSun;
+				// spread round the disc from the first few
 				if (k > 0)
-					direction = Normalized(Add(toSun, Scale(jitter[static_cast<std::size_t>(k) % jitter.size()], static_cast<float>(sky.sunSpread))));
-				if (direction.z > 0.0f && !BlocksSky(origin, direction, Far))
-					visible += 1.0f;
+					direction = Normalized(Add(toSun, Scale(jitter[static_cast<std::size_t>(k * 7) % jitter.size()], static_cast<float>(sky.sunSpread))));
+				return direction.z > 0.0f && !BlocksSky(origin, direction, Far) ? 1.0f : 0.0f;
+			};
+			// the rest only where the first few disagree: the shadow's soft edge
+			int first = std::min(samples, FirstSunRays);
+			float visible = 0.0f;
+			for (int k = 0; k < first; ++k)
+				visible += sees(k);
+			int cast = first;
+			if (visible > 0.0f && visible < static_cast<float>(first))
+			{
+				for (int k = first; k < samples; ++k)
+					visible += sees(k);
+				cast = samples;
 			}
-			float see = visible / static_cast<float>(samples);
+			float see = visible / static_cast<float>(cast);
 			out[0] = Add(out[0], Scale(sunColor, dot * see));
 			if (bump)
 			{
@@ -503,11 +525,13 @@ namespace gmx::world
 			float sumdot = 0.0f;
 			float possible[4] = {};
 			float seen[4] = {};
-			for (const auto& direction : dome)
-			{
+			bool anyOpen = false;
+			bool anyBlocked = false;
+			enum class Guess { Trace, Open, Blocked };
+			auto visit = [&](const Vector3f& direction, Guess guess) {
 				float dots[4] = {Dot(normal, direction), 0.0f, 0.0f, 0.0f};
 				if (dots[0] <= Valid)
-					continue;
+					return;
 				sumdot += dots[0];
 				possible[0] += 1.0f;
 				if (bump)
@@ -520,10 +544,29 @@ namespace gmx::world
 					}
 				}
 				// past the island going down is the world's ground, not sky
-				if (direction.z <= 0.0f || BlocksSky(origin, direction, Far))
-					continue;
-				for (int i = 0; i < 4; ++i)
-					seen[i] += dots[i];
+				if (direction.z <= 0.0f)
+					return;
+				bool open = guess == Guess::Open;
+				if (guess == Guess::Trace)
+				{
+					open = !BlocksSky(origin, direction, Far);
+					(open ? anyOpen : anyBlocked) = true;
+				}
+				if (open)
+				{
+					for (int i = 0; i < 4; ++i)
+						seen[i] += dots[i];
+				}
+			};
+			// every few directions first: where they all agree, the rest are taken to agree too
+			std::size_t stride = dome.size() >= AdaptiveSkyRays ? SkyStride : 1;
+			for (std::size_t k = 0; k < dome.size(); k += stride)
+				visit(dome[k], Guess::Trace);
+			auto rest = anyOpen && anyBlocked ? Guess::Trace : anyOpen ? Guess::Open : Guess::Blocked;
+			for (std::size_t k = 0; k < dome.size() && stride > 1; ++k)
+			{
+				if (k % stride != 0)
+					visit(dome[k], rest);
 			}
 			for (int i = 0; i < (bump ? 4 : 1); ++i)
 			{
@@ -582,7 +625,7 @@ namespace gmx::world
 				continue;
 			auto strength = Scale(light.intensity, falloff);
 			// too dim to show in a luxel
-			if (std::max({strength.x, strength.y, strength.z}) < 0.01f)
+			if (std::max({strength.x, strength.y, strength.z}) < 0.5f)
 				continue;
 			auto toSource = Sub(source, origin);
 			float reach = std::sqrt(Dot(toSource, toSource));
@@ -670,9 +713,10 @@ namespace gmx::world
 		auto& pages = relit.pages;
 		for (auto& page : pages)
 			page.texels.resize(static_cast<std::size_t>(page.width) * static_cast<std::size_t>(page.height));
-		parallel(luxels_.size(), [&](std::size_t i) {
+		// the sky and the bounce: slow, and smooth across a face
+		auto gentle = [&](std::size_t i) {
 			const auto& luxel = luxels_[i];
-			auto light = Direct(luxel.position, luxel.normal, luxel.bumped ? &luxel.bump : nullptr, sky, sampling, luxel.cluster);
+			auto light = Direct(luxel.position, luxel.normal, luxel.bumped ? &luxel.bump : nullptr, sky, sampling, luxel.cluster, SkyTerm);
 			if (quality.bounceRays > 0)
 			{
 				// one bounce, each ray bringing back what the triangle it hits reflects; a rotation per luxel, so
@@ -682,6 +726,60 @@ namespace gmx::world
 				for (auto& value : light)
 					value = Add(value, indirect);
 			}
+			return light;
+		};
+		// at half resolution, the luxels at even x and y and on the last row and column
+		auto worked = [&](const Luxel& luxel) {
+			const auto& grid = grids_[luxel.grid];
+			return !quality.halfResolution || ((luxel.x % 2 == 0 || luxel.x + 1 == grid.width) && (luxel.y % 2 == 0 || luxel.y + 1 == grid.height));
+		};
+		std::vector<std::array<Vector3f, 4>> smooth(luxels_.size());
+		parallel(luxels_.size(), [&](std::size_t i) {
+			if (worked(luxels_[i]))
+				smooth[i] = gentle(i);
+		});
+		if (stop)
+			return std::nullopt;
+
+		parallel(luxels_.size(), [&](std::size_t i) {
+			const auto& luxel = luxels_[i];
+			auto light = Direct(luxel.position, luxel.normal, luxel.bumped ? &luxel.bump : nullptr, sky, sampling, luxel.cluster,
+				SunTerm | LampTerm | SurfaceTerm);
+			auto between = smooth[i];
+			if (!worked(luxel))
+			{
+				// the worked luxels either side of it, each way it isn't on one
+				const auto& grid = grids_[luxel.grid];
+				int xs[2] = {luxel.x, luxel.x};
+				int ys[2] = {luxel.y, luxel.y};
+				if (luxel.x % 2 != 0 && luxel.x + 1 != grid.width)
+					xs[0] = luxel.x - 1, xs[1] = luxel.x + 1;
+				if (luxel.y % 2 != 0 && luxel.y + 1 != grid.height)
+					ys[0] = luxel.y - 1, ys[1] = luxel.y + 1;
+				between = {};
+				float weight = 0.0f;
+				for (int y : ys)
+				{
+					for (int x : xs)
+					{
+						auto at = grid.luxels[static_cast<std::size_t>(y) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(x)];
+						if (at < 0)
+							continue;
+						for (std::size_t m = 0; m < 4; ++m)
+							between[m] = Add(between[m], smooth[static_cast<std::size_t>(at)][m]);
+						weight += 1.0f;
+					}
+				}
+				if (weight > 0.0f)
+				{
+					for (auto& value : between)
+						value = Scale(value, 1.0f / weight);
+				}
+				else
+					between = gentle(i);
+			}
+			for (std::size_t m = 0; m < 4; ++m)
+				light[m] = Add(light[m], between[m]);
 			auto& texels = pages[static_cast<std::size_t>(luxel.page)].texels;
 			for (int m = 0; m < (luxel.bumped ? 4 : 1); ++m)
 				texels[luxel.texel + static_cast<std::size_t>(m) * luxel.stride] = Scale(light[static_cast<std::size_t>(m)], 1.0f / 255.0f);

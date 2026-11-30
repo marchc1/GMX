@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <span>
@@ -33,10 +34,12 @@ namespace gmx::world
 		int sunRays = 1;
 		int skyRays = 16;
 		int bounceRays = 0;
+		/// Sky and bounce worked out at every other luxel each way and blended between
+		bool halfResolution = false;
 	};
 
-	inline constexpr RelightQuality CoarseRelight{1, 16, 0};
-	inline constexpr RelightQuality FineRelight{30, 162, 64};
+	inline constexpr RelightQuality CoarseRelight{1, 16, 0, false};
+	inline constexpr RelightQuality FineRelight{30, 162, 32, true};
 
 	struct RelitIsland
 	{
@@ -73,6 +76,18 @@ namespace gmx::world
 			std::size_t stride = 0;
 			/// Where its point is in the PVS
 			int cluster = -1;
+			/// Its face in grids_, and its place on it
+			std::uint32_t grid = 0;
+			std::uint16_t x = 0;
+			std::uint16_t y = 0;
+		};
+
+		/// A face's luxels by x and y, -1 where its lightmap vectors give no point
+		struct Grid
+		{
+			int width = 0;
+			int height = 0;
+			std::vector<std::int32_t> luxels;
 		};
 
 		struct Source
@@ -138,6 +153,7 @@ namespace gmx::world
 			int rays, float spin) const;
 
 		std::vector<Luxel> luxels_;
+		std::vector<Grid> grids_;
 		std::vector<Source> lights_;
 		RayScene scene_;
 		RayScene skyScene_;
