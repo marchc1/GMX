@@ -104,7 +104,6 @@ namespace gmx::world
 			sky.ambient = ambient ? *ambient : sky.sun * 0.5;
 			if (hdr)
 				sky.ambient = sky.ambient * e.Number("_AmbientScaleHDR").value_or(1.0);
-			sky.sunSpread = std::sin(Radians(e.Number("SunSpreadAngle").value_or(0.0)));
 			return sky;
 		}
 		return std::nullopt;

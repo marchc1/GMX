@@ -328,7 +328,6 @@ namespace gmx::world
 				int maps = info.bumped ? BumpedLightmaps : 1;
 				if (info.bumped)
 					mesh.pages[static_cast<std::size_t>(page)].bumped.push_back({offsetX, offsetY, w, h});
-				mesh.lightmaps.push_back({info.index, page, offsetX, offsetY, w, h, info.bumped});
 				for (int m = 0; m < maps; ++m)
 					for (int y = 0; y < h; ++y)
 						for (int x = 0; x < w; ++x)

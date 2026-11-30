@@ -87,12 +87,6 @@ namespace gmx::world
 
 		const std::vector<ModelLight>& Lights() const { return lights_; }
 
-		/// Where its ambient samples are, in order
-		std::vector<math::Vector3d> SamplePositions() const;
-
-		/// The same with its ambient samples' cubes replaced, one per SamplePositions
-		ModelLighting WithSamples(std::span<const LightCube> cubes) const;
-
 	private:
 		struct Node
 		{

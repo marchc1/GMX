@@ -11,9 +11,7 @@
 #include "gmx/world/face_mesh.h"
 #include "gmx/world/island_generators.h"
 #include "gmx/world/island_mesh.h"
-#include "gmx/world/keyvalue_text.h"
 #include "gmx/world/model_lighting.h"
-#include "gmx/world/relight.h"
 #include "gmx/world/world.h"
 
 #include "gmxbsplib.h"
@@ -30,8 +28,6 @@
 #include <functional>
 #include <map>
 #include <memory>
-#include <mutex>
-#include <thread>
 #include <optional>
 #include <set>
 #include <span>
@@ -164,28 +160,12 @@ namespace gmx::client
 			std::vector<Batch> batches;
 		};
 
-		/// A map lit again with the world's sky on a worker thread, coarse then fine. Each pass waits in ready for the
-		/// main thread
-		struct RelightJob
-		{
-			std::atomic<bool> stop{false};
-			std::mutex mutex;
-			std::optional<world::RelitIsland> ready;
-			std::jthread thread;
-
-			~RelightJob() { stop = true; }
-		};
-
-		/// -gmx_relight: islands are lit again even under their own sky
-		constexpr std::string_view RelightOption = "-gmx_relight";
-
 		/// An island map up close, and from past the loaded chunks
 		struct IslandGraphics
 		{
 			std::shared_ptr<Graphics> full;
 			std::shared_ptr<Graphics> distant;
 			std::shared_ptr<const world::ModelLighting> lighting;
-			std::shared_ptr<RelightJob> relight;
 		};
 
 		/// Opaque and unlit, coloured by its vertices: what islands past the loaded chunks are drawn with
@@ -572,84 +552,6 @@ namespace gmx::client
 			return texture;
 		}
 
-		/// Whether two skies light the same: then an island's own bake is already what relighting it would make
-		bool SameSky(const world::SkyLight& a, const world::SkyLight& b)
-		{
-			auto close = [](const math::Vector3d& x, const math::Vector3d& y, double within) {
-				return std::abs(x.x - y.x) <= within && std::abs(x.y - y.y) <= within && std::abs(x.z - y.z) <= within;
-			};
-			return close(a.direction, b.direction, 1e-3) && close(a.sun, b.sun, 0.5) && close(a.ambient, b.ambient, 0.5) &&
-				std::abs(a.sunSpread - b.sunSpread) < 1e-3;
-		}
-
-		/// Starts lighting the map again under the world's sky, unless that's its own
-		std::shared_ptr<RelightJob> StartRelight(const State& state, const std::string& map, std::shared_ptr<gmxbsp::Map> bsp,
-			world::IslandMesh mesh, bool hdr, std::vector<math::Vector3d> probes)
-		{
-			if (!state.world)
-				return nullptr;
-			const auto& worldSky = hdr ? state.world->skyHdr : state.world->skyLdr;
-			if (!worldSky)
-				return nullptr;
-			const auto& text = bsp->stock[0].data;
-			auto own = world::SkyLightOf(world::ParseKeyValueBlocks(std::string_view(reinterpret_cast<const char*>(text.data()), text.size())), hdr);
-			if (own && SameSky(*own, *worldSky) && !platform::HasLaunchOption(RelightOption))
-				return nullptr;
-			// the relighter keeps the pages' shapes and the lightmaps' places, not the triangles
-			mesh.batches.clear();
-			for (auto& page : mesh.pages)
-				page.texels.clear();
-			auto job = std::make_shared<RelightJob>();
-			job->thread = std::jthread([job = job.get(), map, bsp = std::move(bsp), mesh = std::move(mesh), sky = *worldSky, hdr,
-										   probes = std::move(probes)] {
-				auto below = [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); };
-				below();
-				auto start = std::chrono::steady_clock::now();
-				world::IslandRelighter relighter(*bsp, mesh, hdr);
-				// two cores left to the game
-				unsigned cores = std::thread::hardware_concurrency();
-				int threads = cores > 2 ? static_cast<int>(cores - 2) : 1;
-				int pass = 0;
-				for (const auto& quality : {world::CoarseRelight, world::RelightQuality{30, 162, 32}})
-				{
-					auto lit = relighter.Light(sky, quality, threads, job->stop, probes, below);
-					if (!lit)
-						return;
-					Log::Info("island {}: relit, pass {}, {} luxels, after {:.1f} s", map, ++pass, relighter.Luxels(),
-						std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
-					std::scoped_lock lock(job->mutex);
-					job->ready = std::move(*lit);
-				}
-			});
-			return job;
-		}
-
-		/// Swaps in a map's pages and model lighting from its latest finished relight pass
-		void TakeRelit(State& state, IslandGraphics& graphics)
-		{
-			if (!graphics.relight || !graphics.full)
-				return;
-			std::optional<world::RelitIsland> relit;
-			{
-				std::scoped_lock lock(graphics.relight->mutex);
-				relit.swap(graphics.relight->ready);
-			}
-			if (!relit)
-				return;
-			int hdrType = HdrType(state);
-			auto& pages = graphics.full->pages;
-			for (std::size_t i = 0; i < pages.size() && i < relit->pages.size(); ++i)
-			{
-				auto* texture = MakePage(state, relit->pages[i], hdrType);
-				if (!texture)
-					continue;
-				Virtual<void (*)(void*)>(pages[i], TextureReleaseSlot)(pages[i]);
-				pages[i] = texture;
-			}
-			if (graphics.lighting && !relit->probes.empty())
-				graphics.lighting = std::make_shared<const world::ModelLighting>(graphics.lighting->WithSamples(relit->probes));
-		}
-
 		/// A mesh's pages and batches made through the material system
 		std::expected<std::shared_ptr<Graphics>, std::string> Upload(State& state, const world::IslandMesh& mesh, int& translucent)
 		{
@@ -717,8 +619,7 @@ namespace gmx::client
 				state.mounted.insert(map);
 			}
 
-			auto loaded = std::make_shared<gmxbsp::Map>();
-			auto& bsp = *loaded;
+			gmxbsp::Map bsp;
 			std::string error;
 			if (!gmxbsp::Load(file.c_str(), bsp, &error, {.skipUnwidened = true}))
 				return std::unexpected(error);
@@ -752,8 +653,7 @@ namespace gmx::client
 			bool hdr = HdrType(state) != 0;
 			auto lighting = std::make_shared<const world::ModelLighting>(
 				world::ModelLighting::FromMap(bsp, hdr, world::OldAmbientLighting(path, hdr)));
-			auto relight = StartRelight(state, map, std::move(loaded), std::move(*mesh), hdr, lighting->SamplePositions());
-			return IslandGraphics{std::move(*full), std::move(*distant), std::move(lighting), std::move(relight)};
+			return IslandGraphics{std::move(*full), std::move(*distant), std::move(lighting)};
 		}
 
 		/// The map's graphics, loaded the first time: null if it can't be
@@ -1162,9 +1062,6 @@ namespace gmx::client
 				ReleaseChunks(state);
 				state.world = world;
 			}
-
-			for (auto& [map, graphics] : state.maps)
-				TakeRelit(state, graphics);
 
 			std::vector<Placement> placements;
 			std::set<std::string, std::less<>> used;

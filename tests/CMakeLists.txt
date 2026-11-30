@@ -32,8 +32,6 @@ add_executable(gmx_tests
 	world/generator_tests.cpp
 	world/island_mesh_tests.cpp
 	world/model_lighting_tests.cpp
-	world/ray_scene_tests.cpp
-	world/relight_tests.cpp
 	world/world_tests.cpp
 )
 

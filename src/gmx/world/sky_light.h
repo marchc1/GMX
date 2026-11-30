@@ -19,8 +19,6 @@ namespace gmx::world
 		/// In vrad's units: a lightmap luxel's linear value times 255
 		math::Vector3d sun{};
 		math::Vector3d ambient{};
-		/// The sine of SunSpreadAngle: how far rays to the sun spread, for its soft shadows
-		double sunSpread = 0.0;
 	};
 
 	std::optional<SkyLight> SkyLightOf(std::span<const KeyValues> entities, bool hdr);
