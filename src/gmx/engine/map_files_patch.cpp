@@ -35,6 +35,9 @@ namespace gmx::engine
 		constexpr int OpenSlot = 2;
 		constexpr int CloseSlot = 3;
 
+		constexpr int LightingLump = 8;
+		constexpr int LightingHdrLump = 53;
+
 		using OpenExFn = void* (*)(void* self, const char* name, const char* options, unsigned flags, const char* pathId, char** resolved);
 		using OpenFn = void* (*)(void* self, const char* name, const char* options, const char* pathId);
 		using AddSearchPathFn = void (*)(void* self, const char* path, const char* pathId, int addType);
@@ -211,6 +214,11 @@ namespace gmx::engine
 			}
 			for (auto& lump : map.stock)
 				lump.compressed = false;
+			// a map without lighting data is drawn fullbright, models and all (the engine sets mat_fullbright when
+			// worldbrushdata_t::lightdata is null, engine.dll 0x1801112a4 in 2026.09.17). A world's lit faces can all be its
+			// islands' and its ground's, which GMX lights
+			if (map.stock[LightingLump].data.empty() && map.stock[LightingHdrLump].data.empty())
+				map.stock[LightingLump].data.assign(4, 0);
 			gmxbsp::Bytes stock;
 			if (!gmxbsp::NarrowToStock(map, false, stock, &error))
 			{
