@@ -3,9 +3,13 @@
 #include "gmx/engine/island_collision.h"
 #include "gmx/log.h"
 #include "gmx/world/island_catalog.h"
+#include "gmx/world/island_generators.h"
 #include "gmx/world/world.h"
 
+#include <algorithm>
 #include <atomic>
+#include <format>
+#include <utility>
 #include <chrono>
 #include <map>
 #include <mutex>
@@ -31,6 +35,14 @@ namespace gmx::engine
 			Clock::time_point seen;
 		};
 
+		/// An island placed while the map runs
+		struct Placed
+		{
+			world::IslandPlacement placement;
+			std::shared_ptr<const world::CollisionPiece> piece;
+			bool failed = false;
+		};
+
 		struct State
 		{
 			std::mutex mutex;
@@ -42,6 +54,10 @@ namespace gmx::engine
 			std::unique_ptr<IslandPieces> pieces;
 			std::unique_ptr<world::ChunkTable> table;
 			std::set<std::string> reported;
+			std::map<std::string, Placed, std::less<>> placed;
+			/// Placed changed since the snapshot was last made
+			bool placedChanged = false;
+			std::shared_ptr<const world::ChunkSnapshot> tableSnapshot;
 
 			std::atomic<std::shared_ptr<const Loaded>> loaded;
 		};
@@ -85,6 +101,8 @@ namespace gmx::engine
 		if (world != state.world)
 		{
 			state.table.reset();
+			state.placed.clear();
+			state.tableSnapshot.reset();
 			state.pieces.reset();
 			state.world = world;
 			state.reported.clear();
@@ -105,10 +123,48 @@ namespace gmx::engine
 			if (state.reported.insert(id).second)
 				Log::Warning("island {}: not loaded: {}", id, why);
 		}
-		auto chunks = state.table->Snapshot();
-		auto loaded = state.loaded.load();
-		if (!loaded || loaded->chunks != chunks)
-			state.loaded.store(std::make_shared<const Loaded>(Loaded{world, std::move(chunks)}));
+		auto table = state.table->Snapshot();
+
+		// placed islands near a viewer have their pieces, as chunks there would
+		bool changed = std::exchange(state.placedChanged, false) || table != state.tableSnapshot;
+		for (auto& [id, placed] : state.placed)
+		{
+			bool near = std::ranges::any_of(viewers, [&](const auto& viewer) {
+				return world::DistanceTo(placed.placement.bounds, viewer) <= world->range + world->chunkSize;
+			});
+			if (near && !placed.piece && !placed.failed)
+			{
+				auto piece = state.pieces->IslandCollision(placed.placement);
+				if (piece)
+					placed.piece = std::move(*piece);
+				else
+				{
+					placed.failed = true;
+					Log::Warning("island {}: not loaded: {}", id, piece.error());
+				}
+				changed = true;
+			}
+			else if (!near && placed.piece)
+			{
+				placed.piece.reset();
+				changed = true;
+			}
+		}
+		if (!changed)
+			return;
+		state.tableSnapshot = table;
+		auto chunks = table;
+		if (std::ranges::any_of(state.placed, [](const auto& entry) { return entry.second.piece != nullptr; }))
+		{
+			auto merged = std::make_shared<world::ChunkSnapshot>(table ? *table : world::ChunkSnapshot{});
+			for (const auto& [id, placed] : state.placed)
+			{
+				if (placed.piece)
+					merged->pieces.push_back(placed.piece);
+			}
+			chunks = std::move(merged);
+		}
+		state.loaded.store(std::make_shared<const Loaded>(Loaded{world, std::move(chunks)}));
 	}
 
 	std::expected<std::filesystem::path, std::string> IslandMapPath(std::string_view map)
@@ -120,6 +176,77 @@ namespace gmx::engine
 			folders = state.mapFolders;
 		}
 		return world::MapFolderCatalog(std::move(folders)).PathOf(map);
+	}
+
+	std::vector<std::string> IslandMapNames()
+	{
+		auto& state = Current();
+		std::vector<std::filesystem::path> folders;
+		{
+			std::scoped_lock lock(state.mutex);
+			folders = state.mapFolders;
+		}
+		return world::MapFolderCatalog(std::move(folders)).MapNames();
+	}
+
+	std::expected<partition::Bounds, std::string> IslandMapBounds(std::string_view map)
+	{
+		auto& state = Current();
+		std::vector<std::filesystem::path> folders;
+		{
+			std::scoped_lock lock(state.mutex);
+			folders = state.mapFolders;
+		}
+		return world::MapFolderCatalog(std::move(folders)).BoundsOf(map);
+	}
+
+	std::expected<void, std::string> PlaceIsland(const std::string& id, std::string_view map, const math::Vector3d& origin,
+		int quarterTurns)
+	{
+		auto& state = Current();
+		if (!world::CurrentWorld())
+			return std::unexpected("not on a GMX world");
+		if (id.empty())
+			return std::unexpected("no id");
+		if (quarterTurns < 0 || quarterTurns > 3)
+			return std::unexpected(std::format("turns {} isn't 0, 1, 2 or 3", quarterTurns));
+		if (state.placed.contains(id))
+			return {};
+		auto local = IslandMapBounds(map);
+		if (!local)
+			return std::unexpected(local.error());
+		world::IslandPlacement placement{id, std::string(map), origin, quarterTurns, world::PlacedBounds(*local, origin, quarterTurns)};
+		state.placed.emplace(id, Placed{std::move(placement), nullptr, false});
+		state.placedChanged = true;
+		return {};
+	}
+
+	bool RemoveIsland(std::string_view id)
+	{
+		auto& state = Current();
+		auto it = state.placed.find(id);
+		if (it == state.placed.end())
+			return false;
+		state.placed.erase(it);
+		state.placedChanged = true;
+		return true;
+	}
+
+	void ClearIslands()
+	{
+		auto& state = Current();
+		if (state.placed.empty())
+			return;
+		state.placed.clear();
+		state.placedChanged = true;
+	}
+
+	std::vector<world::IslandPlacement> PlacedIslands()
+	{
+		std::vector<world::IslandPlacement> islands;
+		for (const auto& [id, placed] : Current().placed)
+			islands.push_back(placed.placement);
+		return islands;
 	}
 
 	std::shared_ptr<const world::ChunkSnapshot> LoadedChunks()

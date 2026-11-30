@@ -40,6 +40,9 @@ namespace gmx::world
 
 		std::expected<std::filesystem::path, std::string> PathOf(std::string_view map) const;
 
+		/// Every map in the folders, by name, sorted
+		std::vector<std::string> MapNames() const;
+
 	private:
 		std::vector<std::filesystem::path> folders_;
 		mutable std::mutex mutex_;

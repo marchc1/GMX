@@ -8,6 +8,7 @@
 #include <format>
 #include <fstream>
 #include <optional>
+#include <set>
 
 namespace gmx::world
 {
@@ -321,6 +322,22 @@ namespace gmx::world
 			return std::unexpected(skybox.error());
 		sky.skybox = std::move(*skybox);
 		return sky;
+	}
+
+	std::vector<std::string> MapFolderCatalog::MapNames() const
+	{
+		std::set<std::string> names;
+		for (const auto& folder : folders_)
+		{
+			std::error_code error;
+			for (auto it = std::filesystem::directory_iterator(folder, error); !error && it != std::filesystem::directory_iterator(); it.increment(error))
+			{
+				const auto& path = it->path();
+				if (it->is_regular_file(error) && path.extension() == ".bsp")
+					names.insert(path.stem().string());
+			}
+		}
+		return {names.begin(), names.end()};
 	}
 
 	std::expected<std::filesystem::path, std::string> MapFolderCatalog::PathOf(std::string_view map) const

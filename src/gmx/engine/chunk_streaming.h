@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gmx/math/vector.h"
+#include "gmx/partition/spatial_grid.h"
 #include "gmx/world/chunk_table.h"
 
 #include <expected>
@@ -31,4 +32,22 @@ namespace gmx::engine
 
 	/// Where an island's map is, in the maps folders. Any thread
 	std::expected<std::filesystem::path, std::string> IslandMapPath(std::string_view map);
+
+	/// Every map in the maps folders, sorted. Any thread
+	std::vector<std::string> IslandMapNames();
+
+	/// A map's bounds in its own coordinates. Any thread
+	std::expected<partition::Bounds, std::string> IslandMapBounds(std::string_view map);
+
+	/// Places an island over the world's own while the map runs, until it changes. Loaded and dropped with the chunks
+	/// around it, as the world's islands are. An id already placed stays as it is. Main thread
+	std::expected<void, std::string> PlaceIsland(const std::string& id, std::string_view map, const math::Vector3d& origin,
+		int quarterTurns);
+
+	/// False when no island has that id. Main thread
+	bool RemoveIsland(std::string_view id);
+	void ClearIslands();
+
+	/// The islands placed while the map runs, ids in their id. Main thread
+	std::vector<world::IslandPlacement> PlacedIslands();
 }

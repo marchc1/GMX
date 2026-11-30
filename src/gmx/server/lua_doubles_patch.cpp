@@ -5,6 +5,7 @@
 #include "gmx/log.h"
 #include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/lua/anchored_functions.h"
+#include "gmx/lua/island_library.h"
 #include "gmx/lua/net_vectors.h"
 #include "gmx/lua/precision_tracer.h"
 #include "gmx/lua/userdata_patch.h"
@@ -53,6 +54,8 @@ namespace gmx::server
 
 			if (auto vectors = lua::InstallVectorLibrary(*api, L); !vectors)
 				return std::unexpected(std::format("Vector: {}", vectors.error()));
+			if (auto islands = lua::InstallIslandLibrary(*api, L); !islands)
+				Log::Warning("lua: gmx.islands: {}", islands.error());
 			if (auto entities = InstallEntityFunctions(*api, L); !entities)
 				return std::unexpected(std::format("entity functions: {}", entities.error()));
 			if (auto queries = InstallQueryFunctions(*api, L); !queries)

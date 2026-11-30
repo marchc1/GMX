@@ -9,6 +9,7 @@
 #include "gmx/world/brush_faces.h"
 #include "gmx/world/chunks.h"
 #include "gmx/world/face_mesh.h"
+#include "gmx/world/island_generators.h"
 #include "gmx/world/island_mesh.h"
 #include "gmx/world/keyvalue_text.h"
 #include "gmx/world/model_lighting.h"
@@ -79,6 +80,8 @@ namespace gmx::client
 		constexpr int MaterialAddRefSlot = 12;
 		constexpr int MaterialReleaseSlot = 13;
 		constexpr int IsTranslucentSlot = 17;
+		constexpr int AlphaModulateSlot = 27;
+		constexpr int ColorModulateSlot = 28;
 		constexpr int VertexFormatSlot = 20;
 		// ITexture
 		constexpr int TextureAddRefSlot = 10;
@@ -187,6 +190,9 @@ namespace gmx::client
 
 		/// Opaque and unlit, coloured by its vertices: what islands past the loaded chunks are drawn with
 		constexpr const char* DistantMaterial = "debug/debugvertexcolor";
+		/// The same see-through, for a preview
+		constexpr const char* GhostMaterial = "debug/debugtranslucentvertexcolor";
+		constexpr float GhostAlpha = 0.45f;
 
 		/// Loaded chunks in one cell of this detail are drawn as one
 		constexpr int NearDetail = 2;
@@ -264,6 +270,9 @@ namespace gmx::client
 			std::set<std::string, std::less<>> mounted;
 			std::set<std::string, std::less<>> failed;
 			std::vector<Placement> placements;
+			std::optional<IslandPreview> preview;
+			std::optional<Placement> ghost;
+			void* ghostMaterial = nullptr;
 		};
 
 		State& Current()
@@ -846,6 +855,7 @@ namespace gmx::client
 		}
 
 		void DrawIslands(unsigned long flags, const math::Vector3d& view);
+		void DrawGhost(void* c, const math::Vector3d& frame);
 
 		void Draw(unsigned long flags, const math::Vector3d& view)
 		{
@@ -861,7 +871,7 @@ namespace gmx::client
 		void DrawIslands(unsigned long flags, const math::Vector3d& view)
 		{
 			auto& state = Current();
-			if ((flags & ShadowDepthPass) || state.placements.empty() || !state.materials || !world::CurrentWorld())
+			if ((flags & ShadowDepthPass) || (state.placements.empty() && !state.ghost) || !state.materials || !world::CurrentWorld())
 				return;
 			RenderContext context(state.materials);
 			if (!context)
@@ -885,7 +895,10 @@ namespace gmx::client
 					inView.push_back(&placement);
 			}
 			if (inView.empty())
+			{
+				DrawGhost(c, frame);
 				return;
+			}
 			state.stats.placements += static_cast<long long>(inView.size());
 			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
 
@@ -934,6 +947,33 @@ namespace gmx::client
 					Bind(c, *placement->graphics, batch);
 					DrawPlaced(c, *placement, frame, batch.mesh);
 				}
+			}
+			DrawGhost(c, frame);
+		}
+
+		/// The preview, after everything else: its far mesh see-through, tinted
+		void DrawGhost(void* c, const math::Vector3d& frame)
+		{
+			auto& state = Current();
+			if (!state.ghost)
+				return;
+			if (!state.ghostMaterial)
+			{
+				state.ghostMaterial = Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(state.materials, FindMaterialSlot)(
+					state.materials, GhostMaterial, "Other textures", true, nullptr);
+				if (!state.ghostMaterial)
+					return;
+				Virtual<void (*)(void*)>(state.ghostMaterial, MaterialAddRefSlot)(state.ghostMaterial);
+			}
+			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
+			Virtual<void (*)(void*, float)>(state.ghostMaterial, AlphaModulateSlot)(state.ghostMaterial, GhostAlpha);
+			Virtual<void (*)(void*, float, float, float)>(state.ghostMaterial, ColorModulateSlot)(state.ghostMaterial, 0.6f, 0.9f, 1.0f);
+			Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, state.ghostMaterial, nullptr);
+			Virtual<void (*)(void*, int)>(c, BindLightmapPageSlot)(c, WhiteLightmapPage);
+			for (const auto& batch : state.ghost->graphics->batches)
+			{
+				if (batch.mesh)
+					DrawPlaced(c, *state.ghost, frame, batch.mesh);
 			}
 		}
 	}
@@ -1178,6 +1218,19 @@ namespace gmx::client
 						placements.push_back({cell.graphics, cell.bounds.min, 0, cell.bounds});
 				}
 
+				// islands placed while the map runs, past the loaded chunks
+				for (const auto& island : engine::PlacedIslands())
+				{
+					if (close.contains({island.map, {island.origin.x, island.origin.y, island.origin.z}}) ||
+						world::DistanceTo(island.bounds, viewer) > state.world->farRange)
+						continue;
+					const auto* graphics = IslandOf(state, island.map, [&] { return engine::IslandMapPath(island.map); });
+					if (!graphics)
+						continue;
+					used.insert(island.map);
+					placements.push_back({graphics->distant, island.origin, island.quarterTurns, island.bounds});
+				}
+
 				// islands past the loaded chunks, once each however many far cells they overlap
 				std::set<std::string, std::less<>> distant;
 				for (const auto& [key, cell] : state.farCells)
@@ -1193,6 +1246,19 @@ namespace gmx::client
 						used.insert(island.map);
 						placements.push_back({graphics->distant, island.origin, island.quarterTurns, island.bounds});
 					}
+				}
+			}
+			state.ghost.reset();
+			if (state.preview && state.world)
+			{
+				const auto& preview = *state.preview;
+				auto local = engine::IslandMapBounds(preview.map);
+				const auto* graphics = local ? IslandOf(state, preview.map, [&] { return engine::IslandMapPath(preview.map); }) : nullptr;
+				if (graphics && graphics->distant)
+				{
+					used.insert(preview.map);
+					state.ghost = Placement{graphics->distant, preview.origin, preview.quarterTurns,
+						world::PlacedBounds(*local, preview.origin, preview.quarterTurns)};
 				}
 			}
 			state.placements = std::move(placements);
@@ -1222,6 +1288,11 @@ namespace gmx::client
 				stats.updateMs / frames);
 			stats = Stats{.on = true};
 		}
+	}
+
+	void SetIslandPreview(std::optional<IslandPreview> preview)
+	{
+		Current().preview = std::move(preview);
 	}
 
 	std::optional<world::SkyLight> WorldSky()

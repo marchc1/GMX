@@ -27,6 +27,8 @@ namespace gmx::world
 // Under a world sky other than its own, an island map is lit again on worker threads (world/relight.h), a coarse pass
 // then a fine one, and its pages and its models' ambient light are swapped in as each pass lands. Until then it shows
 // its own bake. -gmx_relight lights islands again under their own sky too.
+// Islands placed while the map runs (engine/chunk_streaming.h) are drawn as the world's own are, and a preview of one
+// can be drawn see-through.
 // Not drawn yet: island water, decals and overlays.
 // -gmx_island_stats logs per frame averages every few seconds (draws, binds, cities in view, time drawing and
 // updating). -gmx_no_island_draw loads islands without drawing them
@@ -43,4 +45,15 @@ namespace gmx::client
 
 	/// The current world's sun and sky, HDR or not as drawn. Main thread
 	std::optional<world::SkyLight> WorldSky();
+
+	/// A map drawn see-through where an island of it would go, as it looks from far away
+	struct IslandPreview
+	{
+		std::string map;
+		math::Vector3d origin;
+		int quarterTurns = 0;
+	};
+
+	/// Nullopt hides it. Main thread
+	void SetIslandPreview(std::optional<IslandPreview> preview);
 }
