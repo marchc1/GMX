@@ -61,7 +61,9 @@ namespace gmx::client
 		constexpr int MatrixModeSlot = 18;
 		constexpr int PushMatrixSlot = 19;
 		constexpr int PopMatrixSlot = 20;
-		constexpr int MultMatrixSlot = 23;
+		/// MultMatrixLocal(const matrix3x4_t&): the current matrix times it (materialsystem.dll 0x180038c50 in 2026.09.17).
+		/// Slot 23, MultMatrix, multiplies on the other side
+		constexpr int MultMatrixLocalSlot = 25;
 		constexpr int TranslateSlot = 34;
 		constexpr int CreateStaticMeshSlot = 52;
 		constexpr int DestroyStaticMeshSlot = 53;
@@ -835,9 +837,9 @@ namespace gmx::client
 				double angle = 1.5707963267948966 * placement.turns;
 				auto cos = static_cast<float>(std::cos(angle));
 				auto sin = static_cast<float>(std::sin(angle));
-				// matrix3x4_t, about z
+				// matrix3x4_t, about z, on the local side as Translate's is: about the island's own origin
 				float rotation[3][4] = {{cos, -sin, 0.0f, 0.0f}, {sin, cos, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f}};
-				Virtual<void (*)(void*, const float*)>(c, MultMatrixSlot)(c, &rotation[0][0]);
+				Virtual<void (*)(void*, const float*)>(c, MultMatrixLocalSlot)(c, &rotation[0][0]);
 			}
 			Virtual<void (*)(void*, int, int)>(mesh, DrawSlot)(mesh, -1, 0);
 			Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
