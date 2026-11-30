@@ -46,6 +46,9 @@ namespace gmx::world
 		constexpr std::int32_t NotDrawn = SurfSky2d | SurfSky | SurfTrigger | SurfNoDraw | SurfHint | SurfSkip;
 		/// NUM_BUMP_VECTS + 1
 		constexpr int BumpedLightmaps = 4;
+		/// dface_t styles: up to four, 255 ends them
+		constexpr int MaxLightStyles = 4;
+		constexpr std::uint8_t NoStyle = 255;
 		/// Under the 16-bit index limit, with room for a face
 		constexpr std::size_t BatchVertices = 60000;
 		constexpr int MinPageSize = 128;
@@ -319,7 +322,8 @@ namespace gmx::world
 			if (auto found = placed.find(info.index); found != placed.end())
 				std::tie(page, offsetX, offsetY) = found->second;
 
-			// its lightmaps, style 0: one, or four side by side when bumped
+			// its lightmaps: one, or four side by side when bumped. Its light styles added up, switchable lights on as
+			// they start in game
 			if (page >= 0)
 			{
 				auto& texels = mesh.pages[static_cast<std::size_t>(page)].texels;
@@ -329,13 +333,16 @@ namespace gmx::world
 				if (info.bumped)
 					mesh.pages[static_cast<std::size_t>(page)].bumped.push_back({offsetX, offsetY, w, h});
 				mesh.lightmaps.push_back({info.index, page, offsetX, offsetY, w, h, info.bumped});
-				for (int m = 0; m < maps; ++m)
-					for (int y = 0; y < h; ++y)
-						for (int x = 0; x < w; ++x)
-						{
-							auto sample = static_cast<std::size_t>(face.lightofs) + 4 * static_cast<std::size_t>((m * h + y) * w + x);
-							texels[static_cast<std::size_t>(offsetY + y) * pageWidth + offsetX + m * w + x] = Sample(lighting, sample);
-						}
+				for (int style = 0; style < MaxLightStyles && face.styles[style] != NoStyle; ++style)
+					for (int m = 0; m < maps; ++m)
+						for (int y = 0; y < h; ++y)
+							for (int x = 0; x < w; ++x)
+							{
+								auto sample = static_cast<std::size_t>(face.lightofs) + 4 * static_cast<std::size_t>(((style * maps + m) * h + y) * w + x);
+								auto& texel = texels[static_cast<std::size_t>(offsetY + y) * pageWidth + offsetX + m * w + x];
+								auto light = Sample(lighting, sample);
+								texel = {texel.x + light.x, texel.y + light.y, texel.z + light.z};
+							}
 			}
 
 			auto first = clusters[info.index].empty() || !options.splitClusters ? -1 : *clusters[info.index].begin();
