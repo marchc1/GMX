@@ -153,7 +153,7 @@ if(MSVC)
 	target_compile_options(gmx_bsp PRIVATE /W3 /utf-8)
 endif()
 
-target_link_libraries(gmx PRIVATE minhook ws2_32 gmx_bsp)
+target_link_libraries(gmx PRIVATE minhook ws2_32 gmx_bsp embree)
 gmx_configure_target(gmx)
 if(GMX_AVX2)
 	gmx_enable_avx2(gmx)

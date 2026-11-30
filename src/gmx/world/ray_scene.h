@@ -5,10 +5,11 @@
 #include <cstdint>
 #include <optional>
 #include <span>
-#include <vector>
 
-// Triangles to trace rays against, for lighting: a bounding volume hierarchy built once, then read from any thread.
-// In float, so in one map's own coordinates
+struct RTCSceneTy;
+
+// Triangles to trace rays against, for lighting: Embree's bounding volume hierarchy, built once, then read from any
+// thread. In float, so in one map's own coordinates
 
 namespace gmx::world
 {
@@ -23,8 +24,13 @@ namespace gmx::world
 	public:
 		/// Three corners a triangle
 		explicit RayScene(std::span<const math::Vector3f> corners);
+		~RayScene();
+		RayScene(RayScene&& other) noexcept;
+		RayScene& operator=(RayScene&& other) noexcept;
+		RayScene(const RayScene&) = delete;
+		RayScene& operator=(const RayScene&) = delete;
 
-		std::size_t Triangles() const { return triangles_.size(); }
+		std::size_t Triangles() const { return triangles_; }
 
 		/// Whether anything is hit between origin and origin + direction * maxDistance. direction is a unit vector
 		bool Occluded(const math::Vector3f& origin, const math::Vector3f& direction, float maxDistance) const;
@@ -33,28 +39,7 @@ namespace gmx::world
 		std::optional<RayHit> Closest(const math::Vector3f& origin, const math::Vector3f& direction, float maxDistance) const;
 
 	private:
-		struct Triangle
-		{
-			math::Vector3f a;
-			math::Vector3f edge1;
-			math::Vector3f edge2;
-			std::uint32_t index = 0;
-		};
-
-		struct Node
-		{
-			math::Vector3f mins;
-			math::Vector3f maxs;
-			/// Inner: the first child (the second is next to it), leaf: the first triangle
-			std::uint32_t offset = 0;
-			/// 0 for an inner node
-			std::uint32_t count = 0;
-		};
-
-		template <bool AnyHit>
-		std::optional<RayHit> Trace(const math::Vector3f& origin, const math::Vector3f& direction, float maxDistance) const;
-
-		std::vector<Triangle> triangles_;
-		std::vector<Node> nodes_;
+		RTCSceneTy* scene_ = nullptr;
+		std::size_t triangles_ = 0;
 	};
 }
