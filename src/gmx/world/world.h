@@ -66,6 +66,8 @@ namespace gmx::world
 		std::uint32_t leafCount = 0;
 		std::optional<SkyLight> skyLdr;
 		std::optional<SkyLight> skyHdr;
+		/// Its light_environment's keys
+		std::optional<SkyKeys> skyKeys;
 	};
 
 	/// Generators come from registry; islands' maps are looked up in islands

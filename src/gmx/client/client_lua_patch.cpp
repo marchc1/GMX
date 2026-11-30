@@ -14,6 +14,7 @@
 #include "gmx/log.h"
 #include "gmx/lua/anchored_functions.h"
 #include "gmx/lua/island_library.h"
+#include "gmx/lua/sky_library.h"
 #include "gmx/lua/lua_calls_patch.h"
 #include "gmx/lua/matrix_library.h"
 #include "gmx/lua/net_vectors.h"
@@ -730,6 +731,13 @@ namespace gmx::client
 			};
 			if (auto islands = lua::InstallIslandLibrary(*api, L, &preview); !islands)
 				Log::Warning("client lua: gmx.islands: {}", islands.error());
+			static const lua::SkyHooks sky{
+				[] { return CurrentSkyKeys(); },
+				[] { return SkyOverridden(); },
+				[](std::optional<world::SkyKeys> keys) { SetSkyOverride(std::move(keys)); },
+			};
+			if (auto installed = lua::InstallSkyLibrary(*api, L, sky); !installed)
+				Log::Warning("client lua: gmx.sky: {}", installed.error());
 			if (auto wrapped = wrapping::Wrap(*api, L, "Entity", "GetPos", &GetPosWrapper); !wrapped)
 				return wrapped;
 			int missing = 0;

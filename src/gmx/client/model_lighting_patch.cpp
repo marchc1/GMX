@@ -115,6 +115,9 @@ namespace gmx::client
 			std::optional<math::Vector3d> frame;
 			std::optional<world::SkyLight> sky;
 			std::deque<std::pair<std::shared_ptr<const Snapshot>, int>> retired;
+			/// The engine's own sun and sky lights as the map had them, while gmx.sky's are written over them, and that map
+			std::vector<std::pair<EngineLight*, EngineLight>> replaced;
+			std::shared_ptr<const world::World> replacedIn;
 		};
 
 		State& Current()
@@ -137,6 +140,43 @@ namespace gmx::client
 					return &lights[i];
 			}
 			return nullptr;
+		}
+
+		/// gmx.sky's sun and sky written over the engine's own lights, or the map's put back
+		void SetEngineSky(State& state, const std::optional<world::SkyLight>& sky, bool overridden)
+		{
+			auto* worldBrush = ReadAt<std::byte*>(state.worldBrush);
+			auto* lights = worldBrush ? ReadAt<EngineLight*>(reinterpret_cast<std::uintptr_t>(worldBrush + WorldLights)) : nullptr;
+			int count = worldBrush ? ReadAt<std::int32_t>(reinterpret_cast<std::uintptr_t>(worldBrush + WorldLightCount)) : 0;
+			// a new map has its own lights
+			auto world = world::CurrentWorld();
+			if (state.replacedIn == world)
+			{
+				for (auto& [light, original] : state.replaced)
+					*light = original;
+			}
+			state.replaced.clear();
+			state.replacedIn = world;
+			if (!overridden || !sky || !lights)
+				return;
+			for (int i = 0; i < count; ++i)
+			{
+				auto& light = lights[i];
+				if (light.type != world::EmitSkylight && light.type != world::EmitSkyAmbient)
+					continue;
+				state.replaced.emplace_back(&light, light);
+				// the lights hold a luxel's linear value, the sky 255 times that
+				const auto& colour = light.type == world::EmitSkylight ? sky->sun : sky->ambient;
+				light.intensity[0] = static_cast<float>(colour.x / 255.0);
+				light.intensity[1] = static_cast<float>(colour.y / 255.0);
+				light.intensity[2] = static_cast<float>(colour.z / 255.0);
+				if (light.type == world::EmitSkylight)
+				{
+					light.normal[0] = static_cast<float>(sky->direction.x);
+					light.normal[1] = static_cast<float>(sky->direction.y);
+					light.normal[2] = static_cast<float>(sky->direction.z);
+				}
+			}
 		}
 
 		EngineLight Placed(const world::ModelLight& light, const math::Vector3d& origin, int turns, const math::Vector3d& frame)
@@ -305,6 +345,8 @@ namespace gmx::client
 		};
 		if (key == state.key && state.frame == frame && sameSky(sky, state.sky))
 			return;
+		if (!sameSky(sky, state.sky))
+			SetEngineSky(state, sky, SkyOverridden());
 
 		auto snapshot = std::make_shared<Snapshot>();
 		snapshot->frame = frame;

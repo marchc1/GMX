@@ -281,12 +281,24 @@ namespace gmx::client
 			std::optional<IslandPreview> preview;
 			std::optional<Placement> ghost;
 			void* ghostMaterial = nullptr;
+			/// gmx.sky's, over the world's own until the map changes, and how often it has changed
+			std::optional<world::SkyKeys> skyOverride;
+			int skyChanges = 0;
+			int skyChangesSeen = 0;
 		};
 
 		State& Current()
 		{
 			static State state;
 			return state;
+		}
+
+		/// The sky lighting the world: gmx.sky's or the map's own
+		std::optional<world::SkyLight> SkyOf(const State& state, const world::World& world, bool hdr)
+		{
+			if (state.skyOverride)
+				return world::SkyLightOf(*state.skyOverride);
+			return hdr ? world.skyHdr : world.skyLdr;
 		}
 
 		/// BeginRender and EndRender around what's done with it
@@ -587,7 +599,7 @@ namespace gmx::client
 		{
 			if (!state.world)
 				return nullptr;
-			const auto& worldSky = hdr ? state.world->skyHdr : state.world->skyLdr;
+			auto worldSky = SkyOf(state, *state.world, hdr);
 			if (!worldSky)
 				return nullptr;
 			if (!world::RayTracingAvailable())
@@ -797,7 +809,7 @@ namespace gmx::client
 		{
 			if (faces.empty())
 				return nullptr;
-			const auto& sky = HdrType(state) != 0 ? state.world->skyHdr : state.world->skyLdr;
+			auto sky = SkyOf(state, *state.world, HdrType(state) != 0);
 			auto mesh = world::FaceMesh(faces, origin, state.anchor.value_or(math::Vector3d{}), sky ? &*sky : nullptr);
 			int translucent = 0;
 			auto graphics = Upload(state, mesh, translucent);
@@ -1171,6 +1183,9 @@ namespace gmx::client
 
 			auto world = world::CurrentWorld();
 			if (world != state.world)
+				state.skyOverride.reset();
+			// a new sky lights everything again: islands from their own bake, the ground as it's made
+			if (world != state.world || state.skyChanges != state.skyChangesSeen)
 			{
 				state.placements.clear();
 				for (auto& [map, graphics] : state.maps)
@@ -1179,6 +1194,7 @@ namespace gmx::client
 				state.failed.clear();
 				ReleaseChunks(state);
 				state.world = world;
+				state.skyChangesSeen = state.skyChanges;
 			}
 
 			for (auto& [map, graphics] : state.maps)
@@ -1319,7 +1335,30 @@ namespace gmx::client
 		auto world = world::CurrentWorld();
 		if (!world)
 			return std::nullopt;
-		return HdrType(state) != 0 ? world->skyHdr : world->skyLdr;
+		return SkyOf(state, *world, HdrType(state) != 0);
+	}
+
+	void SetSkyOverride(std::optional<world::SkyKeys> keys)
+	{
+		auto& state = Current();
+		if (state.skyOverride == keys)
+			return;
+		state.skyOverride = std::move(keys);
+		++state.skyChanges;
+	}
+
+	std::optional<world::SkyKeys> CurrentSkyKeys()
+	{
+		const auto& state = Current();
+		if (state.skyOverride)
+			return state.skyOverride;
+		auto world = world::CurrentWorld();
+		return world ? world->skyKeys : std::nullopt;
+	}
+
+	bool SkyOverridden()
+	{
+		return Current().skyOverride.has_value();
 	}
 
 	std::shared_ptr<const world::ModelLighting> IslandModelLighting(std::string_view map)

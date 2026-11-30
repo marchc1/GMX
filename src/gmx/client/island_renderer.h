@@ -12,6 +12,7 @@ namespace gmx::world
 {
 	class ModelLighting;
 	struct SkyLight;
+	struct SkyKeys;
 }
 
 // Loaded islands drawn by GMX, after the map's own world lists. Each island map's faces become static meshes, one per
@@ -43,8 +44,15 @@ namespace gmx::client
 	/// What lights models on a map's islands, read with its graphics. Null until they're loaded. Main thread
 	std::shared_ptr<const world::ModelLighting> IslandModelLighting(std::string_view map);
 
-	/// The current world's sun and sky, HDR or not as drawn. Main thread
+	/// The current world's sun and sky, HDR or not as drawn: gmx.sky's when set. Main thread
 	std::optional<world::SkyLight> WorldSky();
+
+	/// A sun and sky over the world's own (gmx.sky), until the map changes: islands and the ground are lit again by
+	/// it, and models. Nullopt goes back to the map's. Main thread
+	void SetSkyOverride(std::optional<world::SkyKeys> keys);
+	/// The sun and sky in effect as light_environment keys. Main thread
+	std::optional<world::SkyKeys> CurrentSkyKeys();
+	bool SkyOverridden();
 
 	/// A map drawn see-through where an island of it would go, as it looks from far away
 	struct IslandPreview

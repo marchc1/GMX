@@ -40,6 +40,7 @@ add_library(gmx STATIC
 	gmx/lua/chunk_loader.cpp
 	gmx/lua/coordinate_enums_patch.cpp
 	gmx/lua/island_library.cpp
+	gmx/lua/sky_library.cpp
 	gmx/lua/lua_calls_patch.cpp
 	gmx/lua/matrix_library.cpp
 	gmx/lua/menu_status_patch.cpp

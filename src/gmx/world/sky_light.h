@@ -25,6 +25,27 @@ namespace gmx::world
 
 	std::optional<SkyLight> SkyLightOf(std::span<const KeyValues> entities, bool hdr);
 
+	/// A light_environment's keys as Hammer shows them: the way it points (pitch below the horizon is negative), its
+	/// colours 0 to 255 and brightnesses. LDR ones: an HDR light falls back to them
+	struct SkyKeys
+	{
+		double pitch = -90.0;
+		double yaw = 0.0;
+		math::Vector3d sunColor{255.0, 255.0, 255.0};
+		double sunBrightness = 200.0;
+		math::Vector3d ambientColor{255.0, 255.0, 255.0};
+		double ambientBrightness = 20.0;
+		double spreadDegrees = 0.0;
+
+		bool operator==(const SkyKeys&) const = default;
+	};
+
+	/// The first light_environment's, nullopt without one
+	std::optional<SkyKeys> SkyKeysOf(std::span<const KeyValues> entities);
+
+	/// The light keys give, HDR or not alike
+	SkyLight SkyLightOf(const SkyKeys& keys);
+
 	/// What vrad bakes into ground that sees all of the sun and sky, as a luxel's linear value
 	math::Vector3d OpenGroundLight(const SkyLight& sky, const math::Vector3d& normal);
 

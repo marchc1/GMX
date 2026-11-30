@@ -233,6 +233,7 @@ namespace gmx::world
 		auto entities = ParseKeyValueBlocks(TextOf(map.stock[0].data));
 		world->skyLdr = SkyLightOf(entities, false);
 		world->skyHdr = SkyLightOf(entities, true);
+		world->skyKeys = SkyKeysOf(entities);
 		std::optional<double> fogEnd;
 		for (const auto& entity : entities)
 		{

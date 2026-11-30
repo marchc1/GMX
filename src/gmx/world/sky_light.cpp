@@ -110,6 +110,55 @@ namespace gmx::world
 		return std::nullopt;
 	}
 
+	std::optional<SkyKeys> SkyKeysOf(std::span<const KeyValues> entities)
+	{
+		for (const auto& e : entities)
+		{
+			if (e.Get("classname") != "light_environment")
+				continue;
+			SkyKeys keys;
+			auto direction = DirectionOf(e);
+			keys.pitch = std::asin(std::clamp(direction.z, -1.0, 1.0)) * 180.0 / std::numbers::pi;
+			keys.yaw = std::atan2(direction.y, direction.x) * 180.0 / std::numbers::pi;
+			auto colour = [&](std::string_view key, math::Vector3d& colour, double& brightness) {
+				auto text = e.Get(key);
+				if (!text)
+					return;
+				auto numbers = NumbersIn(*text);
+				if (numbers.size() == 1)
+					colour = {numbers[0], numbers[0], numbers[0]};
+				else if (numbers.size() >= 3)
+					colour = {numbers[0], numbers[1], numbers[2]};
+				else
+					return;
+				brightness = numbers.size() >= 4 ? numbers[3] : 255.0;
+			};
+			colour("_light", keys.sunColor, keys.sunBrightness);
+			keys.ambientColor = keys.sunColor;
+			keys.ambientBrightness = keys.sunBrightness * 0.5;
+			colour("_ambient", keys.ambientColor, keys.ambientBrightness);
+			keys.spreadDegrees = e.Number("SunSpreadAngle").value_or(0.0);
+			return keys;
+		}
+		return std::nullopt;
+	}
+
+	SkyLight SkyLightOf(const SkyKeys& keys)
+	{
+		auto linear = [](const math::Vector3d& colour, double brightness) {
+			auto channel = [](double c) { return std::pow(std::max(c, 0.0) / 255.0, 2.2) * 255.0; };
+			return math::Vector3d{channel(colour.x), channel(colour.y), channel(colour.z)} * (std::max(brightness, 0.0) / 255.0);
+		};
+		SkyLight sky;
+		double pitch = Radians(keys.pitch);
+		double yaw = Radians(keys.yaw);
+		sky.direction = {std::cos(yaw) * std::cos(pitch), std::sin(yaw) * std::cos(pitch), std::sin(pitch)};
+		sky.sun = linear(keys.sunColor, keys.sunBrightness);
+		sky.ambient = linear(keys.ambientColor, keys.ambientBrightness);
+		sky.sunSpread = std::sin(Radians(std::clamp(keys.spreadDegrees, 0.0, 90.0)));
+		return sky;
+	}
+
 	std::array<math::Vector3d, 6> OpenGroundAmbient(const SkyLight& sky, double groundReflectivity)
 	{
 		auto above = sky.ambient * (1.0 / 255.0);
