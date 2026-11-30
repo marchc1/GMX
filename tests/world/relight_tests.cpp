@@ -91,17 +91,58 @@ namespace
 		return page.texels.at(static_cast<std::size_t>(lightmap.y + y) * static_cast<std::size_t>(page.width) + static_cast<std::size_t>(lightmap.x + x));
 	}
 
-	std::optional<std::filesystem::path> BigCity()
+	std::optional<std::filesystem::path> MapNamed(std::string_view name)
 	{
 		char* folder = nullptr;
 		std::size_t size = 0;
 		if (_dupenv_s(&folder, &size, "GMX_MAPS_DIR") != 0 || !folder)
 			return std::nullopt;
-		std::filesystem::path path = std::filesystem::path(folder) / "gm_bigcity.bsp";
+		std::filesystem::path path = std::filesystem::path(folder) / (std::string(name) + ".bsp");
 		std::free(folder);
 		if (!std::filesystem::exists(path))
 			return std::nullopt;
 		return path;
+	}
+
+	std::optional<std::filesystem::path> BigCity()
+	{
+		return MapNamed("gm_bigcity");
+	}
+
+	struct Agreement
+	{
+		double median = 0.0;
+		double correlation = 0.0;
+	};
+
+	/// Relit luxels against the mesh's own, on the luxels vrad lit
+	Agreement AgreementOf(const std::vector<LightmapPage>& vrad, const std::vector<LightmapPage>& relit)
+	{
+		std::vector<double> ratios;
+		double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+		double n = 0;
+		for (std::size_t p = 0; p < relit.size(); ++p)
+		{
+			for (std::size_t i = 0; i < relit[p].texels.size(); ++i)
+			{
+				const auto& a = vrad[p].texels[i];
+				const auto& b = relit[p].texels[i];
+				double x = a.x + a.y + a.z, y = b.x + b.y + b.z;
+				if (x < 0.05)
+					continue;
+				ratios.push_back(y / x);
+				sx += x;
+				sy += y;
+				sxx += x * x;
+				syy += y * y;
+				sxy += x * y;
+				n += 1;
+			}
+		}
+		if (ratios.empty())
+			return {};
+		std::ranges::sort(ratios);
+		return {ratios[ratios.size() / 2], (n * sxy - sx * sy) / std::sqrt((n * sxx - sx * sx) * (n * syy - sy * sy))};
 	}
 }
 
@@ -138,7 +179,7 @@ TEST(Relight, LuxelsAreWhereTheLightmapVectorsPutThem)
 	// a point light 64 above (0, 0), falling off with the square of distance
 	gmxbsp::WorldLight light{};
 	light.origin[2] = 64.0;
-	light.intensity[0] = light.intensity[1] = light.intensity[2] = 255.0f * 4096.0f;
+	light.intensity[0] = light.intensity[1] = light.intensity[2] = 4096.0f;
 	light.type = EmitPoint;
 	light.quadraticAttn = 1.0f;
 	map.worldLights.push_back(light);
@@ -175,33 +216,10 @@ TEST(Relight, BigCityLikeVrad)
 	auto threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
 	auto lit = relighter.Light(*sky, {1, 16, 8}, threads, stop);
 	ASSERT_TRUE(lit);
-	std::vector<double> ratios;
-	double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
-	double n = 0;
-	for (std::size_t p = 0; p < lit->pages.size(); ++p)
-	{
-		for (std::size_t i = 0; i < lit->pages[p].texels.size(); ++i)
-		{
-			const auto& a = mesh->pages[p].texels[i];
-			const auto& b = lit->pages[p].texels[i];
-			double x = a.x + a.y + a.z, y = b.x + b.y + b.z;
-			if (x < 0.05)
-				continue;
-			ratios.push_back(y / x);
-			sx += x;
-			sy += y;
-			sxx += x * x;
-			syy += y * y;
-			sxy += x * y;
-			n += 1;
-		}
-	}
-	std::ranges::sort(ratios);
-	double median = ratios[ratios.size() / 2];
-	double correlation = (n * sxy - sx * sy) / std::sqrt((n * sxx - sx * sx) * (n * syy - sy * sy));
-	EXPECT_GT(median, 0.8);
-	EXPECT_LT(median, 1.25);
-	EXPECT_GT(correlation, 0.8);
+	auto agreement = AgreementOf(mesh->pages, lit->pages);
+	EXPECT_GT(agreement.median, 0.8);
+	EXPECT_LT(agreement.median, 1.25);
+	EXPECT_GT(agreement.correlation, 0.8);
 
 	// models' ambient cubes against vrad's leaf ambient
 	auto lighting = ModelLighting::FromMap(map, false, OldAmbientLighting(*path, false));
@@ -236,6 +254,33 @@ TEST(Relight, BigCityLikeVrad)
 	EXPECT_LT(cubeMedian, 1.6) << "quartiles " << cubeRatios[cubeRatios.size() / 4] << " " << cubeRatios[cubeRatios.size() * 3 / 4];
 	std::printf("cubes against vrad: median %.3f, quartiles %.3f %.3f\n", cubeMedian, cubeRatios[cubeRatios.size() / 4],
 		cubeRatios[cubeRatios.size() * 3 / 4]);
+}
+
+TEST(Relight, ConstructLikeVrad)
+{
+	// its sun is a switchable light, baked into a second light style, its lamps light rooms below ground, and its 3D
+	// skybox has terrain right over the map
+	auto path = MapNamed("gm_construct");
+	if (!path)
+		GTEST_SKIP() << "GMX_MAPS_DIR isn't set or has no gm_construct.bsp";
+	gmxbsp::Map map;
+	std::string error;
+	ASSERT_TRUE(gmxbsp::Load(path->string().c_str(), map, &error, {.skipUnwidened = true})) << error;
+	auto mesh = BuildIslandMesh(map, {.hdr = false, .splitClusters = false});
+	ASSERT_TRUE(mesh) << mesh.error();
+	auto entities = ParseKeyValueBlocks(std::string_view(reinterpret_cast<const char*>(map.stock[0].data.data()), map.stock[0].data.size()));
+	auto sky = SkyLightOf(entities, false);
+	ASSERT_TRUE(sky);
+
+	IslandRelighter relighter(map, *mesh, false);
+	std::atomic<bool> stop{false};
+	auto threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+	auto lit = relighter.Light(*sky, {1, 16, 8}, threads, stop);
+	ASSERT_TRUE(lit);
+	auto agreement = AgreementOf(mesh->pages, lit->pages);
+	EXPECT_GT(agreement.median, 0.85);
+	EXPECT_LT(agreement.median, 1.2);
+	EXPECT_GT(agreement.correlation, 0.9);
 }
 
 TEST(Relight, ProbesSeeTheSkyAboveAndTheFaceBelow)

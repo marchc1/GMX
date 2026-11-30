@@ -20,10 +20,10 @@ namespace gmxbsp
 }
 
 // An island's faces lit at run time the way vrad lights them: the world's sun (soft, over its spread angle) and sky,
-// the island's own lights, and light bounced off its faces. Into pages laid out as its mesh's. In the island's own
-// coordinates. Light is blocked by what blocks it in vrad, the world's opaque brushes and its displacements, but not by
-// the island's sky shell or its 3D skybox. Static props don't block it, and other islands and the world's ground don't
-// shade it
+// the island's own lights, switchable ones on, and light bounced off its faces. Into pages laid out as its mesh's. In the
+// island's own coordinates. Light is blocked by what blocks it in vrad, the world's opaque brushes and its displacements,
+// but not by its 3D skybox, and a ray that reaches the island's sky shell reaches the sky. Static props don't block it,
+// and other islands and the world's ground don't shade it
 
 namespace gmx::world
 {
@@ -71,6 +71,8 @@ namespace gmx::world
 			/// Of the flat luxel on the page; the bump ones are stride further each
 			std::size_t texel = 0;
 			std::size_t stride = 0;
+			/// Where its point is in the PVS
+			int cluster = -1;
 		};
 
 		struct Source
@@ -85,12 +87,15 @@ namespace gmx::world
 			float constantAttn = 0.0f;
 			float linearAttn = 0.0f;
 			float quadraticAttn = 0.0f;
+			int cluster = -1;
 		};
 
 		struct Occluders
 		{
 			std::vector<math::Vector3f> corners;
 			std::vector<math::Vector3f> reflectivity;
+			/// The sky shell's sky sides, three corners a triangle
+			std::vector<math::Vector3f> sky;
 		};
 
 		IslandRelighter(const gmxbsp::Map& map, const IslandMesh& mesh, bool hdr, Occluders&& occluders);
@@ -116,9 +121,17 @@ namespace gmx::world
 			AllTerms = 15,
 		};
 
-		/// Light arriving at a point, in vrad's units: flat, then the bump bases
+		/// Light arriving at a point, in vrad's units: flat, then the bump bases. Only from lights the point's cluster sees
+		/// in the PVS, as in vrad
 		std::array<math::Vector3f, 4> Direct(const math::Vector3f& position, const math::Vector3f& normal,
-			const std::array<math::Vector3f, 3>* bump, const SkyLight& sky, const Sampling& sampling, unsigned terms = AllTerms) const;
+			const std::array<math::Vector3f, 3>* bump, const SkyLight& sky, const Sampling& sampling, int cluster,
+			unsigned terms = AllTerms) const;
+
+		/// The PVS cluster a point is in, -1 in solid
+		int ClusterAt(const math::Vector3f& point) const;
+
+		/// Whether something blocks a ray before it reaches the sky shell, or within maxDistance without one
+		bool BlocksSky(const math::Vector3f& origin, const math::Vector3f& direction, float maxDistance) const;
 
 		/// What reaches a point facing normal off the scene's triangles, by cosine-weighted rays
 		math::Vector3f Bounce(const math::Vector3f& position, const math::Vector3f& normal, const std::vector<math::Vector3f>& bounced,
@@ -127,10 +140,14 @@ namespace gmx::world
 		std::vector<Luxel> luxels_;
 		std::vector<Source> lights_;
 		RayScene scene_;
+		RayScene skyScene_;
 		/// The scene's triangles: their normals, middles and textures' reflectivity
 		std::vector<math::Vector3f> triangleNormals_;
 		std::vector<math::Vector3f> triangleCentres_;
 		std::vector<math::Vector3f> reflectivity_;
+		std::vector<int> triangleClusters_;
+		/// The map's tree and PVS
+		ModelLighting visibility_;
 		/// The mesh's pages without their texels
 		std::vector<LightmapPage> pages_;
 	};

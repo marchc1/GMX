@@ -44,6 +44,8 @@ namespace gmx::world
 
 		/// How far off a surface rays start
 		constexpr float Lift = 1.0f;
+		/// How far a displacement's luxels sit off the blend of its grid
+		constexpr float DisplacementLift = 4.0f;
 		/// vrad's EQUAL_EPSILON
 		constexpr float Valid = 0.001f;
 		constexpr float Far = 1.0e6f;
@@ -166,7 +168,7 @@ namespace gmx::world
 	IslandRelighter::Occluders IslandRelighter::OccludersOf(const gmxbsp::Map& map)
 	{
 		// vrad's AddBrushesForRayTrace: the world's opaque brushes but ladders, without their sky sides, and its
-		// displacements. Not the 3D skybox, nor the island's sky shell (a brush with a sky side): both are gone in the world
+		// displacements. Not the 3D skybox's, nor the sky shell's brushes (any with a sky side), which are gone in the world
 		Occluders out;
 		if (map.models.empty())
 			return out;
@@ -226,7 +228,23 @@ namespace gmx::world
 				sides.push_back(&side);
 			}
 			if (shell)
+			{
+				// its sky sides: a ray reaching one reaches the sky, as in vrad
+				for (std::size_t k = 0; k < planes.size(); ++k)
+				{
+					auto texinfo = sides[k]->texinfo;
+					if (texinfo < 0 || static_cast<std::size_t>(texinfo) >= map.texinfo.size() || !(map.texinfo[texinfo].flags & SurfSky))
+						continue;
+					auto polygon = SidePolygon(planes, k);
+					for (std::size_t p = 2; p < polygon.size(); ++p)
+					{
+						out.sky.push_back(Narrow(polygon[0]));
+						out.sky.push_back(Narrow(polygon[p - 1]));
+						out.sky.push_back(Narrow(polygon[p]));
+					}
+				}
 				continue;
+			}
 			for (std::size_t k = 0; k < planes.size(); ++k)
 			{
 				// a displacement's side: the displacement stands in for it
@@ -250,6 +268,16 @@ namespace gmx::world
 			const auto& face = map.faces[f];
 			if (face.dispinfo < 0)
 				continue;
+			// leaves don't list displacements: the leaf at its middle says whether it's in the 3D skybox
+			if (skybox >= 0)
+			{
+				math::Vector3d middle{};
+				for (const auto& point : FacePoints(map, face))
+					middle += point * 0.25;
+				auto leaf = LeafAt(map, middle);
+				if (leaf >= 0 && static_cast<std::size_t>(leaf) < map.leafs.size() && map.leafs[leaf].area == skybox)
+					continue;
+			}
 			auto grid = DisplacementOf(map, face);
 			if (!grid)
 				continue;
@@ -304,6 +332,7 @@ namespace gmx::world
 				pending.push_back({middle, b, c});
 			}
 		}
+		out.sky = std::move(occluders.sky);
 		return out;
 	}
 
@@ -313,7 +342,8 @@ namespace gmx::world
 	}
 
 	IslandRelighter::IslandRelighter(const gmxbsp::Map& map, const IslandMesh& mesh, bool hdr, Occluders&& occluders)
-		: scene_(occluders.corners), reflectivity_(std::move(occluders.reflectivity))
+		: scene_(occluders.corners), skyScene_(occluders.sky), reflectivity_(std::move(occluders.reflectivity)),
+		  visibility_(ModelLighting::FromMap(map, hdr))
 	{
 		for (std::size_t i = 0; i + 2 < occluders.corners.size(); i += 3)
 		{
@@ -323,6 +353,7 @@ namespace gmx::world
 			// clockwise from their front
 			triangleNormals_.push_back(Normalized(Cross(Sub(c, a), Sub(b, a))));
 			triangleCentres_.push_back(Scale(Add(Add(a, b), c), 1.0f / 3.0f));
+			triangleClusters_.push_back(ClusterAt(Add(triangleCentres_.back(), Scale(triangleNormals_.back(), Lift))));
 		}
 		for (const auto& page : mesh.pages)
 			pages_.push_back({page.width, page.height, {}, page.bumped});
@@ -330,12 +361,13 @@ namespace gmx::world
 		const auto& worldLights = hdr && !map.worldLightsHdr.empty() ? map.worldLightsHdr : map.worldLights;
 		for (const auto& w : worldLights)
 		{
-			// the island's sun and sky are the world's; styled lights aren't in the style 0 lightmap
-			if (w.style != 0 || w.type == EmitSkylight || w.type == EmitSkyAmbient || w.type == EmitQuakeLight)
+			// the island's sun and sky are the world's. Switchable lights are lit, as they start in game
+			if (w.type == EmitSkylight || w.type == EmitSkyAmbient || w.type == EmitQuakeLight)
 				continue;
 			Source light;
 			light.origin = Narrow({w.origin[0], w.origin[1], w.origin[2]});
-			light.intensity = {w.intensity[0], w.intensity[1], w.intensity[2]};
+			// the lump has them as a luxel's linear value, the sky as 255 times that
+			light.intensity = Scale({w.intensity[0], w.intensity[1], w.intensity[2]}, 255.0f);
 			light.normal = {w.normal[0], w.normal[1], w.normal[2]};
 			light.type = w.type;
 			light.stopdot = w.stopdot;
@@ -344,6 +376,7 @@ namespace gmx::world
 			light.constantAttn = w.constantAttn;
 			light.linearAttn = w.linearAttn;
 			light.quadraticAttn = w.quadraticAttn;
+			light.cluster = w.cluster;
 			lights_.push_back(light);
 		}
 
@@ -390,8 +423,9 @@ namespace gmx::world
 						auto position = (at(i, j) * (1 - fx) + at(i, j + 1) * fx) * (1 - fy) + (at(i + 1, j) * (1 - fx) + at(i + 1, j + 1) * fx) * fy;
 						auto normal = (DisplacementNormal(*grid, i, j) * (1 - fx) + DisplacementNormal(*grid, i, j + 1) * fx) * (1 - fy) +
 							(DisplacementNormal(*grid, i + 1, j) * (1 - fx) + DisplacementNormal(*grid, i + 1, j + 1) * fx) * fy;
-						luxel.position = Narrow(position);
 						luxel.normal = Normalized(Narrow(normal));
+						// the blend can be under the grid's triangles where it bends: out of them, or it shades itself
+						luxel.position = Add(Narrow(position), Scale(luxel.normal, DisplacementLift));
 					}
 					else
 					{
@@ -409,14 +443,27 @@ namespace gmx::world
 					}
 					if (luxel.bumped)
 						luxel.bump = BumpNormals(s, t, Narrow(flat), luxel.normal);
+					luxel.cluster = ClusterAt(Add(luxel.position, Scale(luxel.normal, Lift)));
 					luxels_.push_back(luxel);
 				}
 			}
 		}
 	}
 
+	int IslandRelighter::ClusterAt(const Vector3f& point) const
+	{
+		return visibility_.ClusterOf(visibility_.LeafAt({point.x, point.y, point.z}));
+	}
+
+	bool IslandRelighter::BlocksSky(const Vector3f& origin, const Vector3f& direction, float maxDistance) const
+	{
+		if (auto shell = skyScene_.Closest(origin, direction, maxDistance))
+			maxDistance = shell->distance;
+		return scene_.Occluded(origin, direction, maxDistance);
+	}
+
 	std::array<Vector3f, 4> IslandRelighter::Direct(const Vector3f& position, const Vector3f& normal,
-		const std::array<Vector3f, 3>* bump, const SkyLight& sky, const Sampling& sampling, unsigned terms) const
+		const std::array<Vector3f, 3>* bump, const SkyLight& sky, const Sampling& sampling, int cluster, unsigned terms) const
 	{
 		std::array<Vector3f, 4> out{};
 		auto origin = Add(position, Scale(normal, Lift));
@@ -435,7 +482,7 @@ namespace gmx::world
 				auto direction = toSun;
 				if (k > 0)
 					direction = Normalized(Add(toSun, Scale(jitter[static_cast<std::size_t>(k) % jitter.size()], static_cast<float>(sky.sunSpread))));
-				if (direction.z > 0.0f && !scene_.Occluded(origin, direction, Far))
+				if (direction.z > 0.0f && !BlocksSky(origin, direction, Far))
 					visible += 1.0f;
 			}
 			float see = visible / static_cast<float>(samples);
@@ -473,7 +520,7 @@ namespace gmx::world
 					}
 				}
 				// past the island going down is the world's ground, not sky
-				if (direction.z <= 0.0f || scene_.Occluded(origin, direction, Far))
+				if (direction.z <= 0.0f || BlocksSky(origin, direction, Far))
 					continue;
 				for (int i = 0; i < 4; ++i)
 					seen[i] += dots[i];
@@ -490,7 +537,7 @@ namespace gmx::world
 		// the island's lights: GatherSampleStandardLightSSE
 		for (const auto& light : lights_)
 		{
-			if (!(terms & (light.type == EmitSurface ? SurfaceTerm : LampTerm)))
+			if (!(terms & (light.type == EmitSurface ? SurfaceTerm : LampTerm)) || !visibility_.ClusterSees(cluster, light.cluster))
 				continue;
 			auto delta = Sub(light.origin, position);
 			float distance2 = Dot(delta, delta);
@@ -567,7 +614,10 @@ namespace gmx::world
 			float a = static_cast<float>(k) * 2.39996323f + spin;
 			auto direction = Add(Add(Scale(tangent, r * std::cos(a)), Scale(bitangent, r * std::sin(a))),
 				Scale(normal, std::sqrt(std::max(0.0f, 1.0f - u))));
-			auto hit = scene_.Closest(origin, direction, Far);
+			float reach = Far;
+			if (auto shell = skyScene_.Closest(origin, direction, Far))
+				reach = shell->distance;
+			auto hit = scene_.Closest(origin, direction, reach);
 			if (!hit || Dot(triangleNormals_[hit->triangle], direction) >= 0.0f)
 				continue;
 			sum = Add(sum, bounced[hit->triangle]);
@@ -609,7 +659,7 @@ namespace gmx::world
 		{
 			bounced.resize(triangleNormals_.size());
 			parallel(triangleNormals_.size(), [&](std::size_t i) {
-				auto direct = Direct(triangleCentres_[i], triangleNormals_[i], nullptr, sky, coarse)[0];
+				auto direct = Direct(triangleCentres_[i], triangleNormals_[i], nullptr, sky, coarse, triangleClusters_[i])[0];
 				bounced[i] = Mul(direct, reflectivity_[i]);
 			});
 			if (stop)
@@ -622,7 +672,7 @@ namespace gmx::world
 			page.texels.resize(static_cast<std::size_t>(page.width) * static_cast<std::size_t>(page.height));
 		parallel(luxels_.size(), [&](std::size_t i) {
 			const auto& luxel = luxels_[i];
-			auto light = Direct(luxel.position, luxel.normal, luxel.bumped ? &luxel.bump : nullptr, sky, sampling);
+			auto light = Direct(luxel.position, luxel.normal, luxel.bumped ? &luxel.bump : nullptr, sky, sampling, luxel.cluster);
 			if (quality.bounceRays > 0)
 			{
 				// one bounce, each ray bringing back what the triangle it hits reflects; a rotation per luxel, so
@@ -644,9 +694,10 @@ namespace gmx::world
 		int probeRays = std::max(quality.bounceRays, 32);
 		parallel(probes.size(), [&](std::size_t i) {
 			auto at = Narrow(probes[i]);
+			int cluster = ClusterAt(at);
 			for (int face = 0; face < 6; ++face)
 			{
-				auto light = Direct(at, Axes[face], nullptr, sky, sampling, SkyTerm | SurfaceTerm)[0];
+				auto light = Direct(at, Axes[face], nullptr, sky, sampling, cluster, SkyTerm | SurfaceTerm)[0];
 				light = Add(light, Bounce(at, Axes[face], bounced, probeRays, static_cast<float>(face)));
 				// cube faces are linear, as the engine reads them
 				relit.probes[i].faces[static_cast<std::size_t>(face)] = Scale(light, 1.0f / 255.0f);
