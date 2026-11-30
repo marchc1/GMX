@@ -389,6 +389,10 @@ namespace gmx::client
 					*reinterpret_cast<float*>(state.binary.coordinateLimit) = state.stockCoordinateLimit;
 					Log::Info("client frame: off");
 				}
+				// a stock server: what a GMX world left behind, its drawing and physics, goes
+				engine::UpdateChunks();
+				vphysics::UpdateIslandPhysics();
+				UpdateIslandRenderer(math::Vector3d{});
 				return;
 			}
 			auto frame = engine::ClientFrame();

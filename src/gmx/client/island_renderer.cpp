@@ -643,7 +643,7 @@ namespace gmx::client
 		void DrawIslands(unsigned long flags, const math::Vector3d& view)
 		{
 			auto& state = Current();
-			if ((flags & ShadowDepthPass) || state.placements.empty() || !state.materials)
+			if ((flags & ShadowDepthPass) || state.placements.empty() || !state.materials || !world::CurrentWorld())
 				return;
 			RenderContext context(state.materials);
 			if (!context)
