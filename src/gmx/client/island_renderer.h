@@ -3,7 +3,14 @@
 #include "gmx/math/vector.h"
 
 #include <expected>
+#include <memory>
 #include <string>
+#include <string_view>
+
+namespace gmx::world
+{
+	class ModelLighting;
+}
 
 // Loaded islands drawn by GMX, after the map's own world lists. Each island map's faces become static meshes, one per
 // material and lightmap page, with lightmap pages GMX makes from the map's baked lighting through the material system
@@ -25,4 +32,7 @@ namespace gmx::client
 
 	/// Main thread, after the chunks update. viewer is the local player, in the world
 	void UpdateIslandRenderer(const math::Vector3d& viewer);
+
+	/// What lights models on a map's islands, read with its graphics. Null until they're loaded. Main thread
+	std::shared_ptr<const world::ModelLighting> IslandModelLighting(std::string_view map);
 }

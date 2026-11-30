@@ -2,6 +2,7 @@
 
 #include "gmx/client/client_binary.h"
 #include "gmx/client/island_renderer.h"
+#include "gmx/client/model_lighting_patch.h"
 #include "gmx/engine/chunk_streaming.h"
 #include "gmx/vphysics/island_physics.h"
 #include "gmx/engine/double_queries.h"
@@ -393,6 +394,7 @@ namespace gmx::client
 				engine::UpdateChunks();
 				vphysics::UpdateIslandPhysics();
 				UpdateIslandRenderer(math::Vector3d{});
+				UpdateModelLighting();
 				return;
 			}
 			auto frame = engine::ClientFrame();
@@ -415,6 +417,7 @@ namespace gmx::client
 			engine::UpdateChunks();
 			vphysics::UpdateIslandPhysics();
 			UpdateIslandRenderer(position);
+			UpdateModelLighting();
 			std::optional<std::pair<math::Vector3d, math::Vector3d>> map;
 			if (auto bounds = engine::MapBounds())
 				map = std::pair{bounds->min, bounds->max};

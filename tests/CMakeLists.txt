@@ -31,6 +31,7 @@ add_executable(gmx_tests
 	world/chunk_table_tests.cpp
 	world/generator_tests.cpp
 	world/island_mesh_tests.cpp
+	world/model_lighting_tests.cpp
 	world/world_tests.cpp
 )
 

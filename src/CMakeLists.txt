@@ -12,6 +12,7 @@ add_library(gmx STATIC
 	gmx/client/far_plane_patch.cpp
 	gmx/client/frame_step_shift.cpp
 	gmx/client/island_renderer.cpp
+	gmx/client/model_lighting_patch.cpp
 	gmx/client/render_space.cpp
 	gmx/client/world_objects.cpp
 	gmx/client/showpos_patch.cpp
@@ -111,6 +112,7 @@ add_library(gmx STATIC
 	gmx/world/island_generators.cpp
 	gmx/world/island_mesh.cpp
 	gmx/world/keyvalue_text.cpp
+	gmx/world/model_lighting.cpp
 	gmx/world/sky_light.cpp
 	gmx/world/world.cpp
 )

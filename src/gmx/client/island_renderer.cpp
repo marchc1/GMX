@@ -10,6 +10,7 @@
 #include "gmx/world/chunks.h"
 #include "gmx/world/face_mesh.h"
 #include "gmx/world/island_mesh.h"
+#include "gmx/world/model_lighting.h"
 #include "gmx/world/world.h"
 
 #include "gmxbsplib.h"
@@ -159,6 +160,7 @@ namespace gmx::client
 		{
 			std::shared_ptr<Graphics> full;
 			std::shared_ptr<Graphics> distant;
+			std::shared_ptr<const world::ModelLighting> lighting;
 		};
 
 		/// Opaque and unlit, coloured by its vertices: what islands past the loaded chunks are drawn with
@@ -630,7 +632,10 @@ namespace gmx::client
 			Log::Info("island {}: {} faces in {} meshes ({} translucent), {} lightmap pages of {}x{}, {} meshes from far away", map,
 				mesh->faces, (*full)->batches.size(), translucent, (*full)->pages.size(), mesh->pages.empty() ? 0 : mesh->pages[0].width,
 				mesh->pages.empty() ? 0 : mesh->pages[0].height, (*distant)->batches.size());
-			return IslandGraphics{std::move(*full), std::move(*distant)};
+			bool hdr = HdrType(state) != 0;
+			auto lighting = std::make_shared<const world::ModelLighting>(
+				world::ModelLighting::FromMap(bsp, hdr, world::OldAmbientLighting(path, hdr)));
+			return IslandGraphics{std::move(*full), std::move(*distant), std::move(lighting)};
 		}
 
 		/// The map's graphics, loaded the first time: null if it can't be
@@ -1105,6 +1110,13 @@ namespace gmx::client
 				stats.updateMs / frames);
 			stats = Stats{.on = true};
 		}
+	}
+
+	std::shared_ptr<const world::ModelLighting> IslandModelLighting(std::string_view map)
+	{
+		const auto& maps = Current().maps;
+		auto known = maps.find(map);
+		return known != maps.end() ? known->second.lighting : nullptr;
 	}
 
 	void UpdateIslandRenderer(const math::Vector3d& viewer)

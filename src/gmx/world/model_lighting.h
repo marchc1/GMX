@@ -1,0 +1,128 @@
+#pragma once
+
+#include "gmx/math/vector.h"
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <span>
+#include <vector>
+
+namespace gmxbsp
+{
+	struct Map;
+}
+
+// What the engine lights a model with from a map: the leaf it's in, that leaf's ambient samples, and the map's world
+// lights, with the PVS between their clusters. Read from an island's BSP, so a model on an island is lit from the
+// island's map instead of the main one. In the island's own coordinates
+
+namespace gmx::world
+{
+	/// Light arriving from +x, -x, +y, -y, +z and -z, linear
+	struct LightCube
+	{
+		std::array<math::Vector3f, 6> faces{};
+	};
+
+	/// The cube of an island turned by quarterTurns, in world axes
+	LightCube QuarterTurned(const LightCube& cube, int quarterTurns);
+
+	/// A world light as the map has it, origin in the island's coordinates
+	struct ModelLight
+	{
+		math::Vector3d origin;
+		math::Vector3f intensity;
+		math::Vector3f normal;
+		int cluster = -1;
+		int type = 0;
+		int style = 0;
+		float stopdot = 0.0f;
+		float stopdot2 = 0.0f;
+		float exponent = 0.0f;
+		float radius = 0.0f;
+		float constantAttn = 0.0f;
+		float linearAttn = 0.0f;
+		float quadraticAttn = 0.0f;
+		int flags = 0;
+		int texinfo = 0;
+	};
+
+	/// emittype_t
+	enum LightType : int
+	{
+		EmitSurface = 0,
+		EmitPoint = 1,
+		EmitSpotlight = 2,
+		EmitSkylight = 3,
+		EmitQuakeLight = 4,
+		EmitSkyAmbient = 5,
+	};
+
+	/// DWL_FLAGS_INAMBIENTCUBE: vrad put the light in the leaf ambient samples already
+	constexpr int LightInAmbientCube = 0x1;
+
+	/// A stock map's ambient lighting lump in the old layout, a CompressedLightCube per leaf: HDR where hdr and the map
+	/// has it. Empty when the map has the current layout, or none. gmxbsplib doesn't read it
+	std::vector<std::uint8_t> OldAmbientLighting(const std::filesystem::path& bsp, bool hdr);
+
+	class ModelLighting
+	{
+	public:
+		/// hdr picks the HDR ambient samples and lights where the map has them, as the engine does. An old map's ambient
+		/// lighting, a cube per leaf (OldAmbientLighting), is one sample in the middle of each leaf
+		static ModelLighting FromMap(const gmxbsp::Map& map, bool hdr, std::span<const std::uint8_t> oldAmbient = {});
+
+		/// The leaf a point is in, down the world model's tree
+		int LeafAt(const math::Vector3d& point) const;
+		int ClusterOf(int leaf) const;
+
+		/// The leaf's ambient samples blended for a point, as Mod_LeafAmbientColorAtPos does (engine.dll 0x18011dd60 in
+		/// 2026.09.17): each weighted 1 / (distance² + 1). A leaf without samples borrows the leaf vrad named for it,
+		/// or the nearest sample in the map. False when the map has none at all
+		bool AmbientAt(int leaf, const math::Vector3d& point, LightCube& cube) const;
+
+		/// Whether the PVS lets a cluster see another. Without vis, or from solid (-1), everything does
+		bool ClusterSees(int from, int to) const;
+
+		const std::vector<ModelLight>& Lights() const { return lights_; }
+
+	private:
+		struct Node
+		{
+			int plane = 0;
+			int children[2] = {};
+		};
+		struct Plane
+		{
+			math::Vector3d normal;
+			double dist = 0.0;
+		};
+		struct Sample
+		{
+			LightCube cube;
+			math::Vector3d position;
+		};
+		struct Leaf
+		{
+			int cluster = -1;
+			std::uint32_t firstSample = 0;
+			std::uint32_t samples = 0;
+			/// The leaf vrad says to borrow from, for one without samples. -1 for none
+			int borrow = -1;
+		};
+
+		bool Blend(const Leaf& leaf, const math::Vector3d& point, LightCube& cube) const;
+		void ReadLightsAndVis(const gmxbsp::Map& map, bool hdr);
+
+		int headNode_ = 0;
+		std::vector<Node> nodes_;
+		std::vector<Plane> planes_;
+		std::vector<Leaf> leafs_;
+		std::vector<Sample> samples_;
+		std::vector<ModelLight> lights_;
+		int clusters_ = 0;
+		/// clusters_ rows of clusters_ bits
+		std::vector<std::uint8_t> pvs_;
+	};
+}
