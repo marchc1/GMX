@@ -180,3 +180,11 @@ TEST(SkyLight, OpenGroundAmbientIsSkyAboveGroundBelow)
 	EXPECT_NEAR(cube[0].z, 0.75, 1e-9);
 	EXPECT_NEAR(cube[0].x, (0.2 + 0.3) * 0.5, 1e-9);
 }
+
+TEST(SkyLight, SunSpreadIsItsSine)
+{
+	auto entities = ParseKeyValueBlocks("{\n\"classname\" \"light_environment\"\n\"SunSpreadAngle\" \"30\"\n\"_light\" \"255 255 255 200\"\n}\n");
+	auto sky = SkyLightOf(entities, false);
+	ASSERT_TRUE(sky);
+	EXPECT_NEAR(sky->sunSpread, 0.5, 1e-9);
+}
