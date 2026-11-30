@@ -146,6 +146,12 @@ namespace gmx::vphysics
 			void* collision_;
 		};
 
+		struct CachedHulls
+		{
+			std::weak_ptr<const engine::IslandCollision> island;
+			std::shared_ptr<Hulls> hulls;
+		};
+
 		struct Bodies
 		{
 			/// Keeps the island's collision, which the objects are made from
@@ -173,7 +179,8 @@ namespace gmx::vphysics
 			void* worldEntity = nullptr;
 			std::optional<MaterialSlots> slots;
 			std::map<const world::CollisionPiece*, Bodies> bodies;
-			std::map<const engine::IslandCollision*, std::weak_ptr<Hulls>> hulls;
+			/// Kept as long as the island's collision is, so a map that comes back into range doesn't rebuild them
+			std::map<const engine::IslandCollision*, CachedHulls> hulls;
 			/// Destroyed, but kept until the environment's dead objects no longer use their collides
 			std::vector<Bodies> retired;
 		};
@@ -484,11 +491,8 @@ namespace gmx::vphysics
 		std::shared_ptr<Hulls> HullsOf(State& state, const engine::IslandCollision& island, std::span<const SolidBlock> blocks,
 			void* const* shipped, int solidCount, const MaterialTable& materials)
 		{
-			if (auto known = state.hulls.find(&island); known != state.hulls.end())
-			{
-				if (auto hulls = known->second.lock())
-					return hulls;
-			}
+			if (auto known = state.hulls.find(&island); known != state.hulls.end() && !known->second.island.expired())
+				return known->second.hulls;
 			auto* collision = PhysicsInterfaces().collision;
 			if (!state.slots)
 				state.slots = MainMaterialSlots(collision);
@@ -523,7 +527,7 @@ namespace gmx::vphysics
 			Log::Info("island {}: {} hulls in {} solids rebuilt from its brushes, {} displacement triangles in {} solids, in {:.0f} ms;"
 				" the map's own have {} hulls ({} of ours not in them)", island.Map(), built, hulls->solids.size(), triangles,
 				hulls->displacements.size(), took, stock, unmatched);
-			state.hulls[&island] = hulls;
+			state.hulls[&island] = {island.weak_from_this(), hulls};
 			return hulls;
 		}
 
@@ -639,6 +643,7 @@ namespace gmx::vphysics
 		if (!environment)
 			return;
 
+		std::erase_if(state.hulls, [](const auto& entry) { return entry.second.island.expired(); });
 		// with the delete queue on (the server's), a destroyed object stays in the world until the queue is cleaned up
 		std::erase_if(state.retired, [&](const Bodies& bodies) {
 			return std::ranges::none_of(bodies.collides, [&](void* collide) {

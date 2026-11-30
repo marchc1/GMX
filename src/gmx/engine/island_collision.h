@@ -6,6 +6,7 @@
 #include "gmx/world/island_catalog.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <map>
@@ -37,7 +38,7 @@ namespace gmx::engine
 		std::vector<float> planes;
 	};
 
-	class IslandCollision
+	class IslandCollision : public std::enable_shared_from_this<IslandCollision>
 	{
 	public:
 		~IslandCollision();
@@ -68,6 +69,9 @@ namespace gmx::engine
 		/// A texdata's surface data index, as the loader looked up its material's $surfaceprop. -1 past the end
 		int SurfaceProp(int texdata) const;
 
+		/// What the loader put on the island's hunk, and its CCollisionBSPData
+		std::size_t Bytes() const { return bytes_; }
+
 	private:
 		IslandCollision() = default;
 
@@ -87,6 +91,7 @@ namespace gmx::engine
 		std::vector<std::unique_ptr<std::byte[]>> memory_;
 		Displacements displacements_;
 		int brushCount_ = 0;
+		std::size_t bytes_ = 0;
 	};
 
 	/// An island's collision placed in the world
@@ -110,18 +115,35 @@ namespace gmx::engine
 		partition::Bounds bounds_;
 	};
 
-	/// Island pieces, each map's collision loaded once and shared by its placements
+	/// Island pieces, each map's collision loaded once and shared by its placements.
+	/// A map stays loaded after its last piece goes, until the maps no piece uses take more than the budget: then the
+	/// least recently used go
 	class IslandPieces final : public world::PieceSource
 	{
 	public:
-		explicit IslandPieces(std::vector<std::filesystem::path> mapFolders) : catalog_(std::move(mapFolders)) {}
+		static constexpr std::size_t DefaultBudget = std::size_t{1} << 30;
+
+		explicit IslandPieces(std::vector<std::filesystem::path> mapFolders, std::size_t budget = DefaultBudget)
+			: catalog_(std::move(mapFolders)), budget_(budget)
+		{
+		}
 
 		std::expected<std::shared_ptr<const world::CollisionPiece>, std::string> IslandCollision(
 			const world::IslandPlacement& island) override;
 
 	private:
+		struct Loaded
+		{
+			std::shared_ptr<const engine::IslandCollision> collision;
+			std::uint64_t used = 0;
+		};
+
+		void Trim();
+
 		world::MapFolderCatalog catalog_;
-		std::map<std::string, std::weak_ptr<const engine::IslandCollision>, std::less<>> loaded_;
+		std::size_t budget_;
+		std::uint64_t uses_ = 0;
+		std::map<std::string, Loaded, std::less<>> loaded_;
 	};
 
 	/// Hooks the hunk and the displacement physics while islands load

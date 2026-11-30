@@ -204,6 +204,7 @@ namespace gmx::engine
 		auto block = std::make_unique<std::byte[]>(size + 16);
 		auto address = (reinterpret_cast<std::uintptr_t>(block.get()) + 15) & ~std::uintptr_t{15};
 		loading->memory_.push_back(std::move(block));
+		loading->bytes_ += size + 16;
 		return reinterpret_cast<void*>(address);
 	}
 
@@ -260,6 +261,7 @@ namespace gmx::engine
 		island->map_ = map;
 		island->file_ = file;
 		island->bsp_ = std::make_unique<std::byte[]>(bsp::Size);
+		island->bytes_ = bsp::Size;
 		auto* data = island->bsp_.get();
 		// the loader puts the entity text in a CUtlBuffer, which needs what its constructor set: its flags, overflow
 		// functions and byte swapper, the same in every one
@@ -317,8 +319,8 @@ namespace gmx::engine
 				Log::Info("island {}: opened its shell, {} sky and 3D skybox brushes and {} leaves", map, opened->brushes,
 					opened->leaves);
 		}
-		Log::Info("island {}: collision loaded, {} brushes, {} displacements, {} blocks", map, island->brushCount_,
-			island->displacements_.count, island->memory_.size());
+		Log::Info("island {}: collision loaded, {} brushes, {} displacements, {} blocks, {:.1f} MB", map, island->brushCount_,
+			island->displacements_.count, island->memory_.size(), static_cast<double>(island->bytes_) / (1024.0 * 1024.0));
 		return island;
 	}
 
@@ -583,8 +585,11 @@ namespace gmx::engine
 	{
 		std::shared_ptr<const engine::IslandCollision> collision;
 		if (auto known = loaded_.find(island.map); known != loaded_.end())
-			collision = known->second.lock();
-		if (!collision)
+		{
+			collision = known->second.collision;
+			known->second.used = ++uses_;
+		}
+		else
 		{
 			auto path = catalog_.PathOf(island.map);
 			if (!path)
@@ -593,9 +598,32 @@ namespace gmx::engine
 			if (!loaded)
 				return std::unexpected(std::format("{}: {}", island.map, loaded.error()));
 			collision = std::move(*loaded);
-			loaded_[island.map] = collision;
+			loaded_.emplace(island.map, Loaded{collision, ++uses_});
+			Trim();
 		}
 		return std::make_shared<IslandPiece>(std::move(collision), island);
+	}
+
+	void IslandPieces::Trim()
+	{
+		// maps a piece still holds can't go
+		auto idle = [](const Loaded& loaded) { return loaded.collision.use_count() == 1; };
+		auto bytes = [&] {
+			std::size_t total = 0;
+			for (const auto& [map, loaded] : loaded_)
+				total += idle(loaded) ? loaded.collision->Bytes() : 0;
+			return total;
+		};
+		while (bytes() > budget_)
+		{
+			auto oldest = loaded_.end();
+			for (auto it = loaded_.begin(); it != loaded_.end(); ++it)
+			{
+				if (idle(it->second) && (oldest == loaded_.end() || it->second.used < oldest->second.used))
+					oldest = it;
+			}
+			loaded_.erase(oldest);
+		}
 	}
 
 	std::expected<void, std::string> InstallIslandCollision(const CollisionBinary& binary)
