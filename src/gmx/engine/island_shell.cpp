@@ -115,7 +115,9 @@ namespace gmx::engine
 			auto* leaf = arrays.leafs + i * LeafSize;
 			auto first = Field<std::uint16_t>(leaf, LeafFirstBrush);
 			auto count = Field<std::uint16_t>(leaf, LeafBrushCount);
-			bool touched = false;
+			// outside the sealed map: solid with no brush in it
+			bool outside = count == 0 && (Field<std::int32_t>(leaf, 0) & ContentsSolid);
+			bool touched = outside;
 			std::int32_t contents = 0;
 			for (std::uint32_t b = 0; b < count; ++b)
 			{
