@@ -22,6 +22,9 @@ namespace gmx::world
 // each texture's average colour in the baked light.
 // Placements and batches outside the view's frustum are skipped. No vis. Opaque placements are drawn nearest first, the
 // translucent faces after them, the farthest placement first.
+// Under a world sky other than its own, an island map is lit again on worker threads (world/relight.h), a coarse pass
+// then a fine one, and its pages and its models' ambient light are swapped in as each pass lands. Until then it shows
+// its own bake. -gmx_relight lights islands again under their own sky too.
 // Not drawn yet: island water, decals and overlays.
 // -gmx_island_stats logs per frame averages every few seconds (draws, binds, cities in view, time drawing and
 // updating). -gmx_no_island_draw loads islands without drawing them

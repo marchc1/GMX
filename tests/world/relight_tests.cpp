@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <thread>
 #include <cstdlib>
 #include <cstring>
@@ -119,7 +120,7 @@ TEST(Relight, OpenFaceSeesAllOfTheSunAndSky)
 	sun.sun = {255.0, 127.5, 0.0};
 	auto lit = relighter.Light(sun, FineRelight, 2, stop);
 	ASSERT_TRUE(lit);
-	auto texel = Texel(*lit, *mesh, 4, 4);
+	auto texel = Texel(lit->pages, *mesh, 4, 4);
 	EXPECT_NEAR(texel.x, 1.0f, 1e-4);
 	EXPECT_NEAR(texel.y, 0.5f, 1e-4);
 
@@ -128,7 +129,7 @@ TEST(Relight, OpenFaceSeesAllOfTheSunAndSky)
 	sky.ambient = {255.0, 255.0, 255.0};
 	lit = relighter.Light(sky, FineRelight, 2, stop);
 	ASSERT_TRUE(lit);
-	EXPECT_NEAR(Texel(*lit, *mesh, 0, 0).x, 1.0f, 1e-3);
+	EXPECT_NEAR(Texel(lit->pages, *mesh, 0, 0).x, 1.0f, 1e-3);
 }
 
 TEST(Relight, LuxelsAreWhereTheLightmapVectorsPutThem)
@@ -148,10 +149,10 @@ TEST(Relight, LuxelsAreWhereTheLightmapVectorsPutThem)
 	auto lit = relighter.Light(SkyLight{.direction = {0, 0, -1}}, CoarseRelight, 1, stop);
 	ASSERT_TRUE(lit);
 	// luxel (0, 8) is at (0, 0): straight below, 64 away
-	EXPECT_NEAR(Texel(*lit, *mesh, 0, 8).x, 1.0f, 1e-3);
+	EXPECT_NEAR(Texel(lit->pages, *mesh, 0, 8).x, 1.0f, 1e-3);
 	// luxel (8, 0) is at (256, 256)
 	double d2 = 256.0 * 256.0 * 2.0 + 64.0 * 64.0;
-	EXPECT_NEAR(Texel(*lit, *mesh, 8, 0).x, 4096.0 * (64.0 / std::sqrt(d2)) / d2, 1e-4);
+	EXPECT_NEAR(Texel(lit->pages, *mesh, 8, 0).x, 4096.0 * (64.0 / std::sqrt(d2)) / d2, 1e-4);
 }
 
 TEST(Relight, BigCityLikeVrad)
@@ -177,12 +178,12 @@ TEST(Relight, BigCityLikeVrad)
 	std::vector<double> ratios;
 	double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
 	double n = 0;
-	for (std::size_t p = 0; p < lit->size(); ++p)
+	for (std::size_t p = 0; p < lit->pages.size(); ++p)
 	{
-		for (std::size_t i = 0; i < (*lit)[p].texels.size(); ++i)
+		for (std::size_t i = 0; i < lit->pages[p].texels.size(); ++i)
 		{
 			const auto& a = mesh->pages[p].texels[i];
-			const auto& b = (*lit)[p].texels[i];
+			const auto& b = lit->pages[p].texels[i];
 			double x = a.x + a.y + a.z, y = b.x + b.y + b.z;
 			if (x < 0.05)
 				continue;
@@ -201,4 +202,62 @@ TEST(Relight, BigCityLikeVrad)
 	EXPECT_GT(median, 0.8);
 	EXPECT_LT(median, 1.25);
 	EXPECT_GT(correlation, 0.8);
+
+	// models' ambient cubes against vrad's leaf ambient
+	auto lighting = ModelLighting::FromMap(map, false, OldAmbientLighting(*path, false));
+	auto positions = lighting.SamplePositions();
+	ASSERT_FALSE(positions.empty());
+	auto probes = relighter.Light(*sky, {1, 16, 8}, threads, stop, positions);
+	ASSERT_TRUE(probes);
+	auto relit = lighting.WithSamples(probes->probes);
+	std::vector<double> cubeRatios;
+	for (std::size_t i = 0; i < positions.size(); ++i)
+	{
+		int leaf = lighting.LeafAt(positions[i]);
+		// where models can be
+		if (leaf < 0 || (map.leafs[static_cast<std::size_t>(leaf)].contents & 1))
+			continue;
+		LightCube a, b;
+		if (!lighting.AmbientAt(leaf, positions[i], a) || !relit.AmbientAt(leaf, positions[i], b))
+			continue;
+		double x = 0, y = 0;
+		for (int face = 0; face < 6; ++face)
+		{
+			x += a.faces[face].x + a.faces[face].y + a.faces[face].z;
+			y += b.faces[face].x + b.faces[face].y + b.faces[face].z;
+		}
+		if (x > 0.05)
+			cubeRatios.push_back(y / x);
+	}
+	ASSERT_FALSE(cubeRatios.empty());
+	std::ranges::sort(cubeRatios);
+	double cubeMedian = cubeRatios[cubeRatios.size() / 2];
+	EXPECT_GT(cubeMedian, 0.6) << "quartiles " << cubeRatios[cubeRatios.size() / 4] << " " << cubeRatios[cubeRatios.size() * 3 / 4];
+	EXPECT_LT(cubeMedian, 1.6) << "quartiles " << cubeRatios[cubeRatios.size() / 4] << " " << cubeRatios[cubeRatios.size() * 3 / 4];
+	std::printf("cubes against vrad: median %.3f, quartiles %.3f %.3f\n", cubeMedian, cubeRatios[cubeRatios.size() / 4],
+		cubeRatios[cubeRatios.size() * 3 / 4]);
+}
+
+TEST(Relight, ProbesSeeTheSkyAboveAndTheFaceBelow)
+{
+	auto map = OneFace();
+	auto mesh = BuildIslandMesh(map);
+	ASSERT_TRUE(mesh) << mesh.error();
+	IslandRelighter relighter(map, *mesh, false);
+	std::atomic<bool> stop{false};
+	SkyLight sky;
+	sky.direction = {0, 0, -1};
+	sky.sun = {255.0, 255.0, 255.0};
+	sky.ambient = {255.0, 255.0, 255.0};
+	std::vector<math::Vector3d> probes{{128.0, 128.0, 8.0}};
+	auto lit = relighter.Light(sky, CoarseRelight, 1, stop, probes);
+	ASSERT_TRUE(lit);
+	ASSERT_EQ(lit->probes.size(), 1u);
+	const auto& cube = lit->probes[0];
+	// the sun isn't in it: the engine adds the sun itself
+	EXPECT_NEAR(cube.faces[4].x, 1.0f, 1e-3);
+	// below is the world's ground, not sky, and no brush is there to bounce light
+	EXPECT_EQ(cube.faces[5].x, 0.0f);
+	// sideways: the upper half of the sky, roughly with so few rays
+	EXPECT_NEAR(cube.faces[0].x, 0.5f, 0.1f);
 }

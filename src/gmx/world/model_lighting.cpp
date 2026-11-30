@@ -223,6 +223,23 @@ namespace gmx::world
 		}
 	}
 
+	std::vector<math::Vector3d> ModelLighting::SamplePositions() const
+	{
+		std::vector<math::Vector3d> positions;
+		positions.reserve(samples_.size());
+		for (const auto& sample : samples_)
+			positions.push_back(sample.position);
+		return positions;
+	}
+
+	ModelLighting ModelLighting::WithSamples(std::span<const LightCube> cubes) const
+	{
+		auto lighting = *this;
+		for (std::size_t i = 0; i < lighting.samples_.size() && i < cubes.size(); ++i)
+			lighting.samples_[i].cube = cubes[i];
+		return lighting;
+	}
+
 	int ModelLighting::LeafAt(const math::Vector3d& point) const
 	{
 		int node = headNode_;

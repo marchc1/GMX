@@ -2,13 +2,16 @@
 
 #include "gmx/math/vector.h"
 #include "gmx/world/island_mesh.h"
+#include "gmx/world/model_lighting.h"
 #include "gmx/world/ray_scene.h"
 #include "gmx/world/sky_light.h"
 
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <functional>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace gmxbsp
@@ -35,6 +38,14 @@ namespace gmx::world
 	inline constexpr RelightQuality CoarseRelight{1, 16, 0};
 	inline constexpr RelightQuality FineRelight{30, 162, 64};
 
+	struct RelitIsland
+	{
+		std::vector<LightmapPage> pages;
+		/// Ambient cubes for models at the positions asked for, as vrad bakes leaf ambient: the sky, light bounced off
+		/// the island, and its glowing surfaces. Not the sun or its other lights, which the engine adds per model
+		std::vector<LightCube> probes;
+	};
+
 	class IslandRelighter
 	{
 	public:
@@ -43,9 +54,10 @@ namespace gmx::world
 
 		std::size_t Luxels() const { return luxels_.size(); }
 
-		/// The mesh's pages lit again, or nullopt when stopped
-		std::optional<std::vector<LightmapPage>> Light(const SkyLight& sky, const RelightQuality& quality, int threads,
-			const std::atomic<bool>& stop) const;
+		/// The mesh's pages lit again, and ambient cubes at probes, or nullopt when stopped. onWorker runs first on each of
+		/// its threads
+		std::optional<RelitIsland> Light(const SkyLight& sky, const RelightQuality& quality, int threads, const std::atomic<bool>& stop,
+			std::span<const math::Vector3d> probes = {}, const std::function<void()>& onWorker = {}) const;
 
 	private:
 		struct Luxel
@@ -93,9 +105,24 @@ namespace gmx::world
 			std::vector<math::Vector3f> sky;
 		};
 
+		enum Terms : unsigned
+		{
+			SunTerm = 1,
+			SkyTerm = 2,
+			/// Point and spot lights
+			LampTerm = 4,
+			/// Glowing surfaces
+			SurfaceTerm = 8,
+			AllTerms = 15,
+		};
+
 		/// Light arriving at a point, in vrad's units: flat, then the bump bases
 		std::array<math::Vector3f, 4> Direct(const math::Vector3f& position, const math::Vector3f& normal,
-			const std::array<math::Vector3f, 3>* bump, const SkyLight& sky, const Sampling& sampling) const;
+			const std::array<math::Vector3f, 3>* bump, const SkyLight& sky, const Sampling& sampling, unsigned terms = AllTerms) const;
+
+		/// What reaches a point facing normal off the scene's triangles, by cosine-weighted rays
+		math::Vector3f Bounce(const math::Vector3f& position, const math::Vector3f& normal, const std::vector<math::Vector3f>& bounced,
+			int rays, float spin) const;
 
 		std::vector<Luxel> luxels_;
 		std::vector<Source> lights_;

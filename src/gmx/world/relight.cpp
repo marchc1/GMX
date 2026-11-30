@@ -416,13 +416,13 @@ namespace gmx::world
 	}
 
 	std::array<Vector3f, 4> IslandRelighter::Direct(const Vector3f& position, const Vector3f& normal,
-		const std::array<Vector3f, 3>* bump, const SkyLight& sky, const Sampling& sampling) const
+		const std::array<Vector3f, 3>* bump, const SkyLight& sky, const Sampling& sampling, unsigned terms) const
 	{
 		std::array<Vector3f, 4> out{};
 		auto origin = Add(position, Scale(normal, Lift));
 
 		// the sun: GatherSampleSkyLightSSE
-		Vector3f sunColor = Narrow(sky.sun);
+		Vector3f sunColor = (terms & SunTerm) ? Narrow(sky.sun) : Vector3f{};
 		Vector3f toSun = Scale(Narrow(sky.direction), -1.0f);
 		float dot = std::max(Dot(normal, toSun), 0.0f);
 		if (dot > 0.0f && (sunColor.x > 0.0f || sunColor.y > 0.0f || sunColor.z > 0.0f))
@@ -449,7 +449,7 @@ namespace gmx::world
 		}
 
 		// the sky: GatherSampleAmbientSkySSE, the share of the hemisphere's dot products that reaches the sky
-		Vector3f ambient = Narrow(sky.ambient);
+		Vector3f ambient = (terms & SkyTerm) ? Narrow(sky.ambient) : Vector3f{};
 		if (ambient.x > 0.0f || ambient.y > 0.0f || ambient.z > 0.0f)
 		{
 			const auto& dome = sampling.sky;
@@ -490,6 +490,8 @@ namespace gmx::world
 		// the island's lights: GatherSampleStandardLightSSE
 		for (const auto& light : lights_)
 		{
+			if (!(terms & (light.type == EmitSurface ? SurfaceTerm : LampTerm)))
+				continue;
 			auto delta = Sub(light.origin, position);
 			float distance2 = Dot(delta, delta);
 			float distance = std::sqrt(distance2);
@@ -551,8 +553,30 @@ namespace gmx::world
 		return out;
 	}
 
-	std::optional<std::vector<LightmapPage>> IslandRelighter::Light(const SkyLight& sky, const RelightQuality& quality, int threads,
-		const std::atomic<bool>& stop) const
+	Vector3f IslandRelighter::Bounce(const Vector3f& position, const Vector3f& normal, const std::vector<Vector3f>& bounced, int rays,
+		float spin) const
+	{
+		Vector3f tangent = Normalized(std::abs(normal.z) < 0.9f ? Cross(normal, {0, 0, 1}) : Cross(normal, {1, 0, 0}));
+		Vector3f bitangent = Cross(normal, tangent);
+		auto origin = Add(position, Scale(normal, Lift));
+		Vector3f sum{};
+		for (int k = 0; k < rays; ++k)
+		{
+			float u = (static_cast<float>(k) + 0.5f) / static_cast<float>(rays);
+			float r = std::sqrt(u);
+			float a = static_cast<float>(k) * 2.39996323f + spin;
+			auto direction = Add(Add(Scale(tangent, r * std::cos(a)), Scale(bitangent, r * std::sin(a))),
+				Scale(normal, std::sqrt(std::max(0.0f, 1.0f - u))));
+			auto hit = scene_.Closest(origin, direction, Far);
+			if (!hit || Dot(triangleNormals_[hit->triangle], direction) >= 0.0f)
+				continue;
+			sum = Add(sum, bounced[hit->triangle]);
+		}
+		return Scale(sum, 1.0f / static_cast<float>(std::max(rays, 1)));
+	}
+
+	std::optional<RelitIsland> IslandRelighter::Light(const SkyLight& sky, const RelightQuality& quality, int threads,
+		const std::atomic<bool>& stop, std::span<const math::Vector3d> probes, const std::function<void()>& onWorker) const
 	{
 		threads = std::max(1, threads);
 		Sampling sampling{quality.sunRays, SpherePoints(std::max(1, quality.skyRays))};
@@ -563,6 +587,8 @@ namespace gmx::world
 			for (int t = 0; t < threads; ++t)
 			{
 				pool.emplace_back([&] {
+					if (onWorker)
+						onWorker();
 					for (;;)
 					{
 						if (stop.load(std::memory_order_relaxed))
@@ -579,7 +605,7 @@ namespace gmx::world
 
 		// light reaching each triangle, for what it bounces
 		std::vector<Vector3f> bounced;
-		if (quality.bounceRays > 0)
+		if (quality.bounceRays > 0 || !probes.empty())
 		{
 			bounced.resize(triangleNormals_.size());
 			parallel(triangleNormals_.size(), [&](std::size_t i) {
@@ -590,35 +616,19 @@ namespace gmx::world
 				return std::nullopt;
 		}
 
-		auto pages = pages_;
+		RelitIsland relit{pages_, std::vector<LightCube>(probes.size())};
+		auto& pages = relit.pages;
 		for (auto& page : pages)
 			page.texels.resize(static_cast<std::size_t>(page.width) * static_cast<std::size_t>(page.height));
 		parallel(luxels_.size(), [&](std::size_t i) {
 			const auto& luxel = luxels_[i];
 			auto light = Direct(luxel.position, luxel.normal, luxel.bumped ? &luxel.bump : nullptr, sky, sampling);
-			if (!bounced.empty())
+			if (quality.bounceRays > 0)
 			{
-				// one bounce: cosine-weighted rays, each bringing back what the triangle it hits reflects
-				Vector3f tangent = Normalized(std::abs(luxel.normal.z) < 0.9f ? Cross(luxel.normal, {0, 0, 1}) : Cross(luxel.normal, {1, 0, 0}));
-				Vector3f bitangent = Cross(luxel.normal, tangent);
-				auto origin = Add(luxel.position, Scale(luxel.normal, Lift));
-				// a rotation per luxel, so neighbours don't share their misses
+				// one bounce, each ray bringing back what the triangle it hits reflects; a rotation per luxel, so
+				// neighbours don't share their misses
 				float spin = static_cast<float>((i * 2654435761u) % 6283) / 1000.0f;
-				Vector3f sum{};
-				int n = quality.bounceRays;
-				for (int k = 0; k < n; ++k)
-				{
-					float u = (static_cast<float>(k) + 0.5f) / static_cast<float>(n);
-					float r = std::sqrt(u);
-					float a = static_cast<float>(k) * 2.39996323f + spin;
-					auto direction = Add(Add(Scale(tangent, r * std::cos(a)), Scale(bitangent, r * std::sin(a))),
-						Scale(luxel.normal, std::sqrt(std::max(0.0f, 1.0f - u))));
-					auto hit = scene_.Closest(origin, direction, Far);
-					if (!hit || Dot(triangleNormals_[hit->triangle], direction) >= 0.0f)
-						continue;
-					sum = Add(sum, bounced[hit->triangle]);
-				}
-				auto indirect = Scale(sum, 1.0f / static_cast<float>(n));
+				auto indirect = Bounce(luxel.position, luxel.normal, bounced, quality.bounceRays, spin);
 				for (auto& value : light)
 					value = Add(value, indirect);
 			}
@@ -628,6 +638,22 @@ namespace gmx::world
 		});
 		if (stop)
 			return std::nullopt;
-		return pages;
+
+		// the six faces of a cube at each probe: light from the sky, off the island and its glowing surfaces
+		constexpr Vector3f Axes[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+		int probeRays = std::max(quality.bounceRays, 32);
+		parallel(probes.size(), [&](std::size_t i) {
+			auto at = Narrow(probes[i]);
+			for (int face = 0; face < 6; ++face)
+			{
+				auto light = Direct(at, Axes[face], nullptr, sky, sampling, SkyTerm | SurfaceTerm)[0];
+				light = Add(light, Bounce(at, Axes[face], bounced, probeRays, static_cast<float>(face)));
+				// cube faces are linear, as the engine reads them
+				relit.probes[i].faces[static_cast<std::size_t>(face)] = Scale(light, 1.0f / 255.0f);
+			}
+		});
+		if (stop)
+			return std::nullopt;
+		return relit;
 	}
 }
