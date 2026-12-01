@@ -1,4 +1,4 @@
-#include "gmx/world/island_mesh.h"
+#include "gmx/world/bsp_insert_mesh.h"
 
 #include "gmx/world/displacement_grid.h"
 #include "gmx/world/keyvalue_text.h"
@@ -179,7 +179,7 @@ namespace gmx::world
 		return -1;
 	}
 
-	std::expected<IslandMesh, std::string> BuildIslandMesh(const gmxbsp::Map& map, const IslandMeshOptions& options)
+	std::expected<BspInsertMesh, std::string> BuildBspInsertMesh(const gmxbsp::Map& map, const BspInsertMeshOptions& options)
 	{
 		if (map.models.empty())
 			return std::unexpected("the map has no world model");
@@ -283,7 +283,7 @@ namespace gmx::world
 		if (!pages)
 			return std::unexpected(pages.error());
 
-		IslandMesh mesh;
+		BspInsertMesh mesh;
 		mesh.pages.resize(static_cast<std::size_t>(*pages));
 		for (auto& page : mesh.pages)
 		{
@@ -295,7 +295,7 @@ namespace gmx::world
 		// batches by material, page, and the face's first cluster
 		std::map<std::tuple<std::string, int, std::int32_t>, std::vector<std::size_t>> open;
 		auto batchFor = [&](const std::string& material, const math::Vector3f& reflectivity, int page, bool bumped,
-							std::int32_t cluster) -> IslandBatch& {
+							std::int32_t cluster) -> BspInsertBatch& {
 			auto& list = open[{material, page, cluster}];
 			if (list.empty() || mesh.batches[list.back()].vertices.size() > BatchVertices)
 			{
@@ -365,7 +365,7 @@ namespace gmx::world
 			auto tAxis = math::Normalized({texinfo.textureVecs[1][0], texinfo.textureVecs[1][1], texinfo.textureVecs[1][2]});
 			bool backwards = math::Dot(math::Vector3d(planeNormal), math::Cross(sAxis, tAxis)) > 0.0;
 			auto start = static_cast<std::uint16_t>(batch.vertices.size());
-			auto basis = [&](IslandVertex& vertex) {
+			auto basis = [&](BspInsertVertex& vertex) {
 				// TangentSpaceComputeBasis
 				math::Vector3d normal(vertex.normal);
 				auto tangentS = math::Normalized(math::Cross(normal, tAxis));
@@ -396,7 +396,7 @@ namespace gmx::world
 					{
 						auto n = static_cast<std::size_t>(i * size + j);
 						const auto& flat = grid->flat[n];
-						IslandVertex vertex;
+						BspInsertVertex vertex;
 						vertex.position = Narrow(grid->positions[n]);
 						vertex.normal = Narrow(math::Normalized(DisplacementNormal(*grid, i, j)));
 						basis(vertex);
@@ -435,7 +435,7 @@ namespace gmx::world
 				const auto& edgeRecord = map.edges[static_cast<std::size_t>(std::abs(edge))];
 				const auto& p = map.vertexes[static_cast<std::size_t>(edge >= 0 ? edgeRecord.v[0] : edgeRecord.v[1])].point;
 
-				IslandVertex vertex;
+				BspInsertVertex vertex;
 				vertex.position = {static_cast<float>(p[0]), static_cast<float>(p[1]), static_cast<float>(p[2])};
 				vertex.normal = planeNormal;
 				auto normalIndex = firstNormal[info.index] + static_cast<std::size_t>(e);
@@ -482,15 +482,15 @@ namespace gmx::world
 		return mesh;
 	}
 
-	IslandMesh FarMeshOf(const IslandMesh& mesh, const std::vector<bool>& drawn, const std::string& material)
+	BspInsertMesh FarMeshOf(const BspInsertMesh& mesh, const std::vector<bool>& drawn, const std::string& material)
 	{
-		IslandMesh far;
+		BspInsertMesh far;
 		far.faces = mesh.faces;
 		auto gamma = [](float linear) {
 			auto value = std::pow(std::clamp(linear, 0.0f, 1.0f), 1.0f / 2.2f) * 255.0f;
 			return static_cast<std::uint32_t>(std::clamp(std::lround(value), 0l, 255l));
 		};
-		auto lightAt = [&](const IslandBatch& batch, const IslandVertex& vertex) -> math::Vector3f {
+		auto lightAt = [&](const BspInsertBatch& batch, const BspInsertVertex& vertex) -> math::Vector3f {
 			if (batch.page < 0 || static_cast<std::size_t>(batch.page) >= mesh.pages.size())
 				return {1.0f, 1.0f, 1.0f};
 			const auto& page = mesh.pages[static_cast<std::size_t>(batch.page)];

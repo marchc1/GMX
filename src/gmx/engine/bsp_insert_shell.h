@@ -9,7 +9,7 @@
 #include <string>
 
 // A map placed in an open world drops the sky brushes that seal it: they're only there because vbsp needs a sealed
-// map. A stock map placed as an island drops its 3D skybox too, which isn't drawn. In the engine's collision data (the
+// map. A stock map placed as a BSP-insert drops its 3D skybox too, which isn't drawn. In the engine's collision data (the
 // CM's brushes and leaves) they become empty, so traces and point contents pass through them onto the world's ground.
 // So does the space outside the sealed map
 
@@ -52,5 +52,5 @@ namespace gmx::engine
 		std::span<const std::uint32_t> skyboxBrushes = {});
 
 	/// Opens the shell of the map the world belongs to, once per loaded map
-	void OpenIslandShell(const world::World& world);
+	void OpenBspInsertShell(const world::World& world);
 }

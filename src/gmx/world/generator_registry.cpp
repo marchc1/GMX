@@ -1,7 +1,7 @@
 #include "gmx/world/generator_registry.h"
 
 #include "gmx/world/flat_ground.h"
-#include "gmx/world/island_generators.h"
+#include "gmx/world/bsp_insert_generators.h"
 
 #include <format>
 
@@ -51,8 +51,8 @@ namespace gmx::world
 	void AddBuiltInGenerators(GeneratorRegistry& registry)
 	{
 		registry.Add("flat", &MakeFlatGenerator);
-		registry.Add("island", &MakeIslandGenerator);
-		registry.Add("island_grid", &MakeIslandGridGenerator);
+		registry.Add("island", &MakeBspInsertGenerator);
+		registry.Add("island_grid", &MakeBspInsertGridGenerator);
 	}
 
 	const GeneratorRegistry& BuiltInGenerators()

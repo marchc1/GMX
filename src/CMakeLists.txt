@@ -11,7 +11,7 @@ add_library(gmx STATIC
 	gmx/client/far_entities.cpp
 	gmx/client/far_plane_patch.cpp
 	gmx/client/frame_step_shift.cpp
-	gmx/client/island_renderer.cpp
+	gmx/client/bsp_insert_renderer.cpp
 	gmx/client/model_lighting_patch.cpp
 	gmx/client/render_space.cpp
 	gmx/client/world_objects.cpp
@@ -22,8 +22,8 @@ add_library(gmx STATIC
 	gmx/engine/collision_binary.cpp
 	gmx/engine/double_queries.cpp
 	gmx/engine/handshake_patch.cpp
-	gmx/engine/island_collision.cpp
-	gmx/engine/island_shell.cpp
+	gmx/engine/bsp_insert_collision.cpp
+	gmx/engine/bsp_insert_shell.cpp
 	gmx/engine/level_switch_patch.cpp
 	gmx/engine/map_bounds.cpp
 	gmx/engine/map_files_patch.cpp
@@ -39,7 +39,7 @@ add_library(gmx STATIC
 	gmx/lua/addon_fixes.cpp
 	gmx/lua/chunk_loader.cpp
 	gmx/lua/coordinate_enums_patch.cpp
-	gmx/lua/island_library.cpp
+	gmx/lua/bsp_insert_library.cpp
 	gmx/lua/sky_library.cpp
 	gmx/lua/lua_calls_patch.cpp
 	gmx/lua/matrix_library.cpp
@@ -90,7 +90,7 @@ add_library(gmx STATIC
 	gmx/vphysics/fast_impact.cpp
 	gmx/vphysics/hull_patch.cpp
 	gmx/vphysics/impact_patch.cpp
-	gmx/vphysics/island_physics.cpp
+	gmx/vphysics/bsp_insert_physics.cpp
 	gmx/vphysics/physics_object_double.cpp
 	gmx/vphysics/constraint_solver_patch.cpp
 	gmx/vphysics/mindist_patch.cpp
@@ -110,9 +110,9 @@ add_library(gmx STATIC
 	gmx/world/face_mesh.cpp
 	gmx/world/flat_ground.cpp
 	gmx/world/generator_registry.cpp
-	gmx/world/island_catalog.cpp
-	gmx/world/island_generators.cpp
-	gmx/world/island_mesh.cpp
+	gmx/world/bsp_insert_catalog.cpp
+	gmx/world/bsp_insert_generators.cpp
+	gmx/world/bsp_insert_mesh.cpp
 	gmx/world/keyvalue_text.cpp
 	gmx/world/model_lighting.cpp
 	gmx/world/pakfile.cpp
@@ -156,7 +156,7 @@ if(MSVC)
 endif()
 
 target_link_libraries(gmx PRIVATE minhook ws2_32 gmx_bsp embree)
-# Embree is loaded the first time an island is relit: a server never needs it
+# Embree is loaded the first time an bspInsert is relit: a server never needs it
 target_link_options(gmx INTERFACE /DELAYLOAD:embree4.dll)
 target_link_libraries(gmx INTERFACE delayimp)
 gmx_configure_target(gmx)

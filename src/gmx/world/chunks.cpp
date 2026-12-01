@@ -55,8 +55,8 @@ namespace gmx::world
 			auto& content = chunk.layers[i];
 			layer.generator->Generate(chunk.request, others, reads, content);
 			// unique across the world, not just the layer
-			for (auto& island : content.islands)
-				island.id = island.id.empty() ? layer.name : layer.name + "/" + island.id;
+			for (auto& bspInsert : content.bspInserts)
+				bspInsert.id = bspInsert.id.empty() ? layer.name : layer.name + "/" + bspInsert.id;
 		}
 		return chunk;
 	}

@@ -6,7 +6,7 @@
 #include <string>
 #include <string_view>
 
-// The ground a world's generator makes, everywhere outside its islands
+// The ground a world's generator makes, everywhere outside its BSP-inserts
 
 namespace gmx::world
 {

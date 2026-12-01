@@ -30,7 +30,7 @@ add_executable(gmx_tests
 	world/brush_faces_tests.cpp
 	world/chunk_table_tests.cpp
 	world/generator_tests.cpp
-	world/island_mesh_tests.cpp
+	world/bsp_insert_mesh_tests.cpp
 	world/model_lighting_tests.cpp
 	world/pakfile_tests.cpp
 	world/ray_scene_tests.cpp
@@ -46,7 +46,7 @@ if(WIN32)
 		platform/windows/rtti_tests.cpp
 		platform/windows/watchpoint_tests.cpp
 		client/client_binary_tests.cpp
-		engine/island_shell_tests.cpp
+		engine/bsp_insert_shell_tests.cpp
 		engine/partition_binary_tests.cpp
 		lua/userdata_binary_tests.cpp
 		lua/vector_library_tests.cpp

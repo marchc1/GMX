@@ -1,4 +1,4 @@
-#include "gmx/world/island_mesh.h"
+#include "gmx/world/bsp_insert_mesh.h"
 
 #include "gmxbsplib.h"
 
@@ -102,7 +102,7 @@ namespace
 	}
 }
 
-TEST(IslandMesh, BigCityFacesBatchesAndPages)
+TEST(BspInsertMesh, BigCityFacesBatchesAndPages)
 {
 	auto path = BigCity();
 	if (!path)
@@ -113,7 +113,7 @@ TEST(IslandMesh, BigCityFacesBatchesAndPages)
 
 	for (bool hdr : {false, true})
 	{
-		auto mesh = BuildIslandMesh(map, {.hdr = hdr});
+		auto mesh = BuildBspInsertMesh(map, {.hdr = hdr});
 		ASSERT_TRUE(mesh) << mesh.error();
 		EXPECT_GT(mesh->faces, 20000u);
 		ASSERT_EQ(mesh->pages.size(), 1u);
@@ -146,9 +146,9 @@ TEST(IslandMesh, BigCityFacesBatchesAndPages)
 	}
 }
 
-TEST(IslandMesh, DisplacementIsAGridFromItsStartCorner)
+TEST(BspInsertMesh, DisplacementIsAGridFromItsStartCorner)
 {
-	auto mesh = BuildIslandMesh(OneDisplacement());
+	auto mesh = BuildBspInsertMesh(OneDisplacement());
 	ASSERT_TRUE(mesh) << mesh.error();
 	ASSERT_EQ(mesh->faces, 1u);
 	ASSERT_EQ(mesh->batches.size(), 1u);
@@ -199,7 +199,7 @@ TEST(IslandMesh, DisplacementIsAGridFromItsStartCorner)
 	}
 }
 
-TEST(IslandMesh, LightmapsPastTheLargestPageGoOnSeveral)
+TEST(BspInsertMesh, LightmapsPastTheLargestPageGoOnSeveral)
 {
 	auto path = BigCity();
 	if (!path)
@@ -208,7 +208,7 @@ TEST(IslandMesh, LightmapsPastTheLargestPageGoOnSeveral)
 	std::string error;
 	ASSERT_TRUE(gmxbsp::Load(path->string().c_str(), map, &error, {.skipUnwidened = true})) << error;
 
-	auto mesh = BuildIslandMesh(map, {.maxPageSize = 1024});
+	auto mesh = BuildBspInsertMesh(map, {.maxPageSize = 1024});
 	ASSERT_TRUE(mesh) << mesh.error();
 	EXPECT_GT(mesh->pages.size(), 1u);
 	for (const auto& page : mesh->pages)
@@ -218,7 +218,7 @@ TEST(IslandMesh, LightmapsPastTheLargestPageGoOnSeveral)
 	}
 }
 
-TEST(IslandMesh, FarMeshIsFewColouredBatches)
+TEST(BspInsertMesh, FarMeshIsFewColouredBatches)
 {
 	auto path = BigCity();
 	if (!path)
@@ -227,7 +227,7 @@ TEST(IslandMesh, FarMeshIsFewColouredBatches)
 	std::string error;
 	ASSERT_TRUE(gmxbsp::Load(path->string().c_str(), map, &error, {.skipUnwidened = true})) << error;
 
-	auto mesh = BuildIslandMesh(map);
+	auto mesh = BuildBspInsertMesh(map);
 	ASSERT_TRUE(mesh) << mesh.error();
 	std::vector<bool> drawn(mesh->batches.size(), true);
 	auto distant = FarMeshOf(*mesh, drawn, "debug/debugvertexcolor");

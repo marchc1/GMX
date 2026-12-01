@@ -65,9 +65,9 @@ namespace gmx::world
 	};
 
 	/// A stock BSP placed in the world
-	struct IslandPlacement
+	struct BspInsertPlacement
 	{
-		/// The same in every chunk the island overlaps
+		/// The same in every chunk the BSP-insert overlaps
 		std::string id;
 		std::string map;
 		math::Vector3d origin;
@@ -99,7 +99,7 @@ namespace gmx::world
 	struct ChunkContent
 	{
 		std::vector<Brush> brushes;
-		std::vector<IslandPlacement> islands;
+		std::vector<BspInsertPlacement> bspInserts;
 	};
 
 	/// The content of the layers a generator reads, in the chunk it's making

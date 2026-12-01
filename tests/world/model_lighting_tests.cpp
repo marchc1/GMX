@@ -120,7 +120,7 @@ TEST(ModelLighting, TurnedCubeKeepsWhereLightComesFrom)
 	LightCube cube;
 	cube.faces[0] = {1.0f, 0.0f, 0.0f};
 	cube.faces[4] = {0.0f, 0.0f, 1.0f};
-	// a quarter turn takes the island's +x to the world's +y
+	// a quarter turn takes the BSP-insert's +x to the world's +y
 	auto turned = QuarterTurned(cube, 1);
 	EXPECT_EQ(turned.faces[2].x, 1.0f);
 	EXPECT_EQ(turned.faces[0].x, 0.0f);

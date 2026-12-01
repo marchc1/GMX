@@ -14,8 +14,8 @@ namespace gmxbsp
 }
 
 // What the engine lights a model with from a map: the leaf it's in, that leaf's ambient samples, and the map's world
-// lights, with the PVS between their clusters. Read from an island's BSP, so a model on an island is lit from the
-// island's map instead of the main one. In the island's own coordinates
+// lights, with the PVS between their clusters. Read from a BSP-insert's BSP, so a model on a BSP-insert is lit from the
+// BSP-insert's map instead of the main one. In the BSP-insert's own coordinates
 
 namespace gmx::world
 {
@@ -25,10 +25,10 @@ namespace gmx::world
 		std::array<math::Vector3f, 6> faces{};
 	};
 
-	/// The cube of an island turned by quarterTurns, in world axes
+	/// The cube of a BSP-insert turned by quarterTurns, in world axes
 	LightCube QuarterTurned(const LightCube& cube, int quarterTurns);
 
-	/// A world light as the map has it, origin in the island's coordinates
+	/// A world light as the map has it, origin in the BSP-insert's coordinates
 	struct ModelLight
 	{
 		math::Vector3d origin;

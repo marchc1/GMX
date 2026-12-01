@@ -24,7 +24,7 @@ namespace gmxbsp
 // A GMX map's world: its layers' content. The map's own BSP is a stub the engine loads as the level, holding the map's
 // entities; its brushwork, in the brushwork lump, is the first layer, a BSP-insert at the origin.
 // The world lump holds one gmx_world block (seed, chunksize, range), then a gmx_layer block per layer (generator, name,
-// reads, and the generator's settings) and a gmx_island block per placed island
+// reads, and the generator's settings) and a gmx_island block per placed BSP-insert
 
 namespace gmx::world
 {
@@ -72,11 +72,11 @@ namespace gmx::world
 	/// What a GMX map's brushwork is known as among maps
 	std::string BrushworkMapName(std::string_view map);
 
-	/// Generators come from registry; islands' maps are looked up in islands
+	/// Generators come from registry; BSP-inserts' maps are looked up in bspInserts
 	std::expected<std::shared_ptr<World>, std::string> WorldOf(std::string_view mapName, const gmxbsp::Map& map,
-		const IslandCatalog* islands, const GeneratorRegistry& registry = BuiltInGenerators());
+		const BspInsertCatalog* bspInserts, const GeneratorRegistry& registry = BuiltInGenerators());
 
-	/// The regions other layers clear of the ground layer's ground in region: under islands, for one
+	/// The regions other layers clear of the ground layer's ground in region: under BSP-inserts, for one
 	std::vector<partition::Bounds> GroundHoles(const World& world, const partition::Bounds& region);
 
 	/// Whether the ground layer has no ground at point because another layer cleared it

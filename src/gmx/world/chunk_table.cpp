@@ -34,11 +34,11 @@ namespace gmx::world
 		for (auto& layer : generated.layers)
 		{
 			std::ranges::move(layer.brushes, std::back_inserter(chunk->brushes));
-			for (const auto& island : layer.islands)
+			for (const auto& bspInsert : layer.bspInserts)
 			{
-				if (failed_.contains(island.id))
+				if (failed_.contains(bspInsert.id))
 					continue;
-				if (auto known = islands_.find(island.id); known != islands_.end())
+				if (auto known = bspInserts_.find(bspInsert.id); known != bspInserts_.end())
 				{
 					if (auto piece = known->second.lock())
 					{
@@ -46,13 +46,13 @@ namespace gmx::world
 						continue;
 					}
 				}
-				auto piece = source_.IslandCollision(island);
+				auto piece = source_.BspInsertCollision(bspInsert);
 				if (!piece)
 				{
-					failed_.emplace(island.id, piece.error());
+					failed_.emplace(bspInsert.id, piece.error());
 					continue;
 				}
-				islands_[island.id] = *piece;
+				bspInserts_[bspInsert.id] = *piece;
 				chunk->collision.push_back(std::move(*piece));
 			}
 		}

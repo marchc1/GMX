@@ -244,7 +244,7 @@ namespace gmx::world
 		}
 	}
 
-	IslandRelighter::Occluders IslandRelighter::OccludersOf(const gmxbsp::Map& map)
+	BspInsertRelighter::Occluders BspInsertRelighter::OccludersOf(const gmxbsp::Map& map)
 	{
 		// vrad's AddBrushesForRayTrace: the world's opaque brushes but ladders, without their sky sides, and its
 		// displacements. Not the 3D skybox's, nor the sky shell's brushes (any with a sky side), which are gone in the world
@@ -372,7 +372,7 @@ namespace gmx::world
 		return out;
 	}
 
-	IslandRelighter::Occluders IslandRelighter::Split(Occluders occluders)
+	BspInsertRelighter::Occluders BspInsertRelighter::Split(Occluders occluders)
 	{
 		constexpr float LongestEdge = 1024.0f;
 		Occluders out;
@@ -415,12 +415,12 @@ namespace gmx::world
 		return out;
 	}
 
-	IslandRelighter::IslandRelighter(const gmxbsp::Map& map, const IslandMesh& mesh, bool hdr)
-		: IslandRelighter(map, mesh, hdr, Split(OccludersOf(map)))
+	BspInsertRelighter::BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr)
+		: BspInsertRelighter(map, mesh, hdr, Split(OccludersOf(map)))
 	{
 	}
 
-	IslandRelighter::IslandRelighter(const gmxbsp::Map& map, const IslandMesh& mesh, bool hdr, Occluders&& occluders)
+	BspInsertRelighter::BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, Occluders&& occluders)
 		: scene_(occluders.corners), skyScene_(occluders.sky), reflectivity_(std::move(occluders.reflectivity)),
 		  visibility_(ModelLighting::FromMap(map, hdr))
 	{
@@ -440,7 +440,7 @@ namespace gmx::world
 		const auto& worldLights = hdr && !map.worldLightsHdr.empty() ? map.worldLightsHdr : map.worldLights;
 		for (const auto& w : worldLights)
 		{
-			// the island's sun and sky are the world's. Switchable lights are lit, as they start in game
+			// the BSP-insert's sun and sky are the world's. Switchable lights are lit, as they start in game
 			if (w.type == EmitSkylight || w.type == EmitSkyAmbient || w.type == EmitQuakeLight)
 				continue;
 			Source light;
@@ -668,12 +668,12 @@ namespace gmx::world
 		}
 	}
 
-	int IslandRelighter::ClusterAt(const Vector3f& point) const
+	int BspInsertRelighter::ClusterAt(const Vector3f& point) const
 	{
 		return visibility_.ClusterOf(visibility_.LeafAt({point.x, point.y, point.z}));
 	}
 
-	bool IslandRelighter::Buried(const Luxel& luxel) const
+	bool BspInsertRelighter::Buried(const Luxel& luxel) const
 	{
 		Vector3f tangent = Normalized(std::abs(luxel.normal.z) < 0.9f ? Cross(luxel.normal, {0, 0, 1}) : Cross(luxel.normal, {1, 0, 0}));
 		Vector3f bitangent = Cross(luxel.normal, tangent);
@@ -690,14 +690,14 @@ namespace gmx::world
 		return inside * 2 > static_cast<int>(std::size(directions));
 	}
 
-	bool IslandRelighter::BlocksSky(const Vector3f& origin, const Vector3f& direction, float maxDistance) const
+	bool BspInsertRelighter::BlocksSky(const Vector3f& origin, const Vector3f& direction, float maxDistance) const
 	{
 		if (auto shell = skyScene_.Closest(origin, direction, maxDistance))
 			maxDistance = shell->distance;
 		return scene_.Occluded(origin, direction, maxDistance);
 	}
 
-	std::array<Vector3f, 4> IslandRelighter::Direct(const Vector3f& position, const Vector3f& normal,
+	std::array<Vector3f, 4> BspInsertRelighter::Direct(const Vector3f& position, const Vector3f& normal,
 		const std::array<Vector3f, 3>* bump, const SkyLight& sky, const Sampling& sampling, int cluster, unsigned terms) const
 	{
 		std::array<Vector3f, 4> out{};
@@ -766,7 +766,7 @@ namespace gmx::world
 						possible[i + 1] += d > Valid ? 1.0f : 0.0f;
 					}
 				}
-				// past the island going down is the world's ground, not sky
+				// past the BSP-insert going down is the world's ground, not sky
 				if (direction.z <= 0.0f)
 					return;
 				bool open = guess == Guess::Open;
@@ -800,7 +800,7 @@ namespace gmx::world
 			}
 		}
 
-		// the island's lights: GatherSampleStandardLightSSE
+		// the BSP-insert's lights: GatherSampleStandardLightSSE
 		for (const auto& light : lights_)
 		{
 			if (!(terms & (light.type == EmitSurface ? SurfaceTerm : LampTerm)) || !visibility_.ClusterSees(cluster, light.cluster))
@@ -866,7 +866,7 @@ namespace gmx::world
 		return out;
 	}
 
-	Vector3f IslandRelighter::Bounce(const Vector3f& position, const Vector3f& normal, const std::vector<Vector3f>& bounced, int rays,
+	Vector3f BspInsertRelighter::Bounce(const Vector3f& position, const Vector3f& normal, const std::vector<Vector3f>& bounced, int rays,
 		float spin) const
 	{
 		Vector3f tangent = Normalized(std::abs(normal.z) < 0.9f ? Cross(normal, {0, 0, 1}) : Cross(normal, {1, 0, 0}));
@@ -891,7 +891,7 @@ namespace gmx::world
 		return Scale(sum, 1.0f / static_cast<float>(std::max(rays, 1)));
 	}
 
-	std::optional<RelitIsland> IslandRelighter::Light(const SkyLight& sky, const RelightQuality& quality, int threads,
+	std::optional<RelitBspInsert> BspInsertRelighter::Light(const SkyLight& sky, const RelightQuality& quality, int threads,
 		const std::atomic<bool>& stop, std::span<const math::Vector3d> probes, const std::function<void()>& onWorker) const
 	{
 		threads = std::max(1, threads);
@@ -932,7 +932,7 @@ namespace gmx::world
 				return std::nullopt;
 		}
 
-		RelitIsland relit{pages_, std::vector<LightCube>(probes.size())};
+		RelitBspInsert relit{pages_, std::vector<LightCube>(probes.size())};
 		auto& pages = relit.pages;
 		for (auto& page : pages)
 			page.texels.resize(static_cast<std::size_t>(page.width) * static_cast<std::size_t>(page.height));
@@ -1134,7 +1134,7 @@ namespace gmx::world
 		if (stop)
 			return std::nullopt;
 
-		// the six faces of a cube at each probe: light from the sky, off the island and its glowing surfaces
+		// the six faces of a cube at each probe: light from the sky, off the BSP-insert and its glowing surfaces
 		constexpr Vector3f Axes[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
 		int probeRays = std::max(quality.bounceRays, 32);
 		parallel(probes.size(), [&](std::size_t i) {

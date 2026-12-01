@@ -2,8 +2,8 @@
 #include "gmx/world/chunks.h"
 #include "gmx/world/flat_ground.h"
 #include "gmx/world/generator_registry.h"
-#include "gmx/world/island_catalog.h"
-#include "gmx/world/island_generators.h"
+#include "gmx/world/bsp_insert_catalog.h"
+#include "gmx/world/bsp_insert_generators.h"
 #include "gmx/world/world.h"
 
 #include "gmxbsplib.h"
@@ -23,7 +23,7 @@ namespace
 	/// gm_bigcity's world model, near enough
 	constexpr partition::Bounds City{{-13313.0, -13313.0, -11793.0}, {13313.0, 13313.0, 6145.0}};
 
-	class FakeCatalog final : public IslandCatalog
+	class FakeCatalog final : public BspInsertCatalog
 	{
 	public:
 		std::map<std::string, partition::Bounds, std::less<>> maps{{"gm_bigcity", City}};
@@ -207,7 +207,7 @@ TEST(FlatGenerator, FlattenStampsSetTheirOwnHeight)
 	EXPECT_EQ(tops, 2);
 }
 
-TEST(Islands, QuarterTurnsTurnTheBounds)
+TEST(BspInserts, QuarterTurnsTurnTheBounds)
 {
 	partition::Bounds local{{0.0, 0.0, 0.0}, {10.0, 2.0, 1.0}};
 	auto once = PlacedBounds(local, {100.0, 0.0, 0.0}, 1);
@@ -218,23 +218,23 @@ TEST(Islands, QuarterTurnsTurnTheBounds)
 	EXPECT_EQ(PlacedBounds(local, {}, 4).max, local.max);
 }
 
-TEST(Islands, OneIslandClaimsItsBounds)
+TEST(BspInserts, OneBspInsertClaimsItsBounds)
 {
-	auto island = Make("island", Settings({{"map", "gm_bigcity"}, {"origin", "100000 0 0"}}));
-	ASSERT_TRUE(island);
+	auto bspInsert = Make("island", Settings({{"map", "gm_bigcity"}, {"origin", "100000 0 0"}}));
+	ASSERT_TRUE(bspInsert);
 	auto request = Request({{98304.0, 0.0, 0.0}, {106496.0, 8192.0, 8192.0}});
 	std::vector<Stamp> stamps;
-	island->StampsIn(request, stamps);
+	bspInsert->StampsIn(request, stamps);
 	ASSERT_EQ(stamps.size(), 1u);
 	EXPECT_EQ(stamps[0].region.min.x, 100000.0 - 13313.0);
 	ChunkContent content;
-	island->Generate(request, {}, {}, content);
-	ASSERT_EQ(content.islands.size(), 1u);
-	EXPECT_EQ(content.islands[0].map, "gm_bigcity");
-	EXPECT_EQ(island->OccupancyIn({{0.0, 0.0, 0.0}, {8192.0, 8192.0, 8192.0}}), Occupancy::Empty);
+	bspInsert->Generate(request, {}, {}, content);
+	ASSERT_EQ(content.bspInserts.size(), 1u);
+	EXPECT_EQ(content.bspInserts[0].map, "gm_bigcity");
+	EXPECT_EQ(bspInsert->OccupancyIn({{0.0, 0.0, 0.0}, {8192.0, 8192.0, 8192.0}}), Occupancy::Empty);
 }
 
-TEST(Islands, UnknownMapsAreRefused)
+TEST(BspInserts, UnknownMapsAreRefused)
 {
 	FakeCatalog catalog;
 	auto made = BuiltInGenerators().Make("island", Settings({{"map", "gm_nowhere"}}), GeneratorContext{&catalog});
@@ -243,7 +243,7 @@ TEST(Islands, UnknownMapsAreRefused)
 	EXPECT_FALSE(BuiltInGenerators().Make("island", Settings({{"map", "gm_bigcity"}}), {}));
 }
 
-TEST(IslandGrid, AFiveByFiveGrid)
+TEST(BspInsertGrid, AFiveByFiveGrid)
 {
 	auto grid = Make("island_grid",
 		Settings({{"map", "gm_bigcity"}, {"start", "0 0 0"}, {"origin", "500 500 0"}, {"spacing", "26626 26626 0"}, {"count", "5 5 1"}}));
@@ -251,14 +251,14 @@ TEST(IslandGrid, AFiveByFiveGrid)
 	// the chunk at the origin overlaps the first city only
 	ChunkContent first;
 	grid->Generate(Request({{0.0, 0.0, 0.0}, {8192.0, 8192.0, 8192.0}}), {}, {}, first);
-	ASSERT_EQ(first.islands.size(), 1u);
-	EXPECT_EQ(first.islands[0].id, "0,0,0");
+	ASSERT_EQ(first.bspInserts.size(), 1u);
+	EXPECT_EQ(first.bspInserts[0].id, "0,0,0");
 	// one across the seam between the first two
 	ChunkContent seam;
 	grid->Generate(Request({{12288.0, 0.0, 0.0}, {20480.0, 8192.0, 8192.0}}), {}, {}, seam);
-	ASSERT_EQ(seam.islands.size(), 2u);
-	EXPECT_EQ(seam.islands[1].id, "1,0,0");
-	EXPECT_EQ(seam.islands[1].origin.x, 26626.0);
+	ASSERT_EQ(seam.bspInserts.size(), 2u);
+	EXPECT_EQ(seam.bspInserts[1].id, "1,0,0");
+	EXPECT_EQ(seam.bspInserts[1].origin.x, 26626.0);
 	// past the last city
 	double end = 4.0 * 26626.0 + 13313.0;
 	EXPECT_EQ(grid->OccupancyIn({{end, 0.0, 0.0}, {end + 8192.0, 8192.0, 8192.0}}), Occupancy::Empty);
@@ -266,22 +266,22 @@ TEST(IslandGrid, AFiveByFiveGrid)
 	EXPECT_EQ(grid->OccupancyIn({{-20000.0, 0.0, 0.0}, {-13313.0, 8192.0, 8192.0}}), Occupancy::Empty);
 }
 
-TEST(IslandGrid, EndlessGoesOnFarOut)
+TEST(BspInsertGrid, EndlessGoesOnFarOut)
 {
 	auto grid = Make("island_grid", Settings({{"map", "gm_bigcity"}, {"spacing", "26626 26626 0"}, {"count", "0 0 1"}}));
 	ASSERT_TRUE(grid);
 	double far = 8589934592.0;
 	ChunkContent content;
 	grid->Generate(Request({{far, -far, 0.0}, {far + 8192.0, -far + 8192.0, 8192.0}}), {}, {}, content);
-	ASSERT_FALSE(content.islands.empty());
-	for (const auto& island : content.islands)
+	ASSERT_FALSE(content.bspInserts.empty());
+	for (const auto& bspInsert : content.bspInserts)
 	{
-		EXPECT_TRUE(OverlapsInside(island.bounds, {{far, -far, 0.0}, {far + 8192.0, -far + 8192.0, 8192.0}}));
-		EXPECT_EQ(std::fmod(island.origin.x, 26626.0), 0.0);
+		EXPECT_TRUE(OverlapsInside(bspInsert.bounds, {{far, -far, 0.0}, {far + 8192.0, -far + 8192.0, 8192.0}}));
+		EXPECT_EQ(std::fmod(bspInsert.origin.x, 26626.0), 0.0);
 	}
 }
 
-TEST(IslandGrid, IslandsMayNotOverlap)
+TEST(BspInsertGrid, BspInsertsMayNotOverlap)
 {
 	FakeCatalog catalog;
 	auto made = BuiltInGenerators().Make("island_grid", Settings({{"map", "gm_bigcity"}, {"spacing", "20000 26626 0"}, {"count", "2 2 1"}}),
@@ -317,10 +317,10 @@ TEST(WorldLayers, ACityGridOnFlatGround)
 		}
 	};
 
-	// inside the first city: one island, and ground only under it
+	// inside the first city: one BSP-insert, and ground only under it
 	auto inside = GenerateChunk(**world, ChunkAt({0.0, 0.0, -12000.0}, 4096.0));
-	ASSERT_EQ(inside.layers[0].islands.size(), 1u);
-	EXPECT_EQ(inside.layers[0].islands[0].id, "cities/0,0,0");
+	ASSERT_EQ(inside.layers[0].bspInserts.size(), 1u);
+	EXPECT_EQ(inside.layers[0].bspInserts[0].id, "cities/0,0,0");
 	noGroundInCities(inside);
 	for (const auto& brush : inside.layers[1].brushes)
 		EXPECT_LE(BoxOf(brush).max.z, City.min.z);
@@ -342,7 +342,7 @@ TEST(WorldLayers, ACityGridOnFlatGround)
 	EXPECT_EQ(holes.size(), 2u);
 }
 
-TEST(WorldLayers, IslandEntitiesAreLayers)
+TEST(WorldLayers, BspInsertEntitiesAreLayers)
 {
 	auto world = WorldFrom("{\n\"classname\" \"gmx_world\"\n}\n"
 						   "{\n\"classname\" \"gmx_island\"\n\"map\" \"gm_bigcity\"\n\"origin\" \"50000 0 0\"\n\"name\" \"east\"\n}\n");
@@ -350,8 +350,8 @@ TEST(WorldLayers, IslandEntitiesAreLayers)
 	ASSERT_EQ((*world)->layers.size(), 1u);
 	EXPECT_FALSE((*world)->ground);
 	auto chunk = GenerateChunk(**world, ChunkAt({50000.0, 0.0, 0.0}, 8192.0));
-	ASSERT_EQ(chunk.layers[0].islands.size(), 1u);
-	EXPECT_EQ(chunk.layers[0].islands[0].id, "east");
+	ASSERT_EQ(chunk.layers[0].bspInserts.size(), 1u);
+	EXPECT_EQ(chunk.layers[0].bspInserts[0].id, "east");
 }
 
 TEST(WorldLayers, ReadsNameEarlierLayers)
@@ -383,7 +383,7 @@ TEST(Chunks, KeysFloorTowardsMinusInfinity)
 	EXPECT_EQ(bounds.max, (math::Vector3d{0.0, 8192.0, 16384.0}));
 }
 
-TEST(IslandCatalog, ReadsTheWorldModelFromAStockHeader)
+TEST(BspInsertCatalog, ReadsTheWorldModelFromAStockHeader)
 {
 	std::vector<std::uint8_t> header(1036);
 	std::uint32_t ident = 0x50534256;
@@ -405,7 +405,7 @@ TEST(IslandCatalog, ReadsTheWorldModelFromAStockHeader)
 	EXPECT_FALSE(StockMapBounds(header, model));
 }
 
-TEST(IslandCatalog, NamesArentPaths)
+TEST(BspInsertCatalog, NamesArentPaths)
 {
 	MapFolderCatalog catalog({"."});
 	for (auto name : {"../gm_bigcity", "maps/gm_bigcity", "c:gm_bigcity", "..", ""})

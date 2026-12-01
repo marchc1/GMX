@@ -15,10 +15,10 @@ namespace gmx::world
 
 	/// "island": one map at origin. With clear 0 it leaves other layers' content in its bounds, as for a map's own
 	/// brushwork standing on generated ground
-	class IslandGenerator final : public Generator
+	class BspInsertGenerator final : public Generator
 	{
 	public:
-		IslandGenerator(std::string map, math::Vector3d origin, int quarterTurns, const partition::Bounds& local, bool clear = true);
+		BspInsertGenerator(std::string map, math::Vector3d origin, int quarterTurns, const partition::Bounds& local, bool clear = true);
 
 		Occupancy OccupancyIn(const partition::Bounds& region) const override;
 		void StampsIn(const ChunkRequest& request, std::vector<Stamp>& stamps) const override;
@@ -26,13 +26,13 @@ namespace gmx::world
 			ChunkContent& content) const override;
 
 	private:
-		IslandPlacement placement_;
+		BspInsertPlacement placement_;
 		bool clear_ = true;
 	};
 
 	/// "island_grid": one map at start + index * spacing, for indices 0 to count - 1 on each axis, or every index where
 	/// count is 0
-	class IslandGridGenerator final : public Generator
+	class BspInsertGridGenerator final : public Generator
 	{
 	public:
 		struct Settings
@@ -44,7 +44,7 @@ namespace gmx::world
 			int quarterTurns = 0;
 		};
 
-		IslandGridGenerator(Settings settings, const partition::Bounds& local);
+		BspInsertGridGenerator(Settings settings, const partition::Bounds& local);
 
 		Occupancy OccupancyIn(const partition::Bounds& region) const override;
 		void StampsIn(const ChunkRequest& request, std::vector<Stamp>& stamps) const override;
@@ -58,20 +58,20 @@ namespace gmx::world
 			std::array<std::int64_t, 3> last;
 		};
 
-		/// The cells whose island overlaps region, if any
+		/// The cells whose BSP-insert overlaps region, if any
 		std::optional<Range> CellsIn(const partition::Bounds& region) const;
-		IslandPlacement At(std::int64_t x, std::int64_t y, std::int64_t z) const;
+		BspInsertPlacement At(std::int64_t x, std::int64_t y, std::int64_t z) const;
 
 		Settings settings_;
-		/// The island at the grid's origin, turned
+		/// The BSP-insert at the grid's origin, turned
 		partition::Bounds turned_;
 	};
 
 	/// map, origin, turns, clear
-	std::expected<std::unique_ptr<Generator>, std::string> MakeIslandGenerator(const KeyValues& settings,
+	std::expected<std::unique_ptr<Generator>, std::string> MakeBspInsertGenerator(const KeyValues& settings,
 		const GeneratorContext& context);
 
 	/// map, spacing, and optionally start, count and turns
-	std::expected<std::unique_ptr<Generator>, std::string> MakeIslandGridGenerator(const KeyValues& settings,
+	std::expected<std::unique_ptr<Generator>, std::string> MakeBspInsertGridGenerator(const KeyValues& settings,
 		const GeneratorContext& context);
 }

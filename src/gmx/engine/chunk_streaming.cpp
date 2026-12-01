@@ -1,9 +1,9 @@
 #include "gmx/engine/chunk_streaming.h"
 
-#include "gmx/engine/island_collision.h"
+#include "gmx/engine/bsp_insert_collision.h"
 #include "gmx/log.h"
-#include "gmx/world/island_catalog.h"
-#include "gmx/world/island_generators.h"
+#include "gmx/world/bsp_insert_catalog.h"
+#include "gmx/world/bsp_insert_generators.h"
 #include "gmx/world/world.h"
 
 #include <algorithm>
@@ -35,10 +35,10 @@ namespace gmx::engine
 			Clock::time_point seen;
 		};
 
-		/// An island placed while the map runs
+		/// A BSP-insert placed while the map runs
 		struct Placed
 		{
-			world::IslandPlacement placement;
+			world::BspInsertPlacement placement;
 			std::shared_ptr<const world::CollisionPiece> piece;
 			bool failed = false;
 		};
@@ -51,7 +51,7 @@ namespace gmx::engine
 
 			// main thread
 			std::shared_ptr<const world::World> world;
-			std::unique_ptr<IslandPieces> pieces;
+			std::unique_ptr<BspInsertPieces> pieces;
 			std::unique_ptr<world::ChunkTable> table;
 			std::set<std::string> reported;
 			std::map<std::string, Placed, std::less<>> placed;
@@ -108,12 +108,12 @@ namespace gmx::engine
 			state.reported.clear();
 			if (world)
 			{
-				state.pieces = std::make_unique<IslandPieces>(std::move(folders));
+				state.pieces = std::make_unique<BspInsertPieces>(std::move(folders));
 				state.table = std::make_unique<world::ChunkTable>(world, *state.pieces);
 			}
 			state.loaded.store(nullptr);
 		}
-		// islands load with the engine's map loader, which can't nest in a level load
+		// BSP-inserts load with the engine's map loader, which can't nest in a level load
 		if (!state.table || MapLoading())
 			return;
 
@@ -121,11 +121,11 @@ namespace gmx::engine
 		for (const auto& [id, why] : state.table->Failures())
 		{
 			if (state.reported.insert(id).second)
-				Log::Warning("island {}: not loaded: {}", id, why);
+				Log::Warning("insert {}: not loaded: {}", id, why);
 		}
 		auto table = state.table->Snapshot();
 
-		// placed islands near a viewer have their pieces, as chunks there would
+		// placed BSP-inserts near a viewer have their pieces, as chunks there would
 		bool changed = std::exchange(state.placedChanged, false) || table != state.tableSnapshot;
 		for (auto& [id, placed] : state.placed)
 		{
@@ -134,13 +134,13 @@ namespace gmx::engine
 			});
 			if (near && !placed.piece && !placed.failed)
 			{
-				auto piece = state.pieces->IslandCollision(placed.placement);
+				auto piece = state.pieces->BspInsertCollision(placed.placement);
 				if (piece)
 					placed.piece = std::move(*piece);
 				else
 				{
 					placed.failed = true;
-					Log::Warning("island {}: not loaded: {}", id, piece.error());
+					Log::Warning("insert {}: not loaded: {}", id, piece.error());
 				}
 				changed = true;
 			}
@@ -167,7 +167,7 @@ namespace gmx::engine
 		state.loaded.store(std::make_shared<const Loaded>(Loaded{world, std::move(chunks)}));
 	}
 
-	std::expected<std::filesystem::path, std::string> IslandMapPath(std::string_view map)
+	std::expected<std::filesystem::path, std::string> BspInsertMapPath(std::string_view map)
 	{
 		auto& state = Current();
 		std::vector<std::filesystem::path> folders;
@@ -178,7 +178,7 @@ namespace gmx::engine
 		return world::MapFolderCatalog(std::move(folders)).PathOf(map);
 	}
 
-	std::vector<std::string> IslandMapNames()
+	std::vector<std::string> BspInsertMapNames()
 	{
 		auto& state = Current();
 		std::vector<std::filesystem::path> folders;
@@ -189,7 +189,7 @@ namespace gmx::engine
 		return world::MapFolderCatalog(std::move(folders)).MapNames();
 	}
 
-	std::expected<partition::Bounds, std::string> IslandMapBounds(std::string_view map)
+	std::expected<partition::Bounds, std::string> BspInsertMapBounds(std::string_view map)
 	{
 		auto& state = Current();
 		std::vector<std::filesystem::path> folders;
@@ -200,7 +200,7 @@ namespace gmx::engine
 		return world::MapFolderCatalog(std::move(folders)).BoundsOf(map);
 	}
 
-	std::expected<void, std::string> PlaceIsland(const std::string& id, std::string_view map, const math::Vector3d& origin,
+	std::expected<void, std::string> PlaceBspInsert(const std::string& id, std::string_view map, const math::Vector3d& origin,
 		int quarterTurns)
 	{
 		auto& state = Current();
@@ -212,16 +212,16 @@ namespace gmx::engine
 			return std::unexpected(std::format("turns {} isn't 0, 1, 2 or 3", quarterTurns));
 		if (state.placed.contains(id))
 			return {};
-		auto local = IslandMapBounds(map);
+		auto local = BspInsertMapBounds(map);
 		if (!local)
 			return std::unexpected(local.error());
-		world::IslandPlacement placement{id, std::string(map), origin, quarterTurns, world::PlacedBounds(*local, origin, quarterTurns)};
+		world::BspInsertPlacement placement{id, std::string(map), origin, quarterTurns, world::PlacedBounds(*local, origin, quarterTurns)};
 		state.placed.emplace(id, Placed{std::move(placement), nullptr, false});
 		state.placedChanged = true;
 		return {};
 	}
 
-	bool RemoveIsland(std::string_view id)
+	bool RemoveBspInsert(std::string_view id)
 	{
 		auto& state = Current();
 		auto it = state.placed.find(id);
@@ -232,7 +232,7 @@ namespace gmx::engine
 		return true;
 	}
 
-	void ClearIslands()
+	void ClearBspInserts()
 	{
 		auto& state = Current();
 		if (state.placed.empty())
@@ -241,12 +241,12 @@ namespace gmx::engine
 		state.placedChanged = true;
 	}
 
-	std::vector<world::IslandPlacement> PlacedIslands()
+	std::vector<world::BspInsertPlacement> PlacedBspInserts()
 	{
-		std::vector<world::IslandPlacement> islands;
+		std::vector<world::BspInsertPlacement> bspInserts;
 		for (const auto& [id, placed] : Current().placed)
-			islands.push_back(placed.placement);
-		return islands;
+			bspInserts.push_back(placed.placement);
+		return bspInserts;
 	}
 
 	std::shared_ptr<const world::ChunkSnapshot> LoadedChunks()

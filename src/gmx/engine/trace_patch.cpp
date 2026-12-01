@@ -3,12 +3,12 @@
 #include "gmx/engine/chunk_streaming.h"
 #include "gmx/engine/collision_binary.h"
 #include "gmx/engine/double_queries.h"
-#include "gmx/engine/island_collision.h"
-#include "gmx/engine/island_shell.h"
+#include "gmx/engine/bsp_insert_collision.h"
+#include "gmx/engine/bsp_insert_shell.h"
 #include "gmx/log.h"
 #include "gmx/engine/map_bounds.h"
 #include "gmx/engine/partition_patch.h"
-#include "gmx/world/island_generators.h"
+#include "gmx/world/bsp_insert_generators.h"
 #include "gmx/world/world.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/memory/code.h"
@@ -78,7 +78,7 @@ namespace gmx::engine
 		/// csurface_t at 0x40
 		constexpr std::ptrdiff_t TraceSurfaceEnd = 0x50;
 		/// What CM_BoxTrace fills
-		constexpr std::size_t IslandTraceSize = 0x68;
+		constexpr std::size_t BspInsertTraceSize = 0x68;
 
 		constexpr std::uint8_t PlaneZ = 2;
 		constexpr int ContentsSolid = 1;
@@ -282,8 +282,8 @@ namespace gmx::engine
 			Put(trace, TracePlaneSigns, signs);
 		}
 
-		/// The islands' part, where it's nearer than what's found so far. Each is traced in its own coordinates
-		void TraceIslands(const std::byte* ray, int mask, std::byte* trace, const math::Vector3d& start, const math::Vector3d& delta,
+		/// The BSP-inserts' part, where it's nearer than what's found so far. Each is traced in its own coordinates
+		void TraceBspInserts(const std::byte* ray, int mask, std::byte* trace, const math::Vector3d& start, const math::Vector3d& delta,
 			const partition::Bounds& swept)
 		{
 			auto chunks = LoadedChunks();
@@ -291,12 +291,12 @@ namespace gmx::engine
 				return;
 			auto startPos = start + DoubleAt(ray, RayStartOffset);
 			chunks->ForEachPieceTouching(swept, [&](const auto& piece) {
-				const auto* island = dynamic_cast<const IslandPiece*>(&piece);
-				if (!island)
+				const auto* bspInsert = dynamic_cast<const BspInsertPiece*>(&piece);
+				if (!bspInsert)
 					return;
-				int turns = island->QuarterTurns();
+				int turns = bspInsert->QuarterTurns();
 				alignas(16) std::byte local[RaySize];
-				RayFrom(ray, gmx::world::QuarterTurned(start - island->Origin(), -turns), gmx::world::QuarterTurned(delta, -turns), local);
+				RayFrom(ray, gmx::world::QuarterTurned(start - bspInsert->Origin(), -turns), gmx::world::QuarterTurned(delta, -turns), local);
 				if (turns % 2 != 0)
 				{
 					auto extents = DoubleAt(ray, RayExtents);
@@ -304,8 +304,8 @@ namespace gmx::engine
 				}
 				Put(local, RayStartOffset, mirror::Narrow(gmx::world::QuarterTurned(DoubleAt(ray, RayStartOffset), -turns)));
 
-				alignas(16) std::byte hit[IslandTraceSize];
-				island->Collision().Trace(local, mask, hit);
+				alignas(16) std::byte hit[BspInsertTraceSize];
+				bspInsert->Collision().Trace(local, mask, hit);
 				bool startSolid = Get<bool>(hit, TraceStartSolid);
 				bool allSolid = Get<bool>(hit, TraceAllSolid);
 				bool wasStartSolid = Get<bool>(trace, TraceStartSolid);
@@ -326,11 +326,11 @@ namespace gmx::engine
 							Put(trace, TraceNormal, mirror::Narrow(normal));
 							PutPlaneKind(trace, normal);
 						}
-						PutTrace(trace, startPos, delta, math::Dot(normal, island->Origin()));
+						PutTrace(trace, startPos, delta, math::Dot(normal, bspInsert->Origin()));
 					}
 					return;
 				}
-				// the island's plane, fraction, contents and surface
+				// the BSP-insert's plane, fraction, contents and surface
 				std::memcpy(trace + TraceNormal, hit + TraceNormal, TraceAllSolid - TraceNormal);
 				std::memcpy(trace + TraceFractionLeftSolid, hit + TraceFractionLeftSolid, TraceSurfaceEnd - TraceFractionLeftSolid);
 				auto normal = gmx::world::QuarterTurned(DoubleAt(hit, TraceNormal), turns);
@@ -339,7 +339,7 @@ namespace gmx::engine
 					Put(trace, TraceNormal, mirror::Narrow(normal));
 					PutPlaneKind(trace, normal);
 				}
-				PutTrace(trace, startPos, delta, math::Dot(normal, island->Origin()));
+				PutTrace(trace, startPos, delta, math::Dot(normal, bspInsert->Origin()));
 			});
 		}
 
@@ -353,16 +353,16 @@ namespace gmx::engine
 			}
 			auto world = headNode == 0 ? world::CurrentWorld() : nullptr;
 			if (world)
-				OpenIslandShell(*world);
+				OpenBspInsertShell(*world);
 			math::Vector3d start, delta;
 			auto swept = SweptBox(ray, start, delta);
 			{
-				// the map's displacements, never an island's
+				// the map's displacements, never a BSP-insert's
 				std::shared_lock lock(DisplacementLock());
 				TraceBsp(ray, headNode, mask, computeEndpoint, trace, start, delta, swept);
 			}
 			if (world)
-				TraceIslands(ray, mask, trace, start, delta, swept);
+				TraceBspInserts(ray, mask, trace, start, delta, swept);
 			if (world && world->ground && (mask & ContentsSolid))
 				TraceGround(*world, ray, trace, start, delta);
 		}
@@ -395,7 +395,7 @@ namespace gmx::engine
 				return state.originalPointContents(point, headNode);
 			auto world = headNode == 0 ? world::CurrentWorld() : nullptr;
 			if (world)
-				OpenIslandShell(*world);
+				OpenBspInsertShell(*world);
 			auto at = DoublePoint(point);
 			int contents = BspContents(point, headNode, at);
 			if (world && world->ground && world->ground->Solid(at) && !gmx::world::GroundCleared(*world, at))
@@ -403,8 +403,8 @@ namespace gmx::engine
 			if (auto chunks = world ? LoadedChunks() : nullptr)
 			{
 				chunks->ForEachPieceTouching({at, at}, [&](const auto& piece) {
-					if (const auto* island = dynamic_cast<const IslandPiece*>(&piece))
-						contents |= island->Collision().Contents(mirror::Narrow(gmx::world::QuarterTurned(at - island->Origin(), -island->QuarterTurns())));
+					if (const auto* bspInsert = dynamic_cast<const BspInsertPiece*>(&piece))
+						contents |= bspInsert->Collision().Contents(mirror::Narrow(gmx::world::QuarterTurned(at - bspInsert->Origin(), -bspInsert->QuarterTurns())));
 				});
 			}
 			return contents;
@@ -486,9 +486,9 @@ namespace gmx::engine
 			return std::unexpected(arrays.error());
 		SetCollisionArrays(*arrays);
 		if (auto collision = CollisionBinary::Locate(image, sites->boxTrace, sites->pointContents); !collision)
-			Log::Warning("islands: no collision: {}", collision.error());
-		else if (auto installed = InstallIslandCollision(*collision); !installed)
-			Log::Warning("islands: no collision: {}", installed.error());
+			Log::Warning("inserts: no collision: {}", collision.error());
+		else if (auto installed = InstallBspInsertCollision(*collision); !installed)
+			Log::Warning("inserts: no collision: {}", installed.error());
 
 		auto& state = Current();
 		state.clearTrace = reinterpret_cast<ClearTraceFn>(sites->clearTrace);

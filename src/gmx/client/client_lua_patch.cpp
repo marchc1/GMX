@@ -5,7 +5,7 @@
 #include "gmx/client/client_frame_patch.h"
 #include "gmx/client/effect_data.h"
 #include "gmx/client/far_entities.h"
-#include "gmx/client/island_renderer.h"
+#include "gmx/client/bsp_insert_renderer.h"
 #include "gmx/client/render_space.h"
 #include "gmx/client/world_objects.h"
 #include "gmx/engine/double_queries.h"
@@ -13,7 +13,7 @@
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
 #include "gmx/lua/anchored_functions.h"
-#include "gmx/lua/island_library.h"
+#include "gmx/lua/bsp_insert_library.h"
 #include "gmx/lua/sky_library.h"
 #include "gmx/lua/lua_calls_patch.h"
 #include "gmx/lua/matrix_library.h"
@@ -725,12 +725,12 @@ namespace gmx::client
 			// world-space matrices are far out like positions are
 			if (auto matrices = lua::InstallMatrixLibrary(*api, L); !matrices)
 				Log::Warning("client lua: VMatrix: {}", matrices.error());
-			static const lua::IslandPreviewHooks preview{
-				[](const std::string& map, const math::Vector3d& origin, int turns) { SetIslandPreview(IslandPreview{map, origin, turns}); },
-				[] { SetIslandPreview(std::nullopt); },
+			static const lua::BspInsertPreviewHooks preview{
+				[](const std::string& map, const math::Vector3d& origin, int turns) { SetBspInsertPreview(BspInsertPreview{map, origin, turns}); },
+				[] { SetBspInsertPreview(std::nullopt); },
 			};
-			if (auto islands = lua::InstallIslandLibrary(*api, L, &preview); !islands)
-				Log::Warning("client lua: gmx.islands: {}", islands.error());
+			if (auto bspInserts = lua::InstallBspInsertLibrary(*api, L, &preview); !bspInserts)
+				Log::Warning("client lua: gmx.islands: {}", bspInserts.error());
 			static const lua::SkyHooks sky{
 				[] { return CurrentSkyKeys(); },
 				[] { return SkyOverridden(); },

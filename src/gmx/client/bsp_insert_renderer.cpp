@@ -1,17 +1,17 @@
-#include "gmx/client/island_renderer.h"
+#include "gmx/client/bsp_insert_renderer.h"
 
 #include "gmx/engine/chunk_streaming.h"
 #include "gmx/engine/client_view_patch.h"
 #include "gmx/engine/double_queries.h"
-#include "gmx/engine/island_collision.h"
+#include "gmx/engine/bsp_insert_collision.h"
 #include "gmx/engine/map_files_patch.h"
 #include "gmx/log.h"
 #include "gmx/platform/process.h"
 #include "gmx/world/brush_faces.h"
 #include "gmx/world/chunks.h"
 #include "gmx/world/face_mesh.h"
-#include "gmx/world/island_generators.h"
-#include "gmx/world/island_mesh.h"
+#include "gmx/world/bsp_insert_generators.h"
+#include "gmx/world/bsp_insert_mesh.h"
 #include "gmx/world/model_lighting.h"
 #include "gmx/world/relight.h"
 #include "gmx/world/world.h"
@@ -154,7 +154,7 @@ namespace gmx::client
 			math::Vector3f maxs;
 		};
 
-		/// Meshes, their lightmap pages and materials: an island map's, or a group of chunks'
+		/// Meshes, their lightmap pages and materials: a BSP-insert map's, or a group of chunks'
 		struct Graphics
 		{
 			std::vector<void*> pages;
@@ -164,8 +164,8 @@ namespace gmx::client
 		/// A relight pass: the map's pages and model lighting, and its mesh from far away coloured by them
 		struct RelitPass
 		{
-			world::RelitIsland lit;
-			world::IslandMesh distant;
+			world::RelitBspInsert lit;
+			world::BspInsertMesh distant;
 		};
 
 		/// A map lit again with the world's sky on a worker thread, coarse then fine. Each pass waits in ready for the
@@ -180,12 +180,12 @@ namespace gmx::client
 			~RelightJob() { stop = true; }
 		};
 
-		/// -gmx_light_threads N: how many threads light an island, below normal priority
+		/// -gmx_light_threads N: how many threads light a BSP-insert, below normal priority
 		constexpr std::string_view LightThreadsOption = "-gmx_light_threads";
 		constexpr int DefaultLightThreads = 2;
 
-		/// An island map up close, and from past the loaded chunks
-		struct IslandGraphics
+		/// A BSP-insert map up close, and from past the loaded chunks
+		struct BspInsertGraphics
 		{
 			std::shared_ptr<Graphics> full;
 			std::shared_ptr<Graphics> distant;
@@ -193,7 +193,7 @@ namespace gmx::client
 			std::shared_ptr<RelightJob> relight;
 		};
 
-		/// Opaque and unlit, coloured by its vertices: what islands past the loaded chunks are drawn with
+		/// Opaque and unlit, coloured by its vertices: what BSP-inserts past the loaded chunks are drawn with
 		constexpr const char* DistantMaterial = "debug/debugvertexcolor";
 		/// The same see-through, for a preview
 		constexpr const char* GhostMaterial = "debug/debugtranslucentvertexcolor";
@@ -218,7 +218,7 @@ namespace gmx::client
 		struct FarCell
 		{
 			std::vector<world::Brush> brushes;
-			std::vector<world::IslandPlacement> islands;
+			std::vector<world::BspInsertPlacement> bspInserts;
 			std::vector<world::ChunkKey> cutBy;
 			std::shared_ptr<Graphics> graphics;
 			partition::Bounds bounds;
@@ -247,7 +247,7 @@ namespace gmx::client
 		};
 
 		constexpr std::string_view StatsOption = "-gmx_island_stats";
-		/// Islands load as usual but aren't drawn
+		/// BSP-inserts load as usual but aren't drawn
 		constexpr std::string_view HiddenOption = "-gmx_no_island_draw";
 		constexpr double StatsSeconds = 5.0;
 
@@ -263,7 +263,7 @@ namespace gmx::client
 			void* materials = nullptr;
 			void* hardware = nullptr;
 			std::shared_ptr<const world::World> world;
-			std::map<std::string, IslandGraphics, std::less<>> maps;
+			std::map<std::string, BspInsertGraphics, std::less<>> maps;
 			std::shared_ptr<const world::ChunkSnapshot> snapshot;
 			std::map<world::ChunkKey, NearGroup> nearGroups;
 			std::map<world::ChunkKey, FarCell> farCells;
@@ -273,7 +273,7 @@ namespace gmx::client
 			int uploads = 0;
 			std::set<std::string, std::less<>> failed;
 			std::vector<Placement> placements;
-			std::optional<IslandPreview> preview;
+			std::optional<BspInsertPreview> preview;
 			std::optional<Placement> ghost;
 			void* ghostMaterial = nullptr;
 			/// gmx.sky's, over the world's own until the map changes, and how often it has changed
@@ -497,7 +497,7 @@ namespace gmx::client
 		}
 
 		/// A batch into a static mesh in the material's own vertex format
-		void* MakeMesh(void* context, void* material, const world::IslandBatch& batch)
+		void* MakeMesh(void* context, void* material, const world::BspInsertBatch& batch)
 		{
 			// the mapping size precaches the material, which its vertex format needs
 			float width = static_cast<float>(std::max(1, Virtual<int (*)(void*)>(material, MappingWidthSlot)(material)));
@@ -590,7 +590,7 @@ namespace gmx::client
 		/// Starts lighting the map again under the world's sky. Even under its own sky: its bake may lack the bounced light
 		/// the relighter adds, and its edges looked out at walls the world doesn't have
 		std::shared_ptr<RelightJob> StartRelight(const State& state, const std::string& map, std::shared_ptr<gmxbsp::Map> bsp,
-			world::IslandMesh mesh, std::vector<bool> opaque, bool hdr, std::vector<math::Vector3d> probes)
+			world::BspInsertMesh mesh, std::vector<bool> opaque, bool hdr, std::vector<math::Vector3d> probes)
 		{
 			if (!state.world)
 				return nullptr;
@@ -599,7 +599,7 @@ namespace gmx::client
 				return nullptr;
 			if (!world::RayTracingAvailable())
 			{
-				Log::Warning("island {}: not relit: embree4.dll can't be loaded, so it keeps its own bake", map);
+				Log::Warning("insert {}: not relit: embree4.dll can't be loaded, so it keeps its own bake", map);
 				return nullptr;
 			}
 			// the relighter keeps the pages' shapes and the lightmaps' places; the triangles stay for the far mesh
@@ -618,7 +618,7 @@ namespace gmx::client
 				auto below = [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); };
 				below();
 				auto start = std::chrono::steady_clock::now();
-				world::IslandRelighter relighter(*bsp, mesh, hdr);
+				world::BspInsertRelighter relighter(*bsp, mesh, hdr);
 				int pass = 0;
 				for (const auto& quality : {world::CoarseRelight, world::FineRelight})
 				{
@@ -631,7 +631,7 @@ namespace gmx::client
 					auto distant = world::FarMeshOf(mesh, opaque, DistantMaterial);
 					for (auto& page : mesh.pages)
 						page.texels.clear();
-					Log::Info("island {}: relit, pass {}, {} luxels, after {:.1f} s", map, ++pass, relighter.Luxels(),
+					Log::Info("insert {}: relit, pass {}, {} luxels, after {:.1f} s", map, ++pass, relighter.Luxels(),
 						std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 					std::scoped_lock lock(job->mutex);
 					job->ready = RelitPass{std::move(*lit), std::move(distant)};
@@ -640,10 +640,10 @@ namespace gmx::client
 			return job;
 		}
 
-		std::expected<std::shared_ptr<Graphics>, std::string> Upload(State& state, const world::IslandMesh& mesh, int& translucent);
+		std::expected<std::shared_ptr<Graphics>, std::string> Upload(State& state, const world::BspInsertMesh& mesh, int& translucent);
 
 		/// Swaps in a map's pages, model lighting and far mesh from its latest finished relight pass
-		void TakeRelit(State& state, IslandGraphics& graphics)
+		void TakeRelit(State& state, BspInsertGraphics& graphics)
 		{
 			if (!graphics.relight || !graphics.full)
 				return;
@@ -676,7 +676,7 @@ namespace gmx::client
 		}
 
 		/// A mesh's pages and batches made through the material system
-		std::expected<std::shared_ptr<Graphics>, std::string> Upload(State& state, const world::IslandMesh& mesh, int& translucent)
+		std::expected<std::shared_ptr<Graphics>, std::string> Upload(State& state, const world::BspInsertMesh& mesh, int& translucent)
 		{
 			int hdrType = HdrType(state);
 			auto graphics = std::make_shared<Graphics>();
@@ -722,7 +722,7 @@ namespace gmx::client
 			return graphics;
 		}
 
-		void Release(State& state, IslandGraphics& graphics)
+		void Release(State& state, BspInsertGraphics& graphics)
 		{
 			for (auto* form : {graphics.full.get(), graphics.distant.get()})
 			{
@@ -731,7 +731,7 @@ namespace gmx::client
 			}
 		}
 
-		std::expected<IslandGraphics, std::string> LoadIsland(State& state, const std::string& map, const std::filesystem::path& path)
+		std::expected<BspInsertGraphics, std::string> LoadBspInsert(State& state, const std::string& map, const std::filesystem::path& path)
 		{
 			auto file = path.string();
 			auto loaded = std::make_shared<gmxbsp::Map>();
@@ -740,8 +740,8 @@ namespace gmx::client
 			if (!gmxbsp::Load(file.c_str(), bsp, &error, {.skipUnwidened = true}))
 				return std::unexpected(error);
 			// its materials and the cubemaps they use
-			engine::MountIslandPakfile(map, path);
-			auto mesh = world::BuildIslandMesh(bsp, {.hdr = HdrType(state) != 0, .splitClusters = false});
+			engine::MountBspInsertPakfile(map, path);
+			auto mesh = world::BuildBspInsertMesh(bsp, {.hdr = HdrType(state) != 0, .splitClusters = false});
 			if (!mesh)
 				return std::unexpected(mesh.error());
 			int translucent = 0;
@@ -765,28 +765,28 @@ namespace gmx::client
 				Release(state, **full);
 				return std::unexpected(distant.error());
 			}
-			Log::Info("island {}: {} faces in {} meshes ({} translucent), {} lightmap pages of {}x{}, {} meshes from far away", map,
+			Log::Info("insert {}: {} faces in {} meshes ({} translucent), {} lightmap pages of {}x{}, {} meshes from far away", map,
 				mesh->faces, (*full)->batches.size(), translucent, (*full)->pages.size(), mesh->pages.empty() ? 0 : mesh->pages[0].width,
 				mesh->pages.empty() ? 0 : mesh->pages[0].height, (*distant)->batches.size());
 			bool hdr = HdrType(state) != 0;
 			auto lighting = std::make_shared<const world::ModelLighting>(
 				world::ModelLighting::FromMap(bsp, hdr, world::OldAmbientLighting(path, hdr)));
 			auto relight = StartRelight(state, map, std::move(loaded), std::move(*mesh), std::move(opaque), hdr, lighting->SamplePositions());
-			return IslandGraphics{std::move(*full), std::move(*distant), std::move(lighting), std::move(relight)};
+			return BspInsertGraphics{std::move(*full), std::move(*distant), std::move(lighting), std::move(relight)};
 		}
 
 		/// The map's graphics, loaded the first time: null if it can't be
-		const IslandGraphics* IslandOf(State& state, const std::string& map, const std::function<std::expected<std::filesystem::path, std::string>()>& path)
+		const BspInsertGraphics* BspInsertOf(State& state, const std::string& map, const std::function<std::expected<std::filesystem::path, std::string>()>& path)
 		{
 			if (state.failed.contains(map))
 				return nullptr;
 			if (auto known = state.maps.find(map); known != state.maps.end())
 				return &known->second;
 			auto file = path();
-			auto loaded = file ? LoadIsland(state, map, *file) : std::unexpected(file.error());
+			auto loaded = file ? LoadBspInsert(state, map, *file) : std::unexpected(file.error());
 			if (!loaded)
 			{
-				Log::Warning("island {}: not drawn: {}", map, loaded.error());
+				Log::Warning("insert {}: not drawn: {}", map, loaded.error());
 				state.failed.insert(map);
 				return nullptr;
 			}
@@ -865,7 +865,7 @@ namespace gmx::client
 				double angle = 1.5707963267948966 * placement.turns;
 				auto cos = static_cast<float>(std::cos(angle));
 				auto sin = static_cast<float>(std::sin(angle));
-				// matrix3x4_t, about z, on the local side as Translate's is: about the island's own origin
+				// matrix3x4_t, about z, on the local side as Translate's is: about the BSP-insert's own origin
 				float rotation[3][4] = {{cos, -sin, 0.0f, 0.0f}, {sin, cos, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f}};
 				Virtual<void (*)(void*, const float*)>(c, MultMatrixLocalSlot)(c, &rotation[0][0]);
 			}
@@ -873,7 +873,7 @@ namespace gmx::client
 			Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
 		}
 
-		void DrawIslands(unsigned long flags, const math::Vector3d& view);
+		void DrawBspInserts(unsigned long flags, const math::Vector3d& view);
 		void DrawGhost(void* c, const math::Vector3d& frame);
 
 		void Draw(unsigned long flags, const math::Vector3d& view)
@@ -882,12 +882,12 @@ namespace gmx::client
 			if (state.hidden)
 				return;
 			auto start = std::chrono::steady_clock::now();
-			DrawIslands(flags, view);
+			DrawBspInserts(flags, view);
 			++state.stats.passes;
 			state.stats.drawMs += MillisecondsSince(start);
 		}
 
-		void DrawIslands(unsigned long flags, const math::Vector3d& view)
+		void DrawBspInserts(unsigned long flags, const math::Vector3d& view)
 		{
 			auto& state = Current();
 			if ((flags & ShadowDepthPass) || (state.placements.empty() && !state.ghost) || !state.materials || !world::CurrentWorld())
@@ -997,13 +997,13 @@ namespace gmx::client
 		}
 	}
 
-	std::expected<void, std::string> InstallIslandRenderer()
+	std::expected<void, std::string> InstallBspInsertRenderer()
 	{
 		auto& state = Current();
 		state.stats.on = platform::HasLaunchOption(StatsOption);
 		state.hidden = platform::HasLaunchOption(HiddenOption);
 		if (state.hidden)
-			Log::Info("{}: islands aren't drawn", HiddenOption);
+			Log::Info("{}: inserts aren't drawn", HiddenOption);
 		engine::OnWorldListsDrawn(&Draw);
 		return {};
 	}
@@ -1115,7 +1115,7 @@ namespace gmx::client
 					for (auto& layer : generated.layers)
 					{
 						std::ranges::move(layer.brushes, std::back_inserter(cell.brushes));
-						std::ranges::move(layer.islands, std::back_inserter(cell.islands));
+						std::ranges::move(layer.bspInserts, std::back_inserter(cell.bspInserts));
 					}
 					cell.bounds = generated.request.bounds;
 				}
@@ -1159,7 +1159,7 @@ namespace gmx::client
 			}
 		}
 
-		void UpdateIslands(State& state, const math::Vector3d& viewer)
+		void UpdateBspInserts(State& state, const math::Vector3d& viewer)
 		{
 			if (!state.materials)
 			{
@@ -1172,7 +1172,7 @@ namespace gmx::client
 			auto world = world::CurrentWorld();
 			if (world != state.world)
 				state.skyOverride.reset();
-			// a new sky lights everything again: islands from their own bake, the ground as it's made
+			// a new sky lights everything again: BSP-inserts from their own bake, the ground as it's made
 			if (world != state.world || state.skyChanges != state.skyChangesSeen)
 			{
 				state.placements.clear();
@@ -1190,26 +1190,26 @@ namespace gmx::client
 
 			std::vector<Placement> placements;
 			std::set<std::string, std::less<>> used;
-			// islands up close: the loaded chunks'
+			// BSP-inserts up close: the loaded chunks'
 			std::set<std::pair<std::string, std::tuple<double, double, double>>> close;
 			auto chunks = engine::LoadedChunks();
 			if (chunks)
 			{
 				for (const auto& piece : chunks->pieces)
 				{
-					const auto* island = dynamic_cast<const engine::IslandPiece*>(piece.get());
-					if (!island)
+					const auto* bspInsert = dynamic_cast<const engine::BspInsertPiece*>(piece.get());
+					if (!bspInsert)
 						continue;
-					const auto& map = island->Collision().Map();
-					const auto* graphics = IslandOf(state, map, [&] {
-						return std::expected<std::filesystem::path, std::string>(island->Collision().File());
+					const auto& map = bspInsert->Collision().Map();
+					const auto* graphics = BspInsertOf(state, map, [&] {
+						return std::expected<std::filesystem::path, std::string>(bspInsert->Collision().File());
 					});
 					if (!graphics)
 						continue;
 					used.insert(map);
-					const auto& origin = island->Origin();
+					const auto& origin = bspInsert->Origin();
 					close.insert({map, {origin.x, origin.y, origin.z}});
-					placements.push_back({graphics->full, origin, island->QuarterTurns(), island->Bounds()});
+					placements.push_back({graphics->full, origin, bspInsert->QuarterTurns(), bspInsert->Bounds()});
 				}
 			}
 			if (state.world && chunks)
@@ -1240,33 +1240,33 @@ namespace gmx::client
 						placements.push_back({cell.graphics, cell.bounds.min, 0, cell.bounds});
 				}
 
-				// islands placed while the map runs, past the loaded chunks
-				for (const auto& island : engine::PlacedIslands())
+				// BSP-inserts placed while the map runs, past the loaded chunks
+				for (const auto& bspInsert : engine::PlacedBspInserts())
 				{
-					if (close.contains({island.map, {island.origin.x, island.origin.y, island.origin.z}}) ||
-						world::DistanceTo(island.bounds, viewer) > state.world->farRange)
+					if (close.contains({bspInsert.map, {bspInsert.origin.x, bspInsert.origin.y, bspInsert.origin.z}}) ||
+						world::DistanceTo(bspInsert.bounds, viewer) > state.world->farRange)
 						continue;
-					const auto* graphics = IslandOf(state, island.map, [&] { return engine::IslandMapPath(island.map); });
+					const auto* graphics = BspInsertOf(state, bspInsert.map, [&] { return engine::BspInsertMapPath(bspInsert.map); });
 					if (!graphics)
 						continue;
-					used.insert(island.map);
-					placements.push_back({graphics->distant, island.origin, island.quarterTurns, island.bounds});
+					used.insert(bspInsert.map);
+					placements.push_back({graphics->distant, bspInsert.origin, bspInsert.quarterTurns, bspInsert.bounds});
 				}
 
-				// islands past the loaded chunks, once each however many far cells they overlap
+				// BSP-inserts past the loaded chunks, once each however many far cells they overlap
 				std::set<std::string, std::less<>> distant;
 				for (const auto& [key, cell] : state.farCells)
 				{
-					for (const auto& island : cell.islands)
+					for (const auto& bspInsert : cell.bspInserts)
 					{
-						if (!distant.insert(island.id).second ||
-							close.contains({island.map, {island.origin.x, island.origin.y, island.origin.z}}))
+						if (!distant.insert(bspInsert.id).second ||
+							close.contains({bspInsert.map, {bspInsert.origin.x, bspInsert.origin.y, bspInsert.origin.z}}))
 							continue;
-						const auto* graphics = IslandOf(state, island.map, [&] { return engine::IslandMapPath(island.map); });
+						const auto* graphics = BspInsertOf(state, bspInsert.map, [&] { return engine::BspInsertMapPath(bspInsert.map); });
 						if (!graphics)
 							continue;
-						used.insert(island.map);
-						placements.push_back({graphics->distant, island.origin, island.quarterTurns, island.bounds});
+						used.insert(bspInsert.map);
+						placements.push_back({graphics->distant, bspInsert.origin, bspInsert.quarterTurns, bspInsert.bounds});
 					}
 				}
 			}
@@ -1274,8 +1274,8 @@ namespace gmx::client
 			if (state.preview && state.world)
 			{
 				const auto& preview = *state.preview;
-				auto local = engine::IslandMapBounds(preview.map);
-				const auto* graphics = local ? IslandOf(state, preview.map, [&] { return engine::IslandMapPath(preview.map); }) : nullptr;
+				auto local = engine::BspInsertMapBounds(preview.map);
+				const auto* graphics = local ? BspInsertOf(state, preview.map, [&] { return engine::BspInsertMapPath(preview.map); }) : nullptr;
 				if (graphics && graphics->distant)
 				{
 					used.insert(preview.map);
@@ -1303,7 +1303,7 @@ namespace gmx::client
 			if (elapsed < StatsSeconds * 1000.0)
 				return;
 			double frames = stats.frames;
-			Log::Info("island stats: {:.2f} ms a frame ({:.0f} FPS), {:.1f} passes, {:.0f} draws, {:.0f} binds, {:.1f} cities in view a "
+			Log::Info("insert stats: {:.2f} ms a frame ({:.0f} FPS), {:.1f} passes, {:.0f} draws, {:.0f} binds, {:.1f} cities in view a "
 				"pass, draw {:.2f} ms, update {:.2f} ms", elapsed / frames, frames * 1000.0 / elapsed, stats.passes / frames,
 				static_cast<double>(stats.draws) / frames, static_cast<double>(stats.binds) / frames,
 				stats.passes > 0 ? static_cast<double>(stats.placements) / stats.passes : 0.0, stats.drawMs / frames,
@@ -1312,7 +1312,7 @@ namespace gmx::client
 		}
 	}
 
-	void SetIslandPreview(std::optional<IslandPreview> preview)
+	void SetBspInsertPreview(std::optional<BspInsertPreview> preview)
 	{
 		Current().preview = std::move(preview);
 	}
@@ -1349,18 +1349,18 @@ namespace gmx::client
 		return Current().skyOverride.has_value();
 	}
 
-	std::shared_ptr<const world::ModelLighting> IslandModelLighting(std::string_view map)
+	std::shared_ptr<const world::ModelLighting> BspInsertModelLighting(std::string_view map)
 	{
 		const auto& maps = Current().maps;
 		auto known = maps.find(map);
 		return known != maps.end() ? known->second.lighting : nullptr;
 	}
 
-	void UpdateIslandRenderer(const math::Vector3d& viewer)
+	void UpdateBspInsertRenderer(const math::Vector3d& viewer)
 	{
 		auto& state = Current();
 		auto start = std::chrono::steady_clock::now();
-		UpdateIslands(state, viewer);
+		UpdateBspInserts(state, viewer);
 		if (!state.stats.on)
 			return;
 		state.stats.updateMs += MillisecondsSince(start);

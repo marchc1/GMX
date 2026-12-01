@@ -147,7 +147,7 @@ namespace gmx::world
 	}
 
 	std::expected<std::shared_ptr<World>, std::string> WorldOf(std::string_view mapName, const gmxbsp::Map& map,
-		const IslandCatalog* islands, const GeneratorRegistry& registry)
+		const BspInsertCatalog* bspInserts, const GeneratorRegistry& registry)
 	{
 		auto blocks = ParseKeyValueBlocks(TextOf(map.gmxLumps[WorldLump].data));
 		auto base = std::ranges::find(blocks, std::optional<std::string_view>("gmx_world"),
@@ -169,7 +169,7 @@ namespace gmx::world
 				{"map", BrushworkMapName(mapName)}, {"origin", "0 0 0"}, {"clear", "0"}};
 			blocks.insert(blocks.begin(), std::move(brushwork));
 		}
-		auto layers = LayersOf(blocks, GeneratorContext{islands}, registry);
+		auto layers = LayersOf(blocks, GeneratorContext{bspInserts}, registry);
 		if (!layers)
 			return std::unexpected(layers.error());
 		world->layers = std::move(*layers);

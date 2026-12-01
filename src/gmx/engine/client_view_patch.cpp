@@ -437,7 +437,7 @@ namespace gmx::engine
 			auto* leaves = Get<const std::uint16_t*>(info, InfoLeaves);
 			auto* fog = Get<const std::int16_t*>(info, InfoLeafFog);
 			// from inside a stock map it's stock, the 3D skybox's view included: that one is always inside.
-			// A GMX world's island is open all around, so what's out there is in view from inside it too
+			// A GMX world's BSP-insert is open all around, so what's out there is in view from inside it too
 			if (!moved && !outside && !world::CurrentWorld())
 				return;
 			if (std::find(leaves, leaves + count, static_cast<std::uint16_t>(open)) != leaves + count)

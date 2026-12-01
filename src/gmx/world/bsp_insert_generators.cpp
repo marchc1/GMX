@@ -1,4 +1,4 @@
-#include "gmx/world/island_generators.h"
+#include "gmx/world/bsp_insert_generators.h"
 
 #include "gmx/world/boxes.h"
 
@@ -42,9 +42,9 @@ namespace gmx::world
 		{
 			if (map.empty())
 				return std::unexpected("needs a map");
-			if (!context.islands)
-				return std::unexpected("no island catalog to find maps in");
-			auto bounds = context.islands->BoundsOf(map);
+			if (!context.bspInserts)
+				return std::unexpected("no insert catalog to find maps in");
+			auto bounds = context.bspInserts->BoundsOf(map);
 			if (!bounds)
 				return std::unexpected(std::format("{}: {}", map, bounds.error()));
 			return bounds;
@@ -87,7 +87,7 @@ namespace gmx::world
 		}
 	}
 
-	IslandGenerator::IslandGenerator(std::string map, math::Vector3d origin, int quarterTurns, const partition::Bounds& local,
+	BspInsertGenerator::BspInsertGenerator(std::string map, math::Vector3d origin, int quarterTurns, const partition::Bounds& local,
 		bool clear)
 		: clear_(clear)
 	{
@@ -97,29 +97,29 @@ namespace gmx::world
 		placement_.bounds = PlacedBounds(local, origin, quarterTurns);
 	}
 
-	Occupancy IslandGenerator::OccupancyIn(const partition::Bounds& region) const
+	Occupancy BspInsertGenerator::OccupancyIn(const partition::Bounds& region) const
 	{
 		return OverlapsInside(region, placement_.bounds) ? Occupancy::Maybe : Occupancy::Empty;
 	}
 
-	void IslandGenerator::StampsIn(const ChunkRequest& request, std::vector<Stamp>& stamps) const
+	void BspInsertGenerator::StampsIn(const ChunkRequest& request, std::vector<Stamp>& stamps) const
 	{
 		if (clear_ && OverlapsInside(request.bounds, placement_.bounds))
 			stamps.push_back({Stamp::Kind::Clear, placement_.bounds});
 	}
 
-	void IslandGenerator::Generate(const ChunkRequest& request, std::span<const Stamp>, const LayerReads&, ChunkContent& content) const
+	void BspInsertGenerator::Generate(const ChunkRequest& request, std::span<const Stamp>, const LayerReads&, ChunkContent& content) const
 	{
 		if (OverlapsInside(request.bounds, placement_.bounds))
-			content.islands.push_back(placement_);
+			content.bspInserts.push_back(placement_);
 	}
 
-	IslandGridGenerator::IslandGridGenerator(Settings settings, const partition::Bounds& local)
+	BspInsertGridGenerator::BspInsertGridGenerator(Settings settings, const partition::Bounds& local)
 		: settings_(std::move(settings)), turned_(PlacedBounds(local, settings_.origin, settings_.quarterTurns))
 	{
 	}
 
-	std::optional<IslandGridGenerator::Range> IslandGridGenerator::CellsIn(const partition::Bounds& region) const
+	std::optional<BspInsertGridGenerator::Range> BspInsertGridGenerator::CellsIn(const partition::Bounds& region) const
 	{
 		Range range;
 		for (std::size_t axis = 0; axis < 3; ++axis)
@@ -152,9 +152,9 @@ namespace gmx::world
 		return range;
 	}
 
-	IslandPlacement IslandGridGenerator::At(std::int64_t x, std::int64_t y, std::int64_t z) const
+	BspInsertPlacement BspInsertGridGenerator::At(std::int64_t x, std::int64_t y, std::int64_t z) const
 	{
-		IslandPlacement placement;
+		BspInsertPlacement placement;
 		placement.id = std::format("{},{},{}", x, y, z);
 		placement.map = settings_.map;
 		math::Vector3d offset{static_cast<double>(x) * settings_.spacing.x, static_cast<double>(y) * settings_.spacing.y,
@@ -165,12 +165,12 @@ namespace gmx::world
 		return placement;
 	}
 
-	Occupancy IslandGridGenerator::OccupancyIn(const partition::Bounds& region) const
+	Occupancy BspInsertGridGenerator::OccupancyIn(const partition::Bounds& region) const
 	{
 		return CellsIn(region) ? Occupancy::Maybe : Occupancy::Empty;
 	}
 
-	void IslandGridGenerator::StampsIn(const ChunkRequest& request, std::vector<Stamp>& stamps) const
+	void BspInsertGridGenerator::StampsIn(const ChunkRequest& request, std::vector<Stamp>& stamps) const
 	{
 		auto cells = CellsIn(request.bounds);
 		if (!cells)
@@ -181,7 +181,7 @@ namespace gmx::world
 					stamps.push_back({Stamp::Kind::Clear, At(x, y, z).bounds});
 	}
 
-	void IslandGridGenerator::Generate(const ChunkRequest& request, std::span<const Stamp>, const LayerReads&,
+	void BspInsertGridGenerator::Generate(const ChunkRequest& request, std::span<const Stamp>, const LayerReads&,
 		ChunkContent& content) const
 	{
 		auto cells = CellsIn(request.bounds);
@@ -190,10 +190,10 @@ namespace gmx::world
 		for (auto x = cells->first[0]; x <= cells->last[0]; ++x)
 			for (auto y = cells->first[1]; y <= cells->last[1]; ++y)
 				for (auto z = cells->first[2]; z <= cells->last[2]; ++z)
-					content.islands.push_back(At(x, y, z));
+					content.bspInserts.push_back(At(x, y, z));
 	}
 
-	std::expected<std::unique_ptr<Generator>, std::string> MakeIslandGenerator(const KeyValues& settings,
+	std::expected<std::unique_ptr<Generator>, std::string> MakeBspInsertGenerator(const KeyValues& settings,
 		const GeneratorContext& context)
 	{
 		std::string map(settings.Get("map").value_or(""));
@@ -209,13 +209,13 @@ namespace gmx::world
 		auto clear = settings.Number("clear").value_or(1.0);
 		if (clear != 0.0 && clear != 1.0)
 			return std::unexpected(std::format("clear {} isn't 0 or 1", clear));
-		return std::make_unique<IslandGenerator>(std::move(map), *origin, *turns, *local, clear != 0.0);
+		return std::make_unique<BspInsertGenerator>(std::move(map), *origin, *turns, *local, clear != 0.0);
 	}
 
-	std::expected<std::unique_ptr<Generator>, std::string> MakeIslandGridGenerator(const KeyValues& settings,
+	std::expected<std::unique_ptr<Generator>, std::string> MakeBspInsertGridGenerator(const KeyValues& settings,
 		const GeneratorContext& context)
 	{
-		IslandGridGenerator::Settings grid;
+		BspInsertGridGenerator::Settings grid;
 		grid.map = std::string(settings.Get("map").value_or(""));
 		auto local = MapBounds(grid.map, context);
 		if (!local)
@@ -247,12 +247,12 @@ namespace gmx::world
 			grid.count[axis] = static_cast<std::int64_t>(n);
 			if (grid.count[axis] == 1)
 				continue;
-			// islands that overlap would share their space
+			// BSP-inserts that overlap would share their space
 			double extent = size.max[axis] - size.min[axis];
 			if (!(grid.spacing[axis] > 0.0 && grid.spacing[axis] >= extent))
 				return std::unexpected(std::format("spacing {} on {} is less than the map's size there, {}", grid.spacing[axis],
 					Axes[axis], extent));
 		}
-		return std::make_unique<IslandGridGenerator>(std::move(grid), *local);
+		return std::make_unique<BspInsertGridGenerator>(std::move(grid), *local);
 	}
 }

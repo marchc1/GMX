@@ -13,13 +13,13 @@ namespace gmxbsp
 	struct Map;
 }
 
-// What GMX draws of an island: its world faces and displacements as triangle batches, one material and one lightmap
+// What GMX draws of a BSP-insert: its world faces and displacements as triangle batches, one material and one lightmap
 // page each, with the vis clusters they're in, and the lightmap pages packed from the map's baked lighting. In the
-// island's own coordinates. Water and the 3D skybox's faces aren't in it
+// BSP-insert's own coordinates. Water and the 3D skybox's faces aren't in it
 
 namespace gmx::world
 {
-	struct IslandVertex
+	struct BspInsertVertex
 	{
 		math::Vector3f position;
 		math::Vector3f normal;
@@ -36,7 +36,7 @@ namespace gmx::world
 		std::uint32_t color = 0xffffffff;
 	};
 
-	struct IslandBatch
+	struct BspInsertBatch
 	{
 		std::string material;
 		/// The texture's average colour, linear, as vrad bounces light off it
@@ -44,7 +44,7 @@ namespace gmx::world
 		/// -1 for faces without a lightmap, drawn fully lit
 		int page = -1;
 		bool bumped = false;
-		std::vector<IslandVertex> vertices;
+		std::vector<BspInsertVertex> vertices;
 		std::vector<std::uint16_t> indices;
 		/// Sorted. The batch is visible when any is
 		std::vector<std::int32_t> clusters;
@@ -82,15 +82,15 @@ namespace gmx::world
 		bool bumped = false;
 	};
 
-	struct IslandMesh
+	struct BspInsertMesh
 	{
 		std::vector<LightmapPage> pages;
 		std::vector<FaceLightmap> lightmaps;
-		std::vector<IslandBatch> batches;
+		std::vector<BspInsertBatch> batches;
 		std::size_t faces = 0;
 	};
 
-	struct IslandMeshOptions
+	struct BspInsertMeshOptions
 	{
 		/// The HDR lighting lump where the map has one
 		bool hdr = false;
@@ -100,7 +100,7 @@ namespace gmx::world
 		bool splitClusters = true;
 	};
 
-	std::expected<IslandMesh, std::string> BuildIslandMesh(const gmxbsp::Map& map, const IslandMeshOptions& options = {});
+	std::expected<BspInsertMesh, std::string> BuildBspInsertMesh(const gmxbsp::Map& map, const BspInsertMeshOptions& options = {});
 
 	/// The leaf a point is in, down the world model's tree
 	int LeafAt(const gmxbsp::Map& map, const math::Vector3d& point);
@@ -108,7 +108,7 @@ namespace gmx::world
 	/// The 3D skybox's area, where its sky_camera is. -1 without one
 	int SkyboxArea(const gmxbsp::Map& map);
 
-	/// The island from far away: drawn batches merged into as few as fit 16-bit indices, all in material, each vertex
+	/// The BSP-insert from far away: drawn batches merged into as few as fit 16-bit indices, all in material, each vertex
 	/// coloured with its texture's average colour in its light (gamma 2.2). No pages
-	IslandMesh FarMeshOf(const IslandMesh& mesh, const std::vector<bool>& drawn, const std::string& material);
+	BspInsertMesh FarMeshOf(const BspInsertMesh& mesh, const std::vector<bool>& drawn, const std::string& material);
 }

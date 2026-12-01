@@ -1,7 +1,7 @@
 #pragma once
 
 #include "gmx/math/vector.h"
-#include "gmx/world/island_mesh.h"
+#include "gmx/world/bsp_insert_mesh.h"
 #include "gmx/world/model_lighting.h"
 #include "gmx/world/ray_scene.h"
 #include "gmx/world/sky_light.h"
@@ -21,11 +21,11 @@ namespace gmxbsp
 	struct Map;
 }
 
-// An island's faces lit at run time the way vrad lights them: the world's sun (soft, over its spread angle) and sky,
-// the island's own lights, switchable ones on, and light bounced off its faces. Into pages laid out as its mesh's. In the
-// island's own coordinates. Light is blocked by what blocks it in vrad, the world's opaque brushes and its displacements,
-// but not by its 3D skybox, and a ray that reaches the island's sky shell reaches the sky. Static props don't block it,
-// and other islands and the world's ground don't shade it
+// A BSP-insert's faces lit at run time the way vrad lights them: the world's sun (soft, over its spread angle) and sky,
+// the BSP-insert's own lights, switchable ones on, and light bounced off its faces. Into pages laid out as its mesh's. In the
+// BSP-insert's own coordinates. Light is blocked by what blocks it in vrad, the world's opaque brushes and its displacements,
+// but not by its 3D skybox, and a ray that reaches the BSP-insert's sky shell reaches the sky. Static props don't block it,
+// and other BSP-inserts and the world's ground don't shade it
 
 namespace gmx::world
 {
@@ -42,25 +42,25 @@ namespace gmx::world
 	inline constexpr RelightQuality CoarseRelight{1, 16, 0, false};
 	inline constexpr RelightQuality FineRelight{30, 162, 32, true};
 
-	struct RelitIsland
+	struct RelitBspInsert
 	{
 		std::vector<LightmapPage> pages;
 		/// Ambient cubes for models at the positions asked for, as vrad bakes leaf ambient: the sky, light bounced off
-		/// the island, and its glowing surfaces. Not the sun or its other lights, which the engine adds per model
+		/// the BSP-insert, and its glowing surfaces. Not the sun or its other lights, which the engine adds per model
 		std::vector<LightCube> probes;
 	};
 
-	class IslandRelighter
+	class BspInsertRelighter
 	{
 	public:
 		/// hdr picks the map's HDR lights where it has them
-		IslandRelighter(const gmxbsp::Map& map, const IslandMesh& mesh, bool hdr);
+		BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr);
 
 		std::size_t Luxels() const { return luxelCount_; }
 
 		/// The mesh's pages lit again, and ambient cubes at probes, or nullopt when stopped. onWorker runs first on each of
 		/// its threads
-		std::optional<RelitIsland> Light(const SkyLight& sky, const RelightQuality& quality, int threads, const std::atomic<bool>& stop,
+		std::optional<RelitBspInsert> Light(const SkyLight& sky, const RelightQuality& quality, int threads, const std::atomic<bool>& stop,
 			std::span<const math::Vector3d> probes = {}, const std::function<void()>& onWorker = {}) const;
 
 	private:
@@ -131,7 +131,7 @@ namespace gmx::world
 			std::vector<math::Vector3f> sky;
 		};
 
-		IslandRelighter(const gmxbsp::Map& map, const IslandMesh& mesh, bool hdr, Occluders&& occluders);
+		BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, Occluders&& occluders);
 
 		static Occluders OccludersOf(const gmxbsp::Map& map);
 		/// Triangles halved until no side is over 1024: a few huge ones (the ground, big nodraw brushes) slow every ray

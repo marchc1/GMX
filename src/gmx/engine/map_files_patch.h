@@ -26,10 +26,10 @@ namespace gmx::engine
 	/// The mod's cache/gmx folder, where GMX keeps what it makes from maps
 	std::filesystem::path CacheFolder(void* fileSystem);
 
-	/// Searches the island map's pakfile, unpacked into the cache, after everything else in GAME. Once per map.
+	/// Searches the BSP-insert map's pakfile, unpacked into the cache, after everything else in GAME. Once per map.
 	/// NOTE: the file system keeps one .bsp's pakfile mounted at a time. filesystem_stdio.dll 0x180015eb0 in 2026.09.17 drops
 	/// the others before mounting a new one
-	void MountIslandPakfile(const std::string& map, const std::filesystem::path& file);
+	void MountBspInsertPakfile(const std::string& map, const std::filesystem::path& file);
 
 	/// The world of the GMX map the engine opened last, or null when that was a stock map
 	std::shared_ptr<const world::World> LastOpenedWorld();

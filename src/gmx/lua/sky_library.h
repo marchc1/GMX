@@ -8,7 +8,7 @@
 #include <optional>
 #include <string>
 
-// gmx.sky, on a client: the sun and sky lighting the world, as a light_environment's keys. Setting them lights islands
+// gmx.sky, on a client: the sun and sky lighting the world, as a light_environment's keys. Setting them lights BSP-inserts
 // and the ground again, and models, until the map changes. The skybox is sv_skyname's.
 //   gmx.sky.Get() -> { pitch =, yaw =, sun = { r, g, b, brightness }, ambient = { r, g, b, brightness }, spread =,
 //     custom = whether they're set rather than the map's }, or nil on a map without a sun

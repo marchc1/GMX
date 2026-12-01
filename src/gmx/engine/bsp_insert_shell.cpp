@@ -1,4 +1,4 @@
-#include "gmx/engine/island_shell.h"
+#include "gmx/engine/bsp_insert_shell.h"
 
 #include "gmx/engine/map_bounds.h"
 #include "gmx/log.h"
@@ -133,7 +133,7 @@ namespace gmx::engine
 		return opened;
 	}
 
-	void OpenIslandShell(const world::World& world)
+	void OpenBspInsertShell(const world::World& world)
 	{
 		auto& state = Current();
 		auto loads = MapLoads();

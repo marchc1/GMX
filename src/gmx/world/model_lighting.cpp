@@ -1,6 +1,6 @@
 #include "gmx/world/model_lighting.h"
 
-#include "gmx/world/island_generators.h"
+#include "gmx/world/bsp_insert_generators.h"
 
 #include "gmxbsplib.h"
 

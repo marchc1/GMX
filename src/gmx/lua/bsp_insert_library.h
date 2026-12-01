@@ -7,7 +7,7 @@
 #include <functional>
 #include <string>
 
-// gmx.islands: islands placed while the map runs (engine/chunk_streaming.h). Each realm keeps its own, so a server
+// gmx.islands: BSP-inserts placed while the map runs (engine/chunk_streaming.h). Each realm keeps its own, so a server
 // tells its clients what it placed. Positions are the world's.
 //   gmx.islands.Maps() -> { name, ... }: the maps in the maps folders
 //   gmx.islands.Bounds(map) -> mins, maxs, or nil and why: the map's, in its own coordinates
@@ -19,12 +19,12 @@
 
 namespace gmx::lua
 {
-	struct IslandPreviewHooks
+	struct BspInsertPreviewHooks
 	{
 		std::function<void(const std::string& map, const math::Vector3d& origin, int turns)> show;
 		std::function<void()> hide;
 	};
 
 	/// preview: the client's, null on a server
-	std::expected<void, std::string> InstallIslandLibrary(const Api& api, lua_State* L, const IslandPreviewHooks* preview = nullptr);
+	std::expected<void, std::string> InstallBspInsertLibrary(const Api& api, lua_State* L, const BspInsertPreviewHooks* preview = nullptr);
 }

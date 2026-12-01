@@ -1,14 +1,14 @@
 #include "gmx/client/model_lighting_patch.h"
 
-#include "gmx/client/island_renderer.h"
+#include "gmx/client/bsp_insert_renderer.h"
 #include "gmx/engine/chunk_streaming.h"
 #include "gmx/engine/double_queries.h"
-#include "gmx/engine/island_collision.h"
+#include "gmx/engine/bsp_insert_collision.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
 #include "gmx/partition/spatial_grid.h"
-#include "gmx/world/island_generators.h"
+#include "gmx/world/bsp_insert_generators.h"
 #include "gmx/world/model_lighting.h"
 #include "gmx/world/sky_light.h"
 #include "gmx/world/world.h"
@@ -224,13 +224,13 @@ namespace gmx::client
 
 			world::LightCube turned;
 			bool ambient = true;
-			int islandLeaf = -1;
+			int bspInsertLeaf = -1;
 			if (placement)
 			{
 				auto local = world::QuarterTurned(at - placement->origin, -placement->turns);
-				islandLeaf = placement->lighting->LeafAt(local);
+				bspInsertLeaf = placement->lighting->LeafAt(local);
 				world::LightCube cube;
-				ambient = placement->lighting->AmbientAt(islandLeaf, local, cube);
+				ambient = placement->lighting->AmbientAt(bspInsertLeaf, local, cube);
 				turned = world::QuarterTurned(cube, placement->turns);
 			}
 			else
@@ -250,8 +250,8 @@ namespace gmx::client
 				std::memset(cache + CacheLightStyles, 0, LightStyleBytes);
 			}
 
-			// the island's own lights, but its sun: the world's is used
-			int cluster = placement ? placement->lighting->ClusterOf(islandLeaf) : -1;
+			// the BSP-insert's own lights, but its sun: the world's is used
+			int cluster = placement ? placement->lighting->ClusterOf(bspInsertLeaf) : -1;
 			for (std::size_t i = 0; placement && i < placement->lights.size(); ++i)
 			{
 				const auto& lighting = *placement->lighting;
@@ -322,20 +322,20 @@ namespace gmx::client
 
 		auto chunks = engine::LoadedChunks();
 		auto frame = engine::ClientFrame().value_or(math::Vector3d{});
-		std::vector<std::pair<const engine::IslandPiece*, std::shared_ptr<const world::ModelLighting>>> islands;
+		std::vector<std::pair<const engine::BspInsertPiece*, std::shared_ptr<const world::ModelLighting>>> bspInserts;
 		std::vector<std::pair<const void*, const void*>> key;
 		if (chunks)
 		{
 			for (const auto& piece : chunks->pieces)
 			{
-				const auto* island = dynamic_cast<const engine::IslandPiece*>(piece.get());
-				if (!island)
+				const auto* bspInsert = dynamic_cast<const engine::BspInsertPiece*>(piece.get());
+				if (!bspInsert)
 					continue;
-				auto lighting = IslandModelLighting(island->Collision().Map());
+				auto lighting = BspInsertModelLighting(bspInsert->Collision().Map());
 				if (!lighting)
 					continue;
-				key.emplace_back(island, lighting.get());
-				islands.emplace_back(island, std::move(lighting));
+				key.emplace_back(bspInsert, lighting.get());
+				bspInserts.emplace_back(bspInsert, std::move(lighting));
 			}
 		}
 		auto sky = WorldSky();
@@ -357,12 +357,12 @@ namespace gmx::client
 				cube.faces[i] = {static_cast<float>(faces[i].x), static_cast<float>(faces[i].y), static_cast<float>(faces[i].z)};
 			snapshot->open = cube;
 		}
-		for (auto& [island, lighting] : islands)
+		for (auto& [bspInsert, lighting] : bspInserts)
 		{
-			Placement placement{island->Bounds(), island->Origin(), island->QuarterTurns(), lighting, {}};
+			Placement placement{bspInsert->Bounds(), bspInsert->Origin(), bspInsert->QuarterTurns(), lighting, {}};
 			placement.lights.reserve(lighting->Lights().size());
 			for (const auto& light : lighting->Lights())
-				placement.lights.push_back(Placed(light, island->Origin(), island->QuarterTurns(), frame));
+				placement.lights.push_back(Placed(light, bspInsert->Origin(), bspInsert->QuarterTurns(), frame));
 			snapshot->placements.push_back(std::move(placement));
 		}
 		if (auto old = state.snapshot.exchange(std::move(snapshot)))

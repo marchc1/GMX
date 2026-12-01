@@ -20,10 +20,10 @@ namespace gmx::world
 		}
 	}
 
-	IslandMesh FaceMesh(std::span<const BrushFace> faces, const math::Vector3d& origin, const math::Vector3d& anchor,
+	BspInsertMesh FaceMesh(std::span<const BrushFace> faces, const math::Vector3d& origin, const math::Vector3d& anchor,
 		const SkyLight* sky)
 	{
-		IslandMesh mesh;
+		BspInsertMesh mesh;
 		mesh.faces = faces.size();
 		if (faces.empty())
 			return mesh;
@@ -68,7 +68,7 @@ namespace gmx::world
 			auto start = static_cast<std::uint16_t>(batch.vertices.size());
 			for (const auto& point : face.points)
 			{
-				IslandVertex vertex;
+				BspInsertVertex vertex;
 				vertex.position = Narrow(point - origin);
 				vertex.normal = normal;
 				vertex.tangentS = tangentS;

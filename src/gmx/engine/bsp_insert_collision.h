@@ -3,7 +3,7 @@
 #include "gmx/engine/collision_binary.h"
 #include "gmx/math/vector.h"
 #include "gmx/world/chunk_table.h"
-#include "gmx/world/island_catalog.h"
+#include "gmx/world/bsp_insert_catalog.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -18,16 +18,16 @@
 
 // A stock map's collision loaded beside the main map's: its own CCollisionBSPData, filled by the engine's loader into
 // GMX's memory, and traced by the engine's own walkers in the map's coordinates.
-// The loader puts what it allocates on the hunk, which is only freed when the level changes, so while an island loads
-// its allocations go to the island instead. Displacement collision lives in three globals: they point at an island
+// The loader puts what it allocates on the hunk, which is only freed when the level changes, so while a BSP-insert loads
+// its allocations go to the BSP-insert instead. Displacement collision lives in three globals: they point at a BSP-insert
 // only while it loads, is traced or is freed, under the displacement lock
 
 namespace gmx::engine
 {
-	/// Exclusive while the displacement globals point at an island. Stock world traces hold it shared
+	/// Exclusive while the displacement globals point at a BSP-insert. Stock world traces hold it shared
 	std::shared_mutex& DisplacementLock();
 
-	/// The main map's world vcollide_t, as IslandCollision::WorldCollide gives an island's. Null without one
+	/// The main map's world vcollide_t, as BspInsertCollision::WorldCollide gives a BSP-insert's. Null without one
 	const std::byte* MainWorldCollide();
 
 	/// A brush as the planes of a physics hull, the way vbsp makes one: its sides but the bevels, each a normal and a
@@ -38,21 +38,21 @@ namespace gmx::engine
 		std::vector<float> planes;
 	};
 
-	class IslandCollision : public std::enable_shared_from_this<IslandCollision>
+	class BspInsertCollision : public std::enable_shared_from_this<BspInsertCollision>
 	{
 	public:
-		~IslandCollision();
-		IslandCollision(const IslandCollision&) = delete;
-		IslandCollision& operator=(const IslandCollision&) = delete;
+		~BspInsertCollision();
+		BspInsertCollision(const BspInsertCollision&) = delete;
+		BspInsertCollision& operator=(const BspInsertCollision&) = delete;
 
 		/// file is the map on disk, for its sky brushes. Main thread, outside a map load
-		static std::expected<std::shared_ptr<IslandCollision>, std::string> Load(const std::string& map,
+		static std::expected<std::shared_ptr<BspInsertCollision>, std::string> Load(const std::string& map,
 			const std::filesystem::path& file);
 
-		/// A Ray_t in the island's coordinates into a trace_t, the way CM_BoxTrace fills one
+		/// A Ray_t in the BSP-insert's coordinates into a trace_t, the way CM_BoxTrace fills one
 		void Trace(const std::byte* ray, int mask, std::byte* trace) const;
 
-		/// What CM_PointContents gives for a point in the island's coordinates
+		/// What CM_PointContents gives for a point in the BSP-insert's coordinates
 		int Contents(const math::Vector3f& point) const;
 
 		const std::string& Map() const { return map_; }
@@ -69,13 +69,13 @@ namespace gmx::engine
 		/// A texdata's surface data index, as the loader looked up its material's $surfaceprop. -1 past the end
 		int SurfaceProp(int texdata) const;
 
-		/// What the loader put on the island's hunk, and its CCollisionBSPData
+		/// What the loader put on the BSP-insert's hunk, and its CCollisionBSPData
 		std::size_t Bytes() const { return bytes_; }
 
 	private:
-		IslandCollision() = default;
+		BspInsertCollision() = default;
 
-		friend void* IslandHunkAlloc(std::size_t size);
+		friend void* BspInsertHunkAlloc(std::size_t size);
 
 		struct Displacements
 		{
@@ -94,47 +94,47 @@ namespace gmx::engine
 		std::size_t bytes_ = 0;
 	};
 
-	/// An island's collision placed in the world
-	class IslandPiece final : public world::CollisionPiece
+	/// A BSP-insert's collision placed in the world
+	class BspInsertPiece final : public world::CollisionPiece
 	{
 	public:
-		IslandPiece(std::shared_ptr<const IslandCollision> collision, const world::IslandPlacement& placement)
+		BspInsertPiece(std::shared_ptr<const BspInsertCollision> collision, const world::BspInsertPlacement& placement)
 			: collision_(std::move(collision)), origin_(placement.origin), turns_(placement.quarterTurns), bounds_(placement.bounds)
 		{
 		}
 
 		const partition::Bounds& Bounds() const override { return bounds_; }
-		const IslandCollision& Collision() const { return *collision_; }
+		const BspInsertCollision& Collision() const { return *collision_; }
 		const math::Vector3d& Origin() const { return origin_; }
 		int QuarterTurns() const { return turns_; }
 
 	private:
-		std::shared_ptr<const IslandCollision> collision_;
+		std::shared_ptr<const BspInsertCollision> collision_;
 		math::Vector3d origin_;
 		int turns_;
 		partition::Bounds bounds_;
 	};
 
-	/// Island pieces, each map's collision loaded once and shared by its placements.
+	/// BSP-insert pieces, each map's collision loaded once and shared by its placements.
 	/// A map stays loaded after its last piece goes, until the maps no piece uses take more than the budget: then the
 	/// least recently used go
-	class IslandPieces final : public world::PieceSource
+	class BspInsertPieces final : public world::PieceSource
 	{
 	public:
 		static constexpr std::size_t DefaultBudget = std::size_t{1} << 30;
 
-		explicit IslandPieces(std::vector<std::filesystem::path> mapFolders, std::size_t budget = DefaultBudget)
+		explicit BspInsertPieces(std::vector<std::filesystem::path> mapFolders, std::size_t budget = DefaultBudget)
 			: catalog_(std::move(mapFolders)), budget_(budget)
 		{
 		}
 
-		std::expected<std::shared_ptr<const world::CollisionPiece>, std::string> IslandCollision(
-			const world::IslandPlacement& island) override;
+		std::expected<std::shared_ptr<const world::CollisionPiece>, std::string> BspInsertCollision(
+			const world::BspInsertPlacement& bspInsert) override;
 
 	private:
 		struct Loaded
 		{
-			std::shared_ptr<const engine::IslandCollision> collision;
+			std::shared_ptr<const engine::BspInsertCollision> collision;
 			std::uint64_t used = 0;
 		};
 
@@ -146,9 +146,9 @@ namespace gmx::engine
 		std::map<std::string, Loaded, std::less<>> loaded_;
 	};
 
-	/// Hooks the hunk and the displacement physics while islands load
-	std::expected<void, std::string> InstallIslandCollision(const CollisionBinary& binary);
+	/// Hooks the hunk and the displacement physics while BSP-inserts load
+	std::expected<void, std::string> InstallBspInsertCollision(const CollisionBinary& binary);
 
-	/// While the engine's map loader is open: islands can't load then
+	/// While the engine's map loader is open: BSP-inserts can't load then
 	bool MapLoading();
 }

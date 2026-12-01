@@ -6,7 +6,7 @@
 #include "gmx/log.h"
 #include "gmx/platform/module.h"
 #include "gmx/platform/rtti.h"
-#include "gmx/world/island_catalog.h"
+#include "gmx/world/bsp_insert_catalog.h"
 #include "gmx/world/pakfile.h"
 
 #include "gmxbsplib.h"
@@ -237,7 +237,7 @@ namespace gmx::engine
 				lump.compressed = false;
 			// a map without lighting data is drawn fullbright, models and all (the engine sets mat_fullbright when
 			// worldbrushdata_t::lightdata is null, engine.dll 0x1801112a4 in 2026.09.17). A world's lit faces can all be its
-			// islands' and its ground's, which GMX lights
+			// BSP-inserts' and its ground's, which GMX lights
 			if (map.stock[LightingLump].data.empty() && map.stock[LightingHdrLump].data.empty())
 				map.stock[LightingLump].data.assign(4, 0);
 			gmxbsp::Bytes stock;
@@ -260,8 +260,8 @@ namespace gmx::engine
 			for (const auto& folder : ModFolders(fileSystem))
 				mapFolders.push_back(folder / "maps");
 			SetMapFolders(mapFolders);
-			world::MapFolderCatalog islands(std::move(mapFolders));
-			if (auto world = world::WorldOf(name, map, &islands))
+			world::MapFolderCatalog bspInserts(std::move(mapFolders));
+			if (auto world = world::WorldOf(name, map, &bspInserts))
 				converted.world = std::move(*world);
 			else
 				Log::Warning("map {}: no world: {}", name, world.error());
@@ -336,7 +336,7 @@ namespace gmx::engine
 		return (folders.empty() ? std::filesystem::path{} : folders.front()) / "cache" / "gmx";
 	}
 
-	void MountIslandPakfile(const std::string& map, const std::filesystem::path& file)
+	void MountBspInsertPakfile(const std::string& map, const std::filesystem::path& file)
 	{
 		static std::mutex mutex;
 		static std::set<std::string, std::less<>> mounted;
@@ -350,25 +350,25 @@ namespace gmx::engine
 		auto* fileSystem = create ? create(FileSystemVersion, nullptr) : nullptr;
 		if (!fileSystem)
 		{
-			Log::Warning("island {}: no file system for its pakfile", map);
+			Log::Warning("insert {}: no file system for its pakfile", map);
 			return;
 		}
 		auto lump = world::StockMapPakfileOf(file);
 		if (!lump)
 		{
-			Log::Warning("island {}: pakfile not read: {}", map, lump.error());
+			Log::Warning("insert {}: pakfile not read: {}", map, lump.error());
 			return;
 		}
 		if (lump->empty())
 			return;
-		auto folder = world::UnpackPakfile(map, *lump, CacheFolder(fileSystem) / "islands");
+		auto folder = world::UnpackPakfile(map, *lump, CacheFolder(fileSystem) / "inserts");
 		if (!folder)
 		{
-			Log::Warning("island {}: pakfile not unpacked: {}", map, folder.error());
+			Log::Warning("insert {}: pakfile not unpacked: {}", map, folder.error());
 			return;
 		}
 		Slot<AddSearchPathFn>(fileSystem, AddSearchPathSlot)(fileSystem, folder->string().c_str(), "GAME", AddToTail);
-		Log::Info("island {}: pakfile searched in {}", map, folder->string());
+		Log::Info("insert {}: pakfile searched in {}", map, folder->string());
 	}
 
 	RawMapFiles::RawMapFiles()

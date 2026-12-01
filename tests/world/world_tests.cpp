@@ -156,7 +156,7 @@ TEST(World, FlatWorldFromItsLump)
 
 TEST(World, BrushworkIsTheFirstLayerAndClearsNoGround)
 {
-	struct Catalog final : IslandCatalog
+	struct Catalog final : BspInsertCatalog
 	{
 		std::expected<partition::Bounds, std::string> BoundsOf(std::string_view map) const override
 		{
@@ -180,8 +180,8 @@ TEST(World, BrushworkIsTheFirstLayerAndClearsNoGround)
 	request.bounds = {{-500.0, -500.0, -13000.0}, {500.0, 500.0, -12000.0}};
 	ChunkContent content;
 	(*world)->layers[0].generator->Generate(request, {}, {}, content);
-	ASSERT_EQ(content.islands.size(), 1u);
-	EXPECT_EQ(content.islands[0].map, "gmx_test.brushwork");
+	ASSERT_EQ(content.bspInserts.size(), 1u);
+	EXPECT_EQ(content.bspInserts[0].map, "gmx_test.brushwork");
 	EXPECT_FALSE(GroundCleared(**world, {0.0, 0.0, -12800.0}));
 }
 

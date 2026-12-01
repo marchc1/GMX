@@ -13,11 +13,11 @@
 
 namespace gmx::world
 {
-	/// Where islands' maps are, for their sizes
-	class IslandCatalog
+	/// Where BSP-inserts' maps are, for their sizes
+	class BspInsertCatalog
 	{
 	public:
-		virtual ~IslandCatalog() = default;
+		virtual ~BspInsertCatalog() = default;
 
 		/// The map's world model bounds, unturned
 		virtual std::expected<partition::Bounds, std::string> BoundsOf(std::string_view map) const = 0;
@@ -26,7 +26,7 @@ namespace gmx::world
 	/// What a generator can look things up in while it's made from its settings
 	struct GeneratorContext
 	{
-		const IslandCatalog* islands = nullptr;
+		const BspInsertCatalog* bspInserts = nullptr;
 	};
 
 	using GeneratorFactory =

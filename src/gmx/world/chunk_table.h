@@ -12,7 +12,7 @@
 #include <vector>
 
 // The chunks loaded around the viewers, and what they collide with. Chunks hold pieces: compiled data at a double
-// origin, which chunks can share. An island is one piece in every chunk it overlaps, loaded with the first of them and
+// origin, which chunks can share. A BSP-insert is one piece in every chunk it overlaps, loaded with the first of them and
 // dropped with the last. The engine side makes the pieces; nothing here knows what's in them
 
 namespace gmx::world
@@ -41,7 +41,7 @@ namespace gmx::world
 	public:
 		virtual ~PieceSource() = default;
 
-		virtual std::expected<std::shared_ptr<const CollisionPiece>, std::string> IslandCollision(const IslandPlacement& island) = 0;
+		virtual std::expected<std::shared_ptr<const CollisionPiece>, std::string> BspInsertCollision(const BspInsertPlacement& bspInsert) = 0;
 	};
 
 	struct LoadedChunk
@@ -82,7 +82,7 @@ namespace gmx::world
 
 		std::shared_ptr<const ChunkSnapshot> Snapshot() const { return snapshot_.load(); }
 		const World& GetWorld() const { return *world_; }
-		/// Islands that failed to load, by id, and why. Not tried again
+		/// BSP-inserts that failed to load, by id, and why. Not tried again
 		const std::map<std::string, std::string, std::less<>>& Failures() const { return failed_; }
 
 	private:
@@ -91,7 +91,7 @@ namespace gmx::world
 		std::shared_ptr<const World> world_;
 		PieceSource& source_;
 		std::map<ChunkKey, std::shared_ptr<const LoadedChunk>> loaded_;
-		std::map<std::string, std::weak_ptr<const CollisionPiece>, std::less<>> islands_;
+		std::map<std::string, std::weak_ptr<const CollisionPiece>, std::less<>> bspInserts_;
 		std::map<std::string, std::string, std::less<>> failed_;
 		std::atomic<std::shared_ptr<const ChunkSnapshot>> snapshot_;
 	};

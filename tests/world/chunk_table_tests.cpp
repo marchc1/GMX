@@ -15,7 +15,7 @@ namespace
 {
 	constexpr partition::Bounds City{{-13313.0, -13313.0, -11793.0}, {13313.0, 13313.0, 6145.0}};
 
-	class FakeCatalog final : public IslandCatalog
+	class FakeCatalog final : public BspInsertCatalog
 	{
 	public:
 		std::expected<partition::Bounds, std::string> BoundsOf(std::string_view map) const override
@@ -43,12 +43,12 @@ namespace
 	public:
 		std::map<std::string, int> made;
 
-		std::expected<std::shared_ptr<const CollisionPiece>, std::string> IslandCollision(const IslandPlacement& island) override
+		std::expected<std::shared_ptr<const CollisionPiece>, std::string> BspInsertCollision(const BspInsertPlacement& bspInsert) override
 		{
-			++made[island.id];
-			if (island.map == "gm_broken")
+			++made[bspInsert.id];
+			if (bspInsert.map == "gm_broken")
 				return std::unexpected("broken");
-			return std::make_shared<FakePiece>(island.bounds);
+			return std::make_shared<FakePiece>(bspInsert.bounds);
 		}
 	};
 
@@ -72,7 +72,7 @@ namespace
 									  "\"map\" \"gm_bigcity\"\n\"spacing\" \"26626 26626 0\"\n\"count\" \"5 5 1\"\n}\n";
 }
 
-TEST(ChunkTable, AnIslandIsOnePieceInEveryChunkItOverlaps)
+TEST(ChunkTable, AnBspInsertIsOnePieceInEveryChunkItOverlaps)
 {
 	auto world = WorldFrom(Grid);
 	ASSERT_TRUE(world);
@@ -152,7 +152,7 @@ TEST(ChunkTable, OldSnapshotsKeepTheirPieces)
 	EXPECT_EQ(touched, 1);
 }
 
-TEST(ChunkTable, FailedIslandsArentTriedAgain)
+TEST(ChunkTable, FailedBspInsertsArentTriedAgain)
 {
 	auto world = WorldFrom("{\n\"classname\" \"gmx_world\"\n}\n{\n\"classname\" \"gmx_island\"\n\"map\" \"gm_broken\"\n\"name\" \"bad\"\n}\n");
 	ASSERT_TRUE(world);

@@ -1,4 +1,4 @@
-#include "gmx/lua/island_library.h"
+#include "gmx/lua/bsp_insert_library.h"
 
 #include "gmx/engine/chunk_streaming.h"
 #include "gmx/lua/userdata.h"
@@ -12,7 +12,7 @@ namespace gmx::lua
 	namespace
 	{
 		const Api* api_ = nullptr;
-		const IslandPreviewHooks* preview_ = nullptr;
+		const BspInsertPreviewHooks* preview_ = nullptr;
 
 		const Api& L_()
 		{
@@ -63,7 +63,7 @@ namespace gmx::lua
 
 		int Maps(lua_State* L)
 		{
-			auto names = engine::IslandMapNames();
+			auto names = engine::BspInsertMapNames();
 			L_().createtable(L, static_cast<int>(names.size()), 0);
 			for (std::size_t i = 0; i < names.size(); ++i)
 			{
@@ -75,7 +75,7 @@ namespace gmx::lua
 
 		int Bounds(lua_State* L)
 		{
-			auto bounds = engine::IslandMapBounds(StringArg(L, 1));
+			auto bounds = engine::BspInsertMapBounds(StringArg(L, 1));
 			if (!bounds)
 				return Fail(L, bounds.error());
 			PushVector3(L, bounds->min);
@@ -88,7 +88,7 @@ namespace gmx::lua
 			std::string id(StringArg(L, 1));
 			auto map = StringArg(L, 2);
 			auto origin = VectorArg(L, 3);
-			auto placed = engine::PlaceIsland(id, map, origin, TurnsArg(L, 4));
+			auto placed = engine::PlaceBspInsert(id, map, origin, TurnsArg(L, 4));
 			if (!placed)
 				return Fail(L, placed.error());
 			L_().pushboolean(L, 1);
@@ -97,31 +97,31 @@ namespace gmx::lua
 
 		int Remove(lua_State* L)
 		{
-			L_().pushboolean(L, engine::RemoveIsland(StringArg(L, 1)) ? 1 : 0);
+			L_().pushboolean(L, engine::RemoveBspInsert(StringArg(L, 1)) ? 1 : 0);
 			return 1;
 		}
 
 		int Clear(lua_State*)
 		{
-			engine::ClearIslands();
+			engine::ClearBspInserts();
 			return 0;
 		}
 
 		int List(lua_State* L)
 		{
-			auto islands = engine::PlacedIslands();
-			L_().createtable(L, static_cast<int>(islands.size()), 0);
-			for (std::size_t i = 0; i < islands.size(); ++i)
+			auto bspInserts = engine::PlacedBspInserts();
+			L_().createtable(L, static_cast<int>(bspInserts.size()), 0);
+			for (std::size_t i = 0; i < bspInserts.size(); ++i)
 			{
-				const auto& island = islands[i];
+				const auto& bspInsert = bspInserts[i];
 				L_().createtable(L, 0, 4);
-				L_().pushlstring(L, island.id.data(), island.id.size());
+				L_().pushlstring(L, bspInsert.id.data(), bspInsert.id.size());
 				L_().setfield(L, -2, "id");
-				L_().pushlstring(L, island.map.data(), island.map.size());
+				L_().pushlstring(L, bspInsert.map.data(), bspInsert.map.size());
 				L_().setfield(L, -2, "map");
-				PushVector3(L, island.origin);
+				PushVector3(L, bspInsert.origin);
 				L_().setfield(L, -2, "origin");
-				L_().pushnumber(L, island.quarterTurns);
+				L_().pushnumber(L, bspInsert.quarterTurns);
 				L_().setfield(L, -2, "turns");
 				L_().rawseti(L, -2, static_cast<int>(i + 1));
 			}
@@ -143,7 +143,7 @@ namespace gmx::lua
 		}
 	}
 
-	std::expected<void, std::string> InstallIslandLibrary(const Api& api, lua_State* L, const IslandPreviewHooks* preview)
+	std::expected<void, std::string> InstallBspInsertLibrary(const Api& api, lua_State* L, const BspInsertPreviewHooks* preview)
 	{
 		api_ = &api;
 		if (preview)

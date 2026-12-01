@@ -40,7 +40,7 @@ namespace gmx::world
 	std::optional<std::filesystem::path> RegisteredMapFile(std::string_view map);
 
 	/// Maps in folders, as <folder>/<map>.bsp, first folder first
-	class MapFolderCatalog final : public IslandCatalog
+	class MapFolderCatalog final : public BspInsertCatalog
 	{
 	public:
 		explicit MapFolderCatalog(std::vector<std::filesystem::path> folders) : folders_(std::move(folders)) {}

@@ -1,4 +1,4 @@
-#include "gmx/engine/island_shell.h"
+#include "gmx/engine/bsp_insert_shell.h"
 
 #include <gtest/gtest.h>
 
@@ -34,7 +34,7 @@ namespace
 	}
 }
 
-TEST(IslandShell, OpensSkyBrushesAndTheVoidOutside)
+TEST(BspInsertShell, OpensSkyBrushesAndTheVoidOutside)
 {
 	// brush 0: a sky wall, 1: a solid building, 2: a player clip
 	std::vector<std::byte> brushes(3 * 12);

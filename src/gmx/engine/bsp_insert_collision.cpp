@@ -1,6 +1,6 @@
-#include "gmx/engine/island_collision.h"
+#include "gmx/engine/bsp_insert_collision.h"
 
-#include "gmx/engine/island_shell.h"
+#include "gmx/engine/bsp_insert_shell.h"
 #include "gmx/engine/map_files_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
@@ -58,7 +58,7 @@ namespace gmx::engine
 			return state;
 		}
 
-		thread_local IslandCollision* loading = nullptr;
+		thread_local BspInsertCollision* loading = nullptr;
 
 		template <class T>
 		T Get(const std::byte* base, std::ptrdiff_t offset)
@@ -91,13 +91,13 @@ namespace gmx::engine
 
 		void CreateDispPhysicsHook(void* lump, int size)
 		{
-			// an island's displacement physics doesn't go in the map's virtual terrain
+			// a BSP-insert's displacement physics doesn't go in the map's virtual terrain
 			if (loading)
 				return;
 			Current().originalCreateDispPhysics(lump, size);
 		}
 
-		/// A TraceInfo_t of this thread's, with brush and displacement counters sized for whichever island it traces
+		/// A TraceInfo_t of this thread's, with brush and displacement counters sized for whichever BSP-insert it traces
 		struct OwnTraceInfo
 		{
 			alignas(16) std::byte info[traceinfo::Size]{};
@@ -199,7 +199,7 @@ namespace gmx::engine
 		}
 	}
 
-	void* IslandHunkAlloc(std::size_t size)
+	void* BspInsertHunkAlloc(std::size_t size)
 	{
 		// the hunk gives 16-byte aligned, cleared memory
 		auto block = std::make_unique<std::byte[]>(size + 16);
@@ -214,14 +214,14 @@ namespace gmx::engine
 		void* HunkAllocHook(int size, bool clear)
 		{
 			if (loading)
-				return IslandHunkAlloc(static_cast<std::size_t>(std::max(size, 0)));
+				return BspInsertHunkAlloc(static_cast<std::size_t>(std::max(size, 0)));
 			return Current().originalAlloc(size, clear);
 		}
 
 		void* HunkAllocNameHook(int size, const char* name, bool clear)
 		{
 			if (loading)
-				return IslandHunkAlloc(static_cast<std::size_t>(std::max(size, 0)));
+				return BspInsertHunkAlloc(static_cast<std::size_t>(std::max(size, 0)));
 			return Current().originalAllocName(size, name, clear);
 		}
 	}
@@ -248,22 +248,22 @@ namespace gmx::engine
 		return binary.helperOpen && ReadAt<int>(binary.helperOpen) != 0;
 	}
 
-	std::expected<std::shared_ptr<IslandCollision>, std::string> IslandCollision::Load(const std::string& map,
+	std::expected<std::shared_ptr<BspInsertCollision>, std::string> BspInsertCollision::Load(const std::string& map,
 		const std::filesystem::path& file)
 	{
 		auto& state = Current();
 		const auto& binary = state.binary;
 		if (!binary.bspData)
-			return std::unexpected("island collision isn't installed");
+			return std::unexpected("insert collision isn't installed");
 		if (ReadAt<int>(binary.helperOpen) != 0)
 			return std::unexpected("a map is loading");
 
-		std::shared_ptr<IslandCollision> island(new IslandCollision());
-		island->map_ = map;
-		island->file_ = file;
-		island->bsp_ = std::make_unique<std::byte[]>(bsp::Size);
-		island->bytes_ = bsp::Size;
-		auto* data = island->bsp_.get();
+		std::shared_ptr<BspInsertCollision> bspInsert(new BspInsertCollision());
+		bspInsert->map_ = map;
+		bspInsert->file_ = file;
+		bspInsert->bsp_ = std::make_unique<std::byte[]>(bsp::Size);
+		bspInsert->bytes_ = bsp::Size;
+		auto* data = bspInsert->bsp_.get();
 		// the loader puts the entity text in a CUtlBuffer, which needs what its constructor set: its flags, overflow
 		// functions and byte swapper, the same in every one
 		const auto* live = reinterpret_cast<const std::byte*>(binary.bspData);
@@ -271,13 +271,13 @@ namespace gmx::engine
 		std::memcpy(data + bsp::EntityOverflow, live + bsp::EntityOverflow, bsp::EntityFile - bsp::EntityOverflow);
 
 		// the loader reads each material's $surfaceprop, and the map's own are in its pakfile
-		MountIslandPakfile(map, file);
+		MountBspInsertPakfile(map, file);
 		auto name = std::format("maps/{}.bsp", map);
 		{
 			std::unique_lock lock(state.displacements);
 			auto main = ReadDisplacements();
 			WriteDisplacements({});
-			loading = island.get();
+			loading = bspInsert.get();
 			At<BspFn>(binary.preLoad)(data);
 			At<HelperInitFn>(binary.helperInit)(nullptr, name.c_str());
 			At<LoadFn>(binary.load)(name.c_str(), data);
@@ -293,19 +293,19 @@ namespace gmx::engine
 			}
 			loading = nullptr;
 			auto own = ReadDisplacements();
-			island->displacements_ = {own.count, own.trees, own.bounds, own.treeCount};
+			bspInsert->displacements_ = {own.count, own.trees, own.bounds, own.treeCount};
 			WriteDisplacements(main);
 			if (!loaded)
 				return std::unexpected(std::format("{} has no collision", name));
 		}
-		island->brushCount_ = Get<int>(data, bsp::BrushCount);
+		bspInsert->brushCount_ = Get<int>(data, bsp::BrushCount);
 
 		auto sky = world::StockMapSkyOf(file);
 		if (!sky)
-			Log::Warning("island {}: {}, its sky stays solid", map, sky.error());
-		else if (sky->brushCount != static_cast<std::uint32_t>(island->brushCount_))
-			Log::Warning("island {}: {} has {} brushes, the engine loaded {}, its sky stays solid", map, file.string(),
-				sky->brushCount, island->brushCount_);
+			Log::Warning("insert {}: {}, its sky stays solid", map, sky.error());
+		else if (sky->brushCount != static_cast<std::uint32_t>(bspInsert->brushCount_))
+			Log::Warning("insert {}: {} has {} brushes, the engine loaded {}, its sky stays solid", map, file.string(),
+				sky->brushCount, bspInsert->brushCount_);
 		else
 		{
 			ShellArrays arrays{
@@ -313,21 +313,21 @@ namespace gmx::engine
 				.leafCount = static_cast<std::uint32_t>(Get<int>(data, bsp::LeafCount)),
 				.leafBrushes = Get<const std::uint16_t*>(data, bsp::LeafBrushes),
 				.brushes = Get<std::byte*>(data, bsp::Brushes),
-				.brushCount = static_cast<std::uint32_t>(island->brushCount_),
+				.brushCount = static_cast<std::uint32_t>(bspInsert->brushCount_),
 			};
 			auto opened = OpenShell(arrays, sky->brushes, sky->skybox);
 			if (!opened)
-				Log::Warning("island {}: {}, its sky stays solid", map, opened.error());
+				Log::Warning("insert {}: {}, its sky stays solid", map, opened.error());
 			else
-				Log::Info("island {}: opened its shell, {} sky and 3D skybox brushes and {} leaves", map, opened->brushes,
+				Log::Info("insert {}: opened its shell, {} sky and 3D skybox brushes and {} leaves", map, opened->brushes,
 					opened->leaves);
 		}
-		Log::Info("island {}: collision loaded, {} brushes, {} displacements, {} blocks, {:.1f} MB", map, island->brushCount_,
-			island->displacements_.count, island->memory_.size(), static_cast<double>(island->bytes_) / (1024.0 * 1024.0));
-		return island;
+		Log::Info("insert {}: collision loaded, {} brushes, {} displacements, {} blocks, {:.1f} MB", map, bspInsert->brushCount_,
+			bspInsert->displacements_.count, bspInsert->memory_.size(), static_cast<double>(bspInsert->bytes_) / (1024.0 * 1024.0));
+		return bspInsert;
 	}
 
-	IslandCollision::~IslandCollision()
+	BspInsertCollision::~BspInsertCollision()
 	{
 		if (!bsp_)
 			return;
@@ -356,10 +356,10 @@ namespace gmx::engine
 			At<FreeTreesFn>(binary.freeDispTrees)(displacements_.trees);
 			WriteDisplacements(main);
 		}
-		Log::Info("island {}: collision freed", map_);
+		Log::Info("insert {}: collision freed", map_);
 	}
 
-	void IslandCollision::Trace(const std::byte* ray, int mask, std::byte* trace) const
+	void BspInsertCollision::Trace(const std::byte* ray, int mask, std::byte* trace) const
 	{
 		const auto& state = Current();
 		const auto& binary = state.binary;
@@ -429,7 +429,7 @@ namespace gmx::engine
 		std::memcpy(trace, info + traceinfo::Trace, traceinfo::TraceSize);
 	}
 
-	const std::byte* IslandCollision::WorldCollide() const
+	const std::byte* BspInsertCollision::WorldCollide() const
 	{
 		const auto* data = bsp_.get();
 		const auto* models = Get<const std::byte*>(data, bsp::Models);
@@ -438,7 +438,7 @@ namespace gmx::engine
 		return models + bsp::ModelCollide;
 	}
 
-	int IslandCollision::SurfaceProp(int texdata) const
+	int BspInsertCollision::SurfaceProp(int texdata) const
 	{
 		const auto* data = bsp_.get();
 		const auto* surfaces = Get<const std::byte*>(data, bsp::Surfaces);
@@ -447,7 +447,7 @@ namespace gmx::engine
 		return Get<std::int16_t>(surfaces + static_cast<std::ptrdiff_t>(texdata) * bsp::SurfaceSize, bsp::SurfaceProps);
 	}
 
-	std::vector<HullBrush> IslandCollision::WorldBrushes(int contents) const
+	std::vector<HullBrush> BspInsertCollision::WorldBrushes(int contents) const
 	{
 		const auto* data = bsp_.get();
 		const auto* models = Get<const std::byte*>(data, bsp::Models);
@@ -531,7 +531,7 @@ namespace gmx::engine
 		return found;
 	}
 
-	int IslandCollision::Contents(const math::Vector3f& at) const
+	int BspInsertCollision::Contents(const math::Vector3f& at) const
 	{
 		const auto& binary = Current().binary;
 		auto* data = bsp_.get();
@@ -583,31 +583,31 @@ namespace gmx::engine
 		return contents;
 	}
 
-	std::expected<std::shared_ptr<const world::CollisionPiece>, std::string> IslandPieces::IslandCollision(
-		const world::IslandPlacement& island)
+	std::expected<std::shared_ptr<const world::CollisionPiece>, std::string> BspInsertPieces::BspInsertCollision(
+		const world::BspInsertPlacement& bspInsert)
 	{
-		std::shared_ptr<const engine::IslandCollision> collision;
-		if (auto known = loaded_.find(island.map); known != loaded_.end())
+		std::shared_ptr<const engine::BspInsertCollision> collision;
+		if (auto known = loaded_.find(bspInsert.map); known != loaded_.end())
 		{
 			collision = known->second.collision;
 			known->second.used = ++uses_;
 		}
 		else
 		{
-			auto path = catalog_.PathOf(island.map);
+			auto path = catalog_.PathOf(bspInsert.map);
 			if (!path)
-				return std::unexpected(std::format("{}: {}", island.map, path.error()));
-			auto loaded = engine::IslandCollision::Load(island.map, *path);
+				return std::unexpected(std::format("{}: {}", bspInsert.map, path.error()));
+			auto loaded = engine::BspInsertCollision::Load(bspInsert.map, *path);
 			if (!loaded)
-				return std::unexpected(std::format("{}: {}", island.map, loaded.error()));
+				return std::unexpected(std::format("{}: {}", bspInsert.map, loaded.error()));
 			collision = std::move(*loaded);
-			loaded_.emplace(island.map, Loaded{collision, ++uses_});
+			loaded_.emplace(bspInsert.map, Loaded{collision, ++uses_});
 			Trim();
 		}
-		return std::make_shared<IslandPiece>(std::move(collision), island);
+		return std::make_shared<BspInsertPiece>(std::move(collision), bspInsert);
 	}
 
-	void IslandPieces::Trim()
+	void BspInsertPieces::Trim()
 	{
 		// maps a piece still holds can't go
 		auto idle = [](const Loaded& loaded) { return loaded.collision.use_count() == 1; };
@@ -629,7 +629,7 @@ namespace gmx::engine
 		}
 	}
 
-	std::expected<void, std::string> InstallIslandCollision(const CollisionBinary& binary)
+	std::expected<void, std::string> InstallBspInsertCollision(const CollisionBinary& binary)
 	{
 		auto& state = Current();
 		state.binary = binary;

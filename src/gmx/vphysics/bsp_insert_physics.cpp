@@ -1,16 +1,16 @@
-#include "gmx/vphysics/island_physics.h"
+#include "gmx/vphysics/bsp_insert_physics.h"
 
 #include "gmx/engine/chunk_streaming.h"
 #include "gmx/engine/double_queries.h"
-#include "gmx/engine/island_collision.h"
+#include "gmx/engine/bsp_insert_collision.h"
 #include "gmx/log.h"
 #include "gmx/vphysics/constraint_frames.h"
 #include "gmx/vphysics/physics_object_double.h"
 #include "gmx/vphysics/static_objects.h"
 #include "gmx/vphysics/vphysics_patch.h"
 #include "gmx/world/displacement_grid.h"
-#include "gmx/world/island_generators.h"
-#include "gmx/world/island_mesh.h"
+#include "gmx/world/bsp_insert_generators.h"
+#include "gmx/world/bsp_insert_mesh.h"
 
 #include "gmxbsplib.h"
 
@@ -123,7 +123,7 @@ namespace gmx::vphysics
 			unsigned contents = 0;
 		};
 
-		/// An island map's world solids rebuilt from its brushes, by solid index, and its displacements, shared by its
+		/// A BSP-insert map's world solids rebuilt from its brushes, by solid index, and its displacements, shared by its
 		/// placements
 		class Hulls
 		{
@@ -148,13 +148,13 @@ namespace gmx::vphysics
 
 		struct CachedHulls
 		{
-			std::weak_ptr<const engine::IslandCollision> island;
+			std::weak_ptr<const engine::BspInsertCollision> bspInsert;
 			std::shared_ptr<Hulls> hulls;
 		};
 
 		struct Bodies
 		{
-			/// Keeps the island's collision, which the objects are made from
+			/// Keeps the BSP-insert's collision, which the objects are made from
 			std::shared_ptr<const world::CollisionPiece> piece;
 			std::shared_ptr<Hulls> hulls;
 			std::vector<void*> objects;
@@ -165,7 +165,7 @@ namespace gmx::vphysics
 
 		/// vphysics' one table from a triangle's material number to a surface (CIVPMaterialManager's prop map), which
 		/// PhysCreateWorld_Shared fills from the main map's "materialtable" (client.dll 0x1802af67f in 2026.09.17): what
-		/// the map uses, the rest 0. The map's numbers stay; each island surface takes a free one
+		/// the map uses, the rest 0. The map's numbers stay; each BSP-insert surface takes a free one
 		struct MaterialSlots
 		{
 			MaterialTable surfaces{};
@@ -179,8 +179,8 @@ namespace gmx::vphysics
 			void* worldEntity = nullptr;
 			std::optional<MaterialSlots> slots;
 			std::map<const world::CollisionPiece*, Bodies> bodies;
-			/// Kept as long as the island's collision is, so a map that comes back into range doesn't rebuild them
-			std::map<const engine::IslandCollision*, CachedHulls> hulls;
+			/// Kept as long as the BSP-insert's collision is, so a map that comes back into range doesn't rebuild them
+			std::map<const engine::BspInsertCollision*, CachedHulls> hulls;
 			/// Destroyed, but kept until the environment's dead objects no longer use their collides
 			std::vector<Bodies> retired;
 		};
@@ -271,12 +271,12 @@ namespace gmx::vphysics
 		}
 
 		/// ConvertWorldBrushesToPhysCollide: a hull per brush with the contents, from its planes, the brush's index as its
-		/// game data. Sky and 3D skybox brushes are empty in the island's collision, so they're left out
-		void* BuildSolid(void* collision, const engine::IslandCollision& island, int contents, void* shipped,
+		/// game data. Sky and 3D skybox brushes are empty in the BSP-insert's collision, so they're left out
+		void* BuildSolid(void* collision, const engine::BspInsertCollision& bspInsert, int contents, void* shipped,
 			const std::function<int(int)>& remap, int& hullCount, int& unmatched)
 		{
 			std::vector<void*> convexes;
-			for (auto& brush : island.WorldBrushes(contents))
+			for (auto& brush : bspInsert.WorldBrushes(contents))
 			{
 				auto* convex = Virtual<void* (*)(void*, float*, int, float)>(collision, ConvexFromPlanesSlot)(collision,
 					brush.planes.data(), static_cast<int>(brush.planes.size() / 4), HullMerge);
@@ -299,15 +299,15 @@ namespace gmx::vphysics
 
 		/// The map's displacements as triangle soups, with the triangles CM_CreateDispPhysCollide gives each, grouped by
 		/// surface and contents. Those of the 3D skybox and those flagged without physics are left out
-		std::vector<DisplacementSolid> BuildDisplacements(void* collision, void* surfaceProps, const engine::IslandCollision& island,
+		std::vector<DisplacementSolid> BuildDisplacements(void* collision, void* surfaceProps, const engine::BspInsertCollision& bspInsert,
 			int& triangleCount)
 		{
 			triangleCount = 0;
 			gmxbsp::Map map;
 			std::string error;
-			if (!gmxbsp::Load(island.File().string().c_str(), map, &error, {.skipUnwidened = true}))
+			if (!gmxbsp::Load(bspInsert.File().string().c_str(), map, &error, {.skipUnwidened = true}))
 			{
-				Log::Warning("island {}: no displacement physics: {}", island.Map(), error);
+				Log::Warning("insert {}: no displacement physics: {}", bspInsert.Map(), error);
 				return {};
 			}
 			if (map.dispInfo.empty() || map.models.empty())
@@ -331,7 +331,7 @@ namespace gmx::vphysics
 					continue;
 				int prop = -1;
 				if (face.texinfo >= 0 && static_cast<std::size_t>(face.texinfo) < map.texinfo.size())
-					prop = island.SurfaceProp(map.texinfo[static_cast<std::size_t>(face.texinfo)].texdata);
+					prop = bspInsert.SurfaceProp(map.texinfo[static_cast<std::size_t>(face.texinfo)].texdata);
 				if (prop < 0 || prop >= propCount)
 					prop = 0;
 				auto contents = static_cast<unsigned>(map.dispInfo[static_cast<std::size_t>(face.dispinfo)].contents);
@@ -379,7 +379,7 @@ namespace gmx::vphysics
 				}
 			}
 			for (const auto& solid : solids)
-				Log::Info("island {}: displacements with surface {}, contents {:#x}", island.Map(),
+				Log::Info("insert {}: displacements with surface {}, contents {:#x}", bspInsert.Map(),
 					Virtual<const char* (*)(void*, int)>(surfaceProps, GetPropNameSlot)(surfaceProps, solid.surfaceProp), solid.contents);
 			return solids;
 		}
@@ -479,19 +479,19 @@ namespace gmx::vphysics
 			}
 			if (!slots.warned)
 			{
-				Log::Warning("island physics: all {} material numbers are taken; more surfaces fall back to their object's",
+				Log::Warning("insert physics: all {} material numbers are taken; more surfaces fall back to their object's",
 					MaterialSlotCount - 1);
 				slots.warned = true;
 			}
 			return 0;
 		}
 
-		/// The island map's solids rebuilt without its sky and 3D skybox, once for all its placements. Their triangles'
-		/// materials are renumbered from the island's table to the shared one
-		std::shared_ptr<Hulls> HullsOf(State& state, const engine::IslandCollision& island, std::span<const SolidBlock> blocks,
+		/// The BSP-insert map's solids rebuilt without its sky and 3D skybox, once for all its placements. Their triangles'
+		/// materials are renumbered from the BSP-insert's table to the shared one
+		std::shared_ptr<Hulls> HullsOf(State& state, const engine::BspInsertCollision& bspInsert, std::span<const SolidBlock> blocks,
 			void* const* shipped, int solidCount, const MaterialTable& materials)
 		{
-			if (auto known = state.hulls.find(&island); known != state.hulls.end() && !known->second.island.expired())
+			if (auto known = state.hulls.find(&bspInsert); known != state.hulls.end() && !known->second.bspInsert.expired())
 				return known->second.hulls;
 			auto* collision = PhysicsInterfaces().collision;
 			if (!state.slots)
@@ -511,7 +511,7 @@ namespace gmx::vphysics
 				if (block.index < 0 || block.index >= solidCount)
 					continue;
 				int count = 0;
-				if (auto* collide = BuildSolid(collision, island, static_cast<int>(block.contents), shipped[block.index], remap, count,
+				if (auto* collide = BuildSolid(collision, bspInsert, static_cast<int>(block.contents), shipped[block.index], remap, count,
 						unmatched))
 					hulls->solids.emplace(block.index, collide);
 				built += count;
@@ -522,19 +522,19 @@ namespace gmx::vphysics
 				}
 			}
 			int triangles = 0;
-			hulls->displacements = BuildDisplacements(collision, PhysicsInterfaces().surfaceProps, island, triangles);
+			hulls->displacements = BuildDisplacements(collision, PhysicsInterfaces().surfaceProps, bspInsert, triangles);
 			auto took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-			Log::Info("island {}: {} hulls in {} solids rebuilt from its brushes, {} displacement triangles in {} solids, in {:.0f} ms;"
-				" the map's own have {} hulls ({} of ours not in them)", island.Map(), built, hulls->solids.size(), triangles,
+			Log::Info("insert {}: {} hulls in {} solids rebuilt from its brushes, {} displacement triangles in {} solids, in {:.0f} ms;"
+				" the map's own have {} hulls ({} of ours not in them)", bspInsert.Map(), built, hulls->solids.size(), triangles,
 				hulls->displacements.size(), took, stock, unmatched);
-			state.hulls[&island] = {island.weak_from_this(), hulls};
+			state.hulls[&bspInsert] = {bspInsert.weak_from_this(), hulls};
 			return hulls;
 		}
 
-		Bodies Make(State& state, const std::shared_ptr<const world::CollisionPiece>& piece, const engine::IslandPiece& island)
+		Bodies Make(State& state, const std::shared_ptr<const world::CollisionPiece>& piece, const engine::BspInsertPiece& bspInsert)
 		{
 			Bodies bodies{piece, nullptr, {}, {}, {}};
-			const auto* collide = island.Collision().WorldCollide();
+			const auto* collide = bspInsert.Collision().WorldCollide();
 			if (!collide)
 				return bodies;
 			auto solidCount = Get<std::uint16_t>(collide, 0) & 0x7fff;
@@ -549,12 +549,12 @@ namespace gmx::vphysics
 			std::vector<FluidBlock> fluidBlocks;
 			MaterialTable materials;
 			ParseBlocks(interfaces.collision, keyValues, solidBlocks, fluidBlocks, materials);
-			bodies.hulls = HullsOf(state, island.Collision(), solidBlocks, solids, solidCount, materials);
+			bodies.hulls = HullsOf(state, bspInsert.Collision(), solidBlocks, solids, solidCount, materials);
 
 			// a client's physics is in its frame, and moves with it
-			auto origin = island.Origin() - engine::ClientFrame().value_or(math::Vector3d{});
+			auto origin = bspInsert.Origin() - engine::ClientFrame().value_or(math::Vector3d{});
 			Vector3f position{static_cast<float>(origin.x), static_cast<float>(origin.y), static_cast<float>(origin.z)};
-			Vector3f angles{0.0f, 90.0f * static_cast<float>(island.QuarterTurns()), 0.0f};
+			Vector3f angles{0.0f, 90.0f * static_cast<float>(bspInsert.QuarterTurns()), 0.0f};
 			auto surface = [&](const char* name) {
 				return Virtual<GetSurfaceIndexFn>(interfaces.surfaceProps, GetSurfaceIndexSlot)(interfaces.surfaceProps, name);
 			};
@@ -586,12 +586,12 @@ namespace gmx::vphysics
 				auto rebuilt = bodies.hulls->solids.find(block.index);
 				if (rebuilt == bodies.hulls->solids.end())
 					continue;
-				if (auto* object = make(rebuilt->second, world, "gmx island"))
+				if (auto* object = make(rebuilt->second, world, "gmx insert"))
 					Virtual<SetContentsFn>(object, SetContentsSlot)(object, block.contents);
 			}
 			for (const auto& displacement : bodies.hulls->displacements)
 			{
-				if (auto* object = make(displacement.collide, displacement.surfaceProp, "gmx island displacement"))
+				if (auto* object = make(displacement.collide, displacement.surfaceProp, "gmx insert displacement"))
 					Virtual<SetContentsFn>(object, SetContentsSlot)(object, displacement.contents);
 			}
 			for (auto& fluid : fluidBlocks)
@@ -599,7 +599,7 @@ namespace gmx::vphysics
 				auto index = Get<int>(fluid.data, 0);
 				if (index <= 0 || index >= solidCount)
 					continue;
-				auto* object = make(solids[index], surface(reinterpret_cast<const char*>(fluid.data + FluidSurfaceProp)), "gmx island fluid");
+				auto* object = make(solids[index], surface(reinterpret_cast<const char*>(fluid.data + FluidSurfaceProp)), "gmx insert fluid");
 				if (!object)
 					continue;
 				// the controller takes its plane in world space, as the object is now
@@ -607,7 +607,7 @@ namespace gmx::vphysics
 				float current[3];
 				std::memcpy(plane, fluid.data + FluidPlane, sizeof(plane));
 				std::memcpy(current, fluid.data + FluidCurrent, sizeof(current));
-				auto turns = island.QuarterTurns();
+				auto turns = bspInsert.QuarterTurns();
 				auto normal = world::QuarterTurned({plane[0], plane[1], plane[2]}, turns);
 				auto velocity = world::QuarterTurned({current[0], current[1], current[2]}, turns);
 				float worldPlane[4] = {static_cast<float>(normal.x), static_cast<float>(normal.y), static_cast<float>(normal.z),
@@ -623,7 +623,7 @@ namespace gmx::vphysics
 		}
 	}
 
-	void UpdateIslandPhysics()
+	void UpdateBspInsertPhysics()
 	{
 		auto& state = Current();
 		const auto& interfaces = PhysicsInterfaces();
@@ -643,7 +643,7 @@ namespace gmx::vphysics
 		if (!environment)
 			return;
 
-		std::erase_if(state.hulls, [](const auto& entry) { return entry.second.island.expired(); });
+		std::erase_if(state.hulls, [](const auto& entry) { return entry.second.bspInsert.expired(); });
 		// with the delete queue on (the server's), a destroyed object stays in the world until the queue is cleaned up
 		std::erase_if(state.retired, [&](const Bodies& bodies) {
 			return std::ranges::none_of(bodies.collides, [&](void* collide) {
@@ -657,7 +657,7 @@ namespace gmx::vphysics
 		{
 			for (const auto& piece : chunks->pieces)
 			{
-				if (dynamic_cast<const engine::IslandPiece*>(piece.get()))
+				if (dynamic_cast<const engine::BspInsertPiece*>(piece.get()))
 					wanted.emplace(piece.get(), piece);
 			}
 		}
@@ -687,10 +687,10 @@ namespace gmx::vphysics
 		{
 			if (state.bodies.contains(key))
 				continue;
-			const auto& island = static_cast<const engine::IslandPiece&>(*piece);
-			auto bodies = Make(state, piece, island);
-			Log::Info("island {}: {} static objects and {} fluids at {} {} {}", island.Collision().Map(), bodies.objects.size(),
-				bodies.fluids.size(), island.Origin().x, island.Origin().y, island.Origin().z);
+			const auto& bspInsert = static_cast<const engine::BspInsertPiece&>(*piece);
+			auto bodies = Make(state, piece, bspInsert);
+			Log::Info("insert {}: {} static objects and {} fluids at {} {} {}", bspInsert.Collision().Map(), bodies.objects.size(),
+				bodies.fluids.size(), bspInsert.Origin().x, bspInsert.Origin().y, bspInsert.Origin().z);
 			state.bodies.emplace(key, std::move(bodies));
 		}
 	}

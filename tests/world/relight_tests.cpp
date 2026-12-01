@@ -84,7 +84,7 @@ namespace
 		return map;
 	}
 
-	math::Vector3f Texel(const std::vector<LightmapPage>& pages, const IslandMesh& mesh, int x, int y)
+	math::Vector3f Texel(const std::vector<LightmapPage>& pages, const BspInsertMesh& mesh, int x, int y)
 	{
 		const auto& lightmap = mesh.lightmaps.at(0);
 		const auto& page = pages.at(static_cast<std::size_t>(lightmap.page));
@@ -149,10 +149,10 @@ namespace
 TEST(Relight, OpenFaceSeesAllOfTheSunAndSky)
 {
 	auto map = OneFace();
-	auto mesh = BuildIslandMesh(map);
+	auto mesh = BuildBspInsertMesh(map);
 	ASSERT_TRUE(mesh) << mesh.error();
 	ASSERT_EQ(mesh->lightmaps.size(), 1u);
-	IslandRelighter relighter(map, *mesh, false);
+	BspInsertRelighter relighter(map, *mesh, false);
 	EXPECT_EQ(relighter.Luxels(), 81u);
 	std::atomic<bool> stop{false};
 
@@ -183,9 +183,9 @@ TEST(Relight, LuxelsAreWhereTheLightmapVectorsPutThem)
 	light.type = EmitPoint;
 	light.quadraticAttn = 1.0f;
 	map.worldLights.push_back(light);
-	auto mesh = BuildIslandMesh(map);
+	auto mesh = BuildBspInsertMesh(map);
 	ASSERT_TRUE(mesh) << mesh.error();
-	IslandRelighter relighter(map, *mesh, false);
+	BspInsertRelighter relighter(map, *mesh, false);
 	std::atomic<bool> stop{false};
 	auto lit = relighter.Light(SkyLight{.direction = {0, 0, -1}}, CoarseRelight, 1, stop);
 	ASSERT_TRUE(lit);
@@ -220,14 +220,14 @@ TEST(Relight, BigCityLikeVrad)
 	gmxbsp::Map map;
 	std::string error;
 	ASSERT_TRUE(gmxbsp::Load(path->string().c_str(), map, &error, {.skipUnwidened = true})) << error;
-	auto mesh = BuildIslandMesh(map, {.hdr = false, .splitClusters = false});
+	auto mesh = BuildBspInsertMesh(map, {.hdr = false, .splitClusters = false});
 	ASSERT_TRUE(mesh) << mesh.error();
 	auto entities = ParseKeyValueBlocks(std::string_view(reinterpret_cast<const char*>(map.stock[0].data.data()), map.stock[0].data.size()));
 	auto sky = SkyLightOf(entities, false);
 	ASSERT_TRUE(sky);
 
 	// relit with its own sun and sky, against vrad's bake, on the luxels vrad lit
-	IslandRelighter relighter(map, *mesh, false);
+	BspInsertRelighter relighter(map, *mesh, false);
 	std::atomic<bool> stop{false};
 	auto threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
 	auto lit = relighter.Light(*sky, {1, 16, 8}, threads, stop);
@@ -282,13 +282,13 @@ TEST(Relight, ConstructLikeVrad)
 	gmxbsp::Map map;
 	std::string error;
 	ASSERT_TRUE(gmxbsp::Load(path->string().c_str(), map, &error, {.skipUnwidened = true})) << error;
-	auto mesh = BuildIslandMesh(map, {.hdr = false, .splitClusters = false});
+	auto mesh = BuildBspInsertMesh(map, {.hdr = false, .splitClusters = false});
 	ASSERT_TRUE(mesh) << mesh.error();
 	auto entities = ParseKeyValueBlocks(std::string_view(reinterpret_cast<const char*>(map.stock[0].data.data()), map.stock[0].data.size()));
 	auto sky = SkyLightOf(entities, false);
 	ASSERT_TRUE(sky);
 
-	IslandRelighter relighter(map, *mesh, false);
+	BspInsertRelighter relighter(map, *mesh, false);
 	std::atomic<bool> stop{false};
 	auto threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
 	auto lit = relighter.Light(*sky, {1, 16, 8}, threads, stop);
@@ -302,9 +302,9 @@ TEST(Relight, ConstructLikeVrad)
 TEST(Relight, ProbesSeeTheSkyAboveAndTheFaceBelow)
 {
 	auto map = OneFace();
-	auto mesh = BuildIslandMesh(map);
+	auto mesh = BuildBspInsertMesh(map);
 	ASSERT_TRUE(mesh) << mesh.error();
-	IslandRelighter relighter(map, *mesh, false);
+	BspInsertRelighter relighter(map, *mesh, false);
 	std::atomic<bool> stop{false};
 	SkyLight sky;
 	sky.direction = {0, 0, -1};

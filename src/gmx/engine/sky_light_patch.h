@@ -4,7 +4,7 @@
 
 // The engine lights a model with the sun only if a trace from the model towards the sun hits a sky surface
 // (LightIntensityAndDirectionAtPoint and LightIntensityAndDirectionInBox, emit_skylight). A GMX map's sky brushes
-// are gone from collision (engine/island_shell.h), so there that trace finds nothing and every model is in shadow.
+// are gone from collision (engine/bsp_insert_shell.h), so there that trace finds nothing and every model is in shadow.
 // On a GMX map, a sun trace that hits nothing has reached the open sky
 
 namespace gmx::engine
