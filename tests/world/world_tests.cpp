@@ -38,10 +38,6 @@ namespace
 }
 )";
 
-	FlatGround Flat(double height)
-	{
-		return FlatGround(GroundSurface{height, "gm_construct/flatgrass"});
-	}
 }
 
 TEST(KeyValueText, ReadsBlocksInOrder)
@@ -70,46 +66,6 @@ TEST(TextureAxis, ParsesHammersForm)
 	EXPECT_DOUBLE_EQ(axis->At({128.0, 0.0, 0.0}), 0.7071 * 128.0 / 0.25 + 256.0);
 	EXPECT_FALSE(TextureAxis::Parse("[1 0 0] 0.25"));
 	EXPECT_FALSE(TextureAxis::Parse("[1 0 0 0] 0"));
-}
-
-TEST(FlatGround, FallingBoxStopsShortOfTheGround)
-{
-	auto ground = Flat(-12800.0);
-	// a player's hull, 36 units half height, dropping 100 units onto the ground from 64 above
-	auto hit = ground.Trace({0.0, 0.0, -12800.0 + 36.0 + 64.0}, {0.0, 0.0, -100.0}, {16.0, 16.0, 36.0});
-	EXPECT_FALSE(hit.startSolid);
-	EXPECT_NEAR(hit.fraction, (64.0 - 0.03125) / 100.0, 1e-12);
-	EXPECT_EQ(hit.normal, (math::Vector3d{0.0, 0.0, 1.0}));
-	EXPECT_EQ(hit.distance, -12800.0);
-}
-
-TEST(FlatGround, SameFarOut)
-{
-	auto ground = Flat(-12800.0);
-	auto near = ground.Trace({0.0, 0.0, -12700.0}, {0.0, 0.0, -200.0}, {});
-	auto far = ground.Trace({8589934592.0, -4294967296.0, -12700.0}, {0.0, 0.0, -200.0}, {});
-	EXPECT_EQ(near.fraction, far.fraction);
-}
-
-TEST(FlatGround, ParallelAndRisingTracesMiss)
-{
-	auto ground = Flat(0.0);
-	EXPECT_EQ(ground.Trace({0.0, 0.0, 10.0}, {500.0, 0.0, 0.0}, {16.0, 16.0, 0.0}).fraction, 1.0);
-	EXPECT_EQ(ground.Trace({0.0, 0.0, 10.0}, {0.0, 0.0, 50.0}, {}).fraction, 1.0);
-}
-
-TEST(FlatGround, InsideIsSolid)
-{
-	auto ground = Flat(0.0);
-	auto buried = ground.Trace({0.0, 0.0, -5.0}, {0.0, 0.0, -10.0}, {});
-	EXPECT_TRUE(buried.startSolid);
-	EXPECT_TRUE(buried.allSolid);
-	EXPECT_EQ(buried.fraction, 0.0);
-	auto leaving = ground.Trace({0.0, 0.0, -5.0}, {0.0, 0.0, 20.0}, {});
-	EXPECT_TRUE(leaving.startSolid);
-	EXPECT_FALSE(leaving.allSolid);
-	EXPECT_TRUE(ground.Solid({0.0, 0.0, -0.5}));
-	EXPECT_FALSE(ground.Solid({0.0, 0.0, 0.5}));
 }
 
 TEST(SkyLight, OpenGroundMatchesWhatVradBaked)
@@ -146,11 +102,24 @@ TEST(World, FlatWorldFromItsLump)
 	ASSERT_EQ((*world)->layers.size(), 1u);
 	EXPECT_EQ((*world)->layers[0].name, "layer1");
 	EXPECT_EQ((*world)->chunkSize, 8192.0);
-	ASSERT_TRUE((*world)->ground);
-	auto surface = (*world)->ground->SurfaceIn({-1.0, -1.0, -20000.0}, {1.0, 1.0, 0.0});
-	ASSERT_TRUE(surface);
-	EXPECT_EQ(surface->height, -12800.0);
-	EXPECT_EQ(surface->u.shift, 256.0);
+	// the ground's top, in grass, at its height
+	ChunkRequest request;
+	request.bounds = {{0.0, 0.0, -16384.0}, {8192.0, 8192.0, -8192.0}};
+	ChunkContent content;
+	(*world)->layers[0].generator->Generate(request, {}, {}, content);
+	ASSERT_EQ(content.brushes.size(), 1u);
+	bool top = false;
+	for (const auto& side : content.brushes[0].sides)
+	{
+		if (side.normal.z == 1.0)
+		{
+			top = true;
+			EXPECT_EQ(side.distance, -12800.0);
+			EXPECT_EQ(side.material, "gm_construct/flatgrass");
+			EXPECT_EQ(side.u.shift, 256.0);
+		}
+	}
+	EXPECT_TRUE(top);
 	EXPECT_TRUE((*world)->skyHdr);
 }
 
@@ -174,7 +143,6 @@ TEST(World, BrushworkIsTheFirstLayerAndClearsNoGround)
 	ASSERT_TRUE(world) << world.error();
 	ASSERT_EQ((*world)->layers.size(), 2u);
 	EXPECT_EQ((*world)->layers[0].name, "brushwork");
-	EXPECT_EQ((*world)->groundLayer, 1u);
 
 	ChunkRequest request;
 	request.bounds = {{-500.0, -500.0, -13000.0}, {500.0, 500.0, -12000.0}};
@@ -182,7 +150,9 @@ TEST(World, BrushworkIsTheFirstLayerAndClearsNoGround)
 	(*world)->layers[0].generator->Generate(request, {}, {}, content);
 	ASSERT_EQ(content.bspInserts.size(), 1u);
 	EXPECT_EQ(content.bspInserts[0].map, "gmx_test.brushwork");
-	EXPECT_FALSE(GroundCleared(**world, {0.0, 0.0, -12800.0}));
+	std::vector<Stamp> stamps;
+	(*world)->layers[0].generator->StampsIn(request, stamps);
+	EXPECT_TRUE(stamps.empty());
 }
 
 TEST(World, UnknownGeneratorIsRefused)

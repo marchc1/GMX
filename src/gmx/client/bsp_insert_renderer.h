@@ -19,8 +19,8 @@ namespace gmx::world
 // material and lightmap page, with lightmap pages GMX makes from the map's baked lighting through the material system
 // (bound as the user lightmap). Every placement draws them at its origin. A map's meshes are made the first time one of
 // its BSP-inserts is drawn, near or far, and kept while any of them is. Its pakfile is mounted for its materials.
-// Generated content is drawn the same way: the faces of loaded chunks' brushes, a mesh per near cell of chunks, and past
-// them coarse far cells out to the world's far range, generated at a lower detail with the loaded chunks cut out.
+// A loaded chunk's generated content is a BSP-insert of its own, drawn the same way. Past the loaded chunks, coarse far
+// cells out to the world's far range are generated at a lower detail, with the loaded chunks cut out.
 // BSP-inserts in far cells are drawn from far away: their opaque faces merged into a few meshes, coloured per vertex with
 // each texture's average colour in the baked light.
 // Placements and batches outside the view's frustum are skipped. No vis. Opaque placements are drawn nearest first, the

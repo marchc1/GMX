@@ -48,6 +48,7 @@ namespace gmx::engine
 			std::mutex mutex;
 			std::vector<std::filesystem::path> mapFolders;
 			std::map<const void*, Viewer> viewers;
+			std::map<const void*, Viewer> colliders;
 
 			// main thread
 			std::shared_ptr<const world::World> world;
@@ -83,17 +84,28 @@ namespace gmx::engine
 		state.viewers[viewer] = {position, Clock::now()};
 	}
 
+	void SetCollider(const void* collider, const math::Vector3d& position)
+	{
+		auto& state = Current();
+		std::scoped_lock lock(state.mutex);
+		state.colliders[collider] = {position, Clock::now()};
+	}
+
 	void UpdateChunks()
 	{
 		auto& state = Current();
 		std::vector<math::Vector3d> viewers;
+		std::vector<math::Vector3d> colliders;
 		std::vector<std::filesystem::path> folders;
 		{
 			std::scoped_lock lock(state.mutex);
 			auto now = Clock::now();
 			std::erase_if(state.viewers, [&](const auto& entry) { return now - entry.second.seen > ViewerTimeout; });
+			std::erase_if(state.colliders, [&](const auto& entry) { return now - entry.second.seen > ViewerTimeout; });
 			for (const auto& [key, viewer] : state.viewers)
 				viewers.push_back(viewer.position);
+			for (const auto& [key, collider] : state.colliders)
+				colliders.push_back(collider.position);
 			folders = state.mapFolders;
 		}
 
@@ -117,7 +129,7 @@ namespace gmx::engine
 		if (!state.table || MapLoading())
 			return;
 
-		state.table->Update(viewers, world->range, world->chunkSize);
+		state.table->Update(viewers, world->range, world->chunkSize, colliders, world->chunkSize);
 		for (const auto& [id, why] : state.table->Failures())
 		{
 			if (state.reported.insert(id).second)

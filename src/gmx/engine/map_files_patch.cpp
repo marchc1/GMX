@@ -336,6 +336,25 @@ namespace gmx::engine
 		return (folders.empty() ? std::filesystem::path{} : folders.front()) / "cache" / "gmx";
 	}
 
+	namespace
+	{
+		void* GameFileSystem()
+		{
+			using CreateInterfaceFn = void* (*)(const char* name, int* code);
+			auto module = platform::FindLoadedModule("filesystem_stdio.dll");
+			auto create = module ? reinterpret_cast<CreateInterfaceFn>(platform::FindExport(*module, "CreateInterface")) : nullptr;
+			return create ? create(FileSystemVersion, nullptr) : nullptr;
+		}
+	}
+
+	std::optional<std::filesystem::path> GameCacheFolder()
+	{
+		auto* fileSystem = GameFileSystem();
+		if (!fileSystem)
+			return std::nullopt;
+		return CacheFolder(fileSystem);
+	}
+
 	void MountBspInsertPakfile(const std::string& map, const std::filesystem::path& file)
 	{
 		static std::mutex mutex;
@@ -344,10 +363,7 @@ namespace gmx::engine
 		if (!mounted.insert(map).second)
 			return;
 
-		using CreateInterfaceFn = void* (*)(const char* name, int* code);
-		auto module = platform::FindLoadedModule("filesystem_stdio.dll");
-		auto create = module ? reinterpret_cast<CreateInterfaceFn>(platform::FindExport(*module, "CreateInterface")) : nullptr;
-		auto* fileSystem = create ? create(FileSystemVersion, nullptr) : nullptr;
+		auto* fileSystem = GameFileSystem();
 		if (!fileSystem)
 		{
 			Log::Warning("insert {}: no file system for its pakfile", map);

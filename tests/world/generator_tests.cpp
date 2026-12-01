@@ -306,7 +306,6 @@ TEST(WorldLayers, ACityGridOnFlatGround)
 	EXPECT_EQ((*world)->chunkSize, 4096.0);
 	ASSERT_EQ((*world)->layers.size(), 2u);
 	EXPECT_EQ((*world)->layers[1].reads, (std::vector<std::size_t>{0}));
-	ASSERT_TRUE((*world)->ground);
 
 	partition::Bounds second{City.min + math::Vector3d{30000.0, 0.0, 0.0}, City.max + math::Vector3d{30000.0, 0.0, 0.0}};
 	auto noGroundInCities = [&](const GeneratedChunk& chunk) {
@@ -334,12 +333,6 @@ TEST(WorldLayers, ACityGridOnFlatGround)
 	EXPECT_TRUE(top);
 	EXPECT_EQ(OccupancyOf(**world, {{14000.0, 0.0, 100.0}, {14100.0, 100.0, 200.0}}), Occupancy::Empty);
 
-	// what answers ground queries outside chunks sees the same holes
-	EXPECT_TRUE(GroundCleared(**world, {0.0, 0.0, -11000.0}));
-	EXPECT_FALSE(GroundCleared(**world, {14000.0, 0.0, -11000.0}));
-	EXPECT_FALSE(GroundCleared(**world, {0.0, 0.0, -14000.0}));
-	auto holes = GroundHoles(**world, {{10000.0, -100.0, -12000.0}, {20000.0, 100.0, -11000.0}});
-	EXPECT_EQ(holes.size(), 2u);
 }
 
 TEST(WorldLayers, BspInsertEntitiesAreLayers)
@@ -348,7 +341,6 @@ TEST(WorldLayers, BspInsertEntitiesAreLayers)
 						   "{\n\"classname\" \"gmx_island\"\n\"map\" \"gm_bigcity\"\n\"origin\" \"50000 0 0\"\n\"name\" \"east\"\n}\n");
 	ASSERT_TRUE(world) << world.error();
 	ASSERT_EQ((*world)->layers.size(), 1u);
-	EXPECT_FALSE((*world)->ground);
 	auto chunk = GenerateChunk(**world, ChunkAt({50000.0, 0.0, 0.0}, 8192.0));
 	ASSERT_EQ(chunk.layers[0].bspInserts.size(), 1u);
 	EXPECT_EQ(chunk.layers[0].bspInserts[0].id, "east");

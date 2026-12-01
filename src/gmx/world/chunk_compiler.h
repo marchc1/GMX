@@ -1,0 +1,33 @@
+#pragma once
+
+#include "gmx/world/generator.h"
+#include "gmx/world/sky_light.h"
+
+#include <cstdint>
+#include <expected>
+#include <span>
+#include <string>
+#include <vector>
+
+// A chunk's generated brushes as a stock BSP, so it loads as a BSP-insert like any map: collision, physics, drawing
+// and lighting. In the chunk's own coordinates, from origin. vbsp's work cut down to what generated content needs:
+// no CSG (brushes are kept as they come), one leaf holding every brush and face, one cluster that sees itself, faces
+// from the brushes' drawn sides with lightmaps of open ground light under sky, and the leaf's ambient the same.
+// Brushes get axial bevels, not vbsp's edge bevels
+
+namespace gmx::world
+{
+	struct CompiledChunk
+	{
+		std::vector<std::uint8_t> bsp;
+		/// FNV-1a 64 of bsp, for naming it
+		std::uint64_t hash = 0;
+	};
+
+	/// World units a luxel covers on generated faces
+	inline constexpr double GeneratedLuxelSize = 128.0;
+
+	/// Without sky, faces and ambient are fully lit
+	std::expected<CompiledChunk, std::string> CompileChunk(std::span<const Brush> brushes, const math::Vector3d& origin,
+		const SkyLight* sky);
+}

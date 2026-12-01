@@ -14,7 +14,7 @@
 #include "gmx/server/datadesc.h"
 #include "gmx/server/entities.h"
 #include "gmx/server/entity_frame.h"
-#include "gmx/server/ground_physics.h"
+#include "gmx/server/collider_chunks.h"
 #include "gmx/server/server_binary.h"
 #include "gmx/mirror/mirror.h"
 #include "gmx/vphysics/constraint_frames.h"
@@ -402,9 +402,9 @@ namespace gmx::server
 			auto& state = Current();
 			state.originalGameFrame(gameDll, simulating);
 			SetViewers(state);
+			UpdateColliderChunks();
 			engine::UpdateChunks();
 			vphysics::UpdateBspInsertPhysics();
-			UpdateGroundPhysics();
 			if (!state.tracing)
 				return;
 

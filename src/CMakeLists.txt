@@ -65,7 +65,7 @@ add_library(gmx STATIC
 	gmx/server/entities_patch.cpp
 	gmx/server/entity_frame.cpp
 	gmx/server/frame_arguments.cpp
-	gmx/server/ground_physics.cpp
+	gmx/server/collider_chunks.cpp
 	gmx/server/lua_doubles_patch.cpp
 	gmx/server/lua_entity_functions.cpp
 	gmx/server/lua_frame_functions.cpp
@@ -113,6 +113,7 @@ add_library(gmx STATIC
 	gmx/world/bsp_insert_catalog.cpp
 	gmx/world/bsp_insert_generators.cpp
 	gmx/world/bsp_insert_mesh.cpp
+	gmx/world/chunk_compiler.cpp
 	gmx/world/keyvalue_text.cpp
 	gmx/world/model_lighting.cpp
 	gmx/world/pakfile.cpp

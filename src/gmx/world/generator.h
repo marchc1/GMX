@@ -128,9 +128,5 @@ namespace gmx::world
 		/// stamps are the other layers' that touch the chunk
 		virtual void Generate(const ChunkRequest& request, std::span<const Stamp> stamps, const LayerReads& reads,
 			ChunkContent& content) const = 0;
-
-		/// Ground queries straight from the generator, for the engine systems chunks don't reach: world traces, point
-		/// contents, ground physics and the drawn ground
-		virtual const Ground* AsGround() const { return nullptr; }
 	};
 }

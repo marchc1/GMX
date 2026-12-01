@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <iterator>
 #include <unordered_set>
 
@@ -31,9 +32,10 @@ namespace gmx::world
 		auto chunk = std::make_shared<LoadedChunk>();
 		chunk->key = key;
 		chunk->level = LoadLevel::Full;
+		std::vector<Brush> brushes;
 		for (auto& layer : generated.layers)
 		{
-			std::ranges::move(layer.brushes, std::back_inserter(chunk->brushes));
+			std::ranges::move(layer.brushes, std::back_inserter(brushes));
 			for (const auto& bspInsert : layer.bspInserts)
 			{
 				if (failed_.contains(bspInsert.id))
@@ -56,19 +58,43 @@ namespace gmx::world
 				chunk->collision.push_back(std::move(*piece));
 			}
 		}
+		if (brushes.empty())
+			return chunk;
+		chunk->generated = true;
+		auto bounds = ChunkBounds(key, world_->chunkSize);
+		auto id = std::format("chunk {},{},{}", key.x, key.y, key.z);
+		auto map = source_.GeneratedMap(brushes, bounds.min, world_->skyLdr ? &*world_->skyLdr : nullptr);
+		if (!map)
+		{
+			failed_.emplace(id, map.error());
+			return chunk;
+		}
+		auto piece = source_.BspInsertCollision({id, *map, bounds.min, 0, bounds});
+		if (!piece)
+		{
+			failed_.emplace(id, piece.error());
+			return chunk;
+		}
+		chunk->collision.push_back(std::move(*piece));
 		return chunk;
 	}
 
-	void ChunkTable::Update(std::span<const math::Vector3d> viewers, double range, double margin)
+	void ChunkTable::Update(std::span<const math::Vector3d> viewers, double range, double margin, std::span<const math::Vector3d> colliders,
+		double colliderRange)
 	{
 		double size = world_->chunkSize;
 		bool changed = false;
+		std::vector<std::pair<math::Vector3d, double>> reaches;
+		for (const auto& viewer : viewers)
+			reaches.emplace_back(viewer, range);
+		for (const auto& collider : colliders)
+			reaches.emplace_back(collider, colliderRange);
 
-		// drop what's past every viewer's reach
+		// drop what's past every viewer's and collider's reach
 		for (auto it = loaded_.begin(); it != loaded_.end();)
 		{
 			auto bounds = ChunkBounds(it->first, size);
-			bool kept = std::ranges::any_of(viewers, [&](const auto& viewer) { return DistanceTo(bounds, viewer) <= range + margin; });
+			bool kept = std::ranges::any_of(reaches, [&](const auto& reach) { return DistanceTo(bounds, reach.first) <= reach.second + margin; });
 			if (kept)
 				++it;
 			else
@@ -79,10 +105,10 @@ namespace gmx::world
 		}
 
 		std::set<ChunkKey> empty;
-		for (const auto& viewer : viewers)
+		for (const auto& [viewer, distance] : reaches)
 		{
 			auto centre = ChunkAt(viewer, size);
-			auto reach = static_cast<std::int64_t>(std::ceil(range / size));
+			auto reach = static_cast<std::int64_t>(std::ceil(distance / size));
 			for (auto x = centre.x - reach; x <= centre.x + reach; ++x)
 				for (auto y = centre.y - reach; y <= centre.y + reach; ++y)
 					for (auto z = centre.z - reach; z <= centre.z + reach; ++z)
@@ -91,7 +117,7 @@ namespace gmx::world
 						if (loaded_.contains(key) || empty.contains(key))
 							continue;
 						auto bounds = ChunkBounds(key, size);
-						if (DistanceTo(bounds, viewer) > range)
+						if (DistanceTo(bounds, viewer) > distance)
 							continue;
 						if (OccupancyOf(*world_, bounds) == Occupancy::Empty)
 						{

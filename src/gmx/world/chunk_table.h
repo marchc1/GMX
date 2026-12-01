@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gmx/world/chunks.h"
+#include "gmx/world/sky_light.h"
 
 #include <atomic>
 #include <expected>
@@ -13,7 +14,8 @@
 
 // The chunks loaded around the viewers, and what they collide with. Chunks hold pieces: compiled data at a double
 // origin, which chunks can share. A BSP-insert is one piece in every chunk it overlaps, loaded with the first of them and
-// dropped with the last. The engine side makes the pieces; nothing here knows what's in them
+// dropped with the last. What layers generate in a chunk is compiled into a BSP-insert of its own. The engine side makes
+// the pieces; nothing here knows what's in them
 
 namespace gmx::world
 {
@@ -42,6 +44,10 @@ namespace gmx::world
 		virtual ~PieceSource() = default;
 
 		virtual std::expected<std::shared_ptr<const CollisionPiece>, std::string> BspInsertCollision(const BspInsertPlacement& bspInsert) = 0;
+
+		/// Generated brushes compiled into a map BSP-inserts can be made of, in coordinates from origin. Its name
+		virtual std::expected<std::string, std::string> GeneratedMap(std::span<const Brush> brushes, const math::Vector3d& origin,
+			const SkyLight* sky) = 0;
 	};
 
 	struct LoadedChunk
@@ -49,8 +55,8 @@ namespace gmx::world
 		ChunkKey key;
 		LoadLevel level = LoadLevel::None;
 		std::vector<std::shared_ptr<const CollisionPiece>> collision;
-		/// Every layer's, in world space
-		std::vector<Brush> brushes;
+		/// Whether layers generated anything in it, which is then one of its BSP-inserts
+		bool generated = false;
 	};
 
 	/// What's loaded at one moment. Never changes once made, so traces on any thread can hold one
@@ -76,9 +82,10 @@ namespace gmx::world
 	public:
 		ChunkTable(std::shared_ptr<const World> world, PieceSource& source);
 
-		/// Loads every chunk within range of a viewer and drops the ones further than range + margin from all of them.
-		/// Chunks no layer has anything in aren't kept. Main thread only
-		void Update(std::span<const math::Vector3d> viewers, double range, double margin);
+		/// Loads every chunk within range of a viewer, or within colliderRange of a collider, and drops the ones further
+		/// than that plus margin from all of them. Chunks no layer has anything in aren't kept. Main thread only
+		void Update(std::span<const math::Vector3d> viewers, double range, double margin, std::span<const math::Vector3d> colliders = {},
+			double colliderRange = 0.0);
 
 		std::shared_ptr<const ChunkSnapshot> Snapshot() const { return snapshot_.load(); }
 		const World& GetWorld() const { return *world_; }

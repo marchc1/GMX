@@ -50,6 +50,14 @@ namespace
 				return std::unexpected("broken");
 			return std::make_shared<FakePiece>(bspInsert.bounds);
 		}
+
+		std::expected<std::string, std::string> GeneratedMap(std::span<const Brush> brushes, const math::Vector3d&, const SkyLight*) override
+		{
+			generated += static_cast<int>(brushes.size());
+			return "generated";
+		}
+
+		int generated = 0;
 	};
 
 	std::shared_ptr<const World> WorldFrom(std::string_view lump, std::string_view entities = {})
@@ -187,4 +195,27 @@ TEST(ChunkTable, DistanceToABox)
 	partition::Bounds box{{0.0, 0.0, 0.0}, {10.0, 10.0, 10.0}};
 	EXPECT_EQ(DistanceTo(box, {5.0, 5.0, 5.0}), 0.0);
 	EXPECT_EQ(DistanceTo(box, {13.0, 14.0, 5.0}), 5.0);
+}
+
+TEST(ChunkTable, GeneratedContentIsABspInsertAndCollidersLoadIt)
+{
+	auto world = WorldFrom("{\n\"classname\" \"gmx_world\"\n}\n{\n\"classname\" \"gmx_layer\"\n\"generator\" \"flat\"\n"
+						   "\"height\" \"0\"\n\"material\" \"gm_construct/flatgrass\"\n}\n");
+	ASSERT_TRUE(world);
+	FakeSource source;
+	ChunkTable table(world, source);
+	// no viewer near, one collider resting on the ground far out
+	math::Vector3d collider{1000000.0, 4096.0, 10.0};
+	table.Update({}, 16384.0, 8192.0, std::span(&collider, 1), world->chunkSize);
+	auto snapshot = table.Snapshot();
+	ASSERT_FALSE(snapshot->chunks.empty());
+	EXPECT_GT(source.generated, 0);
+	for (const auto& [key, chunk] : snapshot->chunks)
+	{
+		EXPECT_TRUE(chunk->generated);
+		ASSERT_EQ(chunk->collision.size(), 1u);
+		auto bounds = ChunkBounds(key, world->chunkSize);
+		EXPECT_EQ(chunk->collision[0]->Bounds().min.x, bounds.min.x);
+	}
+	EXPECT_EQ(source.made.count("chunk 122,0,-1"), 1u);
 }

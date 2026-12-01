@@ -31,6 +31,7 @@ add_executable(gmx_tests
 	world/chunk_table_tests.cpp
 	world/generator_tests.cpp
 	world/bsp_insert_mesh_tests.cpp
+	world/chunk_compiler_tests.cpp
 	world/model_lighting_tests.cpp
 	world/pakfile_tests.cpp
 	world/ray_scene_tests.cpp

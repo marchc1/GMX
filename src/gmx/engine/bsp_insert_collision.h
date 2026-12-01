@@ -131,6 +131,10 @@ namespace gmx::engine
 		std::expected<std::shared_ptr<const world::CollisionPiece>, std::string> BspInsertCollision(
 			const world::BspInsertPlacement& bspInsert) override;
 
+		/// Compiled into the cache's chunks folder as gmx_chunk_<hash>, written once
+		std::expected<std::string, std::string> GeneratedMap(std::span<const world::Brush> brushes, const math::Vector3d& origin,
+			const world::SkyLight* sky) override;
+
 	private:
 		struct Loaded
 		{

@@ -231,33 +231,6 @@ namespace gmx::engine
 			PutTrace(trace, startPos, delta, 0.0);
 		}
 
-		/// The ground's part, where it's nearer than what the BSP found
-		void TraceGround(const world::World& world, const std::byte* ray, std::byte* trace, const math::Vector3d& start,
-			const math::Vector3d& delta)
-		{
-			auto hit = world.ground->Trace(start, delta, DoubleAt(ray, RayExtents));
-			if (hit.startSolid || hit.fraction < 1.0)
-			{
-				// where another layer cleared the ground, there's none to hit
-				auto at = start + delta * (hit.startSolid ? 0.0 : hit.fraction);
-				if (gmx::world::GroundCleared(world, {at.x, at.y, hit.distance}))
-					return;
-			}
-			if (hit.startSolid)
-				Put(trace, TraceStartSolid, true);
-			if (hit.allSolid)
-				Put(trace, TraceAllSolid, true);
-			if (hit.fraction >= static_cast<double>(Get<float>(trace, TraceFraction)) && !hit.allSolid)
-				return;
-			Put(trace, TraceFraction, static_cast<float>(hit.fraction));
-			Put(trace, TraceNormal, mirror::Narrow(hit.normal));
-			Put(trace, TraceDistance, static_cast<float>(hit.distance));
-			Put(trace, TracePlaneType, PlaneZ);
-			Put(trace, TracePlaneSigns, std::uint8_t{0});
-			Put(trace, TraceContents, ContentsSolid);
-			PutTrace(trace, start + DoubleAt(ray, RayStartOffset), delta, 0.0);
-		}
-
 		/// PlaneTypeForNormal and SignbitsForPlane
 		void PutPlaneKind(std::byte* trace, const math::Vector3d& normal)
 		{
@@ -363,8 +336,6 @@ namespace gmx::engine
 			}
 			if (world)
 				TraceBspInserts(ray, mask, trace, start, delta, swept);
-			if (world && world->ground && (mask & ContentsSolid))
-				TraceGround(*world, ray, trace, start, delta);
 		}
 	}
 
@@ -398,8 +369,6 @@ namespace gmx::engine
 				OpenBspInsertShell(*world);
 			auto at = DoublePoint(point);
 			int contents = BspContents(point, headNode, at);
-			if (world && world->ground && world->ground->Solid(at) && !gmx::world::GroundCleared(*world, at))
-				contents |= ContentsSolid;
 			if (auto chunks = world ? LoadedChunks() : nullptr)
 			{
 				chunks->ForEachPieceTouching({at, at}, [&](const auto& piece) {

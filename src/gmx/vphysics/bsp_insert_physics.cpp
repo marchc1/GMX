@@ -487,7 +487,60 @@ namespace gmx::vphysics
 		}
 
 		/// The BSP-insert map's solids rebuilt without its sky and 3D skybox, once for all its placements. Their triangles'
-		/// materials are renumbered from the BSP-insert's table to the shared one
+		/// Without collision models in its map (a generated one), each hull triangle takes the surface of the brush side it
+		/// lies on, from the map's brushes
+		void SetSideMaterials(State& state, void* collision, void* rebuilt, const engine::BspInsertCollision& bspInsert)
+		{
+			gmxbsp::Map map;
+			std::string error;
+			if (!gmxbsp::Load(bspInsert.File().string().c_str(), map, &error, {.skipUnwidened = true}))
+			{
+				Log::Warning("insert {}: no surfaces for its hulls: {}", bspInsert.Map(), error);
+				return;
+			}
+			constexpr int BrushesLump = 18;
+			const auto& brushes = map.stock[BrushesLump].data;
+			auto* query = Virtual<void* (*)(void*, void*)>(collision, CreateQueryModelSlot)(collision, rebuilt);
+			if (!query)
+				return;
+			for (int convex = 0, count = Virtual<int (*)(void*)>(query, ConvexCountSlot)(query); convex < count; ++convex)
+			{
+				auto brush = Virtual<unsigned (*)(void*, int)>(query, ConvexGameDataSlot)(query, convex);
+				if ((static_cast<std::size_t>(brush) + 1) * 12 > brushes.size())
+					continue;
+				std::int32_t first = 0, sides = 0;
+				std::memcpy(&first, brushes.data() + brush * 12, 4);
+				std::memcpy(&sides, brushes.data() + brush * 12 + 4, 4);
+				for (int t = 0, triangles = Virtual<int (*)(void*, int)>(query, TriangleCountSlot)(query, convex); t < triangles; ++t)
+				{
+					float points[9];
+					Virtual<void (*)(void*, int, int, float*)>(query, TriangleVertsSlot)(query, convex, t, points);
+					auto normal = TriangleNormal(points);
+					int surface = -1;
+					double best = -2.0;
+					for (auto side = first; side < first + sides && static_cast<std::size_t>(side) < map.brushSides.size(); ++side)
+					{
+						const auto& record = map.brushSides[static_cast<std::size_t>(side)];
+						if (record.planenum < 0 || static_cast<std::size_t>(record.planenum) >= map.planes.size() || record.texinfo < 0 ||
+							static_cast<std::size_t>(record.texinfo) >= map.texinfo.size())
+							continue;
+						const auto& plane = map.planes[static_cast<std::size_t>(record.planenum)];
+						auto dot = math::Dot(normal, {plane.normal[0], plane.normal[1], plane.normal[2]});
+						if (dot > best)
+						{
+							best = dot;
+							surface = bspInsert.SurfaceProp(map.texinfo[static_cast<std::size_t>(record.texinfo)].texdata);
+						}
+					}
+					if (surface >= 0)
+						Virtual<void (*)(void*, int, int, int)>(query, SetTriangleMaterialSlot)(query, convex, t, MaterialSlotOf(state, surface));
+				}
+			}
+			Virtual<void (*)(void*, void*)>(collision, DestroyQueryModelSlot)(collision, query);
+		}
+
+		/// materials are renumbered from the BSP-insert's table to the shared one. Without shipped solids (a generated map),
+		/// from its brush sides
 		std::shared_ptr<Hulls> HullsOf(State& state, const engine::BspInsertCollision& bspInsert, std::span<const SolidBlock> blocks,
 			void* const* shipped, int solidCount, const MaterialTable& materials)
 		{
@@ -511,11 +564,17 @@ namespace gmx::vphysics
 				if (block.index < 0 || block.index >= solidCount)
 					continue;
 				int count = 0;
-				if (auto* collide = BuildSolid(collision, bspInsert, static_cast<int>(block.contents), shipped[block.index], remap, count,
-						unmatched))
+				auto* from = shipped ? shipped[block.index] : nullptr;
+				if (auto* collide = BuildSolid(collision, bspInsert, static_cast<int>(block.contents), from, remap, count, unmatched))
+				{
+					if (!from)
+						SetSideMaterials(state, collision, collide, bspInsert);
 					hulls->solids.emplace(block.index, collide);
+				}
 				built += count;
-				if (auto* query = Virtual<void* (*)(void*, void*)>(collision, CreateQueryModelSlot)(collision, shipped[block.index]))
+				if (!from)
+					continue;
+				if (auto* query = Virtual<void* (*)(void*, void*)>(collision, CreateQueryModelSlot)(collision, from))
 				{
 					stock += Virtual<int (*)(void*)>(query, ConvexCountSlot)(query);
 					Virtual<void (*)(void*, void*)>(collision, DestroyQueryModelSlot)(collision, query);
@@ -534,21 +593,27 @@ namespace gmx::vphysics
 		Bodies Make(State& state, const std::shared_ptr<const world::CollisionPiece>& piece, const engine::BspInsertPiece& bspInsert)
 		{
 			Bodies bodies{piece, nullptr, {}, {}, {}};
-			const auto* collide = bspInsert.Collision().WorldCollide();
-			if (!collide)
-				return bodies;
-			auto solidCount = Get<std::uint16_t>(collide, 0) & 0x7fff;
-			auto* const* solids = Get<void* const*>(collide, CollideSolids);
-			const auto* keyValues = Get<const char*>(collide, CollideKeyValues);
-			if (solidCount < 1 || !solids || !keyValues)
-				return bodies;
-
 			const auto& interfaces = PhysicsInterfaces();
 			auto* environment = state.environment;
 			std::vector<SolidBlock> solidBlocks;
 			std::vector<FluidBlock> fluidBlocks;
 			MaterialTable materials;
-			ParseBlocks(interfaces.collision, keyValues, solidBlocks, fluidBlocks, materials);
+			int solidCount = 1;
+			void* const* solids = nullptr;
+			const auto* collide = bspInsert.Collision().WorldCollide();
+			auto shipped = collide ? Get<std::uint16_t>(collide, 0) & 0x7fff : 0;
+			const auto* keyValues = collide ? Get<const char*>(collide, CollideKeyValues) : nullptr;
+			if (shipped > 0 && keyValues && Get<void* const*>(collide, CollideSolids))
+			{
+				solidCount = shipped;
+				solids = Get<void* const*>(collide, CollideSolids);
+				ParseBlocks(interfaces.collision, keyValues, solidBlocks, fluidBlocks, materials);
+			}
+			else
+			{
+				// a generated map has no collision models: its solid brushes are one solid
+				solidBlocks.push_back({0, SolidContents});
+			}
 			bodies.hulls = HullsOf(state, bspInsert.Collision(), solidBlocks, solids, solidCount, materials);
 
 			// a client's physics is in its frame, and moves with it

@@ -24,6 +24,10 @@ namespace gmx::engine
 	/// Any thread
 	void SetViewer(const void* viewer, const math::Vector3d& position);
 
+	/// Something that needs the world's collision around it, as a physics object that can move: the chunks within a
+	/// chunk of it load. Dropped like a viewer. Any thread
+	void SetCollider(const void* collider, const math::Vector3d& position);
+
 	/// Main thread. Loads and drops chunks around the viewers
 	void UpdateChunks();
 

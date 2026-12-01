@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 
 // The engine reads maps in stock layouts. When it opens a GMX map, it gets a stock copy instead: the map narrowed
@@ -25,6 +26,9 @@ namespace gmx::engine
 
 	/// The mod's cache/gmx folder, where GMX keeps what it makes from maps
 	std::filesystem::path CacheFolder(void* fileSystem);
+
+	/// CacheFolder of the game's file system, once it's loaded
+	std::optional<std::filesystem::path> GameCacheFolder();
 
 	/// Searches the BSP-insert map's pakfile, unpacked into the cache, after everything else in GAME. Once per map.
 	/// NOTE: the file system keeps one .bsp's pakfile mounted at a time. filesystem_stdio.dll 0x180015eb0 in 2026.09.17 drops

@@ -199,20 +199,10 @@ namespace gmx::client
 		constexpr const char* GhostMaterial = "debug/debugtranslucentvertexcolor";
 		constexpr float GhostAlpha = 0.45f;
 
-		/// Loaded chunks in one cell of this detail are drawn as one
-		constexpr int NearDetail = 2;
 		/// Past the loaded chunks, cells of this detail
 		constexpr int FarDetail = 3;
 		/// Chunk faces take their texture coordinates from the corner of the cell this big the viewer is in
 		constexpr double AnchorSize = 262144.0;
-
-		/// Loaded chunks with brushes, drawn together
-		struct NearGroup
-		{
-			std::vector<std::shared_ptr<const world::LoadedChunk>> chunks;
-			std::shared_ptr<Graphics> graphics;
-			partition::Bounds bounds;
-		};
 
 		/// A coarse chunk out past the loaded ones, with the loaded chunks' columns cut out of its faces
 		struct FarCell
@@ -265,7 +255,6 @@ namespace gmx::client
 			std::shared_ptr<const world::World> world;
 			std::map<std::string, BspInsertGraphics, std::less<>> maps;
 			std::shared_ptr<const world::ChunkSnapshot> snapshot;
-			std::map<world::ChunkKey, NearGroup> nearGroups;
 			std::map<world::ChunkKey, FarCell> farCells;
 			std::optional<math::Vector3d> anchor;
 			/// The far cell the viewer was in when they were last updated
@@ -1012,58 +1001,15 @@ namespace gmx::client
 	{
 		void ReleaseChunks(State& state)
 		{
-			for (auto& [key, group] : state.nearGroups)
-			{
-				if (group.graphics)
-					Release(state, *group.graphics);
-			}
 			for (auto& [key, cell] : state.farCells)
 			{
 				if (cell.graphics)
 					Release(state, *cell.graphics);
 			}
-			state.nearGroups.clear();
 			state.farCells.clear();
 			state.snapshot = nullptr;
 			state.anchor.reset();
 			state.farCentre.reset();
-		}
-
-		/// Loaded chunks with brushes, a group per near cell, rebuilt when its chunks change
-		void UpdateNear(State& state, const world::ChunkSnapshot& snapshot)
-		{
-			double size = std::ldexp(state.world->chunkSize, NearDetail);
-			std::map<world::ChunkKey, std::vector<std::shared_ptr<const world::LoadedChunk>>> groups;
-			for (const auto& [key, chunk] : snapshot.chunks)
-			{
-				if (!chunk->brushes.empty())
-					groups[CellOf(key, NearDetail)].push_back(chunk);
-			}
-			for (auto it = state.nearGroups.begin(); it != state.nearGroups.end();)
-			{
-				if (groups.contains(it->first))
-				{
-					++it;
-					continue;
-				}
-				if (it->second.graphics)
-					Release(state, *it->second.graphics);
-				it = state.nearGroups.erase(it);
-			}
-			for (auto& [key, chunks] : groups)
-			{
-				auto& group = state.nearGroups[key];
-				if (group.chunks == chunks)
-					continue;
-				if (group.graphics)
-					Release(state, *group.graphics);
-				group.chunks = std::move(chunks);
-				group.bounds = world::ChunkBounds(key, size);
-				std::vector<world::BrushFace> faces;
-				for (const auto& chunk : group.chunks)
-					std::ranges::move(world::FacesOf(chunk->brushes), std::back_inserter(faces));
-				group.graphics = UploadFaces(state, faces, group.bounds.min);
-			}
 		}
 
 		/// Coarse cells out to the far range, the loaded chunks cut out of them
@@ -1090,7 +1036,7 @@ namespace gmx::client
 			std::map<world::ChunkKey, std::vector<world::ChunkKey>> cuts;
 			for (const auto& [chunkKey, chunk] : snapshot.chunks)
 			{
-				if (!chunk->brushes.empty())
+				if (chunk->generated)
 					cuts[CellOf(chunkKey, FarDetail)].push_back(chunkKey);
 			}
 
@@ -1223,16 +1169,9 @@ namespace gmx::client
 				auto farCentre = world::ChunkAt(viewer, std::ldexp(state.world->chunkSize, FarDetail));
 				if (chunks != state.snapshot || farCentre != state.farCentre)
 				{
-					if (chunks != state.snapshot)
-						UpdateNear(state, *chunks);
 					UpdateFar(state, *chunks, viewer);
 					state.snapshot = chunks;
 					state.farCentre = farCentre;
-				}
-				for (const auto& [key, group] : state.nearGroups)
-				{
-					if (group.graphics)
-						placements.push_back({group.graphics, group.bounds.min, 0, group.bounds});
 				}
 				for (const auto& [key, cell] : state.farCells)
 				{

@@ -54,9 +54,6 @@ namespace gmx::world
 		/// How far it's drawn at all, the coarser past range: the map's fog end, never less than range
 		double farRange = DefaultFarRange;
 		std::vector<Layer> layers;
-		/// The first layer's that answers ground queries, if any does
-		const Ground* ground = nullptr;
-		std::size_t groundLayer = 0;
 		/// The stub's brushes with sky on a side: the walls sealing it, which the open world replaces
 		std::vector<std::uint32_t> skyBrushes;
 		std::uint32_t brushCount = 0;
@@ -75,12 +72,6 @@ namespace gmx::world
 	/// Generators come from registry; BSP-inserts' maps are looked up in bspInserts
 	std::expected<std::shared_ptr<World>, std::string> WorldOf(std::string_view mapName, const gmxbsp::Map& map,
 		const BspInsertCatalog* bspInserts, const GeneratorRegistry& registry = BuiltInGenerators());
-
-	/// The regions other layers clear of the ground layer's ground in region: under BSP-inserts, for one
-	std::vector<partition::Bounds> GroundHoles(const World& world, const partition::Bounds& region);
-
-	/// Whether the ground layer has no ground at point because another layer cleared it
-	bool GroundCleared(const World& world, const math::Vector3d& point);
 
 	/// The world of the map loaded now, if it's a GMX map with one
 	std::shared_ptr<const World> CurrentWorld();

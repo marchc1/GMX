@@ -4,6 +4,7 @@
 #include "gmx/engine/map_files_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
+#include "gmx/world/chunk_compiler.h"
 #include "gmx/memory/code.h"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <cfloat>
 #include <cstring>
 #include <format>
+#include <fstream>
 #include <tuple>
 
 namespace gmx::engine
@@ -605,6 +607,42 @@ namespace gmx::engine
 			Trim();
 		}
 		return std::make_shared<BspInsertPiece>(std::move(collision), bspInsert);
+	}
+
+	std::expected<std::string, std::string> BspInsertPieces::GeneratedMap(std::span<const world::Brush> brushes,
+		const math::Vector3d& origin, const world::SkyLight* sky)
+	{
+		auto compiled = world::CompileChunk(brushes, origin, sky);
+		if (!compiled)
+			return std::unexpected(compiled.error());
+		auto name = std::format("gmx_chunk_{:016x}", compiled->hash);
+		if (world::RegisteredMapFile(name))
+			return name;
+		auto cache = GameCacheFolder();
+		if (!cache)
+			return std::unexpected("no file system for the cache");
+		auto folder = *cache / "chunks";
+		std::error_code error;
+		std::filesystem::create_directories(folder, error);
+		if (error)
+			return std::unexpected(std::format("can't make {}: {}", folder.string(), error.message()));
+		auto path = folder / (name + ".bsp");
+		if (std::filesystem::file_size(path, error) != compiled->bsp.size() || error)
+		{
+			auto part = path;
+			part += ".part";
+			{
+				std::ofstream out(part, std::ios::binary | std::ios::trunc);
+				out.write(reinterpret_cast<const char*>(compiled->bsp.data()), static_cast<std::streamsize>(compiled->bsp.size()));
+				if (!out)
+					return std::unexpected(std::format("can't write {}", part.string()));
+			}
+			std::filesystem::rename(part, path, error);
+			if (error)
+				return std::unexpected(std::format("can't write {}: {}", path.string(), error.message()));
+		}
+		world::RegisterMapFile(name, path);
+		return name;
 	}
 
 	void BspInsertPieces::Trim()
