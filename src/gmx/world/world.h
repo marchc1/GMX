@@ -21,7 +21,8 @@ namespace gmxbsp
 	struct Map;
 }
 
-// A GMX map's world: island zero (the BSP itself) inside the core box, and its layers' content around it.
+// A GMX map's world: its layers' content. The map's own BSP is a stub the engine loads as the level, holding the map's
+// entities; its brushwork, in the brushwork lump, is the first layer, a BSP-insert at the origin.
 // The world lump holds one gmx_world block (seed, chunksize, range), then a gmx_layer block per layer (generator, name,
 // reads, and the generator's settings) and a gmx_island block per placed island
 
@@ -53,14 +54,10 @@ namespace gmx::world
 		/// How far it's drawn at all, the coarser past range: the map's fog end, never less than range
 		double farRange = DefaultFarRange;
 		std::vector<Layer> layers;
-		/// Inside it the world is the BSP's
-		partition::Bounds core;
-		/// Inside the core's sky walls, where the island has its own ground
-		partition::Bounds interior;
 		/// The first layer's that answers ground queries, if any does
 		const Ground* ground = nullptr;
 		std::size_t groundLayer = 0;
-		/// Brushes with sky on a side: the island's shell, which the open world replaces
+		/// The stub's brushes with sky on a side: the walls sealing it, which the open world replaces
 		std::vector<std::uint32_t> skyBrushes;
 		std::uint32_t brushCount = 0;
 		std::uint32_t leafCount = 0;
@@ -69,6 +66,11 @@ namespace gmx::world
 		/// Its light_environment's keys
 		std::optional<SkyKeys> skyKeys;
 	};
+
+	inline constexpr int BrushworkLump = gmxbsp::BrushworkLump;
+
+	/// What a GMX map's brushwork is known as among maps
+	std::string BrushworkMapName(std::string_view map);
 
 	/// Generators come from registry; islands' maps are looked up in islands
 	std::expected<std::shared_ptr<World>, std::string> WorldOf(std::string_view mapName, const gmxbsp::Map& map,

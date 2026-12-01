@@ -350,8 +350,41 @@ namespace gmx::world
 		return {names.begin(), names.end()};
 	}
 
+	namespace
+	{
+		struct RegisteredMaps
+		{
+			std::mutex mutex;
+			std::map<std::string, std::filesystem::path, std::less<>> files;
+		};
+
+		RegisteredMaps& Registered()
+		{
+			static RegisteredMaps maps;
+			return maps;
+		}
+	}
+
+	void RegisterMapFile(std::string map, std::filesystem::path file)
+	{
+		auto& maps = Registered();
+		std::scoped_lock lock(maps.mutex);
+		maps.files.insert_or_assign(std::move(map), std::move(file));
+	}
+
+	std::optional<std::filesystem::path> RegisteredMapFile(std::string_view map)
+	{
+		auto& maps = Registered();
+		std::scoped_lock lock(maps.mutex);
+		if (auto found = maps.files.find(map); found != maps.files.end())
+			return found->second;
+		return std::nullopt;
+	}
+
 	std::expected<std::filesystem::path, std::string> MapFolderCatalog::PathOf(std::string_view map) const
 	{
+		if (auto file = RegisteredMapFile(map))
+			return *file;
 		// the name comes from a map file: never a path out of the folders
 		if (map.empty() || map.find_first_of("/\\:") != std::string_view::npos || map.find("..") != std::string_view::npos)
 			return std::unexpected(std::format("\"{}\" isn't a map name", map));

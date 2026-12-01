@@ -200,6 +200,29 @@ namespace gmx::engine
 			return path.string();
 		}
 
+		/// The map's brushwork lump as a stock map in the cache, known as <map>.brushwork. Nothing when it has none
+		std::expected<void, std::string> WriteBrushwork(void* fileSystem, const std::string& name, const gmxbsp::Bytes& lump)
+		{
+			if (lump.empty())
+				return {};
+			gmxbsp::Map map;
+			std::string error;
+			if (!gmxbsp::LoadMemory(lump.data(), lump.size(), map, &error))
+				return std::unexpected(std::format("not a GMX BSP GMX can read: {}", error));
+			for (auto& part : map.stock)
+				part.compressed = false;
+			gmxbsp::Bytes stock;
+			if (!gmxbsp::NarrowToStock(map, false, stock, &error))
+				return std::unexpected(std::format("doesn't fit the engine's stock layouts: {}", error));
+			auto brushwork = world::BrushworkMapName(name);
+			auto path = WriteStock(fileSystem, brushwork, Hash(lump), stock);
+			if (!path)
+				return std::unexpected(path.error());
+			world::RegisterMapFile(brushwork, *path);
+			Log::Info("map {}: brushwork is {}", name, *path);
+			return {};
+		}
+
 		std::optional<Converted> Convert(void* fileSystem, const std::string& name, const std::vector<std::uint8_t>& data,
 			std::uint64_t hash)
 		{
@@ -229,6 +252,8 @@ namespace gmx::engine
 				Log::Error("map {}: {}", name, path.error());
 				return std::nullopt;
 			}
+			if (auto brushwork = WriteBrushwork(fileSystem, name, map.gmxLumps[gmxbsp::BrushworkLump].data); !brushwork)
+				Log::Error("map {}: brushwork: {}", name, brushwork.error());
 
 			Converted converted{data.size(), hash, *path, nullptr};
 			std::vector<std::filesystem::path> mapFolders;
@@ -250,6 +275,8 @@ namespace gmx::engine
 			auto name = MapNameOf(path);
 			if (!name || raw > 0)
 				return std::nullopt;
+			if (auto file = world::RegisteredMapFile(*name))
+				return file->string();
 			auto& state = Current();
 			auto data = ReadIfGmx(fileSystem, path, pathId);
 			if (!data || data->empty())

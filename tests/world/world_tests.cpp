@@ -141,8 +141,6 @@ TEST(World, FlatWorldFromItsLump)
 		"{\n\"generator\" \"flat\"\n\"height\" \"-12800\"\n\"material\" \"gm_construct/flatgrass\"\n"
 		"\"uaxis\" \"[0.7071 0.7071 0 256] 0.25\"\n\"classname\" \"gmx_layer\"\n}\n");
 	map.stock[0].data = Text(FlatgrassSun);
-	map.coreMins[0] = map.coreMins[1] = -15872.0;
-	map.coreMaxs[0] = map.coreMaxs[1] = 15872.0;
 	auto world = WorldOf("gmx_test", map, nullptr);
 	ASSERT_TRUE(world) << world.error();
 	ASSERT_EQ((*world)->layers.size(), 1u);
@@ -154,7 +152,37 @@ TEST(World, FlatWorldFromItsLump)
 	EXPECT_EQ(surface->height, -12800.0);
 	EXPECT_EQ(surface->u.shift, 256.0);
 	EXPECT_TRUE((*world)->skyHdr);
-	EXPECT_EQ((*world)->interior.max.x, 15872.0);
+}
+
+TEST(World, BrushworkIsTheFirstLayerAndClearsNoGround)
+{
+	struct Catalog final : IslandCatalog
+	{
+		std::expected<partition::Bounds, std::string> BoundsOf(std::string_view map) const override
+		{
+			if (map != "gmx_test.brushwork")
+				return std::unexpected("unknown");
+			return partition::Bounds{{-1000.0, -1000.0, -13000.0}, {1000.0, 1000.0, -12000.0}};
+		}
+	} catalog;
+	gmxbsp::Map map;
+	map.gmxLumps[WorldLump].data = Text(
+		"{\n\"classname\" \"gmx_world\"\n}\n"
+		"{\n\"generator\" \"flat\"\n\"height\" \"-12800\"\n\"material\" \"gm_construct/flatgrass\"\n\"classname\" \"gmx_layer\"\n}\n");
+	map.gmxLumps[BrushworkLump].data = Text("not read here");
+	auto world = WorldOf("gmx_test", map, &catalog);
+	ASSERT_TRUE(world) << world.error();
+	ASSERT_EQ((*world)->layers.size(), 2u);
+	EXPECT_EQ((*world)->layers[0].name, "brushwork");
+	EXPECT_EQ((*world)->groundLayer, 1u);
+
+	ChunkRequest request;
+	request.bounds = {{-500.0, -500.0, -13000.0}, {500.0, 500.0, -12000.0}};
+	ChunkContent content;
+	(*world)->layers[0].generator->Generate(request, {}, {}, content);
+	ASSERT_EQ(content.islands.size(), 1u);
+	EXPECT_EQ(content.islands[0].map, "gmx_test.brushwork");
+	EXPECT_FALSE(GroundCleared(**world, {0.0, 0.0, -12800.0}));
 }
 
 TEST(World, UnknownGeneratorIsRefused)

@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -32,6 +33,11 @@ namespace gmx::world
 
 	/// A stock map's pakfile lump, empty when it has none
 	std::expected<std::vector<std::uint8_t>, std::string> StockMapPakfileOf(const std::filesystem::path& file);
+
+	/// A map known by name that isn't in a maps folder, as a GMX map's brushwork written out to the cache. Found before
+	/// the folders
+	void RegisterMapFile(std::string map, std::filesystem::path file);
+	std::optional<std::filesystem::path> RegisteredMapFile(std::string_view map);
 
 	/// Maps in folders, as <folder>/<map>.bsp, first folder first
 	class MapFolderCatalog final : public IslandCatalog

@@ -87,7 +87,9 @@ namespace gmx::world
 		}
 	}
 
-	IslandGenerator::IslandGenerator(std::string map, math::Vector3d origin, int quarterTurns, const partition::Bounds& local)
+	IslandGenerator::IslandGenerator(std::string map, math::Vector3d origin, int quarterTurns, const partition::Bounds& local,
+		bool clear)
+		: clear_(clear)
 	{
 		placement_.map = std::move(map);
 		placement_.origin = origin;
@@ -102,7 +104,7 @@ namespace gmx::world
 
 	void IslandGenerator::StampsIn(const ChunkRequest& request, std::vector<Stamp>& stamps) const
 	{
-		if (OverlapsInside(request.bounds, placement_.bounds))
+		if (clear_ && OverlapsInside(request.bounds, placement_.bounds))
 			stamps.push_back({Stamp::Kind::Clear, placement_.bounds});
 	}
 
@@ -204,7 +206,10 @@ namespace gmx::world
 		auto turns = TurnsSetting(settings);
 		if (!turns)
 			return std::unexpected(turns.error());
-		return std::make_unique<IslandGenerator>(std::move(map), *origin, *turns, *local);
+		auto clear = settings.Number("clear").value_or(1.0);
+		if (clear != 0.0 && clear != 1.0)
+			return std::unexpected(std::format("clear {} isn't 0 or 1", clear));
+		return std::make_unique<IslandGenerator>(std::move(map), *origin, *turns, *local, clear != 0.0);
 	}
 
 	std::expected<std::unique_ptr<Generator>, std::string> MakeIslandGridGenerator(const KeyValues& settings,

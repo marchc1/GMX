@@ -67,9 +67,6 @@ namespace gmx::engine
 
 	bool InOpenSpace(const math::Vector3d& point)
 	{
-		if (OutsideMap({point, point}))
-			return true;
-		auto world = world::CurrentWorld();
-		return world && !partition::Contains(world->interior, point);
+		return OutsideMap({point, point}) || world::CurrentWorld() != nullptr;
 	}
 }

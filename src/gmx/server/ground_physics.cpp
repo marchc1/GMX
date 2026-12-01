@@ -105,14 +105,6 @@ namespace gmx::server
 			return doubles->GetPosition(static_cast<vphysics::GamePhysicsObject*>(object)).position;
 		}
 
-		bool InsideIsland(const world::World& world, const TileKey& key)
-		{
-			const auto& island = world.interior;
-			double x0 = static_cast<double>(key.x) * TileSize;
-			double y0 = static_cast<double>(key.y) * TileSize;
-			return x0 >= island.min.x && x0 + TileSize <= island.max.x && y0 >= island.min.y && y0 + TileSize <= island.max.y;
-		}
-
 		void* MakeObject(State& state, void* collide, const math::Vector3d& centre)
 		{
 			vphysics::Vector3f position{static_cast<float>(centre.x), static_cast<float>(centre.y), static_cast<float>(centre.z)};
@@ -214,9 +206,7 @@ namespace gmx::server
 			{
 				for (std::int64_t dy = -1; dy <= 1; ++dy)
 				{
-					TileKey key{tx + dx, ty + dy};
-					if (!InsideIsland(*world, key))
-						needed.insert(key);
+					needed.insert({tx + dx, ty + dy});
 				}
 			}
 		}

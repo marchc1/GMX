@@ -13,11 +13,12 @@ namespace gmx::world
 	/// v turned counter-clockwise about z, seen from above: (x, y) -> (-y, x) per turn. Negative turns go back
 	math::Vector3d QuarterTurned(const math::Vector3d& v, int quarterTurns);
 
-	/// "island": one map at origin
+	/// "island": one map at origin. With clear 0 it leaves other layers' content in its bounds, as for a map's own
+	/// brushwork standing on generated ground
 	class IslandGenerator final : public Generator
 	{
 	public:
-		IslandGenerator(std::string map, math::Vector3d origin, int quarterTurns, const partition::Bounds& local);
+		IslandGenerator(std::string map, math::Vector3d origin, int quarterTurns, const partition::Bounds& local, bool clear = true);
 
 		Occupancy OccupancyIn(const partition::Bounds& region) const override;
 		void StampsIn(const ChunkRequest& request, std::vector<Stamp>& stamps) const override;
@@ -26,6 +27,7 @@ namespace gmx::world
 
 	private:
 		IslandPlacement placement_;
+		bool clear_ = true;
 	};
 
 	/// "island_grid": one map at start + index * spacing, for indices 0 to count - 1 on each axis, or every index where
@@ -65,7 +67,7 @@ namespace gmx::world
 		partition::Bounds turned_;
 	};
 
-	/// map, origin, turns
+	/// map, origin, turns, clear
 	std::expected<std::unique_ptr<Generator>, std::string> MakeIslandGenerator(const KeyValues& settings,
 		const GeneratorContext& context);
 

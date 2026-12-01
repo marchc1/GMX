@@ -11,7 +11,7 @@
 // normal, the same wherever the pair is.
 // Outside the map's bounds there's no world: stock already finds none there for a ray with a length, but far out a
 // ray can be shorter than a float step and comes to the BSP as a point in its solid outside. A point out there is
-// empty too, and on a GMX world so is any point past island zero's interior
+// empty too, and on a GMX world so is every point of the stub map
 
 namespace gmx::engine
 {

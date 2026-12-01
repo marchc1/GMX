@@ -7,8 +7,8 @@
 // wrong map. A light cache entry on an island is lit from the island's map instead: its leaf, ambient samples and
 // lights, placed and turned with it, and the world's sun. The lights go through the engine's own choice of the
 // brightest (AddWorldLightToLightingState, 0x1801dd620) with its PVS test off, culled by the island's PVS instead.
-// Island lights with a light style are left out. Past island zero's interior and off every island, on a world's own
-// ground, a model is lit as over open ground by the world's sun and sky
+// Island lights with a light style are left out. Off every island, on a world's own ground, a model is lit as over open
+// ground by the world's sun and sky
 
 namespace gmx::client
 {

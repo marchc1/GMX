@@ -92,7 +92,6 @@ namespace gmx::client
 			std::vector<Placement> placements;
 			/// On the world's own ground
 			std::optional<world::LightCube> open;
-			partition::Bounds interior;
 		};
 
 		/// What grass reflects, near enough for any ground
@@ -220,7 +219,7 @@ namespace gmx::client
 					break;
 				}
 			}
-			if (!placement && (!snapshot->open || partition::Contains(snapshot->interior, at)))
+			if (!placement && !snapshot->open)
 				return vis;
 
 			world::LightCube turned;
@@ -357,7 +356,6 @@ namespace gmx::client
 			for (std::size_t i = 0; i < 6; ++i)
 				cube.faces[i] = {static_cast<float>(faces[i].x), static_cast<float>(faces[i].y), static_cast<float>(faces[i].z)};
 			snapshot->open = cube;
-			snapshot->interior = world->interior;
 		}
 		for (auto& [island, lighting] : islands)
 		{

@@ -30,6 +30,8 @@ namespace gmxbsp
 		LightingLayersLump = 0,
 		/// GMX world entities (gmx_world, ...), as entity lump text
 		WorldLump = 1,
+		/// The map's brushwork: a whole GMX BSP, loaded as a BSP-insert at the origin
+		BrushworkLump = 2,
 	};
 
 	struct StockLump

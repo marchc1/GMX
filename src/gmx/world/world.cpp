@@ -104,66 +104,11 @@ namespace gmx::world
 			return {};
 		}
 
-		/// A brush's bounds, from its axial sides
-		std::optional<partition::Bounds> BoundsOf(const gmxbsp::Map& map, const MapBrush& brush)
-		{
-			constexpr double Unset = 1e300;
-			math::Vector3d lo{-Unset, -Unset, -Unset};
-			math::Vector3d hi{Unset, Unset, Unset};
-			for (std::int32_t s = brush.firstSide; s < brush.firstSide + brush.sideCount; ++s)
-			{
-				if (s < 0 || static_cast<std::size_t>(s) >= map.brushSides.size())
-					return std::nullopt;
-				auto planenum = map.brushSides[s].planenum;
-				if (planenum < 0 || static_cast<std::size_t>(planenum) >= map.planes.size())
-					return std::nullopt;
-				const auto& plane = map.planes[planenum];
-				for (int axis = 0; axis < 3; ++axis)
-				{
-					if (plane.normal[axis] == 1.0)
-						hi[axis] = std::min(hi[axis], plane.dist);
-					else if (plane.normal[axis] == -1.0)
-						lo[axis] = std::max(lo[axis], -plane.dist);
-				}
-			}
-			for (int axis = 0; axis < 3; ++axis)
-			{
-				if (lo[axis] == -Unset || hi[axis] == Unset)
-					return std::nullopt;
-			}
-			return partition::Bounds{lo, hi};
-		}
-
 		MapBrush BrushAt(const gmxbsp::Map& map, std::size_t index)
 		{
 			MapBrush brush;
 			std::memcpy(&brush, map.stock[BrushesLump].data.data() + index * sizeof(MapBrush), sizeof(MapBrush));
 			return brush;
-		}
-
-		/// Inside the sky walls around the core box: where the island has its own ground
-		partition::Bounds InteriorOf(const gmxbsp::Map& map, const partition::Bounds& core, std::span<const std::uint32_t> sky)
-		{
-			auto inner = core;
-			for (auto index : sky)
-			{
-				auto box = BoundsOf(map, BrushAt(map, index));
-				if (!box)
-					continue;
-				for (int axis = 0; axis < 2; ++axis)
-				{
-					int other = 1 - axis;
-					// a wall spans the inside along the other axis
-					if (box->min[other] > inner.min[other] || box->max[other] < inner.max[other])
-						continue;
-					double centre = (core.min[axis] + core.max[axis]) * 0.5;
-					if (box->min[axis] > centre)
-						inner.max[axis] = std::min(inner.max[axis], box->min[axis]);
-					else if (box->max[axis] < centre)
-						inner.min[axis] = std::max(inner.min[axis], box->max[axis]);
-				}
-			}
-			return inner;
 		}
 
 		std::vector<std::uint32_t> SkyBrushes(const gmxbsp::Map& map)
@@ -209,11 +154,21 @@ namespace gmx::world
 			[](const KeyValues& block) { return block.Get("classname"); });
 		if (base == blocks.end())
 			return std::unexpected("no gmx_world in the world lump");
+		// kept apart: blocks grows below
+		auto settings = *base;
 
 		auto world = std::make_shared<World>();
 		world->map = std::string(mapName);
-		if (auto read = ReadWorldSettings(*base, *world); !read)
+		if (auto read = ReadWorldSettings(settings, *world); !read)
 			return std::unexpected(read.error());
+		// the brushwork stands on the ground other layers make, so it clears none
+		if (!map.gmxLumps[BrushworkLump].data.empty())
+		{
+			KeyValues brushwork;
+			brushwork.pairs = {{"classname", "gmx_layer"}, {"generator", "island"}, {"name", "brushwork"},
+				{"map", BrushworkMapName(mapName)}, {"origin", "0 0 0"}, {"clear", "0"}};
+			blocks.insert(blocks.begin(), std::move(brushwork));
+		}
 		auto layers = LayersOf(blocks, GeneratorContext{islands}, registry);
 		if (!layers)
 			return std::unexpected(layers.error());
@@ -225,9 +180,7 @@ namespace gmx::world
 			if (world->ground)
 				break;
 		}
-		world->core = {{map.coreMins[0], map.coreMins[1], map.coreMins[2]}, {map.coreMaxs[0], map.coreMaxs[1], map.coreMaxs[2]}};
 		world->skyBrushes = SkyBrushes(map);
-		world->interior = InteriorOf(map, world->core, world->skyBrushes);
 		world->brushCount = static_cast<std::uint32_t>(map.stock[BrushesLump].data.size() / sizeof(MapBrush));
 		world->leafCount = static_cast<std::uint32_t>(map.leafs.size());
 		auto entities = ParseKeyValueBlocks(TextOf(map.stock[0].data));
@@ -244,7 +197,7 @@ namespace gmx::world
 				break;
 			}
 		}
-		if (auto range = base->Number("range"))
+		if (auto range = settings.Number("range"))
 		{
 			if (!(*range > 0.0))
 				return std::unexpected(std::format("gmx_world: range {} isn't more than 0", *range));
@@ -254,6 +207,11 @@ namespace gmx::world
 			world->range = *fogEnd;
 		world->farRange = std::max(world->range, fogEnd.value_or(DefaultFarRange));
 		return world;
+	}
+
+	std::string BrushworkMapName(std::string_view map)
+	{
+		return std::format("{}.brushwork", map);
 	}
 
 	std::vector<partition::Bounds> GroundHoles(const World& world, const partition::Bounds& region)

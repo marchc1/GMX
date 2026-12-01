@@ -299,9 +299,8 @@ namespace gmx::engine
 			bool more = true;
 			if (partition::Overlaps(world, *map))
 				more = original(*frame);
-			// a GMX world's island ends at its sky walls: their leaves are solid, and never drawn
-			auto island = world::CurrentWorld();
-			if (more && !FullyInside(world, island ? island->interior : *map))
+			// a GMX world's own BSP is a stub sealed by sky walls: all of it is open space
+			if (more && (world::CurrentWorld() || !FullyInside(world, *map)))
 				more = EnumerateOpenLeaf(enumerator, context);
 			return more;
 		}
