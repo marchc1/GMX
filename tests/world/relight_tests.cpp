@@ -189,11 +189,27 @@ TEST(Relight, LuxelsAreWhereTheLightmapVectorsPutThem)
 	std::atomic<bool> stop{false};
 	auto lit = relighter.Light(SkyLight{.direction = {0, 0, -1}}, CoarseRelight, 1, stop);
 	ASSERT_TRUE(lit);
-	// luxel (0, 8) is at (0, 0): straight below, 64 away
-	EXPECT_NEAR(Texel(lit->pages, *mesh, 0, 8).x, 1.0f, 1e-3);
-	// luxel (8, 0) is at (256, 256)
-	double d2 = 256.0 * 256.0 * 2.0 + 64.0 * 64.0;
-	EXPECT_NEAR(Texel(lit->pages, *mesh, 8, 0).x, 4096.0 * (64.0 / std::sqrt(d2)) / d2, 1e-4);
+	// luxel (0, 8) is at (0, 0), nearest the light, and (8, 0) at (256, 256). Each is the samples around it, the
+	// middles of the squares from x, y to x + 1, y + 1, so the near corner is under the light right below it
+	float nearest = Texel(lit->pages, *mesh, 0, 8).x;
+	float farthest = Texel(lit->pages, *mesh, 8, 0).x;
+	for (int y = 0; y <= 8; ++y)
+	{
+		for (int x = 0; x <= 8; ++x)
+		{
+			EXPECT_LE(Texel(lit->pages, *mesh, x, y).x, nearest) << x << " " << y;
+			EXPECT_GE(Texel(lit->pages, *mesh, x, y).x, farthest) << x << " " << y;
+		}
+	}
+	for (int i = 0; i < 8; ++i)
+	{
+		EXPECT_GT(Texel(lit->pages, *mesh, i, 8).x, Texel(lit->pages, *mesh, i + 1, 8).x) << i;
+		EXPECT_LT(Texel(lit->pages, *mesh, 0, i).x, Texel(lit->pages, *mesh, 0, i + 1).x) << i;
+	}
+	// the sample in the square at (0, 7) is at (16, 16)
+	double d2 = 16.0 * 16.0 * 2.0 + 64.0 * 64.0;
+	EXPECT_LT(nearest, 1.0f);
+	EXPECT_GT(nearest, 4096.0 * (64.0 / std::sqrt(d2)) / d2 * 0.8);
 }
 
 TEST(Relight, BigCityLikeVrad)

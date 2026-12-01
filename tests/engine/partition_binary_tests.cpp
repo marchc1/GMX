@@ -94,6 +94,7 @@ TEST_F(ShippedEngine, FindsTheClientView)
 	EXPECT_EQ(Rva(sites->drawWorldLists), 0xEBF20u);
 	EXPECT_EQ(Rva(sites->skyboxVisible), 0x7F690u);
 	EXPECT_EQ(sites->skyVisible, 0x588);
+	EXPECT_EQ(Rva(sites->drawSkyBox), 0x101470u);
 }
 
 TEST_F(ShippedEngine, FindsWhereLevelsStart)

@@ -13,6 +13,7 @@
 #include <numbers>
 #include <tuple>
 #include <thread>
+#include <unordered_map>
 
 namespace gmx::world
 {
@@ -103,6 +104,10 @@ namespace gmx::world
 		constexpr std::int32_t SurfSky = 0x4 | 0x2;
 		constexpr int TexdataLump = 2;
 		constexpr int VertNormalsLump = 30;
+		constexpr int SurfedgesLump = 13;
+		/// vrad's smoothing_threshold, cos 45 degrees, and SMOOTHING_GROUP_HARD_EDGE
+		constexpr double SmoothingThreshold = 0.7071067;
+		constexpr std::uint32_t HardEdge = 0x80000000u;
 		constexpr std::size_t TexdataSize = 32;
 		constexpr int BrushesLump = 18;
 		/// dbrush_t: first side, side count, contents
@@ -121,47 +126,79 @@ namespace gmx::world
 			return r;
 		}
 
-		/// A point on a convex face's plane moved inside the face, a little in from its edges: vrad keeps a luxel's sample
-		/// on its face, so it isn't inside a neighbouring wall
-		math::Vector3d OntoFace(const math::Vector3d& point, const std::vector<math::Vector3d>& polygon)
+		struct LuxelPoint
 		{
-			constexpr double Inset = 1.0;
-			if (polygon.size() < 3)
-				return point;
-			math::Vector3d centre{};
-			for (const auto& p : polygon)
-				centre += p;
-			centre = centre / static_cast<double>(polygon.size());
-			bool inside = true;
-			for (std::size_t i = 0; i < polygon.size() && inside; ++i)
+			double s = 0.0;
+			double t = 0.0;
+		};
+
+		/// vrad's ClipWindingEpsilon on the line where axis (0 s, 1 t) is at: below it, then above. Points within its
+		/// lightmap epsilon of the line are on it
+		void SplitAt(const std::vector<LuxelPoint>& in, int axis, double at, std::vector<LuxelPoint>& below, std::vector<LuxelPoint>& above)
+		{
+			constexpr double Epsilon = 0.1 / 16.0;
+			enum Side { Front, Back, On };
+			below.clear();
+			above.clear();
+			std::vector<double> dists(in.size());
+			std::vector<Side> sides(in.size());
+			bool front = false, back = false;
+			for (std::size_t i = 0; i < in.size(); ++i)
 			{
-				const auto& a = polygon[i];
-				const auto& b = polygon[(i + 1) % polygon.size()];
-				auto edge = b - a;
-				// the side of the edge the centre is on is inside
-				auto across = centre - a - edge * (math::Dot(centre - a, edge) / std::max(math::Dot(edge, edge), 1e-12));
-				inside = math::Dot(point - a, across) >= 0.0;
+				dists[i] = (axis == 0 ? in[i].s : in[i].t) - at;
+				sides[i] = dists[i] > Epsilon ? Front : dists[i] < -Epsilon ? Back : On;
+				front |= sides[i] == Front;
+				back |= sides[i] == Back;
 			}
-			if (inside)
-				return point;
-			math::Vector3d best = polygon[0];
-			double bestDistance = 1e300;
-			for (std::size_t i = 0; i < polygon.size(); ++i)
+			if (!front)
 			{
-				const auto& a = polygon[i];
-				auto edge = polygon[(i + 1) % polygon.size()] - a;
-				double t = std::clamp(math::Dot(point - a, edge) / std::max(math::Dot(edge, edge), 1e-12), 0.0, 1.0);
-				auto onEdge = a + edge * t;
-				auto offset = point - onEdge;
-				if (double d = math::Dot(offset, offset); d < bestDistance)
+				below = in;
+				return;
+			}
+			if (!back)
+			{
+				above = in;
+				return;
+			}
+			for (std::size_t i = 0; i < in.size(); ++i)
+			{
+				const auto& p = in[i];
+				if (sides[i] == On)
 				{
-					bestDistance = d;
-					best = onEdge;
+					below.push_back(p);
+					above.push_back(p);
+					continue;
 				}
+				(sides[i] == Front ? above : below).push_back(p);
+				auto next = (i + 1) % in.size();
+				if (sides[next] == On || sides[next] == sides[i])
+					continue;
+				const auto& q = in[next];
+				double f = dists[i] / (dists[i] - dists[next]);
+				LuxelPoint middle = axis == 0 ? LuxelPoint{at, p.t + f * (q.t - p.t)} : LuxelPoint{p.s + f * (q.s - p.s), at};
+				below.push_back(middle);
+				above.push_back(middle);
 			}
-			auto in = centre - best;
-			double length = std::sqrt(math::Dot(in, in));
-			return length > Inset ? best + in * (Inset / length) : centre;
+		}
+
+		/// GModWindingAreaAndBalancePoint's point: the middle of a polygon by area
+		LuxelPoint BalancePoint(const std::vector<LuxelPoint>& polygon)
+		{
+			LuxelPoint sum;
+			double total = 0.0;
+			for (std::size_t i = 2; i < polygon.size(); ++i)
+			{
+				const auto& a = polygon[0];
+				const auto& b = polygon[i - 1];
+				const auto& c = polygon[i];
+				double area = (b.s - a.s) * (c.t - a.t) - (b.t - a.t) * (c.s - a.s);
+				total += area;
+				sum.s += area * (a.s + b.s + c.s) / 3.0;
+				sum.t += area * (a.t + b.t + c.t) / 3.0;
+			}
+			if (total == 0.0)
+				return polygon.empty() ? LuxelPoint{} : polygon[0];
+			return {sum.s / total, sum.t / total};
 		}
 
 		/// GetPhongNormal: the corners' normals blended at a point on a convex face, in the triangle of the fan from its
@@ -431,6 +468,7 @@ namespace gmx::world
 			next += static_cast<std::size_t>(std::max(map.faces[i].numedges, 0));
 		}
 
+		std::vector<std::int32_t> gridOfFace(map.faces.size(), -1);
 		for (const auto& lightmap : mesh.lightmaps)
 		{
 			const auto& face = map.faces[lightmap.face];
@@ -461,59 +499,170 @@ namespace gmx::world
 			}
 			else
 				polygon = FacePoints(map, face);
-			grids_.push_back({lightmap.width, lightmap.height,
-				std::vector<std::int32_t>(static_cast<std::size_t>(lightmap.width) * static_cast<std::size_t>(lightmap.height), -1)});
+			Grid layout;
+			layout.width = lightmap.width;
+			layout.height = lightmap.height;
+			layout.luxels.assign(static_cast<std::size_t>(lightmap.width) * static_cast<std::size_t>(lightmap.height), -1);
+			layout.page = lightmap.page;
+			layout.texel = static_cast<std::size_t>(lightmap.y) * pageWidth + static_cast<std::size_t>(lightmap.x);
+			layout.pageWidth = pageWidth;
+			layout.bumped = lightmap.bumped;
+			layout.displacement = grid.has_value();
+			// luxel space, from the face's lightmap mins
+			math::Vector3d n[3] = {{texinfo.lightmapVecs[0][0], texinfo.lightmapVecs[0][1], texinfo.lightmapVecs[0][2]},
+				{texinfo.lightmapVecs[1][0], texinfo.lightmapVecs[1][1], texinfo.lightmapVecs[1][2]}, flat};
+			for (int k = 0; k < 2; ++k)
+			{
+				layout.axes[k] = n[k];
+				layout.offsets[k] = texinfo.lightmapVecs[k][3] - static_cast<double>(face.lightmapMins[k]);
+			}
+			double atOrigin[3] = {-layout.offsets[0], -layout.offsets[1], plane.dist};
+			double alongS[3] = {1.0, 0.0, 0.0};
+			double alongT[3] = {0.0, 1.0, 0.0};
+			auto origin = Solve(n, atOrigin);
+			auto u = Solve(n, alongS);
+			auto v = Solve(n, alongT);
+			if (!origin || !u || !v)
+				continue;
+			layout.origin = *origin;
+			layout.u = *u;
+			layout.v = *v;
+			luxelCount_ += layout.luxels.size();
+			grids_.push_back(std::move(layout));
+			auto& placed = grids_.back();
+			auto gridIndex = static_cast<std::uint32_t>(grids_.size() - 1);
+			gridOfFace[lightmap.face] = static_cast<std::int32_t>(gridIndex);
+
+			auto add = [&](Luxel luxel, int x, int y) {
+				luxel.grid = gridIndex;
+				luxel.x = static_cast<std::uint16_t>(x);
+				luxel.y = static_cast<std::uint16_t>(y);
+				luxel.bumped = lightmap.bumped;
+				if (luxel.bumped)
+					luxel.bump = BumpNormals(s, t, Narrow(flat), luxel.normal);
+				luxel.cluster = ClusterAt(Add(luxel.position, Scale(luxel.normal, Lift)));
+				placed.luxels[static_cast<std::size_t>(y) * static_cast<std::size_t>(placed.width) + static_cast<std::size_t>(x)] =
+					static_cast<std::int32_t>(luxels_.size());
+				luxels_.push_back(luxel);
+			};
+
+			if (!grid)
+			{
+				// BuildFacesamples: the face in luxel space cut a row, then a square, at a time, a sample in the middle of
+				// each piece
+				std::vector<LuxelPoint> rest;
+				for (const auto& p : polygon)
+					rest.push_back({math::Dot(placed.axes[0], p) + placed.offsets[0], math::Dot(placed.axes[1], p) + placed.offsets[1]});
+				for (int y = 0; y < lightmap.height && !rest.empty(); ++y)
+				{
+					std::vector<LuxelPoint> row, after;
+					SplitAt(rest, 1, y + 1.0, row, after);
+					for (int x = 0; x < lightmap.width && !row.empty(); ++x)
+					{
+						std::vector<LuxelPoint> square, along;
+						SplitAt(row, 0, x + 1.0, square, along);
+						if (!square.empty())
+						{
+							Luxel luxel;
+							auto middle = BalancePoint(square);
+							luxel.s = static_cast<float>(middle.s);
+							luxel.t = static_cast<float>(middle.t);
+							luxel.mins = {std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
+							luxel.maxs = {std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()};
+							for (const auto& p : square)
+							{
+								luxel.mins = {std::min(luxel.mins[0], static_cast<float>(p.s)), std::min(luxel.mins[1], static_cast<float>(p.t))};
+								luxel.maxs = {std::max(luxel.maxs[0], static_cast<float>(p.s)), std::max(luxel.maxs[1], static_cast<float>(p.t))};
+							}
+							auto position = placed.origin + placed.u * middle.s + placed.v * middle.t;
+							luxel.position = Narrow(position);
+							luxel.normal = PhongNormal(position, polygon, cornerNormals, Narrow(flat));
+							add(luxel, x, y);
+						}
+						row = std::move(along);
+					}
+					rest = std::move(after);
+				}
+				continue;
+			}
+
 			for (int y = 0; y < lightmap.height; ++y)
 			{
 				for (int x = 0; x < lightmap.width; ++x)
 				{
+					// bilinear across the grid, luxel s at grid s * (size - 1) / (width - 1)
+					int last = grid->size - 1;
+					double gx = lightmap.width > 1 ? static_cast<double>(x) * last / (lightmap.width - 1) : 0.0;
+					double gy = lightmap.height > 1 ? static_cast<double>(y) * last / (lightmap.height - 1) : 0.0;
+					int j = std::min(static_cast<int>(gx), last - 1);
+					int i = std::min(static_cast<int>(gy), last - 1);
+					double fx = gx - j;
+					double fy = gy - i;
+					auto at = [&](int ii, int jj) { return grid->positions[static_cast<std::size_t>(ii * grid->size + jj)]; };
+					auto position = (at(i, j) * (1 - fx) + at(i, j + 1) * fx) * (1 - fy) + (at(i + 1, j) * (1 - fx) + at(i + 1, j + 1) * fx) * fy;
+					auto normal = (DisplacementNormal(*grid, i, j) * (1 - fx) + DisplacementNormal(*grid, i, j + 1) * fx) * (1 - fy) +
+						(DisplacementNormal(*grid, i + 1, j) * (1 - fx) + DisplacementNormal(*grid, i + 1, j + 1) * fx) * fy;
 					Luxel luxel;
-					luxel.grid = static_cast<std::uint32_t>(grids_.size() - 1);
-					luxel.x = static_cast<std::uint16_t>(x);
-					luxel.y = static_cast<std::uint16_t>(y);
-					luxel.page = lightmap.page;
-					luxel.texel = static_cast<std::size_t>(lightmap.y + y) * pageWidth + static_cast<std::size_t>(lightmap.x + x);
-					luxel.stride = static_cast<std::size_t>(lightmap.width);
-					luxel.bumped = lightmap.bumped;
-					if (grid)
+					luxel.normal = Normalized(Narrow(normal));
+					// the blend can be under the grid's triangles where it bends: out of them, or it shades itself
+					luxel.position = Add(Narrow(position), Scale(luxel.normal, DisplacementLift));
+					add(luxel, x, y);
+				}
+			}
+		}
+
+		// PairEdges: faces sharing a corner, both flat, within 45 degrees or in a smoothing group together
+		std::unordered_map<std::int32_t, std::vector<std::uint32_t>> facesAt;
+		auto cornersOf = [&](const gmxbsp::Face& face) {
+			std::vector<std::int32_t> corners;
+			const auto& surfedges = map.stock[SurfedgesLump].data;
+			for (int e = 0; e < face.numedges; ++e)
+			{
+				auto at = (static_cast<std::size_t>(face.firstedge) + static_cast<std::size_t>(e)) * sizeof(std::int32_t);
+				if (at + sizeof(std::int32_t) > surfedges.size())
+					break;
+				std::int32_t surfedge;
+				std::memcpy(&surfedge, surfedges.data() + at, sizeof(surfedge));
+				auto edge = static_cast<std::size_t>(std::abs(surfedge));
+				if (edge < map.edges.size())
+					corners.push_back(map.edges[edge].v[surfedge < 0 ? 1 : 0]);
+			}
+			return corners;
+		};
+		for (std::size_t f = 0; f < gridOfFace.size(); ++f)
+		{
+			if (gridOfFace[f] < 0 || grids_[static_cast<std::size_t>(gridOfFace[f])].displacement)
+				continue;
+			for (auto corner : cornersOf(map.faces[f]))
+				facesAt[corner].push_back(static_cast<std::uint32_t>(f));
+		}
+		for (auto& [corner, faces] : facesAt)
+		{
+			for (auto a : faces)
+			{
+				const auto& faceA = map.faces[a];
+				const auto& normalA = map.planes[faceA.planenum].normal;
+				auto& neighbours = grids_[static_cast<std::size_t>(gridOfFace[a])].neighbours;
+				for (auto b : faces)
+				{
+					if (a == b)
+						continue;
+					const auto& faceB = map.faces[b];
+					const auto& normalB = map.planes[faceB.planenum].normal;
+					if (faceA.smoothingGroups == 0 && faceB.smoothingGroups == 0)
 					{
-						// bilinear across the grid, luxel s at grid s * (size - 1) / (width - 1)
-						int last = grid->size - 1;
-						double gx = lightmap.width > 1 ? static_cast<double>(x) * last / (lightmap.width - 1) : 0.0;
-						double gy = lightmap.height > 1 ? static_cast<double>(y) * last / (lightmap.height - 1) : 0.0;
-						int j = std::min(static_cast<int>(gx), last - 1);
-						int i = std::min(static_cast<int>(gy), last - 1);
-						double fx = gx - j;
-						double fy = gy - i;
-						auto at = [&](int ii, int jj) { return grid->positions[static_cast<std::size_t>(ii * grid->size + jj)]; };
-						auto position = (at(i, j) * (1 - fx) + at(i, j + 1) * fx) * (1 - fy) + (at(i + 1, j) * (1 - fx) + at(i + 1, j + 1) * fx) * fy;
-						auto normal = (DisplacementNormal(*grid, i, j) * (1 - fx) + DisplacementNormal(*grid, i, j + 1) * fx) * (1 - fy) +
-							(DisplacementNormal(*grid, i + 1, j) * (1 - fx) + DisplacementNormal(*grid, i + 1, j + 1) * fx) * fy;
-						luxel.normal = Normalized(Narrow(normal));
-						// the blend can be under the grid's triangles where it bends: out of them, or it shades itself
-						luxel.position = Add(Narrow(position), Scale(luxel.normal, DisplacementLift));
+						if (normalA[0] * normalB[0] + normalA[1] * normalB[1] + normalA[2] * normalB[2] < SmoothingThreshold)
+							continue;
 					}
 					else
 					{
-						// on the face's plane, where its lightmap vectors give luxel x, y (centres at mins + x)
-						math::Vector3d n[3] = {{texinfo.lightmapVecs[0][0], texinfo.lightmapVecs[0][1], texinfo.lightmapVecs[0][2]},
-							{texinfo.lightmapVecs[1][0], texinfo.lightmapVecs[1][1], texinfo.lightmapVecs[1][2]},
-							{plane.normal[0], plane.normal[1], plane.normal[2]}};
-						double d[3] = {static_cast<double>(face.lightmapMins[0] + x) - texinfo.lightmapVecs[0][3],
-							static_cast<double>(face.lightmapMins[1] + y) - texinfo.lightmapVecs[1][3], plane.dist};
-						auto position = Solve(n, d);
-						if (!position)
+						auto shared = faceA.smoothingGroups & faceB.smoothingGroups;
+						if (shared == 0 || (shared & HardEdge) != 0)
 							continue;
-						auto onFace = OntoFace(*position, polygon);
-						luxel.position = Narrow(onFace);
-						luxel.normal = PhongNormal(onFace, polygon, cornerNormals, Narrow(flat));
 					}
-					if (luxel.bumped)
-						luxel.bump = BumpNormals(s, t, Narrow(flat), luxel.normal);
-					luxel.cluster = ClusterAt(Add(luxel.position, Scale(luxel.normal, Lift)));
-					grids_.back().luxels[static_cast<std::size_t>(y) * static_cast<std::size_t>(lightmap.width) + static_cast<std::size_t>(x)] =
-						static_cast<std::int32_t>(luxels_.size());
-					luxels_.push_back(luxel);
+					auto grid = static_cast<std::uint32_t>(gridOfFace[b]);
+					if (std::find(neighbours.begin(), neighbours.end(), grid) == neighbours.end())
+						neighbours.push_back(grid);
 				}
 			}
 		}
@@ -819,6 +968,7 @@ namespace gmx::world
 		if (stop)
 			return std::nullopt;
 
+		std::vector<std::array<Vector3f, 4>> lit(luxels_.size());
 		parallel(luxels_.size(), [&](std::size_t i) {
 			const auto& luxel = luxels_[i];
 			auto light = Direct(luxel.position, luxel.normal, luxel.bumped ? &luxel.bump : nullptr, sky, sampling, luxel.cluster,
@@ -857,47 +1007,129 @@ namespace gmx::world
 					between = gentle(i);
 			}
 			for (std::size_t m = 0; m < 4; ++m)
-				light[m] = Add(light[m], between[m]);
-			auto& texels = pages[static_cast<std::size_t>(luxel.page)].texels;
-			for (int m = 0; m < (luxel.bumped ? 4 : 1); ++m)
-				texels[luxel.texel + static_cast<std::size_t>(m) * luxel.stride] = Scale(light[static_cast<std::size_t>(m)], 1.0f / 255.0f);
+				lit[i][m] = Add(light[m], between[m]);
 		});
 		if (stop)
 			return std::nullopt;
 
-		// a buried luxel can't be seen, but texture filtering blends it into the ones beside it: it takes the nearest
-		// unburied luxel's light on its face
-		parallel(luxels_.size(), [&](std::size_t i) {
-			if (!buried_[i])
-				return;
-			const auto& luxel = luxels_[i];
-			const auto& grid = grids_[luxel.grid];
-			int best = -1;
-			int bestDistance = std::numeric_limits<int>::max();
-			for (int ring = 1; ring < std::max(grid.width, grid.height) && best < 0; ++ring)
+		// FinalLightFace: each luxel the weighted samples around it, its face's and its neighbours'
+		parallel(grids_.size(), [&](std::size_t g) {
+			const auto& grid = grids_[g];
+			auto& texels = pages[static_cast<std::size_t>(grid.page)].texels;
+			auto write = [&](int x, int y, const std::array<Vector3f, 4>& light) {
+				auto texel = grid.texel + static_cast<std::size_t>(y) * grid.pageWidth + static_cast<std::size_t>(x);
+				for (int m = 0; m < (grid.bumped ? 4 : 1); ++m)
+					texels[texel + static_cast<std::size_t>(m) * static_cast<std::size_t>(grid.width)] = Scale(light[static_cast<std::size_t>(m)], 1.0f / 255.0f);
+			};
+			if (grid.displacement)
 			{
-				for (int y = luxel.y - ring; y <= luxel.y + ring; ++y)
+				for (int y = 0; y < grid.height; ++y)
 				{
-					for (int x = luxel.x - ring; x <= luxel.x + ring; ++x)
+					for (int x = 0; x < grid.width; ++x)
 					{
-						if (x < 0 || y < 0 || x >= grid.width || y >= grid.height || (std::abs(x - luxel.x) != ring && std::abs(y - luxel.y) != ring))
-							continue;
 						auto at = grid.luxels[static_cast<std::size_t>(y) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(x)];
-						int distance = (x - luxel.x) * (x - luxel.x) + (y - luxel.y) * (y - luxel.y);
-						if (at >= 0 && !buried_[static_cast<std::size_t>(at)] && distance < bestDistance)
-						{
-							best = at;
-							bestDistance = distance;
-						}
+						if (at >= 0)
+							write(x, y, lit[static_cast<std::size_t>(at)]);
 					}
 				}
-			}
-			if (best < 0)
 				return;
-			const auto& from = luxels_[static_cast<std::size_t>(best)];
-			auto& texels = pages[static_cast<std::size_t>(luxel.page)].texels;
-			for (int m = 0; m < (luxel.bumped ? 4 : 1); ++m)
-				texels[luxel.texel + static_cast<std::size_t>(m) * luxel.stride] = texels[from.texel + static_cast<std::size_t>(m) * from.stride];
+			}
+
+			auto count = static_cast<std::size_t>(grid.width) * static_cast<std::size_t>(grid.height);
+			std::vector<std::array<Vector3f, 4>> sum(count);
+			std::vector<float> weight(count, 0.0f);
+			// AddDirectToRadial
+			auto spread = [&](double s, double t, std::array<double, 2> mins, std::array<double, 2> maxs, const std::array<Vector3f, 4>& light,
+							  bool bumped) {
+				int sMin = std::max(static_cast<int>(mins[0]), 0);
+				int tMin = std::max(static_cast<int>(mins[1]), 0);
+				int sMax = std::min(static_cast<int>(maxs[0] + 0.9999) + 1, grid.width);
+				int tMax = std::min(static_cast<int>(maxs[1] + 0.9999) + 1, grid.height);
+				for (int x = sMin; x < sMax; ++x)
+				{
+					for (int y = tMin; y < tMax; ++y)
+					{
+						double s0 = std::max(mins[0] - x, -1.0);
+						double t0 = std::max(mins[1] - y, -1.0);
+						double s1 = std::min(maxs[0] - x, 1.0);
+						double t1 = std::min(maxs[1] - y, 1.0);
+						double area = (s1 - s0) * (t1 - t0);
+						if (area <= Valid)
+							continue;
+						double r = std::max(std::abs(s - x), std::abs(t - y));
+						auto w = static_cast<float>(area / std::max(r, 0.1));
+						auto i = static_cast<std::size_t>(y) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(x);
+						sum[i][0] = Add(sum[i][0], Scale(light[0], w));
+						if (grid.bumped)
+						{
+							// a flat neighbour lights the bump ones with its flat light
+							for (std::size_t m = 1; m < 4; ++m)
+								sum[i][m] = Add(sum[i][m], bumped ? Scale(light[m], w) : Scale(light[0], w * 0.57735027f));
+						}
+						weight[i] += w;
+					}
+				}
+			};
+			for (auto at : grid.luxels)
+			{
+				if (at < 0)
+					continue;
+				const auto& sample = luxels_[static_cast<std::size_t>(at)];
+				spread(sample.s, sample.t, {sample.mins[0], sample.mins[1]}, {sample.maxs[0], sample.maxs[1]}, lit[static_cast<std::size_t>(at)],
+					grid.bumped);
+			}
+			auto here = [&](const math::Vector3d& p) {
+				return std::array<double, 2>{math::Dot(grid.axes[0], p) + grid.offsets[0], math::Dot(grid.axes[1], p) + grid.offsets[1]};
+			};
+			for (auto n : grid.neighbours)
+			{
+				const auto& other = grids_[n];
+				auto world = [&](double s, double t) { return other.origin + other.u * s + other.v * t; };
+				for (auto at : other.luxels)
+				{
+					if (at < 0)
+						continue;
+					const auto& sample = luxels_[static_cast<std::size_t>(at)];
+					auto middle = here(world(sample.s, sample.t));
+					spread(middle[0], middle[1], here(world(sample.mins[0], sample.mins[1])), here(world(sample.maxs[0], sample.maxs[1])),
+						lit[static_cast<std::size_t>(at)], other.bumped);
+				}
+			}
+
+			// a luxel no sample reached takes the nearest one that was
+			constexpr float WeightEpsilon = 0.00001f;
+			for (int y = 0; y < grid.height; ++y)
+			{
+				for (int x = 0; x < grid.width; ++x)
+				{
+					int best = -1;
+					int bestDistance = std::numeric_limits<int>::max();
+					for (int ring = 0; ring < std::max(grid.width, grid.height) && best < 0; ++ring)
+					{
+						for (int yy = y - ring; yy <= y + ring; ++yy)
+						{
+							for (int xx = x - ring; xx <= x + ring; ++xx)
+							{
+								if (xx < 0 || yy < 0 || xx >= grid.width || yy >= grid.height || (std::abs(xx - x) != ring && std::abs(yy - y) != ring))
+									continue;
+								auto i = static_cast<std::size_t>(yy) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(xx);
+								int distance = (xx - x) * (xx - x) + (yy - y) * (yy - y);
+								if (weight[i] > WeightEpsilon && distance < bestDistance)
+								{
+									best = static_cast<int>(i);
+									bestDistance = distance;
+								}
+							}
+						}
+					}
+					if (best < 0)
+						continue;
+					std::array<Vector3f, 4> light;
+					for (std::size_t m = 0; m < 4; ++m)
+						light[m] = Scale(sum[static_cast<std::size_t>(best)][m], 1.0f / weight[static_cast<std::size_t>(best)]);
+					write(x, y, light);
+				}
+			}
 		});
 		if (stop)
 			return std::nullopt;

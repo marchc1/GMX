@@ -95,6 +95,9 @@ namespace gmx::engine
 		// R_DrawWorldLists drawing the sky with DRAWWORLDLISTS_DRAW_SKYBOX only if the list saw sky
 		constexpr const char* SkyVisiblePattern = "41 F6 C6 10 0F 84 ?? ?? ?? ?? 41 80 BC 24 ?? ?? ?? ?? 00";
 		constexpr std::size_t SkyVisibleDisplacement = 14;
+		// and then R_DrawSkyBox(zFar, 0x3f) (0x180101470 in 2026.09.17), called from two places right after
+		constexpr const char* DrawSkyBoxPattern = "BA 3F 00 00 00 E8";
+		constexpr std::size_t DrawSkyBoxReach = 0xA0;
 
 		using PointLeafFn = int (*)(const float* point);
 		using LeavesInBoxFn = bool (*)(void* self, const float* mins, const float* maxs, void* enumerator, std::intptr_t context);
@@ -104,6 +107,7 @@ namespace gmx::engine
 			bool shadowDepth, float* waterHeight);
 		using DrawWorldListsFn = void (*)(void* self, void* list, unsigned long flags, float waterZAdjust, std::uintptr_t extra);
 		using SkyboxVisibleFn = int (*)(void* self, const float* point);
+		using DrawSkyBoxFn = void (*)(float zFar, int faces);
 		using InitFn = void (*)(void* self, const float* worldMin, const float* worldMax);
 		using PointContentsFn = int (*)(const float* point, int headNode);
 		using EnumerateLeafFn = bool (*)(void* enumerator, int leaf, std::intptr_t context);
@@ -125,6 +129,7 @@ namespace gmx::engine
 			BuildWorldListsFn buildWorldLists = nullptr;
 			DrawWorldListsFn drawWorldLists = nullptr;
 			SkyboxVisibleFn skyboxVisible = nullptr;
+			DrawSkyBoxFn drawSkyBox = nullptr;
 			InitFn init = nullptr;
 			PointContentsFn pointContents = nullptr;
 			/// g_Frustum, what the world's nodes are culled against
@@ -477,6 +482,9 @@ namespace gmx::engine
 			return context;
 		}
 
+		/// What DrawWorldListsHook moves the map's surfaces by while they draw
+		thread_local std::optional<math::Vector3f> worldShift;
+
 		void DrawWorldListsHook(void* self, void* list, unsigned long flags, float waterZAdjust, std::uintptr_t extra)
 		{
 			auto& state = Current();
@@ -504,13 +512,36 @@ namespace gmx::engine
 			reinterpret_cast<ModeFn>(vtable[MatrixModeSlot])(context, MaterialModel);
 			reinterpret_cast<MatrixFn>(vtable[PushMatrixSlot])(context);
 			reinterpret_cast<TranslateFn>(vtable[TranslateSlot])(context, offset.x, offset.y, offset.z);
+			worldShift = offset;
 			state.drawWorldLists(self, list, flags, waterZAdjust, extra);
+			worldShift.reset();
 			reinterpret_cast<ModeFn>(vtable[MatrixModeSlot])(context, MaterialModel);
 			reinterpret_cast<MatrixFn>(vtable[PopMatrixSlot])(context);
 			using ReleaseFn = int (*)(void* self);
 			reinterpret_cast<ReleaseFn>(vtable[ReleaseSlot])(context);
 			if (auto drawn = state.worldListsDrawn.load())
 				drawn(flags, DoubleAt(ViewOriginOf(self)));
+		}
+
+		/// The sky is built around the view, in the frame's coordinates already. Undoes the map's move for it
+		void DrawSkyBoxHook(float zFar, int faces)
+		{
+			auto& state = Current();
+			auto* context = worldShift ? RenderContext() : nullptr;
+			if (!context)
+				return state.drawSkyBox(zFar, faces);
+			using ModeFn = void (*)(void* self, int mode);
+			using MatrixFn = void (*)(void* self);
+			using TranslateFn = void (*)(void* self, float x, float y, float z);
+			auto vtable = *reinterpret_cast<void***>(context);
+			reinterpret_cast<ModeFn>(vtable[MatrixModeSlot])(context, MaterialModel);
+			reinterpret_cast<MatrixFn>(vtable[PushMatrixSlot])(context);
+			reinterpret_cast<TranslateFn>(vtable[TranslateSlot])(context, -worldShift->x, -worldShift->y, -worldShift->z);
+			state.drawSkyBox(zFar, faces);
+			reinterpret_cast<ModeFn>(vtable[MatrixModeSlot])(context, MaterialModel);
+			reinterpret_cast<MatrixFn>(vtable[PopMatrixSlot])(context);
+			using ReleaseFn = int (*)(void* self);
+			reinterpret_cast<ReleaseFn>(vtable[ReleaseSlot])(context);
 		}
 
 		/// What the view sees of the map: the leaves its origins are really in decide
@@ -653,6 +684,21 @@ namespace gmx::engine
 			return std::unexpected(std::format("R_DrawWorldLists' sky test: {}", sky.error()));
 		sites.skyVisible = ReadAt<std::int32_t>(reinterpret_cast<std::uintptr_t>(image.code.data()) + *sky + SkyVisibleDisplacement);
 
+		auto drawSkyPattern = Signature::Parse(DrawSkyBoxPattern);
+		if (!drawSkyPattern)
+			return std::unexpected(drawSkyPattern.error());
+		auto skyCode = reinterpret_cast<std::uintptr_t>(image.code.data()) + *sky;
+		auto skyReach = std::min(DrawSkyBoxReach, image.code.size() - *sky);
+		for (auto at : drawSkyPattern->FindAll({image.code.data() + *sky, skyReach}))
+		{
+			auto target = CallTarget(skyCode + at + drawSkyPattern->Size() - 1);
+			if (!target || (sites.drawSkyBox && *target != sites.drawSkyBox))
+				return std::unexpected("R_DrawWorldLists doesn't draw the sky as expected");
+			sites.drawSkyBox = *target;
+		}
+		if (!sites.drawSkyBox)
+			return std::unexpected("R_DrawWorldLists' R_DrawSkyBox not found");
+
 		auto frustumPattern = Signature::Parse(FrustumPattern);
 		if (!frustumPattern)
 			return std::unexpected(frustumPattern.error());
@@ -690,6 +736,7 @@ namespace gmx::engine
 				 hook(sites->buildWorldLists, reinterpret_cast<void*>(&BuildWorldListsHook), reinterpret_cast<void**>(&state.buildWorldLists)),
 				 hook(sites->drawWorldLists, reinterpret_cast<void*>(&DrawWorldListsHook), reinterpret_cast<void**>(&state.drawWorldLists)),
 				 hook(sites->skyboxVisible, reinterpret_cast<void*>(&SkyboxVisibleHook), reinterpret_cast<void**>(&state.skyboxVisible)),
+				 hook(sites->drawSkyBox, reinterpret_cast<void*>(&DrawSkyBoxHook), reinterpret_cast<void**>(&state.drawSkyBox)),
 				 hook(sites->fogVolume, reinterpret_cast<void*>(&FogVolumeHook), reinterpret_cast<void**>(&state.fogVolume)),
 				 hook(sites->visSetup, reinterpret_cast<void*>(&VisSetupHook), reinterpret_cast<void**>(&state.visSetup)),
 				 hook(sites->partitionInit, reinterpret_cast<void*>(&InitHook), reinterpret_cast<void**>(&state.init)),

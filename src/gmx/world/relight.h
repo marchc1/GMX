@@ -56,7 +56,7 @@ namespace gmx::world
 		/// hdr picks the map's HDR lights where it has them
 		IslandRelighter(const gmxbsp::Map& map, const IslandMesh& mesh, bool hdr);
 
-		std::size_t Luxels() const { return luxels_.size(); }
+		std::size_t Luxels() const { return luxelCount_; }
 
 		/// The mesh's pages lit again, and ambient cubes at probes, or nullopt when stopped. onWorker runs first on each of
 		/// its threads
@@ -64,6 +64,8 @@ namespace gmx::world
 			std::span<const math::Vector3d> probes = {}, const std::function<void()>& onWorker = {}) const;
 
 	private:
+		/// Where a face is lit, vrad's sample: the middle of the face's part of the square from luxel x, y to x + 1, y + 1.
+		/// A displacement's is at its luxel
 		struct Luxel
 		{
 			math::Vector3f position;
@@ -71,24 +73,39 @@ namespace gmx::world
 			/// vrad's bump basis normals, bumped faces only
 			std::array<math::Vector3f, 3> bump{};
 			bool bumped = false;
-			int page = 0;
-			/// Of the flat luxel on the page; the bump ones are stride further each
-			std::size_t texel = 0;
-			std::size_t stride = 0;
 			/// Where its point is in the PVS
 			int cluster = -1;
-			/// Its face in grids_, and its place on it
+			/// Its face in grids_, and its square on it
 			std::uint32_t grid = 0;
 			std::uint16_t x = 0;
 			std::uint16_t y = 0;
+			/// Its middle and its part's bounds, in its face's luxel space
+			float s = 0.0f;
+			float t = 0.0f;
+			std::array<float, 2> mins{};
+			std::array<float, 2> maxs{};
 		};
 
-		/// A face's luxels by x and y, -1 where its lightmap vectors give no point
+		/// A face's lightmap and its samples by square, -1 where the face doesn't reach
 		struct Grid
 		{
 			int width = 0;
 			int height = 0;
 			std::vector<std::int32_t> luxels;
+			int page = 0;
+			/// Of its first flat luxel on the page; the bump ones are width further each
+			std::size_t texel = 0;
+			std::size_t pageWidth = 0;
+			bool bumped = false;
+			bool displacement = false;
+			/// Luxel space: s = Dot(axes[0], p) + offsets[0], and the point at s, t is origin + s u + t v
+			std::array<math::Vector3d, 2> axes{};
+			std::array<double, 2> offsets{};
+			math::Vector3d origin;
+			math::Vector3d u;
+			math::Vector3d v;
+			/// Faces sharing a corner with it, within 45 degrees: their samples light its luxels by the edge too
+			std::vector<std::uint32_t> neighbours;
 		};
 
 		struct Source
@@ -158,6 +175,7 @@ namespace gmx::world
 			int rays, float spin) const;
 
 		std::vector<Luxel> luxels_;
+		std::size_t luxelCount_ = 0;
 		/// Which luxels are Buried, found the first time the map is lit
 		mutable std::vector<std::uint8_t> buried_;
 		mutable std::once_flag buriedOnce_;

@@ -48,6 +48,8 @@ namespace gmx::engine
 		std::uintptr_t drawWorldLists = 0;
 		/// CEngineClient::IsSkyboxVisibleFromPoint
 		std::uintptr_t skyboxVisible = 0;
+		/// R_DrawSkyBox
+		std::uintptr_t drawSkyBox = 0;
 		/// The renderer's GetVisibleFogVolume
 		std::uintptr_t fogVolume = 0;
 		/// Map_VisSetup
