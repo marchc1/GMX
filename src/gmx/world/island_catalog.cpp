@@ -24,6 +24,7 @@ namespace gmx::world
 		constexpr int ModelsLump = 14;
 		constexpr int BrushesLump = 18;
 		constexpr int BrushSidesLump = 19;
+		constexpr int PakfileLump = 40;
 		/// dmodel_t: mins, maxs, origin, headnode, firstface, numfaces
 		constexpr std::size_t ModelSize = 48;
 		/// dbrush_t: first side, side count, contents
@@ -269,6 +270,15 @@ namespace gmx::world
 		if (!model)
 			return std::unexpected(model.error());
 		return StockMapBounds(*header, *model);
+	}
+
+	std::expected<std::vector<std::uint8_t>, std::string> StockMapPakfileOf(const std::filesystem::path& file)
+	{
+		BspFile bsp(file);
+		auto header = bsp.Header();
+		if (!header)
+			return std::unexpected(header.error());
+		return ReadLump(bsp, *header, PakfileLump, 1, "pakfile");
 	}
 
 	std::expected<StockMapSky, std::string> StockMapSkyOf(const std::filesystem::path& file)

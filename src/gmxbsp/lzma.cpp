@@ -54,6 +54,16 @@ bool LZMA_Uncompress(unsigned char* input, unsigned char** output, unsigned int*
 	return true;
 }
 
+bool LZMA_UncompressRaw(const unsigned char* properties, const unsigned char* input, std::size_t inputSize, unsigned char* output,
+	std::size_t outputSize)
+{
+	SizeT outLength = outputSize;
+	SizeT inLength = inputSize;
+	ELzmaStatus status;
+	SRes result = LzmaDecode(output, &outLength, input, &inLength, properties, LZMA_PROPS_SIZE, LZMA_FINISH_ANY, &status, &Allocator);
+	return result == SZ_OK && outLength == outputSize;
+}
+
 /// Maps are only read here, never compressed
 unsigned char* LZMA_Compress(unsigned char*, unsigned int, unsigned int*)
 {

@@ -3,7 +3,9 @@
 #include "gmx/patching/patch.h"
 #include "gmx/world/world.h"
 
+#include <filesystem>
 #include <memory>
+#include <string>
 
 // The engine reads maps in stock layouts. When it opens a GMX map, it gets a stock copy instead: the map narrowed
 // to stock by gmxbsplib, written once to the mod's cache/gmx folder. Opens, search paths (a map's pakfile) and the
@@ -20,6 +22,14 @@ namespace gmx::engine
 		RawMapFiles(const RawMapFiles&) = delete;
 		RawMapFiles& operator=(const RawMapFiles&) = delete;
 	};
+
+	/// The mod's cache/gmx folder, where GMX keeps what it makes from maps
+	std::filesystem::path CacheFolder(void* fileSystem);
+
+	/// Searches the island map's pakfile, unpacked into the cache, after everything else in GAME. Once per map.
+	/// NOTE: the file system keeps one .bsp's pakfile mounted at a time. filesystem_stdio.dll 0x180015eb0 in 2026.09.17 drops
+	/// the others before mounting a new one
+	void MountIslandPakfile(const std::string& map, const std::filesystem::path& file);
 
 	/// The world of the GMX map the engine opened last, or null when that was a stock map
 	std::shared_ptr<const world::World> LastOpenedWorld();

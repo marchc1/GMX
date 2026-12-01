@@ -30,6 +30,9 @@ namespace gmx::world
 	/// The brushes sealing a stock map (any with a sky side) and its 3D skybox's
 	std::expected<StockMapSky, std::string> StockMapSkyOf(const std::filesystem::path& file);
 
+	/// A stock map's pakfile lump, empty when it has none
+	std::expected<std::vector<std::uint8_t>, std::string> StockMapPakfileOf(const std::filesystem::path& file);
+
 	/// Maps in folders, as <folder>/<map>.bsp, first folder first
 	class MapFolderCatalog final : public IslandCatalog
 	{

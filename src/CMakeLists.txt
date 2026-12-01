@@ -115,6 +115,7 @@ add_library(gmx STATIC
 	gmx/world/island_mesh.cpp
 	gmx/world/keyvalue_text.cpp
 	gmx/world/model_lighting.cpp
+	gmx/world/pakfile.cpp
 	gmx/world/ray_scene.cpp
 	gmx/world/relight.cpp
 	gmx/world/sky_light.cpp

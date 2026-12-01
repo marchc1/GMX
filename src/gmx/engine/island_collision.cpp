@@ -1,6 +1,7 @@
 #include "gmx/engine/island_collision.h"
 
 #include "gmx/engine/island_shell.h"
+#include "gmx/engine/map_files_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
 #include "gmx/memory/code.h"
@@ -269,6 +270,8 @@ namespace gmx::engine
 		std::memcpy(data + bsp::EntityFlags, live + bsp::EntityFlags, bsp::EntityTab - bsp::EntityFlags);
 		std::memcpy(data + bsp::EntityOverflow, live + bsp::EntityOverflow, bsp::EntityFile - bsp::EntityOverflow);
 
+		// the loader reads each material's $surfaceprop, and the map's own are in its pakfile
+		MountIslandPakfile(map, file);
 		auto name = std::format("maps/{}.bsp", map);
 		{
 			std::unique_lock lock(state.displacements);

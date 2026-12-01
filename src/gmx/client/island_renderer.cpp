@@ -4,6 +4,7 @@
 #include "gmx/engine/client_view_patch.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/engine/island_collision.h"
+#include "gmx/engine/map_files_patch.h"
 #include "gmx/log.h"
 #include "gmx/platform/process.h"
 #include "gmx/world/brush_faces.h"
@@ -86,10 +87,6 @@ namespace gmx::client
 		// ITexture
 		constexpr int TextureAddRefSlot = 10;
 		constexpr int TextureReleaseSlot = 11;
-		// IFileSystem
-		constexpr const char* FileSystemVersion = "VFileSystem022";
-		constexpr int AddSearchPathSlot = 7;
-		constexpr int AddToTail = 1;
 
 		constexpr int MaterialModel = 10;
 		constexpr int WhiteLightmapPage = -1;
@@ -265,7 +262,6 @@ namespace gmx::client
 			bool hidden = false;
 			void* materials = nullptr;
 			void* hardware = nullptr;
-			void* fileSystem = nullptr;
 			std::shared_ptr<const world::World> world;
 			std::map<std::string, IslandGraphics, std::less<>> maps;
 			std::shared_ptr<const world::ChunkSnapshot> snapshot;
@@ -275,7 +271,6 @@ namespace gmx::client
 			/// The far cell the viewer was in when they were last updated
 			std::optional<world::ChunkKey> farCentre;
 			int uploads = 0;
-			std::set<std::string, std::less<>> mounted;
 			std::set<std::string, std::less<>> failed;
 			std::vector<Placement> placements;
 			std::optional<IslandPreview> preview;
@@ -739,19 +734,13 @@ namespace gmx::client
 		std::expected<IslandGraphics, std::string> LoadIsland(State& state, const std::string& map, const std::filesystem::path& path)
 		{
 			auto file = path.string();
-			// its materials and the cubemaps they use are in its pakfile
-			if (!state.mounted.contains(map) && state.fileSystem)
-			{
-				Virtual<void (*)(void*, const char*, const char*, int)>(state.fileSystem, AddSearchPathSlot)(state.fileSystem, file.c_str(),
-					"GAME", AddToTail);
-				state.mounted.insert(map);
-			}
-
 			auto loaded = std::make_shared<gmxbsp::Map>();
 			auto& bsp = *loaded;
 			std::string error;
 			if (!gmxbsp::Load(file.c_str(), bsp, &error, {.skipUnwidened = true}))
 				return std::unexpected(error);
+			// its materials and the cubemaps they use
+			engine::MountIslandPakfile(map, path);
 			auto mesh = world::BuildIslandMesh(bsp, {.hdr = HdrType(state) != 0, .splitClusters = false});
 			if (!mesh)
 				return std::unexpected(mesh.error());
@@ -1176,7 +1165,6 @@ namespace gmx::client
 			{
 				state.materials = Interface("materialsystem.dll", MaterialSystemVersion);
 				state.hardware = Interface("shaderapidx9.dll", HardwareConfigVersion);
-				state.fileSystem = Interface("filesystem_stdio.dll", FileSystemVersion);
 				if (!state.materials)
 					return;
 			}

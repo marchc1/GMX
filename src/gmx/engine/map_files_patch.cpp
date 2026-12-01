@@ -4,8 +4,10 @@
 #include "gmx/engine/chunk_streaming.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
+#include "gmx/platform/module.h"
 #include "gmx/platform/rtti.h"
 #include "gmx/world/island_catalog.h"
+#include "gmx/world/pakfile.h"
 
 #include "gmxbsplib.h"
 
@@ -17,6 +19,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -26,7 +29,9 @@ namespace gmx::engine
 	namespace
 	{
 		// IFileSystem
+		constexpr const char* FileSystemVersion = "VFileSystem022";
 		constexpr int AddSearchPathSlot = 7;
+		constexpr int AddToTail = 1;
 		constexpr int GetSearchPathSlot = 13;
 		constexpr int OpenExSlot = 69;
 		// IBaseFileSystem, the second base, 8 bytes into the object
@@ -169,13 +174,6 @@ namespace gmx::engine
 			return folders;
 		}
 
-		std::filesystem::path CacheFolder(void* fileSystem)
-		{
-			auto folders = ModFolders(fileSystem);
-			// not a maps folder: the stock copies aren't maps to redirect themselves
-			return (folders.empty() ? std::filesystem::path{} : folders.front()) / "cache" / "gmx";
-		}
-
 		std::expected<std::string, std::string> WriteStock(void* fileSystem, const std::string& name, std::uint64_t hash,
 			const gmxbsp::Bytes& stock)
 		{
@@ -302,6 +300,48 @@ namespace gmx::engine
 			}
 			state.addSearchPath(self, path, pathId, addType);
 		}
+	}
+
+	std::filesystem::path CacheFolder(void* fileSystem)
+	{
+		auto folders = ModFolders(fileSystem);
+		// not a maps folder: the stock copies aren't maps to redirect themselves
+		return (folders.empty() ? std::filesystem::path{} : folders.front()) / "cache" / "gmx";
+	}
+
+	void MountIslandPakfile(const std::string& map, const std::filesystem::path& file)
+	{
+		static std::mutex mutex;
+		static std::set<std::string, std::less<>> mounted;
+		std::scoped_lock lock(mutex);
+		if (!mounted.insert(map).second)
+			return;
+
+		using CreateInterfaceFn = void* (*)(const char* name, int* code);
+		auto module = platform::FindLoadedModule("filesystem_stdio.dll");
+		auto create = module ? reinterpret_cast<CreateInterfaceFn>(platform::FindExport(*module, "CreateInterface")) : nullptr;
+		auto* fileSystem = create ? create(FileSystemVersion, nullptr) : nullptr;
+		if (!fileSystem)
+		{
+			Log::Warning("island {}: no file system for its pakfile", map);
+			return;
+		}
+		auto lump = world::StockMapPakfileOf(file);
+		if (!lump)
+		{
+			Log::Warning("island {}: pakfile not read: {}", map, lump.error());
+			return;
+		}
+		if (lump->empty())
+			return;
+		auto folder = world::UnpackPakfile(map, *lump, CacheFolder(fileSystem) / "islands");
+		if (!folder)
+		{
+			Log::Warning("island {}: pakfile not unpacked: {}", map, folder.error());
+			return;
+		}
+		Slot<AddSearchPathFn>(fileSystem, AddSearchPathSlot)(fileSystem, folder->string().c_str(), "GAME", AddToTail);
+		Log::Info("island {}: pakfile searched in {}", map, folder->string());
 	}
 
 	RawMapFiles::RawMapFiles()
