@@ -203,6 +203,10 @@ namespace gmx::engine
 			return partition::Contains(map, box.min) && partition::Contains(map, box.max);
 		}
 
+		/// While the view's own leaf is asked for (what it sees, the world's lists, the water): the view is where it is, which
+		/// outside the map is solid, as in stock. The open leaf is somewhere inside the map, with its own water and view
+		thread_local bool stockLeaves = false;
+
 		/// An empty leaf low in the map with sky over it, else any empty one. Points go to the BSP as world here
 		int FindOpenLeaf()
 		{
@@ -211,6 +215,12 @@ namespace gmx::engine
 			if (!map)
 				return -1;
 			QueryFrame world(math::Vector3d{});
+			// the stub's own leaves: on a GMX world every point is out in the open, which is what's being found
+			stockLeaves = true;
+			struct Restore
+			{
+				~Restore() { stockLeaves = false; }
+			} restore;
 			constexpr int Steps = 24;
 			int anyEmpty = -1;
 			auto size = map->max - map->min;
@@ -263,10 +273,6 @@ namespace gmx::engine
 			auto enumerate = *reinterpret_cast<EnumerateLeafFn*>(*reinterpret_cast<void**>(enumerator));
 			return enumerate(enumerator, leaf, context);
 		}
-
-		/// While the view's own leaf is asked for (what it sees, the world's lists, the water): the view is where it is, which
-		/// outside the map is solid, as in stock. The open leaf is somewhere inside the map, with its own water and view
-		thread_local bool stockLeaves = false;
 
 		int PointLeafHook(const float* point)
 		{
@@ -566,7 +572,7 @@ namespace gmx::engine
 			auto& state = Current();
 			auto frame = ClientFrame();
 			// the map's leaves out there are solid and see no sky
-			if (frame && InOpenSpace(DoubleAt(point) + *frame))
+			if (frame && !stockLeaves && InOpenSpace(DoubleAt(point) + *frame))
 				return Skybox2d;
 			int visible = state.skyboxVisible(self, point);
 			if (!frame || visible != Skybox3d)
