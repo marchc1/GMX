@@ -172,17 +172,20 @@ namespace gmx::world
 	std::expected<CompiledChunk, std::string> CompileChunk(const ChunkContent& content, const math::Vector3d& origin,
 		const SkyLight* sky)
 	{
-		if (content.brushes.empty() && content.mesh.Empty())
-			return std::unexpected("no brushes or mesh");
+		if (content.brushes.empty() && content.mesh.Empty() && content.props.empty())
+			return std::unexpected("no brushes, mesh or props");
 		// in the chunk's coordinates from here on: faces are cut from squares a billion units across, and the floats a
 		// stock map holds stay exact
 		std::vector<Brush> local(content.brushes.begin(), content.brushes.end());
 		TriangleMesh mesh;
 		Append(mesh, content.mesh, -origin);
+		std::vector<Prop> props = content.props;
+		for (auto& prop : props)
+			prop.origin -= origin;
 		// the engine's loader fails a map without a brush in a leaf (its error says "no planes"): one that holds nothing
 		if (local.empty())
 		{
-			auto corner = BoundsOf(mesh)->min;
+			auto corner = mesh.Empty() ? (props.empty() ? math::Vector3d{} : props.front().origin) : BoundsOf(mesh)->min;
 			BrushSide hidden;
 			hidden.material = "tools/toolsnodraw";
 			auto placeholder = BoxBrush({corner, corner + math::Vector3d{1.0, 1.0, 1.0}}, hidden, hidden.material);
@@ -271,6 +274,8 @@ namespace gmx::world
 			return std::unexpected("no brush has any volume");
 		for (const auto& vertex : mesh.vertices)
 			grow(vertex.position);
+		for (const auto& prop : props)
+			grow(prop.origin);
 		for (const auto& material : mesh.materials)
 		{
 			BrushSide side;
@@ -426,12 +431,24 @@ namespace gmx::world
 		compiled.hash = 14695981039346656037ull;
 		for (auto byte : compiled.bsp)
 			compiled.hash = (compiled.hash ^ byte) * 1099511628211ull;
+		auto hash = [&](const void* data, std::size_t size) {
+			for (std::size_t i = 0; i < size; ++i)
+				compiled.hash = (compiled.hash ^ static_cast<const std::uint8_t*>(data)[i]) * 1099511628211ull;
+		};
 		if (!mesh.Empty())
 		{
-			for (auto byte : MeshLumpOf(mesh))
-				compiled.hash = (compiled.hash ^ byte) * 1099511628211ull;
+			auto lump = MeshLumpOf(mesh);
+			hash(lump.data(), lump.size());
+		}
+		for (const auto& prop : props)
+		{
+			hash(prop.model.data(), prop.model.size());
+			hash(&prop.origin, sizeof(prop.origin));
+			hash(&prop.angles, sizeof(prop.angles));
+			hash(&prop.scale, sizeof(prop.scale));
 		}
 		compiled.mesh = std::move(mesh);
+		compiled.props = std::move(props);
 		compiled.bounds = {lo, hi};
 		return compiled;
 	}

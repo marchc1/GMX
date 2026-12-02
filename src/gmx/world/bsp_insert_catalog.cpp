@@ -356,7 +356,7 @@ namespace gmx::world
 		{
 			std::mutex mutex;
 			std::map<std::string, std::filesystem::path, std::less<>> files;
-			std::map<std::string, std::shared_ptr<const TriangleMesh>, std::less<>> meshes;
+			std::map<std::string, std::shared_ptr<const MapAdditions>, std::less<>> additions;
 		};
 
 		RegisteredMaps& Registered()
@@ -366,32 +366,32 @@ namespace gmx::world
 		}
 	}
 
-	void RegisterMapFile(std::string map, std::filesystem::path file, std::shared_ptr<const TriangleMesh> mesh)
+	void RegisterMapFile(std::string map, std::filesystem::path file, std::shared_ptr<const MapAdditions> additions)
 	{
 		auto& maps = Registered();
 		std::scoped_lock lock(maps.mutex);
-		if (mesh)
-			maps.meshes.insert_or_assign(map, std::move(mesh));
+		if (additions)
+			maps.additions.insert_or_assign(map, std::move(additions));
 		else
-			maps.meshes.erase(map);
+			maps.additions.erase(map);
 		maps.files.insert_or_assign(std::move(map), std::move(file));
 	}
 
-	std::shared_ptr<const TriangleMesh> RegisteredMapMesh(std::string_view map)
+	std::shared_ptr<const MapAdditions> RegisteredMapAdditions(std::string_view map)
 	{
 		auto& maps = Registered();
 		std::scoped_lock lock(maps.mutex);
-		if (auto found = maps.meshes.find(map); found != maps.meshes.end())
+		if (auto found = maps.additions.find(map); found != maps.additions.end())
 			return found->second;
 		return nullptr;
 	}
 
-	void ForgetMapMesh(std::string_view map)
+	void ForgetMapAdditions(std::string_view map)
 	{
 		auto& maps = Registered();
 		std::scoped_lock lock(maps.mutex);
-		if (auto found = maps.meshes.find(map); found != maps.meshes.end())
-			maps.meshes.erase(found);
+		if (auto found = maps.additions.find(map); found != maps.additions.end())
+			maps.additions.erase(found);
 	}
 
 	std::optional<std::filesystem::path> RegisteredMapFile(std::string_view map)

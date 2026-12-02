@@ -14,8 +14,8 @@
 // no CSG (brushes are kept as they come), one leaf holding every brush and face, one cluster that sees itself, faces
 // from the brushes' drawn sides with lightmaps of open ground light under sky, and the leaf's ambient the same.
 // Brushes get axial bevels, not vbsp's edge bevels.
-// The chunk's mesh stays beside the BSP. Each of its materials gets a texinfo in the BSP, where the engine looks up its
-// surface, and the BSP's bounds take the mesh in
+// The chunk's mesh and props stay beside the BSP. Each of the mesh's materials gets a texinfo in the BSP, where the
+// engine looks up its surface, and the BSP's bounds take the mesh and the props' origins in
 
 namespace gmx::world
 {
@@ -24,16 +24,19 @@ namespace gmx::world
 		std::vector<std::uint8_t> bsp;
 		/// In the chunk's coordinates
 		TriangleMesh mesh;
-		/// Of the brushes and the mesh, in the chunk's coordinates
+		/// In the chunk's coordinates
+		std::vector<Prop> props;
+		/// Of the brushes, the mesh and the props' origins, in the chunk's coordinates
 		partition::Bounds bounds;
-		/// FNV-1a 64 of bsp and the mesh's lump, for naming it
+		/// FNV-1a 64 of bsp, the mesh's lump and the props, for naming it
 		std::uint64_t hash = 0;
 	};
 
 	/// World units a luxel covers on generated faces
 	inline constexpr double GeneratedLuxelSize = 128.0;
 
-	/// content's brushes and mesh: its BSP-inserts are placed on their own. Without sky, faces and ambient are fully lit
+	/// content's brushes, mesh and props: its BSP-inserts are placed on their own. Without sky, faces and ambient are fully
+	/// lit
 	std::expected<CompiledChunk, std::string> CompileChunk(const ChunkContent& content, const math::Vector3d& origin,
 		const SkyLight* sky);
 }

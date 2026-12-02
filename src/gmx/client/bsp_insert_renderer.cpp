@@ -784,7 +784,10 @@ namespace gmx::client
 				return std::unexpected(error);
 			// its materials and the cubemaps they use
 			engine::MountBspInsertPakfile(map, path);
-			auto triangles = world::RegisteredMapMesh(map);
+			auto additions = world::RegisteredMapAdditions(map);
+			std::shared_ptr<const world::TriangleMesh> triangles;
+			if (additions && !additions->mesh.Empty())
+				triangles = std::shared_ptr<const world::TriangleMesh>(additions, &additions->mesh);
 			auto mesh = world::BuildBspInsertMesh(bsp, {.hdr = HdrType(state) != 0, .splitClusters = false, .mesh = triangles.get(),
 				.textureOrigins = &state.textureOrigins, .meshSkirt = skirt});
 			if (!mesh)
@@ -817,7 +820,8 @@ namespace gmx::client
 			auto lighting = std::make_shared<const world::ModelLighting>(
 				world::ModelLighting::FromMap(bsp, hdr, world::OldAmbientLighting(path, hdr)));
 			bool meshed = triangles != nullptr;
-			auto props = StaticPropsOf(bsp, *lighting);
+			auto props = StaticPropsOf(bsp, additions ? std::span<const world::Prop>(additions->props) : std::span<const world::Prop>(),
+				*lighting);
 			if (!bsp.staticProps.props.empty())
 				Log::Info("insert {}: {} static props of {} models, {} drawn", map, bsp.staticProps.props.size(), bsp.staticProps.names.size(),
 					props ? PropCount(*props) : 0);

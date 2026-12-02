@@ -65,6 +65,16 @@ namespace gmx::world
 		std::string surfaceProp = "default";
 	};
 
+	/// A model standing as a static prop
+	struct Prop
+	{
+		std::string model;
+		math::Vector3d origin;
+		/// Pitch, yaw and roll, degrees
+		math::Vector3f angles;
+		float scale = 1.0f;
+	};
+
 	/// A stock BSP placed in the world
 	struct BspInsertPlacement
 	{
@@ -102,6 +112,7 @@ namespace gmx::world
 		std::vector<Brush> brushes;
 		/// In the world's coordinates
 		TriangleMesh mesh;
+		std::vector<Prop> props;
 		std::vector<BspInsertPlacement> bspInserts;
 	};
 

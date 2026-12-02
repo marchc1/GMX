@@ -148,8 +148,8 @@ namespace gmx::engine
 			const world::BspInsertPlacement& bspInsert) override;
 
 		/// Compiled into the cache's chunks folder as gmx_chunk_<hash>, written once. The hash is of its content, and its
-		/// origin when it has a mesh: a mesh is lit among its neighbours, a map of its own. Its mesh is registered with it,
-		/// and let go with its collision
+		/// origin when it has a mesh or props: a mesh is lit among its neighbours, a map of its own. Its mesh and props are
+		/// registered with it, and let go with its collision
 		std::expected<world::GeneratedMap, std::string> Generated(const world::ChunkContent& content, const math::Vector3d& origin,
 			const world::SkyLight* sky) override;
 

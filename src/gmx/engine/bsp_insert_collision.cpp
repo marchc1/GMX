@@ -334,8 +334,9 @@ namespace gmx::engine
 				Log::Info("insert {}: opened its shell, {} sky and 3D skybox brushes and {} leaves", map, opened->brushes,
 					opened->leaves);
 		}
-		if (auto mesh = world::RegisteredMapMesh(map))
+		if (auto additions = world::RegisteredMapAdditions(map); additions && !additions->mesh.Empty())
 		{
+			std::shared_ptr<const world::TriangleMesh> mesh(additions, &additions->mesh);
 			// its materials' surfaces, from the texinfos made for them
 			const auto* surfaces = Get<const std::byte*>(data, bsp::Surfaces);
 			auto surfaceCount = Get<int>(data, bsp::SurfaceCount);
@@ -701,7 +702,7 @@ namespace gmx::engine
 			return std::unexpected(compiled.error());
 		auto hash = compiled->hash;
 		// a mesh is lit among its neighbours: a map of its own. Brushes alone share theirs with chunks like them
-		if (!compiled->mesh.Empty())
+		if (!compiled->mesh.Empty() || !compiled->props.empty())
 		{
 			for (double at : {origin.x, origin.y, origin.z})
 			{
@@ -714,7 +715,8 @@ namespace gmx::engine
 		auto name = std::format("gmx_chunk_{:016x}", hash);
 		generated_.insert(name);
 		world::GeneratedMap made{name, compiled->bounds};
-		if (world::RegisteredMapFile(name) && (compiled->mesh.Empty() || world::RegisteredMapMesh(name)))
+		bool added = !compiled->mesh.Empty() || !compiled->props.empty();
+		if (world::RegisteredMapFile(name) && (!added || world::RegisteredMapAdditions(name)))
 			return made;
 		auto cache = GameCacheFolder();
 		if (!cache)
@@ -739,10 +741,10 @@ namespace gmx::engine
 			if (error)
 				return std::unexpected(std::format("can't write {}: {}", path.string(), error.message()));
 		}
-		std::shared_ptr<const world::TriangleMesh> mesh;
-		if (!compiled->mesh.Empty())
-			mesh = std::make_shared<const world::TriangleMesh>(std::move(compiled->mesh));
-		world::RegisterMapFile(name, path, std::move(mesh));
+		std::shared_ptr<const world::MapAdditions> additions;
+		if (added)
+			additions = std::make_shared<const world::MapAdditions>(world::MapAdditions{std::move(compiled->mesh), std::move(compiled->props)});
+		world::RegisterMapFile(name, path, std::move(additions));
 		return made;
 	}
 
@@ -765,7 +767,7 @@ namespace gmx::engine
 					oldest = it;
 			}
 			if (generated_.contains(oldest->first))
-				world::ForgetMapMesh(oldest->first);
+				world::ForgetMapAdditions(oldest->first);
 			loaded_.erase(oldest);
 		}
 	}

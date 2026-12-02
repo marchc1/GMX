@@ -37,6 +37,7 @@ namespace gmx::world
 		{
 			std::ranges::move(layer.brushes, std::back_inserter(content.brushes));
 			Append(content.mesh, layer.mesh);
+			std::ranges::move(layer.props, std::back_inserter(content.props));
 			for (const auto& bspInsert : layer.bspInserts)
 			{
 				if (failed_.contains(bspInsert.id))
@@ -59,7 +60,7 @@ namespace gmx::world
 				chunk->collision.push_back(std::move(*piece));
 			}
 		}
-		if (content.brushes.empty() && content.mesh.Empty())
+		if (content.brushes.empty() && content.mesh.Empty() && content.props.empty())
 			return chunk;
 		auto bounds = ChunkBounds(key, world_->chunkSize);
 		auto id = std::format("chunk {},{},{}", key.x, key.y, key.z);

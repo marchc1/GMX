@@ -7,6 +7,7 @@
 #include "gmx/log.h"
 #include "gmx/platform/process.h"
 #include "gmx/world/bsp_insert_mesh.h"
+#include "gmx/world/generator.h"
 #include "gmx/world/model_lighting.h"
 #include "gmx/world/sky_light.h"
 #include "gmx/world/studio_model.h"
@@ -634,52 +635,63 @@ float4 Ps(VsOut i) : COLOR
 		}
 	};
 
-	std::shared_ptr<const StaticProps> StaticPropsOf(const gmxbsp::Map& map, const world::ModelLighting& lighting)
+	std::shared_ptr<const StaticProps> StaticPropsOf(const gmxbsp::Map& map, std::span<const world::Prop> more,
+		const world::ModelLighting& lighting)
 	{
 		const auto& data = map.staticProps;
-		if (data.props.empty())
+		if (data.props.empty() && more.empty())
 			return nullptr;
 		auto props = std::make_shared<StaticProps>();
-		std::map<std::uint32_t, std::size_t> groupOf;
+		std::map<std::string, std::size_t, std::less<>> groupOf;
+		auto add = [&](std::string_view name, const math::Vector3d& origin, const float angles[3], double scale) {
+			auto found = groupOf.find(name);
+			if (found == groupOf.end())
+			{
+				auto model = LoadModel(name);
+				if (!model)
+					return;
+				found = groupOf.emplace(std::string(name), props->groups.size()).first;
+				props->groups.push_back({model, {}, {}, nullptr});
+			}
+			auto& group = props->groups[found->second];
+			auto rotation = Rotation(angles);
+			Instance instance{};
+			for (std::size_t r = 0; r < 3; ++r)
+			{
+				for (std::size_t c = 0; c < 3; ++c)
+					instance.rows[r][c] = static_cast<float>(rotation[r][c] * scale);
+				instance.rows[r][3] = static_cast<float>(origin[r]);
+			}
+			group.instances.push_back(instance);
+			// light where the engine takes it: the middle of the prop's bounds
+			const auto& bounds = group.model->studio.bounds;
+			auto middle = (bounds.min + bounds.max) * 0.5 * scale;
+			auto at = origin;
+			for (std::size_t r = 0; r < 3; ++r)
+				at[r] += rotation[r][0] * middle.x + rotation[r][1] * middle.y + rotation[r][2] * middle.z;
+			group.lightAt.push_back(at);
+		};
 		// the 3D skybox's aren't drawn, as its faces aren't
 		auto skybox = world::SkyboxArea(map);
 		for (const auto& prop : data.props)
 		{
 			if (prop.propType >= data.names.size())
 				continue;
+			math::Vector3d origin{prop.origin[0], prop.origin[1], prop.origin[2]};
 			if (skybox >= 0)
 			{
-				auto leaf = world::LeafAt(map, {prop.origin[0], prop.origin[1], prop.origin[2]});
+				auto leaf = world::LeafAt(map, origin);
 				if (leaf >= 0 && static_cast<std::size_t>(leaf) < map.leafs.size() && map.leafs[static_cast<std::size_t>(leaf)].area == skybox)
 					continue;
 			}
-			auto found = groupOf.find(prop.propType);
-			if (found == groupOf.end())
-			{
-				auto model = LoadModel(std::string_view(data.names[prop.propType].data(), strnlen(data.names[prop.propType].data(), data.names[prop.propType].size())));
-				if (!model)
-					continue;
-				found = groupOf.emplace(prop.propType, props->groups.size()).first;
-				props->groups.push_back({model, {}, {}, nullptr});
-			}
-			auto& group = props->groups[found->second];
-			auto rotation = Rotation(prop.angles);
-			double scale = prop.uniformScale > 0.0f ? prop.uniformScale : 1.0;
-			Instance instance{};
-			for (std::size_t r = 0; r < 3; ++r)
-			{
-				for (std::size_t c = 0; c < 3; ++c)
-					instance.rows[r][c] = static_cast<float>(rotation[r][c] * scale);
-				instance.rows[r][3] = static_cast<float>(prop.origin[r]);
-			}
-			group.instances.push_back(instance);
-			// light where the engine takes it: the middle of the prop's bounds
-			const auto& bounds = group.model->studio.bounds;
-			auto middle = (bounds.min + bounds.max) * 0.5 * scale;
-			math::Vector3d at{prop.origin[0], prop.origin[1], prop.origin[2]};
-			for (std::size_t r = 0; r < 3; ++r)
-				at[r] += rotation[r][0] * middle.x + rotation[r][1] * middle.y + rotation[r][2] * middle.z;
-			group.lightAt.push_back(at);
+			const auto& name = data.names[prop.propType];
+			add(std::string_view(name.data(), strnlen(name.data(), name.size())), origin, prop.angles,
+				prop.uniformScale > 0.0f ? prop.uniformScale : 1.0);
+		}
+		for (const auto& prop : more)
+		{
+			const float angles[3] = {prop.angles.x, prop.angles.y, prop.angles.z};
+			add(prop.model, prop.origin, angles, prop.scale > 0.0f ? prop.scale : 1.0);
 		}
 		if (props->groups.empty())
 			return nullptr;

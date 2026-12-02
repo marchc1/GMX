@@ -13,6 +13,7 @@ namespace gmxbsp
 namespace gmx::world
 {
 	class ModelLighting;
+	struct Prop;
 }
 
 // BSP-inserts' static props, drawn instanced with GMX's own shaders on the game's device (render_thread.h): in each insert
@@ -27,8 +28,9 @@ namespace gmx::client
 	/// An insert map's props, and the light at each
 	class StaticProps;
 
-	/// Null when the map has none. Main thread
-	std::shared_ptr<const StaticProps> StaticPropsOf(const gmxbsp::Map& map, const world::ModelLighting& lighting);
+	/// The map's own and more, in its coordinates. Null when there are none. Main thread
+	std::shared_ptr<const StaticProps> StaticPropsOf(const gmxbsp::Map& map, std::span<const world::Prop> more,
+		const world::ModelLighting& lighting);
 
 	std::size_t PropCount(const StaticProps& props);
 

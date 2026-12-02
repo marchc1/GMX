@@ -36,14 +36,22 @@ namespace gmx::world
 	/// A stock map's pakfile lump, empty when it has none
 	std::expected<std::vector<std::uint8_t>, std::string> StockMapPakfileOf(const std::filesystem::path& file);
 
+	/// What a map's file can't hold, kept beside it: a stock BSP has no mesh, and no props at double positions or scaled.
+	/// In the map's coordinates
+	struct MapAdditions
+	{
+		TriangleMesh mesh;
+		std::vector<Prop> props;
+	};
+
 	/// A map known by name that isn't in a maps folder, as a GMX map's brushwork written out to the cache. Found before
-	/// the folders. Its mesh is kept beside the file, which is a stock BSP and can't hold one
-	void RegisterMapFile(std::string map, std::filesystem::path file, std::shared_ptr<const TriangleMesh> mesh = nullptr);
+	/// the folders
+	void RegisterMapFile(std::string map, std::filesystem::path file, std::shared_ptr<const MapAdditions> additions = nullptr);
 	std::optional<std::filesystem::path> RegisteredMapFile(std::string_view map);
-	/// Null for a map without one, or one forgotten
-	std::shared_ptr<const TriangleMesh> RegisteredMapMesh(std::string_view map);
-	/// Lets a registered map's mesh go, for one made again whenever it's needed
-	void ForgetMapMesh(std::string_view map);
+	/// Null for a map without any, or forgotten
+	std::shared_ptr<const MapAdditions> RegisteredMapAdditions(std::string_view map);
+	/// Lets a registered map's additions go, for ones made again whenever they're needed
+	void ForgetMapAdditions(std::string_view map);
 
 	/// Maps in folders, as <folder>/<map>.bsp, first folder first
 	class MapFolderCatalog final : public BspInsertCatalog
