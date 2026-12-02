@@ -60,7 +60,9 @@ namespace gmx::world
 				double speed = math::Dot(axis, delta);
 				if (std::abs(speed) < 1e-12)
 				{
-					if (at <= low || at >= high)
+					// touching counts: a ray along an edge two triangles share hits them
+					double touch = 1e-9 * (1.0 + std::abs(at));
+					if (at < low - touch || at > high + touch)
 						return std::nullopt;
 					continue;
 				}

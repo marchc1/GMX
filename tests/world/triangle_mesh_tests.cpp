@@ -200,6 +200,18 @@ TEST(MeshTrace, BoxLandsOnTheSquare)
 	EXPECT_FALSE(tree.Sweep({500.0, 500.0, 10.0}, {0.0, 0.0, 50.0}, extents));
 }
 
+TEST(MeshTrace, RaysOnEdgesAndCornersHit)
+{
+	MeshTraceTree tree(std::make_shared<const TriangleMesh>(Square(1000.0, 0.0)));
+	// on the diagonal the two triangles share, on a corner, on an outside edge
+	for (auto [x, y] : {std::pair{500.0, 500.0}, std::pair{0.0, 0.0}, std::pair{1000.0, 300.0}})
+	{
+		auto hit = tree.Sweep({x, y, 100.0}, {0.0, 0.0, -200.0}, {});
+		ASSERT_TRUE(hit) << x << " " << y;
+		EXPECT_NEAR(hit->normal.z, 1.0, 1e-12);
+	}
+}
+
 TEST(MeshTrace, SlidesAlongASlope)
 {
 	auto mesh = Square(1000.0, 0.0);
@@ -329,6 +341,9 @@ TEST(MeshTrace, TheTreeFindsWhatEveryTriangleWould)
 	{
 		math::Vector3d start{next() * 8192.0, next() * 8192.0, 4096.0 + 3000.0 * next()};
 		math::Vector3d delta{(next() - 0.5) * 16000.0, (next() - 0.5) * 16000.0, -6000.0 * next()};
+		// straight down too, as traces for the ground are
+		if (i % 3 == 0)
+			delta = {0.0, 0.0, -8000.0};
 		math::Vector3d extents = i % 2 ? math::Vector3d{16.0, 16.0, 36.0} : math::Vector3d{};
 		auto fast = tree.Sweep(start, delta, extents);
 		// every triangle, each as a tree of its own
