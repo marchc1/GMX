@@ -1151,13 +1151,68 @@ namespace gmxbsp
 				Bytes payload;
 				if ( !ReadGamePayload( file, fileSize, e.fileofs, e.filelen, ( e.flags & 1 ) != 0, payload, error ) )
 					return false;
-				if ( g.id == StaticPropsId )
+				if ( g.id == StaticPropsId && g.version >= 4 && g.version <= 7 )
+				{
+					// HL2's versions: 56 bytes a prop in v4, then forced fade scale (v5), DX levels (v6) and a diffuse
+					// modulation (v7) on the end. Flags are a byte after solid
+					const std::size_t size = 56 + ( g.version >= 5 ? 4 : 0 ) + ( g.version >= 6 ? 4 : 0 ) + ( g.version >= 7 ? 4 : 0 );
+					Reader p( payload );
+					std::int32_t n = 0, nl = 0, np = 0;
+					std::vector<std::uint16_t> leaves;
+					StaticPropsData &sp = m.staticProps;
+					if ( !p.Get( n ) || !p.GetVec( sp.names, n ) || !p.Get( nl ) || !p.GetVec( leaves, nl ) || !p.Get( np ) || np < 0 ||
+						(std::uint64_t)np * size != p.size - p.pos )
+						return Fail( error, "sprp v%d: doesn't parse", g.version );
+					sp.leaves.assign( leaves.begin(), leaves.end() );
+					sp.props.resize( (std::size_t)np );
+					for ( std::size_t i = 0; i < sp.props.size(); i++ )
+					{
+						const std::uint8_t *in = p.p + p.pos + i * size;
+						auto get = [&]( std::size_t at, auto &out ) { memcpy( &out, in + at, sizeof( out ) ); };
+						StaticProp &o = sp.props[i];
+						o = {};
+						float origin[3], lighting[3];
+						std::uint16_t propType, firstLeaf, leafCount;
+						std::uint8_t flags;
+						get( 0, origin );
+						get( 12, o.angles );
+						get( 24, propType );
+						get( 26, firstLeaf );
+						get( 28, leafCount );
+						get( 30, o.solid );
+						get( 31, flags );
+						get( 32, o.skin );
+						get( 36, o.fadeMinDist );
+						get( 40, o.fadeMaxDist );
+						get( 44, lighting );
+						Widen3( o.origin, origin );
+						Widen3( o.lightingOrigin, lighting );
+						o.propType = propType;
+						o.firstLeaf = firstLeaf;
+						o.leafCount = leafCount;
+						o.flags = flags;
+						o.forcedFadeScale = 1.0f;
+						if ( g.version >= 5 )
+							get( 56, o.forcedFadeScale );
+						if ( g.version >= 6 )
+						{
+							get( 60, o.minDXLevel );
+							get( 62, o.maxDXLevel );
+						}
+						memset( o.diffuseModulation, 255, 4 );
+						if ( g.version >= 7 )
+							get( 64, o.diffuseModulation );
+						o.uniformScale = 1.0f;
+					}
+					g.version = StaticPropsVersion;
+				}
+				else if ( g.id == StaticPropsId )
 				{
 					if ( g.version != 10 )
 					{
 						if ( options.skipUnwidened )
 							continue;
-						return Fail( error, "sprp version %d: only GMod's version 10 widens", g.version );
+						return Fail( error, "sprp version %d: only versions 4 to 7 and GMod's 10 widen", g.version );
 					}
 					Reader p( payload );
 					std::int32_t n = 0, nl = 0, np = 0;
