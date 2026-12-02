@@ -631,12 +631,13 @@ namespace gmx::world
 				std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 				materials.push_back(std::move(name));
 			}
-			// until it's lit: the light from above in the map's first leaf ambient sample, or full
+			// until it's lit: the light from above in the map's first leaf ambient sample, or full. Ambient cubes don't
+			// have a luxel's 1/255
 			math::Vector3f start{1.0f, 1.0f, 1.0f};
 			if (!map.leafAmbientLighting.empty())
 			{
 				const auto* up = map.leafAmbientLighting.front().cube + 4 * 4;
-				float scale = std::ldexp(1.0f, static_cast<std::int8_t>(up[3])) / 255.0f;
+				float scale = std::ldexp(1.0f, static_cast<std::int8_t>(up[3]));
 				start = {up[0] * scale, up[1] * scale, up[2] * scale};
 			}
 
