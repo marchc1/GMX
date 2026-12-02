@@ -27,6 +27,8 @@ namespace gmx::world
 	struct GeneratorContext
 	{
 		const BspInsertCatalog* bspInserts = nullptr;
+		/// Of the layers it reads, in order
+		std::vector<const Generator*> reads;
 	};
 
 	using GeneratorFactory =
@@ -49,6 +51,6 @@ namespace gmx::world
 
 	void AddBuiltInGenerators(GeneratorRegistry& registry);
 
-	/// flat, noise, island and island_grid
+	/// flat, noise, scatter, island and island_grid
 	const GeneratorRegistry& BuiltInGenerators();
 }

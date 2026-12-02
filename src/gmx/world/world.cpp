@@ -81,7 +81,10 @@ namespace gmx::world
 						return std::unexpected(std::format("{}: reads \"{}\", which isn't an earlier layer", where, read));
 					layer.reads.push_back(static_cast<std::size_t>(earlier - layers.begin()));
 				}
-				auto made = registry.Make(generator, block, context);
+				auto withReads = context;
+				for (auto read : layer.reads)
+					withReads.reads.push_back(layers[read].generator.get());
+				auto made = registry.Make(generator, block, withReads);
 				if (!made)
 					return std::unexpected(std::format("{}: {}", where, made.error()));
 				layer.generator = std::move(*made);

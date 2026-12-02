@@ -2,6 +2,7 @@
 
 #include "gmx/world/flat_ground.h"
 #include "gmx/world/noise_ground.h"
+#include "gmx/world/scatter.h"
 #include "gmx/world/bsp_insert_generators.h"
 
 #include <format>
@@ -53,6 +54,7 @@ namespace gmx::world
 	{
 		registry.Add("flat", &MakeFlatGenerator);
 		registry.Add("noise", &MakeNoiseGenerator);
+		registry.Add("scatter", &MakeScatterGenerator);
 		registry.Add("island", &MakeBspInsertGenerator);
 		registry.Add("island_grid", &MakeBspInsertGridGenerator);
 	}

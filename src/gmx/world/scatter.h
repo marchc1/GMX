@@ -1,0 +1,55 @@
+#pragma once
+
+#include "gmx/world/generator_registry.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace gmx::world
+{
+	/// "scatter": models stood as props on the meshes of the layers it reads, upright, at random places, turns and sizes.
+	/// Only on triangles no steeper than its slope, and none under other layers' clear stamps. The same props in a chunk
+	/// on every machine. Nothing at a coarser detail
+	class ScatterGenerator final : public Generator
+	{
+	public:
+		struct Model
+		{
+			std::string name;
+			double weight = 1.0;
+		};
+
+		struct Settings
+		{
+			std::vector<Model> models;
+			/// Props on a million square units
+			double density = 4.0;
+			/// Degrees from flat
+			double maxSlope = 30.0;
+			double minScale = 1.0;
+			double maxScale = 1.0;
+			/// How far each is pushed into the ground, times its size. Negative lifts it, for models whose origin isn't at
+			/// their base
+			double sink = 0.0;
+			std::uint64_t seed = 0;
+		};
+
+		ScatterGenerator(Settings settings, std::vector<std::string> reads, std::vector<const Generator*> readGenerators);
+
+		/// Where the ground it reads could be
+		Occupancy OccupancyIn(const partition::Bounds& region) const override;
+		void Generate(const ChunkRequest& request, std::span<const Stamp> stamps, const LayerReads& reads,
+			ChunkContent& content) const override;
+
+	private:
+		Settings settings_;
+		std::vector<std::string> reads_;
+		std::vector<const Generator*> readGenerators_;
+		double totalWeight_ = 0.0;
+	};
+
+	/// models ("model.mdl" or "model.mdl:weight", separated by ;) and reads, and optionally density, maxslope, scale ("min
+	/// max"), sink and seed
+	std::expected<std::unique_ptr<Generator>, std::string> MakeScatterGenerator(const KeyValues& settings, const GeneratorContext& context);
+}

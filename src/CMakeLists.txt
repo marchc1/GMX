@@ -123,6 +123,7 @@ add_library(gmx STATIC
 	gmx/world/pakfile.cpp
 	gmx/world/ray_scene.cpp
 	gmx/world/relight.cpp
+	gmx/world/scatter.cpp
 	gmx/world/sky_light.cpp
 	gmx/world/studio_model.cpp
 	gmx/world/triangle_mesh.cpp

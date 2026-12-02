@@ -368,3 +368,48 @@ TEST(MeshTrace, TheTreeFindsWhatEveryTriangleWould)
 	}
 	EXPECT_GT(hits, 50);
 }
+
+TEST(Scatter, PropsOnTheGroundItReads)
+{
+	auto worldWith = [](std::string_view scatter) {
+		gmxbsp::Map map;
+		std::string lump = "{\n\"classname\" \"gmx_world\"\n}\n{\n\"classname\" \"gmx_layer\"\n\"name\" \"hills\"\n\"generator\" \"noise\"\n"
+						   "\"material\" \"gm_construct/flatgrass\"\n\"height\" \"4096\"\n\"amplitude\" \"512\"\n}\n"
+						   "{\n\"classname\" \"gmx_layer\"\n\"generator\" \"scatter\"\n\"reads\" \"hills\"\n" +
+			std::string(scatter) + "}\n";
+		map.gmxLumps[gmxbsp::WorldLump].data.assign(lump.begin(), lump.end());
+		map.gmxLumps[gmxbsp::WorldLump].data.push_back(0);
+		map.stock[0].data = {'\0'};
+		return WorldOf("gmx_test", map, nullptr);
+	};
+	auto world = worldWith("\"models\" \"models/a.mdl;models/b.mdl:3\"\n\"density\" \"20\"\n\"scale\" \"0.5 2\"\n\"seed\" \"5\"\n");
+	ASSERT_TRUE(world) << world.error();
+	ChunkKey key{2, -1, 0};
+	auto chunk = GenerateChunk(**world, key);
+	ASSERT_EQ(chunk.layers.size(), 2u);
+	const auto& props = chunk.layers[1].props;
+	// about 20 a million square units over 8192 squared: 1342
+	EXPECT_GT(props.size(), 1100u);
+	EXPECT_LT(props.size(), 1600u);
+	std::size_t b = 0;
+	for (const auto& prop : props)
+	{
+		EXPECT_GE(prop.origin.x, 2 * 8192.0);
+		EXPECT_LE(prop.origin.x, 3 * 8192.0);
+		EXPECT_GE(prop.scale, 0.5f);
+		EXPECT_LE(prop.scale, 2.0f);
+		b += prop.model == "models/b.mdl" ? 1 : 0;
+	}
+	EXPECT_GT(b * 10, props.size() * 6);
+	// the same again
+	auto again = GenerateChunk(**world, key);
+	ASSERT_EQ(again.layers[1].props.size(), props.size());
+	EXPECT_EQ(again.layers[1].props[10].origin, props[10].origin);
+	// nothing coarser, and nothing high above the ground
+	EXPECT_TRUE(GenerateChunk(**world, ChunkKey{1, -1, 0}, 1).layers[1].props.empty());
+	EXPECT_EQ(OccupancyOf(**world, ChunkBounds({2, -1, 3}, 8192.0)), Occupancy::Empty);
+
+	auto steep = worldWith("\"models\" \"models/a.mdl\"\n\"density\" \"20\"\n\"maxslope\" \"2\"\n");
+	ASSERT_TRUE(steep) << steep.error();
+	EXPECT_LT(GenerateChunk(**steep, key).layers[1].props.size(), props.size());
+}
