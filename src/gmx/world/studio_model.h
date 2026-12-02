@@ -1,0 +1,48 @@
+#pragma once
+
+#include "gmx/math/vector.h"
+#include "gmx/partition/spatial_grid.h"
+
+#include <cstdint>
+#include <expected>
+#include <span>
+#include <string>
+#include <vector>
+
+// A studio model as a prop draws it: its first body part's first model at one level of detail, a triangle list per mesh,
+// from its MDL, VVD and VTX (dx90). Materials are named as the MDL names them, with the folders to look for them in
+
+namespace gmx::world
+{
+	struct StudioVertex
+	{
+		math::Vector3f position;
+		math::Vector3f normal;
+		float uv[2] = {};
+		/// xyz along increasing u, w the side the other tangent is on
+		float tangent[4] = {};
+	};
+
+	struct StudioMesh
+	{
+		/// In StudioModel::materials, through skin family 0
+		int material = 0;
+		std::vector<StudioVertex> vertices;
+		std::vector<std::uint16_t> indices;
+	};
+
+	struct StudioModel
+	{
+		/// Names without a folder, as "rockcliff02a"
+		std::vector<std::string> materials;
+		/// Folders under materials/ to look in, first first, as "models/props_wasteland/"
+		std::vector<std::string> materialFolders;
+		std::vector<StudioMesh> meshes;
+		/// The MDL's view bounds, or its hull's
+		partition::Bounds bounds;
+		int lods = 1;
+	};
+
+	std::expected<StudioModel, std::string> ParseStudioModel(std::span<const std::uint8_t> mdl, std::span<const std::uint8_t> vvd,
+		std::span<const std::uint8_t> vtx, int lod = 0);
+}

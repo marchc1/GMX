@@ -23,7 +23,7 @@
 #include "gmx/lua/menu_status_patch.h"
 #include "gmx/lua/userdata_patch.h"
 #include "gmx/platform/background_window.h"
-#include "gmx/platform/frame_capture_patch.h"
+#include "gmx/platform/d3d9_device_patch.h"
 #include "gmx/platform/process.h"
 #include "gmx/server/collision_property_patch.h"
 #include "gmx/server/constraint_sources_patch.h"
@@ -79,8 +79,7 @@ namespace gmx
 			registry.Add(std::make_unique<lua::LuaCallsPatch>());
 			registry.Add(std::make_unique<lua::CoordinateEnumsPatch>(true));
 			registry.Add(std::make_unique<lua::MenuStatusPatch>());
-			if (platform::HasLaunchOption(platform::BackgroundOption))
-				registry.Add(std::make_unique<platform::FrameCapturePatch>());
+			registry.Add(std::make_unique<platform::D3D9DevicePatch>(platform::HasLaunchOption(platform::BackgroundOption)));
 			return;
 		}
 

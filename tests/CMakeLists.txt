@@ -35,6 +35,7 @@ add_executable(gmx_tests
 	world/model_lighting_tests.cpp
 	world/pakfile_tests.cpp
 	world/ray_scene_tests.cpp
+	world/prop_files_tests.cpp
 	world/relight_tests.cpp
 	world/triangle_mesh_tests.cpp
 	world/world_tests.cpp

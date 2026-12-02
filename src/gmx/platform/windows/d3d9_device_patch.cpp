@@ -1,4 +1,4 @@
-#include "gmx/platform/frame_capture_patch.h"
+#include "gmx/platform/d3d9_device_patch.h"
 
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
@@ -50,6 +50,8 @@ namespace gmx::platform
 			PresentFn present = nullptr;
 			PresentExFn presentEx = nullptr;
 			std::atomic<int> frames = 0;
+			std::atomic<IDirect3DDevice9*> device = nullptr;
+			bool capture = false;
 		};
 
 		State& Current()
@@ -195,6 +197,9 @@ namespace gmx::platform
 
 		void WatchDevice(IDirect3DDevice9* device, bool ex)
 		{
+			Current().device = device;
+			if (!Current().capture)
+				return;
 			HookOnce(device, PresentSlot, reinterpret_cast<void*>(&PresentHook), Current().present);
 			if (ex)
 				HookOnce(device, PresentExSlot, reinterpret_cast<void*>(&PresentExHook), Current().presentEx);
@@ -238,9 +243,15 @@ namespace gmx::platform
 		}
 	}
 
-	std::expected<void, std::string> FrameCapturePatch::Apply(const ModuleImage& image)
+	void* GameDevice()
+	{
+		return Current().device.load();
+	}
+
+	std::expected<void, std::string> D3D9DevicePatch::Apply(const ModuleImage& image)
 	{
 		auto& state = Current();
+		state.capture = capture_;
 		auto hook = [&](const char* name, void* replacement, void** original) -> std::expected<void, std::string> {
 			auto* target = FindExport(image, name);
 			if (!target)

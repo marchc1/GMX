@@ -109,6 +109,7 @@ add_library(gmx STATIC
 	gmx/world/displacement_grid.cpp
 	gmx/world/face_mesh.cpp
 	gmx/world/flat_ground.cpp
+	gmx/client/render_thread.cpp
 	gmx/world/mesh_trace.cpp
 	gmx/world/noise_ground.cpp
 	gmx/world/generator_registry.cpp
@@ -122,7 +123,10 @@ add_library(gmx STATIC
 	gmx/world/ray_scene.cpp
 	gmx/world/relight.cpp
 	gmx/world/sky_light.cpp
+	gmx/world/studio_model.cpp
 	gmx/world/triangle_mesh.cpp
+	gmx/world/vmt.cpp
+	gmx/world/vtf.cpp
 	gmx/world/world.cpp
 )
 
@@ -134,7 +138,7 @@ if(WIN32)
 		gmx/platform/windows/pe_image.cpp
 		gmx/platform/windows/process.cpp
 		gmx/platform/windows/background_window.cpp
-		gmx/platform/windows/frame_capture_patch.cpp
+		gmx/platform/windows/d3d9_device_patch.cpp
 		gmx/platform/windows/rtti.cpp
 		gmx/platform/windows/watchpoints.cpp
 	)
