@@ -73,6 +73,7 @@ namespace gmx::world
 		/// Pitch, yaw and roll, degrees
 		math::Vector3f angles;
 		float scale = 1.0f;
+		int skin = 0;
 	};
 
 	/// A stock BSP placed in the world

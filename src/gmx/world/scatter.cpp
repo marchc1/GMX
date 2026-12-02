@@ -137,7 +137,7 @@ namespace gmx::world
 					if (cleared)
 						continue;
 					at.z -= settings_.sink * scale;
-					content.props.push_back({model->name, at, {0.0f, static_cast<float>(yaw), 0.0f}, static_cast<float>(scale)});
+					content.props.push_back({model->name, at, {0.0f, static_cast<float>(yaw), 0.0f}, static_cast<float>(scale), settings_.skin});
 				}
 			}
 		}
@@ -171,6 +171,12 @@ namespace gmx::world
 			made.maxSlope = *slope;
 		if (auto sink = settings.Number("sink"))
 			made.sink = *sink;
+		if (auto skin = settings.Number("skin"))
+		{
+			if (*skin < 0.0 || *skin != std::floor(*skin) || *skin > 1000.0)
+				return std::unexpected(std::format("skin {} isn't a whole number from 0", *skin));
+			made.skin = static_cast<int>(*skin);
+		}
 		if (auto scale = settings.Get("scale"))
 		{
 			auto numbers = NumbersIn(*scale);

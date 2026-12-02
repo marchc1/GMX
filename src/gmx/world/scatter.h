@@ -32,6 +32,7 @@ namespace gmx::world
 			/// How far each is pushed into the ground, times its size. Negative lifts it, for models whose origin isn't at
 			/// their base
 			double sink = 0.0;
+			int skin = 0;
 			std::uint64_t seed = 0;
 		};
 
@@ -50,6 +51,6 @@ namespace gmx::world
 	};
 
 	/// models ("model.mdl" or "model.mdl:weight", separated by ;) and reads, and optionally density, maxslope, scale ("min
-	/// max"), sink and seed
+	/// max"), sink, skin and seed
 	std::expected<std::unique_ptr<Generator>, std::string> MakeScatterGenerator(const KeyValues& settings, const GeneratorContext& context);
 }

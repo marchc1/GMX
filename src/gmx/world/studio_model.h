@@ -25,7 +25,7 @@ namespace gmx::world
 
 	struct StudioMesh
 	{
-		/// In StudioModel::materials, through skin family 0
+		/// A skin reference: the material is MaterialOf's
 		int material = 0;
 		std::vector<StudioVertex> vertices;
 		std::vector<std::uint16_t> indices;
@@ -38,10 +38,15 @@ namespace gmx::world
 		/// Folders under materials/ to look in, first first, as "models/props_wasteland/"
 		std::vector<std::string> materialFolders;
 		std::vector<StudioMesh> meshes;
+		/// Skin families: each a material for every skin reference
+		std::vector<std::vector<int>> skins;
 		/// The MDL's view bounds, or its hull's
 		partition::Bounds bounds;
 		int lods = 1;
 	};
+
+	/// The mesh's material in model.materials with the skin on, skin 0 for one the model doesn't have
+	int MaterialOf(const StudioModel& model, const StudioMesh& mesh, int skin);
 
 	std::expected<StudioModel, std::string> ParseStudioModel(std::span<const std::uint8_t> mdl, std::span<const std::uint8_t> vvd,
 		std::span<const std::uint8_t> vtx, int lod = 0);

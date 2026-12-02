@@ -64,6 +64,7 @@ namespace
 			mdl.Text(430, "models\\props");
 			// skin family 0: material 0 is texture 0
 			mdl.Put<std::int32_t>(220, 1);
+			mdl.Put<std::int32_t>(224, 1);
 			mdl.Put<std::int32_t>(228, 460);
 			mdl.Put<std::int16_t>(460, 0);
 			// body part at 240, its model at 240 + 16, the model's mesh at its + 148
@@ -137,6 +138,26 @@ TEST(StudioModel, OneTriangle)
 	EXPECT_EQ(mesh.vertices[0].normal.z, 1.0f);
 	EXPECT_EQ(mesh.indices, (std::vector<std::uint16_t>{0, 1, 2}));
 	EXPECT_EQ(model->bounds.max.x, 2.0);
+}
+
+TEST(StudioModel, SkinsPickTheMaterial)
+{
+	TinyModel tiny;
+	// a second texture, and skin family 1 drawing it
+	tiny.mdl.Put<std::int32_t>(204, 2);
+	tiny.mdl.Put<std::int32_t>(364, 46);
+	tiny.mdl.Text(410, "moss");
+	tiny.mdl.Put<std::int32_t>(224, 2);
+	tiny.mdl.Put<std::int16_t>(462, 1);
+	auto model = ParseStudioModel(tiny.mdl.data, tiny.vvd.data, tiny.vtx.data);
+	ASSERT_TRUE(model) << model.error();
+	ASSERT_EQ(model->materials.size(), 2u);
+	EXPECT_EQ(model->materials[1], "moss");
+	const auto& mesh = model->meshes[0];
+	EXPECT_EQ(MaterialOf(*model, mesh, 0), 0);
+	EXPECT_EQ(MaterialOf(*model, mesh, 1), 1);
+	// one it hasn't is skin 0
+	EXPECT_EQ(MaterialOf(*model, mesh, 7), 0);
 }
 
 TEST(StudioModel, ShortFilesFail)

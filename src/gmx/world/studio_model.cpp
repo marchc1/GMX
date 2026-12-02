@@ -17,6 +17,7 @@ namespace gmx::world
 		constexpr std::size_t MdlFolderCount = 212;
 		constexpr std::size_t MdlFolderIndex = 216;
 		constexpr std::size_t MdlSkinRefCount = 220;
+		constexpr std::size_t MdlSkinFamilyCount = 224;
 		constexpr std::size_t MdlSkinIndex = 228;
 		constexpr std::size_t MdlBodyPartIndex = 236;
 		/// mstudiotexture_t, mstudiomodel_t and mstudiomesh_t as stored
@@ -89,6 +90,16 @@ namespace gmx::world
 		}
 	}
 
+	int MaterialOf(const StudioModel& model, const StudioMesh& mesh, int skin)
+	{
+		if (model.skins.empty())
+			return mesh.material;
+		const auto& family = model.skins[skin >= 0 && static_cast<std::size_t>(skin) < model.skins.size() ? static_cast<std::size_t>(skin) : 0];
+		if (mesh.material < 0 || static_cast<std::size_t>(mesh.material) >= family.size())
+			return mesh.material;
+		return family[static_cast<std::size_t>(mesh.material)];
+	}
+
 	std::expected<StudioModel, std::string> ParseStudioModel(std::span<const std::uint8_t> mdlBytes, std::span<const std::uint8_t> vvdBytes,
 		std::span<const std::uint8_t> vtxBytes, int lod)
 	{
@@ -135,12 +146,14 @@ namespace gmx::world
 			out.materialFolders.push_back(std::move(folder));
 		}
 		auto skinRefs = mdl.At<std::int32_t>(MdlSkinRefCount);
+		auto skinFamilies = mdl.At<std::int32_t>(MdlSkinFamilyCount);
 		auto skinIndex = static_cast<std::size_t>(mdl.At<std::int32_t>(MdlSkinIndex));
-		auto skin = [&](int material) {
-			if (material < 0 || material >= skinRefs)
-				return material;
-			return static_cast<int>(mdl.At<std::int16_t>(skinIndex + static_cast<std::size_t>(material) * 2));
-		};
+		for (std::int32_t family = 0; family < skinFamilies && skinRefs > 0 && mdl.Ok(); ++family)
+		{
+			auto& row = out.skins.emplace_back();
+			for (std::int32_t ref = 0; ref < skinRefs; ++ref)
+				row.push_back(mdl.At<std::int16_t>(skinIndex + static_cast<std::size_t>(family * skinRefs + ref) * 2));
+		}
 
 		// the VVD's vertices at this LOD, through its fixups
 		std::vector<std::uint32_t> order;
@@ -205,7 +218,7 @@ namespace gmx::world
 			auto mdlMesh = Offset(model, meshIndex) + static_cast<std::size_t>(m) * MeshSize;
 			auto meshVertexOffset = mdl.At<std::int32_t>(mdlMesh + MeshVertexOffset);
 			StudioMesh mesh;
-			mesh.material = skin(mdl.At<std::int32_t>(mdlMesh));
+			mesh.material = mdl.At<std::int32_t>(mdlMesh);
 			auto vtxMesh = vtxMeshes + static_cast<std::size_t>(m) * VtxMeshSize;
 			auto groupCount = vtx.At<std::int32_t>(vtxMesh);
 			auto groups = Offset(vtxMesh, vtx.At<std::int32_t>(vtxMesh + 4));

@@ -159,6 +159,7 @@ namespace gmx::client
 		struct Group
 		{
 			std::shared_ptr<Model> model;
+			int skin = 0;
 			std::vector<Instance> instances;
 			/// Where each instance's light is looked up, in the insert
 			std::vector<math::Vector3d> lightAt;
@@ -642,16 +643,17 @@ float4 Ps(VsOut i) : COLOR
 		if (data.props.empty() && more.empty())
 			return nullptr;
 		auto props = std::make_shared<StaticProps>();
-		std::map<std::string, std::size_t, std::less<>> groupOf;
-		auto add = [&](std::string_view name, const math::Vector3d& origin, const float angles[3], double scale) {
-			auto found = groupOf.find(name);
+		std::map<std::pair<std::string, int>, std::size_t, std::less<>> groupOf;
+		auto add = [&](std::string_view name, int skin, const math::Vector3d& origin, const float angles[3], double scale) {
+			auto key = std::pair(std::string(name), skin);
+			auto found = groupOf.find(key);
 			if (found == groupOf.end())
 			{
 				auto model = LoadModel(name);
 				if (!model)
 					return;
-				found = groupOf.emplace(std::string(name), props->groups.size()).first;
-				props->groups.push_back({model, {}, {}, nullptr});
+				found = groupOf.emplace(std::move(key), props->groups.size()).first;
+				props->groups.push_back({model, skin, {}, {}, nullptr});
 			}
 			auto& group = props->groups[found->second];
 			auto rotation = Rotation(angles);
@@ -685,13 +687,13 @@ float4 Ps(VsOut i) : COLOR
 					continue;
 			}
 			const auto& name = data.names[prop.propType];
-			add(std::string_view(name.data(), strnlen(name.data(), name.size())), origin, prop.angles,
+			add(std::string_view(name.data(), strnlen(name.data(), name.size())), prop.skin, origin, prop.angles,
 				prop.uniformScale > 0.0f ? prop.uniformScale : 1.0);
 		}
 		for (const auto& prop : more)
 		{
 			const float angles[3] = {prop.angles.x, prop.angles.y, prop.angles.z};
-			add(prop.model, prop.origin, angles, prop.scale > 0.0f ? prop.scale : 1.0);
+			add(prop.model, prop.skin, prop.origin, angles, prop.scale > 0.0f ? prop.scale : 1.0);
 		}
 		if (props->groups.empty())
 			return nullptr;
@@ -713,7 +715,7 @@ float4 Ps(VsOut i) : COLOR
 		auto relit = std::make_shared<StaticProps>();
 		for (const auto& group : props.groups)
 		{
-			relit->groups.push_back({group.model, group.instances, group.lightAt, nullptr});
+			relit->groups.push_back({group.model, group.skin, group.instances, group.lightAt, nullptr});
 			Light(relit->groups.back(), lighting);
 		}
 		return relit;
@@ -808,7 +810,7 @@ float4 Ps(VsOut i) : COLOR
 					{
 						const auto& mesh = model.studio.meshes[m];
 						const auto& buffers = model.gpu[m];
-						auto materialIndex = static_cast<std::size_t>(mesh.material);
+						auto materialIndex = static_cast<std::size_t>(world::MaterialOf(model.studio, mesh, group.skin));
 						const auto* material = materialIndex < model.materials.size() ? model.materials[materialIndex].get() : nullptr;
 						if (!material || !material->base || !buffers.vertices || !buffers.indices || !MakeTexture(device, *material->base))
 						{

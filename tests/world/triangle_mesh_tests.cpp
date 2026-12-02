@@ -382,7 +382,7 @@ TEST(Scatter, PropsOnTheGroundItReads)
 		map.stock[0].data = {'\0'};
 		return WorldOf("gmx_test", map, nullptr);
 	};
-	auto world = worldWith("\"models\" \"models/a.mdl;models/b.mdl:3\"\n\"density\" \"20\"\n\"scale\" \"0.5 2\"\n\"seed\" \"5\"\n");
+	auto world = worldWith("\"models\" \"models/a.mdl;models/b.mdl:3\"\n\"density\" \"20\"\n\"scale\" \"0.5 2\"\n\"skin\" \"1\"\n\"seed\" \"5\"\n");
 	ASSERT_TRUE(world) << world.error();
 	ChunkKey key{2, -1, 0};
 	auto chunk = GenerateChunk(**world, key);
@@ -398,6 +398,7 @@ TEST(Scatter, PropsOnTheGroundItReads)
 		EXPECT_LE(prop.origin.x, 3 * 8192.0);
 		EXPECT_GE(prop.scale, 0.5f);
 		EXPECT_LE(prop.scale, 2.0f);
+		EXPECT_EQ(prop.skin, 1);
 		b += prop.model == "models/b.mdl" ? 1 : 0;
 	}
 	EXPECT_GT(b * 10, props.size() * 6);
