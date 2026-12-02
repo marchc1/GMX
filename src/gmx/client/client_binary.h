@@ -87,7 +87,7 @@ namespace gmx::client
 	inline constexpr int SetPositionSlot = 45;
 	inline constexpr int GetPositionSlot = 47;
 	/// IMatRenderContext's AddRef and Release, which Lua's bindings call around using it, and MaterialMatrixMode_t's
-	/// MATERIAL_VIEW and MATERIAL_MODEL
+	/// MATERIAL_VIEW, MATERIAL_PROJECTION and MATERIAL_MODEL
 	inline constexpr int RenderContextAddRefSlot = 0;
 	inline constexpr int RenderContextReleaseSlot = 1;
 	inline constexpr int MaterialView = 0;
