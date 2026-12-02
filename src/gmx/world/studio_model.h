@@ -42,12 +42,21 @@ namespace gmx::world
 		std::vector<std::vector<int>> skins;
 		/// The MDL's view bounds, or its hull's
 		partition::Bounds bounds;
-		int lods = 1;
+		/// The VTX's switch point for each level of detail, as $lod gives it. A shadow LOD's is negative
+		std::vector<float> switchPoints;
+		/// The MDL's rootLOD: the most detailed one drawn
+		int rootLod = 0;
 	};
 
 	/// The mesh's material in model.materials with the skin on, skin 0 for one the model doesn't have
 	int MaterialOf(const StudioModel& model, const StudioMesh& mesh, int skin);
 
+	/// studiohwdata_t::GetLODForMetric: the level of detail for a metric of 100 / the pixels a unit is wide, never the
+	/// shadow LOD. lods is how many are loaded
+	int LodForMetric(const StudioModel& model, int lods, float metric);
+
+	/// The meshes at the VTX's lod. Vertices are read with every fixup as the engine reads them at root LOD 0, which all of
+	/// the VTX's LODs index into
 	std::expected<StudioModel, std::string> ParseStudioModel(std::span<const std::uint8_t> mdl, std::span<const std::uint8_t> vvd,
 		std::span<const std::uint8_t> vtx, int lod = 0);
 }

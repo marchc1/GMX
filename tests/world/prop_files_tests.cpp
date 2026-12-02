@@ -160,6 +160,65 @@ TEST(StudioModel, SkinsPickTheMaterial)
 	EXPECT_EQ(MaterialOf(*model, mesh, 7), 0);
 }
 
+TEST(StudioModel, LevelsOfDetail)
+{
+	TinyModel tiny;
+	// fixups put vertex 2 first: one only LOD 0 has, then two LOD 1 has too
+	tiny.vvd.Put<std::int32_t>(48, 2);
+	tiny.vvd.Put<std::int32_t>(52, 220);
+	tiny.vvd.Put<std::int32_t>(220, 0);
+	tiny.vvd.Put<std::int32_t>(224, 2);
+	tiny.vvd.Put<std::int32_t>(228, 1);
+	tiny.vvd.Put<std::int32_t>(232, 1);
+	tiny.vvd.Put<std::int32_t>(236, 0);
+	tiny.vvd.Put<std::int32_t>(240, 2);
+	// two LODs at 450: LOD 0 the mesh at 80, LOD 1 a mesh at 480 switching at 12
+	tiny.vtx.Put<std::int32_t>(50, 2);
+	tiny.vtx.Put<std::int32_t>(54, 400);
+	tiny.vtx.Put<std::int32_t>(450, 1);
+	tiny.vtx.Put<std::int32_t>(454, 80 - 450);
+	tiny.vtx.Put<float>(458, 0.0f);
+	tiny.vtx.Put<std::int32_t>(462, 1);
+	tiny.vtx.Put<std::int32_t>(466, 480 - 462);
+	tiny.vtx.Put<float>(470, 12.0f);
+	// its strip group at 500: 3 vertices at 570, 3 indices at 620, 1 strip at 540
+	tiny.vtx.Put<std::int32_t>(480, 1);
+	tiny.vtx.Put<std::int32_t>(484, 20);
+	tiny.vtx.Put<std::int32_t>(500, 3);
+	tiny.vtx.Put<std::int32_t>(504, 70);
+	tiny.vtx.Put<std::int32_t>(508, 3);
+	tiny.vtx.Put<std::int32_t>(512, 120);
+	tiny.vtx.Put<std::int32_t>(516, 1);
+	tiny.vtx.Put<std::int32_t>(520, 40);
+	tiny.vtx.Put<std::int32_t>(540, 3);
+	tiny.vtx.Put<std::int32_t>(544, 0);
+	tiny.vtx.Put<std::uint8_t>(558, 1);
+	for (int v = 0; v < 3; ++v)
+	{
+		tiny.vtx.Put<std::uint16_t>(570 + v * 9 + 4, static_cast<std::uint16_t>(v));
+		tiny.vtx.Put<std::uint16_t>(620 + v * 2, static_cast<std::uint16_t>(v));
+	}
+
+	auto first = ParseStudioModel(tiny.mdl.data, tiny.vvd.data, tiny.vtx.data, 0);
+	auto second = ParseStudioModel(tiny.mdl.data, tiny.vvd.data, tiny.vtx.data, 1);
+	ASSERT_TRUE(first) << first.error();
+	ASSERT_TRUE(second) << second.error();
+	EXPECT_EQ(first->switchPoints, (std::vector<float>{0.0f, 12.0f}));
+	// both index the vertices with every fixup: 2, 0, 1
+	ASSERT_EQ(first->meshes[0].vertices.size(), 3u);
+	ASSERT_EQ(second->meshes[0].vertices.size(), 3u);
+	EXPECT_EQ(first->meshes[0].vertices[0].position.x, 1.0f);
+	EXPECT_EQ(second->meshes[0].vertices[0].position.y, 1.0f);
+	EXPECT_EQ(second->meshes[0].vertices[2].position.x, 1.0f);
+
+	EXPECT_EQ(LodForMetric(*first, 2, 5.0f), 0);
+	EXPECT_EQ(LodForMetric(*first, 2, 20.0f), 1);
+	EXPECT_EQ(LodForMetric(*first, 1, 20.0f), 0);
+	// a shadow LOD is never drawn
+	first->switchPoints[1] = -1.0f;
+	EXPECT_EQ(LodForMetric(*first, 2, 20.0f), 0);
+}
+
 TEST(StudioModel, ShortFilesFail)
 {
 	TinyModel tiny;

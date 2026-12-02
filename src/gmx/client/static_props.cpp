@@ -130,19 +130,23 @@ namespace gmx::client
 
 		struct Model
 		{
-			world::StudioModel studio;
-			/// By the studio model's materials, null for one not drawn
+			/// Each level of detail drawn, from LOD 0. The first has the bounds, switch points and root LOD
+			std::vector<world::StudioModel> lods;
+			/// By LOD 0's materials, null for one not drawn
 			std::vector<std::shared_ptr<Material>> materials;
-			/// Render thread, a mesh each
-			std::vector<GpuMesh> gpu;
+			/// Render thread, by LOD, a mesh each
+			std::vector<std::vector<GpuMesh>> gpu;
 			bool gpuMade = false;
 
 			~Model()
 			{
-				for (auto& mesh : gpu)
+				for (auto& lod : gpu)
 				{
-					Retire(mesh.vertices);
-					Retire(mesh.indices);
+					for (auto& mesh : lod)
+					{
+						Retire(mesh.vertices);
+						Retire(mesh.indices);
+					}
 				}
 			}
 		};
@@ -161,10 +165,10 @@ namespace gmx::client
 			std::shared_ptr<Model> model;
 			int skin = 0;
 			std::vector<Instance> instances;
-			/// Where each instance's light is looked up, in the insert
+			/// Where each instance's light is looked up, in the insert: the middle of its bounds
 			std::vector<math::Vector3d> lightAt;
-			/// Render thread
-			mutable IDirect3DVertexBuffer9* gpu = nullptr;
+			/// Each instance's bounds as a sphere: lightAt and a radius
+			std::vector<float> radii;
 		};
 
 		struct Files
@@ -294,9 +298,23 @@ namespace gmx::client
 				return nullptr;
 			}
 			auto model = std::make_shared<Model>();
-			model->studio = std::move(*studio);
-			for (const auto& material : model->studio.materials)
-				model->materials.push_back(LoadMaterial(material, model->studio.materialFolders));
+			auto lods = static_cast<int>(studio->switchPoints.size());
+			if (lods > 1 && studio->switchPoints.back() < 0.0f)
+				--lods;
+			model->lods.push_back(std::move(*studio));
+			for (int lod = 1; lod < lods; ++lod)
+			{
+				auto more = world::ParseStudioModel(*mdl, *vvd, *vtx, lod);
+				if (!more)
+				{
+					Log::Warning("static props: model {} LOD {}: {}", key, lod, more.error());
+					break;
+				}
+				model->lods.push_back(std::move(*more));
+			}
+			const auto& first = model->lods.front();
+			for (const auto& material : first.materials)
+				model->materials.push_back(LoadMaterial(material, first.materialFolders));
 			files.models.emplace(key, model);
 			return model;
 		}
@@ -442,6 +460,10 @@ float4 Ps(VsOut i) : COLOR
 			std::array<IDirect3DVertexShader9*, 2> vertexShaders{};
 			std::array<IDirect3DPixelShader9*, Variants> pixelShaders{};
 			std::array<bool, Variants> pixelTried{};
+			/// The instances drawn in a pass, filled again each pass
+			IDirect3DVertexBuffer9* instances = nullptr;
+			std::size_t capacity = 0;
+			std::vector<Instance> staged;
 		};
 
 		Gpu& GpuNow()
@@ -458,7 +480,10 @@ float4 Ps(VsOut i) : COLOR
 			long long passes = 0;
 			long long draws = 0;
 			long long instances = 0;
+			long long culled = 0;
 			long long skipped = 0;
+			/// Props drawn at each LOD
+			std::array<long long, 8> lods{};
 		};
 
 		Stats& StatsNow()
@@ -663,15 +688,19 @@ float4 Ps(VsOut i) : COLOR
 			if (model.gpuMade)
 				return !model.gpu.empty();
 			model.gpuMade = true;
-			for (const auto& mesh : model.studio.meshes)
+			for (const auto& lod : model.lods)
 			{
-				GpuMesh made;
-				made.vertices = VertexBuffer(device, mesh.vertices.data(), mesh.vertices.size() * sizeof(world::StudioVertex));
-				made.indices = Filled<IDirect3DIndexBuffer9>(device, mesh.indices.data(), mesh.indices.size() * 2,
-					[](IDirect3DDevice9& d, UINT size, IDirect3DIndexBuffer9** out) {
-						return d.CreateIndexBuffer(size, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_DEFAULT, out, nullptr);
-					});
-				model.gpu.push_back(made);
+				auto& meshes = model.gpu.emplace_back();
+				for (const auto& mesh : lod.meshes)
+				{
+					GpuMesh made;
+					made.vertices = VertexBuffer(device, mesh.vertices.data(), mesh.vertices.size() * sizeof(world::StudioVertex));
+					made.indices = Filled<IDirect3DIndexBuffer9>(device, mesh.indices.data(), mesh.indices.size() * 2,
+						[](IDirect3DDevice9& d, UINT size, IDirect3DIndexBuffer9** out) {
+							return d.CreateIndexBuffer(size, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_DEFAULT, out, nullptr);
+						});
+					meshes.push_back(made);
+				}
 			}
 			return true;
 		}
@@ -681,13 +710,141 @@ float4 Ps(VsOut i) : COLOR
 	{
 	public:
 		std::vector<Group> groups;
-
-		~StaticProps()
-		{
-			for (auto& group : groups)
-				Retire(group.gpu);
-		}
 	};
+
+	namespace
+	{
+		/// An insert placement's props, and the move from its coordinates to the view's frame as 3 rows
+		struct Placed
+		{
+			std::shared_ptr<const StaticProps> props;
+			std::array<float, 12> rows;
+		};
+
+		/// A group's props at one LOD, gpu.staged's [first, first + count)
+		struct Batch
+		{
+			const Placed* placed = nullptr;
+			const Group* group = nullptr;
+			std::size_t lod = 0;
+			UINT first = 0;
+			UINT count = 0;
+		};
+
+		constexpr std::size_t MaxLods = 8;
+
+		/// The props in view into gpu.staged, each at the LOD the engine would draw it at. Render thread
+		std::vector<Batch> Choose(Gpu& gpu, IDirect3DDevice9& device, const std::vector<Placed>& placed, const std::array<float, 16>& m)
+		{
+			auto& stats = StatsNow();
+			gpu.staged.clear();
+			std::vector<Batch> batches;
+			D3DVIEWPORT9 viewport{};
+			device.GetViewport(&viewport);
+			// ComputePixelWidthOfSphere(origin, 0.5) is this over the origin's w
+			float pixelsAtOne = static_cast<float>(viewport.Height) * std::sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+			// left, right, bottom, top, near and far, from the rows
+			std::array<std::array<float, 4>, 6> planes{};
+			for (std::size_t k = 0; k < 4; ++k)
+			{
+				planes[0][k] = m[12 + k] + m[k];
+				planes[1][k] = m[12 + k] - m[k];
+				planes[2][k] = m[12 + k] + m[4 + k];
+				planes[3][k] = m[12 + k] - m[4 + k];
+				planes[4][k] = m[8 + k];
+				planes[5][k] = m[12 + k] - m[8 + k];
+			}
+			for (auto& plane : planes)
+			{
+				float length = std::sqrt(plane[0] * plane[0] + plane[1] * plane[1] + plane[2] * plane[2]);
+				if (length > 0.0f)
+				{
+					for (auto& value : plane)
+						value /= length;
+				}
+			}
+			std::array<std::vector<UINT>, MaxLods> chosen;
+			for (const auto& place : placed)
+			{
+				const auto& r = place.rows;
+				auto toView = [&](double x, double y, double z) {
+					auto fx = static_cast<float>(x), fy = static_cast<float>(y), fz = static_cast<float>(z);
+					return std::array<float, 3>{r[0] * fx + r[1] * fy + r[2] * fz + r[3], r[4] * fx + r[5] * fy + r[6] * fz + r[7],
+						r[8] * fx + r[9] * fy + r[10] * fz + r[11]};
+				};
+				for (const auto& group : place.props->groups)
+				{
+					auto& model = *group.model;
+					if (!MakeModel(device, model))
+						continue;
+					auto lods = static_cast<int>(std::min(model.lods.size(), MaxLods));
+					for (auto& list : chosen)
+						list.clear();
+					for (std::size_t i = 0; i < group.instances.size(); ++i)
+					{
+						const auto& at = group.lightAt[i];
+						auto middle = toView(at.x, at.y, at.z);
+						bool inView = true;
+						for (const auto& p : planes)
+						{
+							if (p[0] * middle[0] + p[1] * middle[1] + p[2] * middle[2] + p[3] < -group.radii[i])
+							{
+								inView = false;
+								break;
+							}
+						}
+						if (!inView)
+						{
+							++stats.culled;
+							continue;
+						}
+						const auto& rows = group.instances[i].rows;
+						auto origin = toView(rows[0][3], rows[1][3], rows[2][3]);
+						float w = m[12] * origin[0] + m[13] * origin[1] + m[14] * origin[2] + m[15];
+						float metric = w > 0.001f && pixelsAtOne > 0.0f ? 100.0f * w / pixelsAtOne : 0.0f;
+						chosen[static_cast<std::size_t>(world::LodForMetric(model.lods.front(), lods, metric))].push_back(static_cast<UINT>(i));
+					}
+					for (std::size_t lod = 0; lod < chosen.size(); ++lod)
+					{
+						if (chosen[lod].empty())
+							continue;
+						batches.push_back({&place, &group, lod, static_cast<UINT>(gpu.staged.size()), static_cast<UINT>(chosen[lod].size())});
+						for (auto i : chosen[lod])
+							gpu.staged.push_back(group.instances[i]);
+					}
+				}
+			}
+			return batches;
+		}
+
+		/// gpu.staged into gpu.instances. False with nothing to draw. Render thread
+		bool Upload(Gpu& gpu, IDirect3DDevice9& device)
+		{
+			if (gpu.staged.empty())
+				return false;
+			if (gpu.staged.size() > gpu.capacity)
+			{
+				if (gpu.instances)
+					gpu.instances->Release();
+				gpu.instances = nullptr;
+				gpu.capacity = std::max(gpu.staged.size(), gpu.capacity * 2);
+				if (FAILED(device.CreateVertexBuffer(static_cast<UINT>(gpu.capacity * sizeof(Instance)), D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, 0,
+						D3DPOOL_DEFAULT, &gpu.instances, nullptr)))
+				{
+					gpu.instances = nullptr;
+					gpu.capacity = 0;
+					return false;
+				}
+			}
+			auto bytes = static_cast<UINT>(gpu.staged.size() * sizeof(Instance));
+			void* to = nullptr;
+			if (FAILED(gpu.instances->Lock(0, bytes, &to, D3DLOCK_DISCARD)))
+				return false;
+			std::memcpy(to, gpu.staged.data(), bytes);
+			gpu.instances->Unlock();
+			return true;
+		}
+	}
 
 	std::shared_ptr<const StaticProps> StaticPropsOf(const gmxbsp::Map& map, std::span<const world::Prop> more,
 		const world::ModelLighting& lighting)
@@ -706,7 +863,7 @@ float4 Ps(VsOut i) : COLOR
 				if (!model)
 					return;
 				found = groupOf.emplace(std::move(key), props->groups.size()).first;
-				props->groups.push_back({model, skin, {}, {}, nullptr});
+				props->groups.push_back({.model = model, .skin = skin});
 			}
 			auto& group = props->groups[found->second];
 			auto rotation = Rotation(angles);
@@ -719,12 +876,13 @@ float4 Ps(VsOut i) : COLOR
 			}
 			group.instances.push_back(instance);
 			// light where the engine takes it: the middle of the prop's bounds
-			const auto& bounds = group.model->studio.bounds;
+			const auto& bounds = group.model->lods.front().bounds;
 			auto middle = (bounds.min + bounds.max) * 0.5 * scale;
 			auto at = origin;
 			for (std::size_t r = 0; r < 3; ++r)
 				at[r] += rotation[r][0] * middle.x + rotation[r][1] * middle.y + rotation[r][2] * middle.z;
 			group.lightAt.push_back(at);
+			group.radii.push_back(static_cast<float>(math::Length(bounds.max - bounds.min) * 0.5 * scale));
 		};
 		// the 3D skybox's aren't drawn, as its faces aren't
 		auto skybox = world::SkyboxArea(map);
@@ -768,7 +926,7 @@ float4 Ps(VsOut i) : COLOR
 		auto relit = std::make_shared<StaticProps>();
 		for (const auto& group : props.groups)
 		{
-			relit->groups.push_back({group.model, group.skin, group.instances, group.lightAt, nullptr});
+			relit->groups.push_back(group);
 			Light(relit->groups.back(), lighting);
 		}
 		return relit;
@@ -782,11 +940,6 @@ float4 Ps(VsOut i) : COLOR
 		if (!viewProjection)
 			return;
 		auto frame = engine::ClientFrame().value_or(math::Vector3d{});
-		struct Placed
-		{
-			std::shared_ptr<const StaticProps> props;
-			std::array<float, 12> rows;
-		};
 		std::vector<Placed> placed;
 		for (const auto& placement : placements)
 		{
@@ -849,64 +1002,72 @@ float4 Ps(VsOut i) : COLOR
 				device.SetSamplerState(sampler, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
 				device.SetSamplerState(sampler, D3DSAMP_SRGBTEXTURE, sampler == 0 ? TRUE : FALSE);
 			}
-			for (const auto& placement : placed)
+			auto batches = Choose(gpu, device, placed, viewProjection);
+			if (!Upload(gpu, device))
+				return;
+			const Placed* placedNow = nullptr;
+			for (const auto& batch : batches)
 			{
-				device.SetVertexShaderConstantF(4, placement.rows.data(), 3);
-				for (const auto& group : placement.props->groups)
+				if (batch.placed != placedNow)
 				{
-					if (!group.gpu)
-						group.gpu = VertexBuffer(device, group.instances.data(), group.instances.size() * sizeof(Instance));
-					auto& model = *group.model;
-					if (!group.gpu || !MakeModel(device, model))
-						continue;
-					device.SetStreamSource(1, group.gpu, 0, sizeof(Instance));
-					device.SetStreamSourceFreq(1, D3DSTREAMSOURCE_INSTANCEDATA | 1u);
-					for (std::size_t m = 0; m < model.studio.meshes.size() && m < model.gpu.size(); ++m)
+					placedNow = batch.placed;
+					device.SetVertexShaderConstantF(4, placedNow->rows.data(), 3);
+				}
+				const auto& group = *batch.group;
+				auto& model = *group.model;
+				const auto& lod = model.lods[batch.lod];
+				const auto& gpuMeshes = model.gpu[batch.lod];
+				device.SetStreamSource(1, gpu.instances, batch.first * static_cast<UINT>(sizeof(Instance)), sizeof(Instance));
+				device.SetStreamSourceFreq(1, D3DSTREAMSOURCE_INSTANCEDATA | 1u);
+				stats.instances += batch.count;
+				stats.lods[std::min<std::size_t>(batch.lod, stats.lods.size() - 1)] += batch.count;
+				for (std::size_t m = 0; m < lod.meshes.size() && m < gpuMeshes.size(); ++m)
+				{
+					const auto& mesh = lod.meshes[m];
+					const auto& buffers = gpuMeshes[m];
+					auto materialIndex = static_cast<std::size_t>(world::MaterialOf(lod, mesh, group.skin));
+					const auto* material = materialIndex < model.materials.size() ? model.materials[materialIndex].get() : nullptr;
+					if (!material || !material->base || !buffers.vertices || !buffers.indices || !MakeTexture(device, *material->base))
 					{
-						const auto& mesh = model.studio.meshes[m];
-						const auto& buffers = model.gpu[m];
-						auto materialIndex = static_cast<std::size_t>(world::MaterialOf(model.studio, mesh, group.skin));
-						const auto* material = materialIndex < model.materials.size() ? model.materials[materialIndex].get() : nullptr;
-						if (!material || !material->base || !buffers.vertices || !buffers.indices || !MakeTexture(device, *material->base))
-						{
-							++stats.skipped;
-							continue;
-						}
-						bool detail = material->detail && MakeTexture(device, *material->detail);
-						unsigned variant = (detail ? DetailVariant : 0u) | (material->alphaTest ? AlphaTestVariant : 0u) |
-							(material->unlit ? UnlitVariant : 0u);
-						auto* pixelShader = PixelShader(gpu, device, variant);
-						if (!pixelShader)
-						{
-							++stats.skipped;
-							continue;
-						}
-						device.SetVertexShader(gpu.vertexShaders[material->unlit ? 1 : 0]);
-						device.SetPixelShader(pixelShader);
-						const float colour[4] = {material->color[0], material->color[1], material->color[2], 1.0f};
-						const float detailAndAlpha[4] = {material->detailScale, material->detailBlend, material->alphaReference, 0.0f};
-						device.SetPixelShaderConstantF(0, colour, 1);
-						device.SetPixelShaderConstantF(1, detailAndAlpha, 1);
-						device.SetTexture(0, material->base->gpu);
-						device.SetTexture(1, detail ? material->detail->gpu : nullptr);
-						// Source's models are wound clockwise from the front
-						device.SetRenderState(D3DRS_CULLMODE, material->noCull ? D3DCULL_NONE : D3DCULL_CCW);
-						device.SetStreamSource(0, buffers.vertices, 0, sizeof(world::StudioVertex));
-						device.SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | static_cast<UINT>(group.instances.size()));
-						device.SetIndices(buffers.indices);
-						device.DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, static_cast<UINT>(mesh.vertices.size()), 0,
-							static_cast<UINT>(mesh.indices.size() / 3));
-						++stats.draws;
-						stats.instances += static_cast<long long>(group.instances.size());
+						++stats.skipped;
+						continue;
 					}
+					bool detail = material->detail && MakeTexture(device, *material->detail);
+					unsigned variant = (detail ? DetailVariant : 0u) | (material->alphaTest ? AlphaTestVariant : 0u) |
+						(material->unlit ? UnlitVariant : 0u);
+					auto* pixelShader = PixelShader(gpu, device, variant);
+					if (!pixelShader)
+					{
+						++stats.skipped;
+						continue;
+					}
+					device.SetVertexShader(gpu.vertexShaders[material->unlit ? 1 : 0]);
+					device.SetPixelShader(pixelShader);
+					const float colour[4] = {material->color[0], material->color[1], material->color[2], 1.0f};
+					const float detailAndAlpha[4] = {material->detailScale, material->detailBlend, material->alphaReference, 0.0f};
+					device.SetPixelShaderConstantF(0, colour, 1);
+					device.SetPixelShaderConstantF(1, detailAndAlpha, 1);
+					device.SetTexture(0, material->base->gpu);
+					device.SetTexture(1, detail ? material->detail->gpu : nullptr);
+					// Source's models are wound clockwise from the front
+					device.SetRenderState(D3DRS_CULLMODE, material->noCull ? D3DCULL_NONE : D3DCULL_CCW);
+					device.SetStreamSource(0, buffers.vertices, 0, sizeof(world::StudioVertex));
+					device.SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | batch.count);
+					device.SetIndices(buffers.indices);
+					device.DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, static_cast<UINT>(mesh.vertices.size()), 0,
+						static_cast<UINT>(mesh.indices.size() / 3));
+					++stats.draws;
 				}
 			}
 			device.SetStreamSource(1, nullptr, 0, 0);
 			if (stats.on && std::chrono::steady_clock::now() - stats.since > std::chrono::seconds(5))
 			{
 				double passes = static_cast<double>(std::max(stats.passes, 1ll));
-				Log::Info("static prop stats: {:.1f} draws, {:.0f} props a pass, {:.1f} meshes left out", stats.draws / passes,
-					stats.instances / passes, stats.skipped / passes);
+				std::string lods;
+				for (auto count : stats.lods)
+					lods += std::format(" {:.0f}", count / passes);
+				Log::Info("static prop stats: {:.1f} draws, {:.0f} props a pass (by LOD{}), {:.0f} out of view, {:.1f} meshes left out",
+					stats.draws / passes, stats.instances / passes, lods, stats.culled / passes, stats.skipped / passes);
 				stats = {};
 			}
 		});

@@ -20,6 +20,7 @@ namespace gmx::world
 		constexpr std::size_t MdlSkinFamilyCount = 224;
 		constexpr std::size_t MdlSkinIndex = 228;
 		constexpr std::size_t MdlBodyPartIndex = 236;
+		constexpr std::size_t MdlRootLod = 377;
 		/// mstudiotexture_t, mstudiomodel_t and mstudiomesh_t as stored
 		constexpr std::size_t TextureSize = 64;
 		constexpr std::size_t ModelMeshCount = 72;
@@ -31,7 +32,6 @@ namespace gmx::world
 		constexpr std::size_t StudioVertexSize = 48;
 
 		// vertexFileHeader_t
-		constexpr std::size_t VvdLodCount = 12;
 		constexpr std::size_t VvdLodVertices = 16;
 		constexpr std::size_t VvdFixupCount = 48;
 		constexpr std::size_t VvdFixupIndex = 52;
@@ -100,6 +100,22 @@ namespace gmx::world
 		return family[static_cast<std::size_t>(mesh.material)];
 	}
 
+	int LodForMetric(const StudioModel& model, int lods, float metric)
+	{
+		auto count = static_cast<int>(model.switchPoints.size());
+		if (count > 1 && model.switchPoints.back() < 0.0f)
+			--count;
+		lods = std::min(lods, count);
+		if (lods <= 0)
+			return 0;
+		for (int i = std::min(model.rootLod, lods - 1); i < lods - 1; ++i)
+		{
+			if (model.switchPoints[static_cast<std::size_t>(i + 1)] > metric)
+				return i;
+		}
+		return lods - 1;
+	}
+
 	std::expected<StudioModel, std::string> ParseStudioModel(std::span<const std::uint8_t> mdlBytes, std::span<const std::uint8_t> vvdBytes,
 		std::span<const std::uint8_t> vtxBytes, int lod)
 	{
@@ -110,8 +126,7 @@ namespace gmx::world
 			return std::unexpected("not an MDL and VVD");
 		auto version = mdl.At<std::int32_t>(MdlVersion);
 		StudioModel out;
-		out.lods = std::max(1, vvd.At<std::int32_t>(VvdLodCount));
-		lod = std::clamp(lod, 0, out.lods - 1);
+		out.rootLod = mdl.At<std::uint8_t>(MdlRootLod);
 
 		// bounds: the view box, or the hull when it's empty
 		auto box = [&](std::size_t at) {
@@ -155,7 +170,7 @@ namespace gmx::world
 				row.push_back(mdl.At<std::int16_t>(skinIndex + static_cast<std::size_t>(family * skinRefs + ref) * 2));
 		}
 
-		// the VVD's vertices at this LOD, through its fixups
+		// the VVD's vertices through its fixups
 		std::vector<std::uint32_t> order;
 		auto fixupCount = vvd.At<std::int32_t>(VvdFixupCount);
 		auto fixupIndex = static_cast<std::size_t>(vvd.At<std::int32_t>(VvdFixupIndex));
@@ -163,15 +178,13 @@ namespace gmx::world
 		auto tangentIndex = static_cast<std::size_t>(vvd.At<std::int32_t>(VvdTangentIndex));
 		if (fixupCount == 0)
 		{
-			auto count = vvd.At<std::int32_t>(VvdLodVertices + static_cast<std::size_t>(lod) * 4);
+			auto count = vvd.At<std::int32_t>(VvdLodVertices);
 			for (std::int32_t i = 0; i < count; ++i)
 				order.push_back(static_cast<std::uint32_t>(i));
 		}
 		for (std::int32_t f = 0; f < fixupCount && vvd.Ok(); ++f)
 		{
 			auto at = fixupIndex + static_cast<std::size_t>(f) * 12;
-			if (vvd.At<std::int32_t>(at) < lod)
-				continue;
 			auto source = vvd.At<std::int32_t>(at + 4);
 			auto count = vvd.At<std::int32_t>(at + 8);
 			for (std::int32_t i = 0; i < count; ++i)
@@ -206,7 +219,13 @@ namespace gmx::world
 
 		auto vtxBody = static_cast<std::size_t>(vtx.At<std::int32_t>(VtxBodyPartIndex));
 		auto vtxModel = Offset(vtxBody, vtx.At<std::int32_t>(vtxBody + 4));
+		auto vtxLodCount = vtx.At<std::int32_t>(vtxModel);
 		auto vtxLods = Offset(vtxModel, vtx.At<std::int32_t>(vtxModel + 4));
+		for (std::int32_t l = 0; l < vtxLodCount && vtx.Ok(); ++l)
+			out.switchPoints.push_back(vtx.At<float>(vtxLods + static_cast<std::size_t>(l) * 12 + 8));
+		if (out.switchPoints.empty())
+			return std::unexpected("no levels of detail");
+		lod = std::clamp(lod, 0, static_cast<int>(out.switchPoints.size()) - 1);
 		auto vtxLod = vtxLods + static_cast<std::size_t>(lod) * 12;
 		auto vtxMeshCount = vtx.At<std::int32_t>(vtxLod);
 		auto vtxMeshes = Offset(vtxLod, vtx.At<std::int32_t>(vtxLod + 4));
