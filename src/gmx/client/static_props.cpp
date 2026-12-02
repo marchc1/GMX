@@ -780,7 +780,8 @@ float4 Ps(VsOut i) : COLOR
 			device.SetRenderState(D3DRS_STENCILENABLE, FALSE);
 			device.SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
 			device.SetRenderState(D3DRS_FOGENABLE, FALSE);
-			device.SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+			// lit in linear space like VertexLitGeneric: sRGB base reads and writes, mod2x details read as they are
+			device.SetRenderState(D3DRS_SRGBWRITEENABLE, TRUE);
 			device.SetRenderState(D3DRS_COLORWRITEENABLE, 0xf);
 			for (DWORD sampler = 0; sampler < 2; ++sampler)
 			{
@@ -789,7 +790,7 @@ float4 Ps(VsOut i) : COLOR
 				device.SetSamplerState(sampler, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
 				device.SetSamplerState(sampler, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
 				device.SetSamplerState(sampler, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
-				device.SetSamplerState(sampler, D3DSAMP_SRGBTEXTURE, FALSE);
+				device.SetSamplerState(sampler, D3DSAMP_SRGBTEXTURE, sampler == 0 ? TRUE : FALSE);
 			}
 			for (const auto& placement : placed)
 			{
