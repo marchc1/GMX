@@ -32,10 +32,11 @@ namespace gmx::world
 		auto chunk = std::make_shared<LoadedChunk>();
 		chunk->key = key;
 		chunk->level = LoadLevel::Full;
-		std::vector<Brush> brushes;
+		ChunkContent content;
 		for (auto& layer : generated.layers)
 		{
-			std::ranges::move(layer.brushes, std::back_inserter(brushes));
+			std::ranges::move(layer.brushes, std::back_inserter(content.brushes));
+			Append(content.mesh, layer.mesh);
 			for (const auto& bspInsert : layer.bspInserts)
 			{
 				if (failed_.contains(bspInsert.id))
@@ -58,18 +59,25 @@ namespace gmx::world
 				chunk->collision.push_back(std::move(*piece));
 			}
 		}
-		if (brushes.empty())
+		if (content.brushes.empty() && content.mesh.Empty())
 			return chunk;
 		chunk->generated = true;
 		auto bounds = ChunkBounds(key, world_->chunkSize);
 		auto id = std::format("chunk {},{},{}", key.x, key.y, key.z);
-		auto map = source_.GeneratedMap(brushes, bounds.min, world_->skyLdr ? &*world_->skyLdr : nullptr);
+		auto map = source_.Generated(content, bounds.min, world_->skyLdr ? &*world_->skyLdr : nullptr);
 		if (!map)
 		{
 			failed_.emplace(id, map.error());
 			return chunk;
 		}
-		auto piece = source_.BspInsertCollision({id, *map, bounds.min, 0, bounds});
+		// content can reach past the chunk
+		auto placed = bounds;
+		for (std::size_t axis = 0; axis < 3; ++axis)
+		{
+			placed.min[axis] = std::min(placed.min[axis], bounds.min[axis] + map->bounds.min[axis]);
+			placed.max[axis] = std::max(placed.max[axis], bounds.min[axis] + map->bounds.max[axis]);
+		}
+		auto piece = source_.BspInsertCollision({id, map->map, bounds.min, 0, placed});
 		if (!piece)
 		{
 			failed_.emplace(id, piece.error());

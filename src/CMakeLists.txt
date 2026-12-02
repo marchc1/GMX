@@ -109,6 +109,8 @@ add_library(gmx STATIC
 	gmx/world/displacement_grid.cpp
 	gmx/world/face_mesh.cpp
 	gmx/world/flat_ground.cpp
+	gmx/world/mesh_trace.cpp
+	gmx/world/noise_ground.cpp
 	gmx/world/generator_registry.cpp
 	gmx/world/bsp_insert_catalog.cpp
 	gmx/world/bsp_insert_generators.cpp
@@ -120,6 +122,7 @@ add_library(gmx STATIC
 	gmx/world/ray_scene.cpp
 	gmx/world/relight.cpp
 	gmx/world/sky_light.cpp
+	gmx/world/triangle_mesh.cpp
 	gmx/world/world.cpp
 )
 

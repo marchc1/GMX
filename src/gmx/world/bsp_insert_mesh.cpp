@@ -13,9 +13,12 @@
 #include <format>
 #include <map>
 #include <optional>
+#include <limits>
+#include <numeric>
 #include <set>
 #include <span>
 #include <tuple>
+#include <unordered_map>
 
 namespace gmx::world
 {
@@ -148,6 +151,121 @@ namespace gmx::world
 			bool bumped;
 			bool lit;
 		};
+
+		/// The mesh's triangles in charts, laid out but not yet placed on a page
+		std::vector<MeshChart> ChartsOf(const TriangleMesh& mesh, double luxelSize)
+		{
+			// the way each faces most along: +x, -x, +y, -y, +z, -z
+			std::vector<int> facing(mesh.triangles.size(), -1);
+			for (std::size_t t = 0; t < mesh.triangles.size(); ++t)
+			{
+				auto normal = TriangleNormal(mesh, mesh.triangles[t]);
+				if (normal == math::Vector3d{})
+					continue;
+				std::size_t axis = 0;
+				for (std::size_t k = 1; k < 3; ++k)
+				{
+					if (std::abs(normal[k]) > std::abs(normal[axis]))
+						axis = k;
+				}
+				facing[t] = static_cast<int>(axis * 2 + (normal[axis] < 0.0 ? 1 : 0));
+			}
+
+			// joined through the corners they share
+			std::vector<std::uint32_t> parent(mesh.triangles.size());
+			std::iota(parent.begin(), parent.end(), 0u);
+			auto root = [&](std::uint32_t t) {
+				while (parent[t] != t)
+					t = parent[t] = parent[parent[t]];
+				return t;
+			};
+			std::unordered_map<std::uint64_t, std::uint32_t> firstAt;
+			for (std::uint32_t t = 0; t < mesh.triangles.size(); ++t)
+			{
+				if (facing[t] < 0)
+					continue;
+				for (auto corner : mesh.triangles[t].vertices)
+				{
+					auto key = static_cast<std::uint64_t>(corner) * 6 + static_cast<std::uint64_t>(facing[t]);
+					auto [at, added] = firstAt.try_emplace(key, t);
+					if (!added)
+						parent[root(t)] = root(at->second);
+				}
+			}
+			std::map<std::uint32_t, std::size_t> chartOf;
+			std::vector<MeshChart> charts;
+			std::vector<int> axisOf;
+			for (std::uint32_t t = 0; t < mesh.triangles.size(); ++t)
+			{
+				if (facing[t] < 0)
+					continue;
+				auto [at, added] = chartOf.try_emplace(root(t), charts.size());
+				if (added)
+				{
+					charts.emplace_back();
+					axisOf.push_back(facing[t] / 2);
+				}
+				charts[at->second].triangles.push_back(t);
+			}
+
+			for (std::size_t c = 0; c < charts.size(); ++c)
+			{
+				auto& chart = charts[c];
+				// the two axes across the one it faces
+				static constexpr std::size_t Across[3][2] = {{1, 2}, {0, 2}, {0, 1}};
+				for (std::size_t k = 0; k < 2; ++k)
+				{
+					math::Vector3d axis{};
+					axis[Across[axisOf[c]][k]] = 1.0 / luxelSize;
+					chart.axes[k] = axis;
+				}
+				double low[2] = {std::numeric_limits<double>::max(), std::numeric_limits<double>::max()};
+				double high[2] = {std::numeric_limits<double>::lowest(), std::numeric_limits<double>::lowest()};
+				for (auto t : chart.triangles)
+				{
+					for (auto corner : mesh.triangles[t].vertices)
+					{
+						for (std::size_t k = 0; k < 2; ++k)
+						{
+							double at = math::Dot(chart.axes[k], mesh.vertices[corner].position);
+							low[k] = std::min(low[k], at);
+							high[k] = std::max(high[k], at);
+						}
+					}
+				}
+				// a luxel of border each side
+				double first[2] = {std::floor(low[0]) - 1.0, std::floor(low[1]) - 1.0};
+				chart.offsets = {-first[0], -first[1]};
+				chart.width = static_cast<int>(std::ceil(high[0]) + 1.0 - first[0]);
+				chart.height = static_cast<int>(std::ceil(high[1]) + 1.0 - first[1]);
+			}
+			return charts;
+		}
+
+		/// Along increasing texture s at each vertex, from its triangles
+		std::vector<math::Vector3d> TextureTangents(const TriangleMesh& mesh)
+		{
+			std::vector<math::Vector3d> tangents(mesh.vertices.size());
+			for (const auto& triangle : mesh.triangles)
+			{
+				const auto& a = mesh.vertices[triangle.vertices[0]];
+				const auto& b = mesh.vertices[triangle.vertices[1]];
+				const auto& c = mesh.vertices[triangle.vertices[2]];
+				auto e1 = b.position - a.position;
+				auto e2 = c.position - a.position;
+				double s1 = b.texture[0] - a.texture[0];
+				double t1 = b.texture[1] - a.texture[1];
+				double s2 = c.texture[0] - a.texture[0];
+				double t2 = c.texture[1] - a.texture[1];
+				double r = s1 * t2 - s2 * t1;
+				if (std::abs(r) < 1e-12)
+					continue;
+				auto tangent = (e1 * t2 - e2 * t1) / r;
+				for (auto corner : triangle.vertices)
+					tangents[corner] += tangent;
+			}
+			return tangents;
+		}
 	}
 
 	int LeafAt(const gmxbsp::Map& map, const math::Vector3d& point)
@@ -247,8 +365,15 @@ namespace gmx::world
 			drawn.push_back({i, width, face.lightmapSize[1] + 1, bumped, lit});
 		}
 
+		// the mesh's charts packed with the faces, numbered after them
+		std::vector<MeshChart> charts;
+		if (options.mesh && !options.mesh->Empty())
+			charts = ChartsOf(*options.mesh, options.meshLuxelSize);
+
 		// tallest first packs rows tighter
 		std::vector<FaceInfo> order = drawn;
+		for (std::size_t c = 0; c < charts.size(); ++c)
+			order.push_back({faces.size() + c, charts[c].width, charts[c].height, false, true});
 		std::ranges::stable_sort(order, [](const FaceInfo& a, const FaceInfo& b) {
 			return a.height != b.height ? a.height > b.height : a.width > b.width;
 		});
@@ -478,6 +603,90 @@ namespace gmx::world
 				batch.indices.push_back(static_cast<std::uint16_t>(start + e));
 			}
 			++mesh.faces;
+		}
+
+		if (!charts.empty())
+		{
+			const auto& triangles = *options.mesh;
+			auto normals = VertexNormals(triangles);
+			auto tangents = TextureTangents(triangles);
+			// materials as the map's texdata has them
+			std::map<std::string, math::Vector3f> reflectivities;
+			const auto& texdata = map.stock[TexdataLump].data;
+			for (std::size_t i = 0; (i + 1) * TexdataSize <= texdata.size(); ++i)
+			{
+				auto at = i * TexdataSize + TexdataReflectivity;
+				reflectivities.try_emplace(MaterialOf(map, static_cast<std::int32_t>(i)),
+					math::Vector3f{At<float>(texdata, at), At<float>(texdata, at + 4), At<float>(texdata, at + 8)});
+			}
+			std::vector<std::string> materials;
+			for (auto name : triangles.materials)
+			{
+				std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+				materials.push_back(std::move(name));
+			}
+			// until it's lit: the light from above in the map's first leaf ambient sample, or full
+			math::Vector3f start{1.0f, 1.0f, 1.0f};
+			if (!map.leafAmbientLighting.empty())
+			{
+				const auto* up = map.leafAmbientLighting.front().cube + 4 * 4;
+				float scale = std::ldexp(1.0f, static_cast<std::int8_t>(up[3])) / 255.0f;
+				start = {up[0] * scale, up[1] * scale, up[2] * scale};
+			}
+
+			for (std::size_t c = 0; c < charts.size(); ++c)
+			{
+				auto& chart = charts[c];
+				auto found = placed.find(faces.size() + c);
+				if (found == placed.end())
+					continue;
+				std::tie(chart.page, chart.x, chart.y) = found->second;
+				auto& page = mesh.pages[static_cast<std::size_t>(chart.page)];
+				for (int y = 0; y < chart.height; ++y)
+					for (int x = 0; x < chart.width; ++x)
+						page.texels[static_cast<std::size_t>(chart.y + y) * static_cast<std::size_t>(pageWidth) + static_cast<std::size_t>(chart.x + x)] = start;
+
+				std::map<std::pair<std::size_t, std::uint32_t>, std::uint16_t> made;
+				for (auto t : chart.triangles)
+				{
+					const auto& triangle = triangles.triangles[t];
+					const auto& material = materials[triangle.material];
+					auto reflectivity = reflectivities.contains(material) ? reflectivities[material] : math::Vector3f{0.25f, 0.25f, 0.25f};
+					auto& batch = batchFor(material, reflectivity, chart.page, false, -1);
+					auto batchIndex = static_cast<std::size_t>(&batch - mesh.batches.data());
+					for (auto corner : triangle.vertices)
+					{
+						auto [at, added] = made.try_emplace({batchIndex, corner}, static_cast<std::uint16_t>(batch.vertices.size()));
+						if (added)
+						{
+							const auto& source = triangles.vertices[corner];
+							const auto& p = source.position;
+							BspInsertVertex vertex;
+							vertex.position = Narrow(p);
+							auto normal = normals[corner];
+							vertex.normal = Narrow(normal);
+							auto tangent = tangents[corner] - normal * math::Dot(tangents[corner], normal);
+							if (math::Length(tangent) < 1e-9)
+								tangent = math::Cross(normal, std::abs(normal.z) < 0.9 ? math::Vector3d{0.0, 0.0, 1.0} : math::Vector3d{1.0, 0.0, 0.0});
+							auto tangentS = math::Normalized(tangent);
+							vertex.tangentS = Narrow(tangentS);
+							vertex.tangentT = Narrow(math::Normalized(math::Cross(normal, tangentS)));
+							vertex.base[0] = source.texture[0];
+							vertex.base[1] = source.texture[1];
+							vertex.lightmap[0] = static_cast<float>((chart.x + math::Dot(chart.axes[0], p) + chart.offsets[0]) / pageWidth);
+							vertex.lightmap[1] = static_cast<float>((chart.y + math::Dot(chart.axes[1], p) + chart.offsets[1]) / pageHeight);
+							for (std::size_t axis = 0; axis < 3; ++axis)
+							{
+								batch.bounds.min[axis] = std::min(batch.bounds.min[axis], p[axis]);
+								batch.bounds.max[axis] = std::max(batch.bounds.max[axis], p[axis]);
+							}
+							batch.vertices.push_back(vertex);
+						}
+						batch.indices.push_back(at->second);
+					}
+				}
+				mesh.charts.push_back(std::move(chart));
+			}
 		}
 		return mesh;
 	}

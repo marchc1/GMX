@@ -2,7 +2,9 @@
 
 #include "gmx/math/vector.h"
 #include "gmx/partition/spatial_grid.h"
+#include "gmx/world/triangle_mesh.h"
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <string>
@@ -13,9 +15,12 @@ namespace gmxbsp
 	struct Map;
 }
 
-// What GMX draws of a BSP-insert: its world faces and displacements as triangle batches, one material and one lightmap
-// page each, with the vis clusters they're in, and the lightmap pages packed from the map's baked lighting. In the
-// BSP-insert's own coordinates. Water and the 3D skybox's faces aren't in it
+// What GMX draws of a BSP-insert: its world faces, displacements and mesh as triangle batches, one material and one
+// lightmap page each, with the vis clusters they're in, and the lightmap pages packed from the map's baked lighting. In
+// the BSP-insert's own coordinates. Water and the 3D skybox's faces aren't in it.
+// A mesh's lightmaps are charts: its triangles facing most along the same axis, joined at their corners, seen down that
+// axis. A chart has a luxel of border all round. The map has no light for them: they start at its leaf ambient's light
+// from above
 
 namespace gmx::world
 {
@@ -82,10 +87,26 @@ namespace gmx::world
 		bool bumped = false;
 	};
 
+	/// Where some of a mesh's triangles have their lightmap: luxel s = Dot(axes[0], p) + offsets[0] from x, y on the page,
+	/// and t the same
+	struct MeshChart
+	{
+		int page = 0;
+		int x = 0;
+		int y = 0;
+		int width = 0;
+		int height = 0;
+		std::array<math::Vector3d, 2> axes{};
+		std::array<double, 2> offsets{};
+		/// In the mesh
+		std::vector<std::uint32_t> triangles;
+	};
+
 	struct BspInsertMesh
 	{
 		std::vector<LightmapPage> pages;
 		std::vector<FaceLightmap> lightmaps;
+		std::vector<MeshChart> charts;
 		std::vector<BspInsertBatch> batches;
 		std::size_t faces = 0;
 	};
@@ -98,6 +119,10 @@ namespace gmx::world
 		int maxPageSize = 4096;
 		/// A batch per vis cluster too, for drawing with vis; without, a batch per material and page
 		bool splitClusters = true;
+		/// Drawn with the map, in its coordinates
+		const TriangleMesh* mesh = nullptr;
+		/// World units between a mesh's luxels
+		double meshLuxelSize = 64.0;
 	};
 
 	std::expected<BspInsertMesh, std::string> BuildBspInsertMesh(const gmxbsp::Map& map, const BspInsertMeshOptions& options = {});

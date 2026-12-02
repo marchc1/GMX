@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cfloat>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -40,9 +41,18 @@ namespace gmx::engine
 		constexpr std::ptrdiff_t RayIsRay = 0x40;
 		constexpr std::ptrdiff_t RayIsSwept = 0x41;
 		// trace_t
+		constexpr std::ptrdiff_t TraceEnd = 0xc;
+		constexpr std::ptrdiff_t TraceNormal = 0x18;
+		constexpr std::ptrdiff_t TraceDistance = 0x24;
+		constexpr std::ptrdiff_t TracePlaneType = 0x28;
+		constexpr std::ptrdiff_t TracePlaneSigns = 0x29;
 		constexpr std::ptrdiff_t TraceFraction = 0x2c;
+		constexpr std::ptrdiff_t TraceContents = 0x30;
+		constexpr std::ptrdiff_t TraceAllSolid = 0x36;
+		constexpr std::ptrdiff_t TraceStartSolid = 0x37;
 		constexpr std::ptrdiff_t TraceSurface = 0x40;
 		constexpr std::size_t SurfaceSize = 0x10;
+		constexpr int ContentsSolid = 1;
 
 		struct State
 		{
@@ -324,8 +334,31 @@ namespace gmx::engine
 				Log::Info("insert {}: opened its shell, {} sky and 3D skybox brushes and {} leaves", map, opened->brushes,
 					opened->leaves);
 		}
-		Log::Info("insert {}: collision loaded, {} brushes, {} displacements, {} blocks, {:.1f} MB", map, bspInsert->brushCount_,
-			bspInsert->displacements_.count, bspInsert->memory_.size(), static_cast<double>(bspInsert->bytes_) / (1024.0 * 1024.0));
+		if (auto mesh = world::RegisteredMapMesh(map))
+		{
+			// its materials' surfaces, from the texinfos made for them
+			const auto* surfaces = Get<const std::byte*>(data, bsp::Surfaces);
+			auto surfaceCount = Get<int>(data, bsp::SurfaceCount);
+			for (const auto& material : mesh->materials)
+			{
+				int found = -1;
+				for (int i = 0; surfaces && i < surfaceCount && found < 0; ++i)
+				{
+					const auto* surfaceName = Get<const char*>(surfaces + static_cast<std::ptrdiff_t>(i) * bsp::SurfaceSize, 0);
+					if (surfaceName && _stricmp(surfaceName, material.c_str()) == 0)
+						found = i;
+				}
+				if (found < 0)
+					Log::Warning("insert {}: no texinfo for mesh material {}, it's traced as {}", map, material,
+						surfaceCount > 0 ? "the first surface" : "no surface");
+				bspInsert->meshSurfaces_.push_back(found);
+			}
+			bspInsert->meshTree_ = std::make_unique<world::MeshTraceTree>(std::move(mesh));
+			bspInsert->bytes_ += bspInsert->meshTree_->Bytes();
+		}
+		Log::Info("insert {}: collision loaded, {} brushes, {} displacements, {} mesh triangles, {} blocks, {:.1f} MB", map,
+			bspInsert->brushCount_, bspInsert->displacements_.count, bspInsert->meshTree_ ? bspInsert->meshTree_->Mesh().triangles.size() : 0,
+			bspInsert->memory_.size(), static_cast<double>(bspInsert->bytes_) / (1024.0 * 1024.0));
 		return bspInsert;
 	}
 
@@ -429,6 +462,57 @@ namespace gmx::engine
 		else
 			walk();
 		std::memcpy(trace, info + traceinfo::Trace, traceinfo::TraceSize);
+		if (meshTree_ && (mask & ContentsSolid))
+			TraceMesh(start, delta, extents, trace);
+	}
+
+	void BspInsertCollision::TraceMesh(const std::array<float, 3>& start, const std::array<float, 3>& delta,
+		const std::array<float, 3>& extents, std::byte* trace) const
+	{
+		math::Vector3d from{start[0], start[1], start[2]};
+		math::Vector3d by{delta[0], delta[1], delta[2]};
+		auto hit = meshTree_->Sweep(from, by, {extents[0], extents[1], extents[2]});
+		if (!hit || (!hit->startSolid && hit->fraction >= Get<float>(trace, TraceFraction)))
+			return;
+		auto fraction = static_cast<float>(hit->fraction);
+		bool still = by.x == 0.0 && by.y == 0.0 && by.z == 0.0;
+		if (hit->startSolid)
+		{
+			Put(trace, TraceStartSolid, true);
+			if (still)
+				Put(trace, TraceAllSolid, true);
+		}
+		Put(trace, TraceFraction, fraction);
+		Put(trace, TraceEnd, std::array<float, 3>{start[0] + delta[0] * fraction, start[1] + delta[1] * fraction, start[2] + delta[2] * fraction});
+		const auto& n = hit->normal;
+		Put(trace, TraceNormal, std::array<float, 3>{static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z)});
+		Put(trace, TraceDistance, static_cast<float>(hit->distance));
+		// cplane_t's type: an axis, or the one it's nearest plus 3
+		std::uint8_t type = 0;
+		for (std::uint8_t axis = 0; axis < 3; ++axis)
+		{
+			if (std::abs(n[axis]) > std::abs(n[type]))
+				type = axis;
+		}
+		if (std::abs(n[type]) != 1.0)
+			type = static_cast<std::uint8_t>(type + 3);
+		Put(trace, TracePlaneType, type);
+		Put(trace, TracePlaneSigns, static_cast<std::uint8_t>((n.x < 0.0 ? 1 : 0) | (n.y < 0.0 ? 2 : 0) | (n.z < 0.0 ? 4 : 0)));
+		Put(trace, TraceContents, ContentsSolid);
+		auto material = meshTree_->Mesh().triangles[hit->triangle].material;
+		auto surface = material < meshSurfaces_.size() ? meshSurfaces_[material] : -1;
+		const auto* surfaces = Get<const std::byte*>(bsp_.get(), bsp::Surfaces);
+		if (surface < 0 && Get<int>(bsp_.get(), bsp::SurfaceCount) > 0)
+			surface = 0;
+		if (surfaces && surface >= 0)
+			std::memcpy(trace + TraceSurface, surfaces + static_cast<std::ptrdiff_t>(surface) * bsp::SurfaceSize, SurfaceSize);
+	}
+
+	int BspInsertCollision::MeshSurfaceProp(std::uint32_t material) const
+	{
+		if (material >= meshSurfaces_.size() || meshSurfaces_[material] < 0)
+			return -1;
+		return SurfaceProp(meshSurfaces_[material]);
 	}
 
 	const std::byte* BspInsertCollision::WorldCollide() const
@@ -609,15 +693,17 @@ namespace gmx::engine
 		return std::make_shared<BspInsertPiece>(std::move(collision), bspInsert);
 	}
 
-	std::expected<std::string, std::string> BspInsertPieces::GeneratedMap(std::span<const world::Brush> brushes,
+	std::expected<world::GeneratedMap, std::string> BspInsertPieces::Generated(const world::ChunkContent& content,
 		const math::Vector3d& origin, const world::SkyLight* sky)
 	{
-		auto compiled = world::CompileChunk(brushes, origin, sky);
+		auto compiled = world::CompileChunk(content, origin, sky);
 		if (!compiled)
 			return std::unexpected(compiled.error());
 		auto name = std::format("gmx_chunk_{:016x}", compiled->hash);
-		if (world::RegisteredMapFile(name))
-			return name;
+		generated_.insert(name);
+		world::GeneratedMap made{name, compiled->bounds};
+		if (world::RegisteredMapFile(name) && (compiled->mesh.Empty() || world::RegisteredMapMesh(name)))
+			return made;
 		auto cache = GameCacheFolder();
 		if (!cache)
 			return std::unexpected("no file system for the cache");
@@ -641,8 +727,11 @@ namespace gmx::engine
 			if (error)
 				return std::unexpected(std::format("can't write {}: {}", path.string(), error.message()));
 		}
-		world::RegisterMapFile(name, path);
-		return name;
+		std::shared_ptr<const world::TriangleMesh> mesh;
+		if (!compiled->mesh.Empty())
+			mesh = std::make_shared<const world::TriangleMesh>(std::move(compiled->mesh));
+		world::RegisterMapFile(name, path, std::move(mesh));
+		return made;
 	}
 
 	void BspInsertPieces::Trim()
@@ -663,6 +752,8 @@ namespace gmx::engine
 				if (idle(it->second) && (oldest == loaded_.end() || it->second.used < oldest->second.used))
 					oldest = it;
 			}
+			if (generated_.contains(oldest->first))
+				world::ForgetMapMesh(oldest->first);
 			loaded_.erase(oldest);
 		}
 	}

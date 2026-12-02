@@ -3,6 +3,7 @@
 #include "gmx/math/vector.h"
 #include "gmx/partition/spatial_grid.h"
 #include "gmx/world/ground.h"
+#include "gmx/world/triangle_mesh.h"
 
 #include <compare>
 #include <cstdint>
@@ -99,6 +100,8 @@ namespace gmx::world
 	struct ChunkContent
 	{
 		std::vector<Brush> brushes;
+		/// In the world's coordinates
+		TriangleMesh mesh;
 		std::vector<BspInsertPlacement> bspInserts;
 	};
 

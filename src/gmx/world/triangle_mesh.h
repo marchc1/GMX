@@ -1,0 +1,61 @@
+#pragma once
+
+#include "gmx/math/vector.h"
+#include "gmx/partition/spatial_grid.h"
+
+#include <array>
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// Triangles in a BSP-insert beside its brushes, in its coordinates. Each has a material, and the material's
+// $surfaceprop says what it's made of. Wound clockwise seen from the front, as Source's faces are.
+// In a file they're the mesh lump, gmxbsp::MeshesLump
+
+namespace gmx::world
+{
+	struct MeshVertex
+	{
+		math::Vector3d position;
+		/// In texels
+		float texture[2] = {};
+	};
+
+	struct MeshTriangle
+	{
+		std::array<std::uint32_t, 3> vertices{};
+		/// In the mesh's materials
+		std::uint32_t material = 0;
+	};
+
+	struct TriangleMesh
+	{
+		std::vector<MeshVertex> vertices;
+		std::vector<MeshTriangle> triangles;
+		std::vector<std::string> materials;
+
+		bool Empty() const { return triangles.empty(); }
+
+		/// Added the first time
+		std::uint32_t Material(std::string_view name);
+	};
+
+	/// from's triangles added to to, moved by offset
+	void Append(TriangleMesh& to, const TriangleMesh& from, const math::Vector3d& offset = {});
+
+	/// Nullopt without vertices
+	std::optional<partition::Bounds> BoundsOf(const TriangleMesh& mesh);
+
+	/// Unit length, out of its front. Zero for one without area
+	math::Vector3d TriangleNormal(const TriangleMesh& mesh, const MeshTriangle& triangle);
+
+	/// The normals of the triangles around each vertex, weighted by their areas
+	std::vector<math::Vector3d> VertexNormals(const TriangleMesh& mesh);
+
+	std::vector<std::uint8_t> MeshLumpOf(const TriangleMesh& mesh);
+	std::expected<TriangleMesh, std::string> MeshFromLump(std::span<const std::uint8_t> lump);
+}

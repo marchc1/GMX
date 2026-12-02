@@ -204,10 +204,11 @@ namespace gmx::client
 		/// Chunk faces take their texture coordinates from the corner of the cell this big the viewer is in
 		constexpr double AnchorSize = 262144.0;
 
-		/// A coarse chunk out past the loaded ones, with the loaded chunks' columns cut out of its faces
+		/// A coarse chunk out past the loaded ones, with the loaded chunks' columns cut out of its faces and mesh
 		struct FarCell
 		{
 			std::vector<world::Brush> brushes;
+			world::TriangleMesh mesh;
 			std::vector<world::BspInsertPlacement> bspInserts;
 			std::vector<world::ChunkKey> cutBy;
 			std::shared_ptr<Graphics> graphics;
@@ -579,7 +580,8 @@ namespace gmx::client
 		/// Starts lighting the map again under the world's sky. Even under its own sky: its bake may lack the bounced light
 		/// the relighter adds, and its edges looked out at walls the world doesn't have
 		std::shared_ptr<RelightJob> StartRelight(const State& state, const std::string& map, std::shared_ptr<gmxbsp::Map> bsp,
-			world::BspInsertMesh mesh, std::vector<bool> opaque, bool hdr, std::vector<math::Vector3d> probes)
+			world::BspInsertMesh mesh, std::vector<bool> opaque, bool hdr, std::vector<math::Vector3d> probes,
+			std::shared_ptr<const world::TriangleMesh> triangles)
 		{
 			if (!state.world)
 				return nullptr;
@@ -603,11 +605,11 @@ namespace gmx::client
 					threads = asked;
 			}
 			job->thread = std::jthread([job = job.get(), map, bsp = std::move(bsp), mesh = std::move(mesh), opaque = std::move(opaque),
-										   sky = *worldSky, hdr, probes = std::move(probes), threads]() mutable {
+										   sky = *worldSky, hdr, probes = std::move(probes), threads, triangles = std::move(triangles)]() mutable {
 				auto below = [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); };
 				below();
 				auto start = std::chrono::steady_clock::now();
-				world::BspInsertRelighter relighter(*bsp, mesh, hdr);
+				world::BspInsertRelighter relighter(*bsp, mesh, hdr, triangles.get());
 				int pass = 0;
 				for (const auto& quality : {world::CoarseRelight, world::FineRelight})
 				{
@@ -730,7 +732,8 @@ namespace gmx::client
 				return std::unexpected(error);
 			// its materials and the cubemaps they use
 			engine::MountBspInsertPakfile(map, path);
-			auto mesh = world::BuildBspInsertMesh(bsp, {.hdr = HdrType(state) != 0, .splitClusters = false});
+			auto triangles = world::RegisteredMapMesh(map);
+			auto mesh = world::BuildBspInsertMesh(bsp, {.hdr = HdrType(state) != 0, .splitClusters = false, .mesh = triangles.get()});
 			if (!mesh)
 				return std::unexpected(mesh.error());
 			int translucent = 0;
@@ -760,7 +763,8 @@ namespace gmx::client
 			bool hdr = HdrType(state) != 0;
 			auto lighting = std::make_shared<const world::ModelLighting>(
 				world::ModelLighting::FromMap(bsp, hdr, world::OldAmbientLighting(path, hdr)));
-			auto relight = StartRelight(state, map, std::move(loaded), std::move(*mesh), std::move(opaque), hdr, lighting->SamplePositions());
+			auto relight = StartRelight(state, map, std::move(loaded), std::move(*mesh), std::move(opaque), hdr, lighting->SamplePositions(),
+				std::move(triangles));
 			return BspInsertGraphics{std::move(*full), std::move(*distant), std::move(lighting), std::move(relight)};
 		}
 
@@ -782,13 +786,14 @@ namespace gmx::client
 			return &state.maps.emplace(map, std::move(*loaded)).first->second;
 		}
 
-		/// Faces drawn from origin, lit by the world's sky
-		std::shared_ptr<Graphics> UploadFaces(State& state, std::span<const world::BrushFace> faces, const math::Vector3d& origin)
+		/// Faces and triangles drawn from origin, lit by the world's sky
+		std::shared_ptr<Graphics> UploadFaces(State& state, std::span<const world::BrushFace> faces, const world::TriangleMesh& triangles,
+			const math::Vector3d& origin)
 		{
-			if (faces.empty())
+			if (faces.empty() && triangles.Empty())
 				return nullptr;
 			auto sky = SkyOf(state, *state.world, HdrType(state) != 0);
-			auto mesh = world::FaceMesh(faces, origin, state.anchor.value_or(math::Vector3d{}), sky ? &*sky : nullptr);
+			auto mesh = world::FaceMesh(faces, origin, state.anchor.value_or(math::Vector3d{}), sky ? &*sky : nullptr, &triangles);
 			int translucent = 0;
 			auto graphics = Upload(state, mesh, translucent);
 			if (!graphics)
@@ -1061,6 +1066,7 @@ namespace gmx::client
 					for (auto& layer : generated.layers)
 					{
 						std::ranges::move(layer.brushes, std::back_inserter(cell.brushes));
+						world::Append(cell.mesh, layer.mesh);
 						std::ranges::move(layer.bspInserts, std::back_inserter(cell.bspInserts));
 					}
 					cell.bounds = generated.request.bounds;
@@ -1101,7 +1107,23 @@ namespace gmx::client
 					}
 					std::ranges::move(pieces, std::back_inserter(faces));
 				}
-				cell.graphics = UploadFaces(state, faces, cell.bounds.min);
+				// triangles in a loaded chunk's column, whatever their height: a chunk's triangles can reach past it
+				world::TriangleMesh kept;
+				kept.vertices = cell.mesh.vertices;
+				kept.materials = cell.mesh.materials;
+				for (const auto& triangle : cell.mesh.triangles)
+				{
+					math::Vector3d middle{};
+					for (auto corner : triangle.vertices)
+						middle += cell.mesh.vertices[corner].position / 3.0;
+					bool cut = std::ranges::any_of(cell.cutBy, [&](const world::ChunkKey& chunkKey) {
+						auto column = world::ChunkBounds(chunkKey, world.chunkSize);
+						return middle.x >= column.min.x && middle.x < column.max.x && middle.y >= column.min.y && middle.y < column.max.y;
+					});
+					if (!cut)
+						kept.triangles.push_back(triangle);
+				}
+				cell.graphics = UploadFaces(state, faces, kept, cell.bounds.min);
 			}
 		}
 

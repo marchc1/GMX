@@ -21,20 +21,41 @@ namespace gmx::world
 	}
 
 	BspInsertMesh FaceMesh(std::span<const BrushFace> faces, const math::Vector3d& origin, const math::Vector3d& anchor,
-		const SkyLight* sky)
+		const SkyLight* sky, const TriangleMesh* triangles)
 	{
 		BspInsertMesh mesh;
 		mesh.faces = faces.size();
-		if (faces.empty())
+		auto texels = faces.size() + (triangles ? triangles->triangles.size() : 0);
+		if (texels == 0)
 			return mesh;
 
 		// square, and no smaller than the material system's smallest
 		LightmapPage page;
-		auto side = std::bit_ceil(static_cast<std::size_t>(std::ceil(std::sqrt(static_cast<double>(faces.size())))));
+		auto side = std::bit_ceil(static_cast<std::size_t>(std::ceil(std::sqrt(static_cast<double>(texels)))));
 		page.width = page.height = static_cast<int>(std::max<std::size_t>(side, MinPageSide));
 		page.texels.assign(static_cast<std::size_t>(page.width) * page.height, {});
 
 		std::map<std::string, std::vector<std::size_t>> open;
+		auto batchFor = [&](const std::string& material, std::size_t vertices) -> BspInsertBatch& {
+			auto& list = open[material];
+			if (list.empty() || mesh.batches[list.back()].vertices.size() + vertices > BatchVertices)
+			{
+				list.push_back(mesh.batches.size());
+				auto& batch = mesh.batches.emplace_back();
+				batch.material = material;
+				batch.page = 0;
+				constexpr double Unset = 1e300;
+				batch.bounds = {{Unset, Unset, Unset}, {-Unset, -Unset, -Unset}};
+			}
+			return mesh.batches[list.back()];
+		};
+		auto grow = [&](BspInsertBatch& batch, const math::Vector3d& point) {
+			for (std::size_t axis = 0; axis < 3; ++axis)
+			{
+				batch.bounds.min[axis] = std::min(batch.bounds.min[axis], point[axis] - origin[axis]);
+				batch.bounds.max[axis] = std::max(batch.bounds.max[axis], point[axis] - origin[axis]);
+			}
+		};
 		for (std::size_t f = 0; f < faces.size(); ++f)
 		{
 			const auto& face = faces[f];
@@ -43,17 +64,7 @@ namespace gmx::world
 			auto row = static_cast<int>(f / static_cast<std::size_t>(page.width));
 			page.texels[static_cast<std::size_t>(row * page.width + column)] = Narrow(light);
 
-			auto& list = open[face.side->material];
-			if (list.empty() || mesh.batches[list.back()].vertices.size() + face.points.size() > BatchVertices)
-			{
-				list.push_back(mesh.batches.size());
-				auto& batch = mesh.batches.emplace_back();
-				batch.material = face.side->material;
-				batch.page = 0;
-				constexpr double Unset = 1e300;
-				batch.bounds = {{Unset, Unset, Unset}, {-Unset, -Unset, -Unset}};
-			}
-			auto& batch = mesh.batches[list.back()];
+			auto& batch = batchFor(face.side->material, face.points.size());
 
 			const auto& u = face.side->u;
 			const auto& v = face.side->v;
@@ -78,11 +89,7 @@ namespace gmx::world
 				vertex.lightmap[0] = lightmap[0];
 				vertex.lightmap[1] = lightmap[1];
 				batch.vertices.push_back(vertex);
-				for (std::size_t axis = 0; axis < 3; ++axis)
-				{
-					batch.bounds.min[axis] = std::min(batch.bounds.min[axis], point[axis] - origin[axis]);
-					batch.bounds.max[axis] = std::max(batch.bounds.max[axis], point[axis] - origin[axis]);
-				}
+				grow(batch, point);
 			}
 			for (std::size_t i = 1; i + 1 < face.points.size(); ++i)
 			{
@@ -90,6 +97,38 @@ namespace gmx::world
 				batch.indices.push_back(static_cast<std::uint16_t>(start + i));
 				batch.indices.push_back(static_cast<std::uint16_t>(start + i + 1));
 			}
+		}
+
+		for (std::size_t t = 0; triangles && t < triangles->triangles.size(); ++t)
+		{
+			const auto& triangle = triangles->triangles[t];
+			auto normal = TriangleNormal(*triangles, triangle);
+			auto light = sky ? OpenGroundLight(*sky, normal) : math::Vector3d{1.0, 1.0, 1.0};
+			auto texel = faces.size() + t;
+			auto column = static_cast<int>(texel % static_cast<std::size_t>(page.width));
+			auto row = static_cast<int>(texel / static_cast<std::size_t>(page.width));
+			page.texels[static_cast<std::size_t>(row * page.width + column)] = Narrow(light);
+			auto& batch = batchFor(triangles->materials[triangle.material], 3);
+			auto start = static_cast<std::uint16_t>(batch.vertices.size());
+			for (auto corner : triangle.vertices)
+			{
+				const auto& source = triangles->vertices[corner];
+				BspInsertVertex vertex;
+				vertex.position = Narrow(source.position - origin);
+				vertex.normal = Narrow(normal);
+				auto across = std::abs(normal.z) < 0.9 ? math::Vector3d{0.0, 0.0, 1.0} : math::Vector3d{1.0, 0.0, 0.0};
+				auto tangentS = math::Normalized(math::Cross(normal, across));
+				vertex.tangentS = Narrow(tangentS);
+				vertex.tangentT = Narrow(math::Normalized(math::Cross(normal, tangentS)));
+				vertex.base[0] = source.texture[0];
+				vertex.base[1] = source.texture[1];
+				vertex.lightmap[0] = (static_cast<float>(column) + 0.5f) / static_cast<float>(page.width);
+				vertex.lightmap[1] = (static_cast<float>(row) + 0.5f) / static_cast<float>(page.height);
+				batch.vertices.push_back(vertex);
+				grow(batch, source.position);
+			}
+			for (std::uint16_t k = 0; k < 3; ++k)
+				batch.indices.push_back(static_cast<std::uint16_t>(start + k));
 		}
 		mesh.pages.push_back(std::move(page));
 		return mesh;

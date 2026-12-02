@@ -7,8 +7,11 @@
 #include "gmxbsplib.h"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cmath>
 #include <cstring>
+#include <string_view>
 #include <limits>
 #include <numbers>
 #include <tuple>
@@ -109,6 +112,10 @@ namespace gmx::world
 		constexpr double SmoothingThreshold = 0.7071067;
 		constexpr std::uint32_t HardEdge = 0x80000000u;
 		constexpr std::size_t TexdataSize = 32;
+		/// dtexdata_t's name string table index
+		constexpr std::size_t TexdataName = 12;
+		constexpr int TexdataStringDataLump = 43;
+		constexpr int TexdataStringTableLump = 44;
 		constexpr int BrushesLump = 18;
 		/// dbrush_t: first side, side count, contents
 		constexpr std::size_t BrushSize = 12;
@@ -124,6 +131,79 @@ namespace gmx::world
 			Vector3f r;
 			std::memcpy(&r, texdata.data() + at, sizeof(r));
 			return r;
+		}
+
+		/// The texdata named material's, or 0.25 without one
+		Vector3f ReflectivityNamed(const gmxbsp::Map& map, std::string_view material)
+		{
+			const auto& texdata = map.stock[TexdataLump].data;
+			const auto& table = map.stock[TexdataStringTableLump].data;
+			const auto& names = map.stock[TexdataStringDataLump].data;
+			for (std::size_t at = 0; at + TexdataSize <= texdata.size(); at += TexdataSize)
+			{
+				std::int32_t nameIndex = 0;
+				std::memcpy(&nameIndex, texdata.data() + at + TexdataName, sizeof(nameIndex));
+				if (nameIndex < 0 || (static_cast<std::size_t>(nameIndex) + 1) * 4 > table.size())
+					continue;
+				std::int32_t offset = 0;
+				std::memcpy(&offset, table.data() + static_cast<std::size_t>(nameIndex) * 4, sizeof(offset));
+				if (offset < 0 || static_cast<std::size_t>(offset) >= names.size())
+					continue;
+				const auto* name = reinterpret_cast<const char*>(names.data()) + offset;
+				auto length = strnlen(name, names.size() - static_cast<std::size_t>(offset));
+				if (length != material.size() ||
+					!std::equal(material.begin(), material.end(), name, [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) ==
+						std::tolower(static_cast<unsigned char>(b)); }))
+					continue;
+				Vector3f r;
+				std::memcpy(&r, texdata.data() + at, sizeof(r));
+				return r;
+			}
+			return {0.25f, 0.25f, 0.25f};
+		}
+
+		/// Barycentric weights of the point of triangle a, b, c nearest p (Ericson's closest point on a triangle)
+		std::array<double, 3> NearestOnTriangle(const math::Vector3d& p, const math::Vector3d& a, const math::Vector3d& b, const math::Vector3d& c)
+		{
+			auto ab = b - a;
+			auto ac = c - a;
+			auto ap = p - a;
+			double d1 = math::Dot(ab, ap);
+			double d2 = math::Dot(ac, ap);
+			if (d1 <= 0.0 && d2 <= 0.0)
+				return {1.0, 0.0, 0.0};
+			auto bp = p - b;
+			double d3 = math::Dot(ab, bp);
+			double d4 = math::Dot(ac, bp);
+			if (d3 >= 0.0 && d4 <= d3)
+				return {0.0, 1.0, 0.0};
+			double vc = d1 * d4 - d3 * d2;
+			if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0)
+			{
+				double v = d1 / (d1 - d3);
+				return {1.0 - v, v, 0.0};
+			}
+			auto cp = p - c;
+			double d5 = math::Dot(ab, cp);
+			double d6 = math::Dot(ac, cp);
+			if (d6 >= 0.0 && d5 <= d6)
+				return {0.0, 0.0, 1.0};
+			double vb = d5 * d2 - d1 * d6;
+			if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0)
+			{
+				double w = d2 / (d2 - d6);
+				return {1.0 - w, 0.0, w};
+			}
+			double va = d3 * d6 - d5 * d4;
+			if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0)
+			{
+				double w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+				return {0.0, 1.0 - w, w};
+			}
+			double denominator = 1.0 / (va + vb + vc);
+			double v = vb * denominator;
+			double w = vc * denominator;
+			return {1.0 - v - w, v, w};
 		}
 
 		struct LuxelPoint
@@ -244,7 +324,7 @@ namespace gmx::world
 		}
 	}
 
-	BspInsertRelighter::Occluders BspInsertRelighter::OccludersOf(const gmxbsp::Map& map)
+	BspInsertRelighter::Occluders BspInsertRelighter::OccludersOf(const gmxbsp::Map& map, const TriangleMesh* triangles)
 	{
 		// vrad's AddBrushesForRayTrace: the world's opaque brushes but ladders, without their sky sides, and its
 		// displacements. Not the 3D skybox's, nor the sky shell's brushes (any with a sky side), which are gone in the world
@@ -361,12 +441,24 @@ namespace gmx::world
 			if (!grid)
 				continue;
 			auto reflectivity = ReflectivityOf(map, face.texinfo);
-			auto triangles = DisplacementTriangles(grid->size);
-			for (std::size_t t = 0; t + 2 < triangles.size(); t += 3)
+			auto indices = DisplacementTriangles(grid->size);
+			for (std::size_t t = 0; t + 2 < indices.size(); t += 3)
 			{
 				for (std::size_t m = 0; m < 3; ++m)
-					out.corners.push_back(Narrow(grid->positions[static_cast<std::size_t>(triangles[t + m])]));
+					out.corners.push_back(Narrow(grid->positions[static_cast<std::size_t>(indices[t + m])]));
 				out.reflectivity.push_back(reflectivity);
+			}
+		}
+		if (triangles)
+		{
+			std::vector<Vector3f> reflectivities;
+			for (const auto& material : triangles->materials)
+				reflectivities.push_back(ReflectivityNamed(map, material));
+			for (const auto& triangle : triangles->triangles)
+			{
+				for (auto corner : triangle.vertices)
+					out.corners.push_back(Narrow(triangles->vertices[corner].position));
+				out.reflectivity.push_back(reflectivities[triangle.material]);
 			}
 		}
 		return out;
@@ -415,12 +507,13 @@ namespace gmx::world
 		return out;
 	}
 
-	BspInsertRelighter::BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr)
-		: BspInsertRelighter(map, mesh, hdr, Split(OccludersOf(map)))
+	BspInsertRelighter::BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles)
+		: BspInsertRelighter(map, mesh, hdr, triangles, Split(OccludersOf(map, triangles)))
 	{
 	}
 
-	BspInsertRelighter::BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, Occluders&& occluders)
+	BspInsertRelighter::BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles,
+		Occluders&& occluders)
 		: scene_(occluders.corners), skyScene_(occluders.sky), reflectivity_(std::move(occluders.reflectivity)),
 		  visibility_(ModelLighting::FromMap(map, hdr))
 	{
@@ -607,6 +700,82 @@ namespace gmx::world
 					// the blend can be under the grid's triangles where it bends: out of them, or it shades itself
 					luxel.position = Add(Narrow(position), Scale(luxel.normal, DisplacementLift));
 					add(luxel, x, y);
+				}
+			}
+		}
+
+		// the mesh's charts: each luxel at the nearest point of the chart's triangles, if one's within a luxel of its middle
+		if (triangles)
+		{
+			auto normals = VertexNormals(*triangles);
+			for (const auto& chart : mesh.charts)
+			{
+				auto pageWidth = static_cast<std::size_t>(mesh.pages[static_cast<std::size_t>(chart.page)].width);
+				Grid layout;
+				layout.width = chart.width;
+				layout.height = chart.height;
+				layout.luxels.assign(static_cast<std::size_t>(chart.width) * static_cast<std::size_t>(chart.height), -1);
+				layout.page = chart.page;
+				layout.texel = static_cast<std::size_t>(chart.y) * pageWidth + static_cast<std::size_t>(chart.x);
+				layout.pageWidth = pageWidth;
+				layout.displacement = true;
+				layout.axes = chart.axes;
+				layout.offsets = chart.offsets;
+				luxelCount_ += layout.luxels.size();
+				grids_.push_back(std::move(layout));
+				auto gridIndex = static_cast<std::uint32_t>(grids_.size() - 1);
+
+				std::vector<double> nearest(static_cast<std::size_t>(chart.width) * static_cast<std::size_t>(chart.height), 1.0);
+				std::vector<std::pair<math::Vector3d, math::Vector3d>> at(nearest.size());
+				for (auto t : chart.triangles)
+				{
+					const auto& corners = triangles->triangles[t].vertices;
+					std::array<math::Vector3d, 3> points;
+					std::array<math::Vector3d, 3> flat;
+					for (std::size_t k = 0; k < 3; ++k)
+					{
+						points[k] = triangles->vertices[corners[k]].position;
+						flat[k] = {math::Dot(chart.axes[0], points[k]) + chart.offsets[0], math::Dot(chart.axes[1], points[k]) + chart.offsets[1], 0.0};
+					}
+					auto lowX = std::max(static_cast<int>(std::floor(std::min({flat[0].x, flat[1].x, flat[2].x}))) - 1, 0);
+					auto lowY = std::max(static_cast<int>(std::floor(std::min({flat[0].y, flat[1].y, flat[2].y}))) - 1, 0);
+					auto highX = std::min(static_cast<int>(std::ceil(std::max({flat[0].x, flat[1].x, flat[2].x}))) + 1, chart.width - 1);
+					auto highY = std::min(static_cast<int>(std::ceil(std::max({flat[0].y, flat[1].y, flat[2].y}))) + 1, chart.height - 1);
+					for (int y = lowY; y <= highY; ++y)
+					{
+						for (int x = lowX; x <= highX; ++x)
+						{
+							math::Vector3d middle{x + 0.5, y + 0.5, 0.0};
+							auto weights = NearestOnTriangle(middle, flat[0], flat[1], flat[2]);
+							auto onFlat = flat[0] * weights[0] + flat[1] * weights[1] + flat[2] * weights[2];
+							double distance = math::Length(onFlat - middle);
+							auto square = static_cast<std::size_t>(y) * static_cast<std::size_t>(chart.width) + static_cast<std::size_t>(x);
+							if (distance >= nearest[square])
+								continue;
+							nearest[square] = distance;
+							auto normal = normals[corners[0]] * weights[0] + normals[corners[1]] * weights[1] + normals[corners[2]] * weights[2];
+							at[square] = {points[0] * weights[0] + points[1] * weights[1] + points[2] * weights[2], normal};
+						}
+					}
+				}
+				auto& placed = grids_[gridIndex];
+				for (int y = 0; y < chart.height; ++y)
+				{
+					for (int x = 0; x < chart.width; ++x)
+					{
+						auto square = static_cast<std::size_t>(y) * static_cast<std::size_t>(chart.width) + static_cast<std::size_t>(x);
+						if (nearest[square] >= 1.0)
+							continue;
+						Luxel luxel;
+						luxel.normal = Normalized(Narrow(at[square].second));
+						luxel.position = Add(Narrow(at[square].first), Scale(luxel.normal, DisplacementLift));
+						luxel.grid = gridIndex;
+						luxel.x = static_cast<std::uint16_t>(x);
+						luxel.y = static_cast<std::uint16_t>(y);
+						luxel.cluster = ClusterAt(Add(luxel.position, Scale(luxel.normal, Lift)));
+						placed.luxels[square] = static_cast<std::int32_t>(luxels_.size());
+						luxels_.push_back(luxel);
+					}
 				}
 			}
 		}

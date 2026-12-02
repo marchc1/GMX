@@ -25,7 +25,9 @@ namespace gmxbsp
 // the BSP-insert's own lights, switchable ones on, and light bounced off its faces. Into pages laid out as its mesh's. In the
 // BSP-insert's own coordinates. Light is blocked by what blocks it in vrad, the world's opaque brushes and its displacements,
 // but not by its 3D skybox, and a ray that reaches the BSP-insert's sky shell reaches the sky. Static props don't block it,
-// and other BSP-inserts and the world's ground don't shade it
+// and other BSP-inserts and the world's ground don't shade it.
+// Its triangle mesh is lit at each luxel of its charts, at the nearest point of the chart's triangles, and blocks and
+// bounces light from its front
 
 namespace gmx::world
 {
@@ -53,8 +55,8 @@ namespace gmx::world
 	class BspInsertRelighter
 	{
 	public:
-		/// hdr picks the map's HDR lights where it has them
-		BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr);
+		/// hdr picks the map's HDR lights where it has them. triangles is what mesh's charts were made from
+		BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles = nullptr);
 
 		std::size_t Luxels() const { return luxelCount_; }
 
@@ -97,6 +99,7 @@ namespace gmx::world
 			std::size_t texel = 0;
 			std::size_t pageWidth = 0;
 			bool bumped = false;
+			/// A displacement's or a mesh chart's: its luxels are written as they're lit, not gathered
 			bool displacement = false;
 			/// Luxel space: s = Dot(axes[0], p) + offsets[0], and the point at s, t is origin + s u + t v
 			std::array<math::Vector3d, 2> axes{};
@@ -131,9 +134,10 @@ namespace gmx::world
 			std::vector<math::Vector3f> sky;
 		};
 
-		BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, Occluders&& occluders);
+		BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles,
+			Occluders&& occluders);
 
-		static Occluders OccludersOf(const gmxbsp::Map& map);
+		static Occluders OccludersOf(const gmxbsp::Map& map, const TriangleMesh* triangles);
 		/// Triangles halved until no side is over 1024: a few huge ones (the ground, big nodraw brushes) slow every ray
 		static Occluders Split(Occluders occluders);
 

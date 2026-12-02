@@ -115,8 +115,8 @@ namespace gmx::vphysics
 			unsigned int contents = 0;
 		};
 
-		/// Displacement triangles of one surface and contents
-		struct DisplacementSolid
+		/// Triangles of one surface and contents, from displacements or a mesh
+		struct TriangleSolid
 		{
 			void* collide = nullptr;
 			int surfaceProp = 0;
@@ -135,12 +135,15 @@ namespace gmx::vphysics
 					Virtual<void (*)(void*, void*)>(collision_, DestroyCollideSlot)(collision_, collide);
 				for (auto& displacement : displacements)
 					Virtual<void (*)(void*, void*)>(collision_, DestroyCollideSlot)(collision_, displacement.collide);
+				for (auto& mesh : meshes)
+					Virtual<void (*)(void*, void*)>(collision_, DestroyCollideSlot)(collision_, mesh.collide);
 			}
 			Hulls(const Hulls&) = delete;
 			Hulls& operator=(const Hulls&) = delete;
 
 			std::map<int, void*> solids;
-			std::vector<DisplacementSolid> displacements;
+			std::vector<TriangleSolid> displacements;
+			std::vector<TriangleSolid> meshes;
 
 		private:
 			void* collision_;
@@ -297,9 +300,46 @@ namespace gmx::vphysics
 			return collide;
 		}
 
+		/// Triangle soups of a few thousand triangles each, three corners a triangle, by surface and contents
+		std::vector<TriangleSolid> Soups(void* collision, const std::map<std::tuple<int, unsigned>, std::vector<math::Vector3d>>& groups,
+			int& triangleCount)
+		{
+			std::vector<TriangleSolid> solids;
+			for (const auto& [key, points] : groups)
+			{
+				auto [prop, contents] = key;
+				for (std::size_t first = 0; first < points.size(); first += SoupTriangles * 3)
+				{
+					auto* soup = Virtual<void* (*)(void*)>(collision, PolysoupCreateSlot)(collision);
+					if (!soup)
+						continue;
+					auto last = std::min(points.size(), first + SoupTriangles * 3);
+					for (auto t = first; t + 2 < last; t += 3)
+					{
+						Vector3f corners[3];
+						for (std::size_t k = 0; k < 3; ++k)
+						{
+							const auto& p = points[t + k];
+							corners[k] = {static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z)};
+						}
+						// material 0: the object's own
+						Virtual<void (*)(void*, void*, const Vector3f&, const Vector3f&, const Vector3f&, int)>(collision,
+							PolysoupAddTriangleSlot)(collision, soup, corners[0], corners[1], corners[2], 0);
+					}
+					auto* collide = Virtual<void* (*)(void*, void*, bool)>(collision, ConvertPolysoupToCollideSlot)(collision, soup, false);
+					Virtual<void (*)(void*, void*)>(collision, PolysoupDestroySlot)(collision, soup);
+					if (!collide)
+						continue;
+					solids.push_back({collide, prop, contents});
+					triangleCount += static_cast<int>((last - first) / 3);
+				}
+			}
+			return solids;
+		}
+
 		/// The map's displacements as triangle soups, with the triangles CM_CreateDispPhysCollide gives each, grouped by
 		/// surface and contents. Those of the 3D skybox and those flagged without physics are left out
-		std::vector<DisplacementSolid> BuildDisplacements(void* collision, void* surfaceProps, const engine::BspInsertCollision& bspInsert,
+		std::vector<TriangleSolid> BuildDisplacements(void* collision, void* surfaceProps, const engine::BspInsertCollision& bspInsert,
 			int& triangleCount)
 		{
 			triangleCount = 0;
@@ -348,40 +388,37 @@ namespace gmx::vphysics
 				}
 			}
 
-			std::vector<DisplacementSolid> solids;
-			for (const auto& [key, points] : groups)
-			{
-				auto [prop, contents] = key;
-				for (std::size_t first = 0; first < points.size(); first += SoupTriangles * 3)
-				{
-					auto* soup = Virtual<void* (*)(void*)>(collision, PolysoupCreateSlot)(collision);
-					if (!soup)
-						continue;
-					auto last = std::min(points.size(), first + SoupTriangles * 3);
-					for (auto t = first; t + 2 < last; t += 3)
-					{
-						Vector3f corners[3];
-						for (std::size_t k = 0; k < 3; ++k)
-						{
-							const auto& p = points[t + k];
-							corners[k] = {static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z)};
-						}
-						// material 0: the object's own
-						Virtual<void (*)(void*, void*, const Vector3f&, const Vector3f&, const Vector3f&, int)>(collision,
-							PolysoupAddTriangleSlot)(collision, soup, corners[0], corners[1], corners[2], 0);
-					}
-					auto* collide = Virtual<void* (*)(void*, void*, bool)>(collision, ConvertPolysoupToCollideSlot)(collision, soup, false);
-					Virtual<void (*)(void*, void*)>(collision, PolysoupDestroySlot)(collision, soup);
-					if (!collide)
-						continue;
-					solids.push_back({collide, prop, contents});
-					triangleCount += static_cast<int>((last - first) / 3);
-				}
-			}
+			auto solids = Soups(collision, groups, triangleCount);
 			for (const auto& solid : solids)
 				Log::Info("insert {}: displacements with surface {}, contents {:#x}", bspInsert.Map(),
 					Virtual<const char* (*)(void*, int)>(surfaceProps, GetPropNameSlot)(surfaceProps, solid.surfaceProp), solid.contents);
 			return solids;
+		}
+
+		/// The map's mesh as triangle soups, by surface
+		std::vector<TriangleSolid> BuildMesh(void* collision, void* surfaceProps, const engine::BspInsertCollision& bspInsert,
+			int& triangleCount)
+		{
+			triangleCount = 0;
+			const auto* mesh = bspInsert.Mesh();
+			if (!mesh)
+				return {};
+			auto propCount = Virtual<int (*)(void*)>(surfaceProps, SurfacePropCountSlot)(surfaceProps);
+			std::map<std::tuple<int, unsigned>, std::vector<math::Vector3d>> groups;
+			for (const auto& triangle : mesh->triangles)
+			{
+				const auto& a = mesh->vertices[triangle.vertices[0]].position;
+				const auto& b = mesh->vertices[triangle.vertices[1]].position;
+				const auto& c = mesh->vertices[triangle.vertices[2]].position;
+				if (math::Length(math::Cross(b - a, c - a)) * 0.5 < SmallestTriangle)
+					continue;
+				int prop = bspInsert.MeshSurfaceProp(triangle.material);
+				if (prop < 0 || prop >= propCount)
+					prop = 0;
+				auto& points = groups[{prop, SolidContents}];
+				points.insert(points.end(), {a, b, c});
+			}
+			return Soups(collision, groups, triangleCount);
 		}
 
 		void Destroy(void* environment, Bodies& bodies)
@@ -582,10 +619,12 @@ namespace gmx::vphysics
 			}
 			int triangles = 0;
 			hulls->displacements = BuildDisplacements(collision, PhysicsInterfaces().surfaceProps, bspInsert, triangles);
+			int meshTriangles = 0;
+			hulls->meshes = BuildMesh(collision, PhysicsInterfaces().surfaceProps, bspInsert, meshTriangles);
 			auto took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-			Log::Info("insert {}: {} hulls in {} solids rebuilt from its brushes, {} displacement triangles in {} solids, in {:.0f} ms;"
-				" the map's own have {} hulls ({} of ours not in them)", bspInsert.Map(), built, hulls->solids.size(), triangles,
-				hulls->displacements.size(), took, stock, unmatched);
+			Log::Info("insert {}: {} hulls in {} solids rebuilt from its brushes, {} displacement triangles in {} solids, {} mesh"
+				" triangles in {} solids, in {:.0f} ms; the map's own have {} hulls ({} of ours not in them)", bspInsert.Map(), built,
+				hulls->solids.size(), triangles, hulls->displacements.size(), meshTriangles, hulls->meshes.size(), took, stock, unmatched);
 			state.hulls[&bspInsert] = {bspInsert.weak_from_this(), hulls};
 			return hulls;
 		}
@@ -658,6 +697,11 @@ namespace gmx::vphysics
 			{
 				if (auto* object = make(displacement.collide, displacement.surfaceProp, "gmx insert displacement"))
 					Virtual<SetContentsFn>(object, SetContentsSlot)(object, displacement.contents);
+			}
+			for (const auto& mesh : bodies.hulls->meshes)
+			{
+				if (auto* object = make(mesh.collide, mesh.surfaceProp, "gmx insert mesh"))
+					Virtual<SetContentsFn>(object, SetContentsSlot)(object, mesh.contents);
 			}
 			for (auto& fluid : fluidBlocks)
 			{

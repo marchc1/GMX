@@ -4,7 +4,9 @@
 #include "gmx/math/vector.h"
 #include "gmx/world/chunk_table.h"
 #include "gmx/world/bsp_insert_catalog.h"
+#include "gmx/world/mesh_trace.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -12,12 +14,14 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <vector>
 
 // A stock map's collision loaded beside the main map's: its own CCollisionBSPData, filled by the engine's loader into
-// GMX's memory, and traced by the engine's own walkers in the map's coordinates.
+// GMX's memory, and traced by the engine's own walkers in the map's coordinates. A map's registered mesh is traced
+// beside it, the nearer hit winning.
 // The loader puts what it allocates on the hunk, which is only freed when the level changes, so while a BSP-insert loads
 // its allocations go to the BSP-insert instead. Displacement collision lives in three globals: they point at a BSP-insert
 // only while it loads, is traced or is freed, under the displacement lock
@@ -69,6 +73,11 @@ namespace gmx::engine
 		/// A texdata's surface data index, as the loader looked up its material's $surfaceprop. -1 past the end
 		int SurfaceProp(int texdata) const;
 
+		/// Null without one
+		const world::TriangleMesh* Mesh() const { return meshTree_ ? &meshTree_->Mesh() : nullptr; }
+		/// A mesh material's surface data index, -1 when the map has no texinfo for it
+		int MeshSurfaceProp(std::uint32_t material) const;
+
 		/// What the loader put on the BSP-insert's hunk, and its CCollisionBSPData
 		std::size_t Bytes() const { return bytes_; }
 
@@ -76,6 +85,10 @@ namespace gmx::engine
 		BspInsertCollision() = default;
 
 		friend void* BspInsertHunkAlloc(std::size_t size);
+
+		/// The mesh's hit into a trace Trace filled, where it's nearer
+		void TraceMesh(const std::array<float, 3>& start, const std::array<float, 3>& delta, const std::array<float, 3>& extents,
+			std::byte* trace) const;
 
 		struct Displacements
 		{
@@ -90,6 +103,9 @@ namespace gmx::engine
 		std::unique_ptr<std::byte[]> bsp_;
 		std::vector<std::unique_ptr<std::byte[]>> memory_;
 		Displacements displacements_;
+		std::unique_ptr<world::MeshTraceTree> meshTree_;
+		/// By mesh material, its texinfo's surface, -1 without one
+		std::vector<int> meshSurfaces_;
 		int brushCount_ = 0;
 		std::size_t bytes_ = 0;
 	};
@@ -131,8 +147,9 @@ namespace gmx::engine
 		std::expected<std::shared_ptr<const world::CollisionPiece>, std::string> BspInsertCollision(
 			const world::BspInsertPlacement& bspInsert) override;
 
-		/// Compiled into the cache's chunks folder as gmx_chunk_<hash>, written once
-		std::expected<std::string, std::string> GeneratedMap(std::span<const world::Brush> brushes, const math::Vector3d& origin,
+		/// Compiled into the cache's chunks folder as gmx_chunk_<hash>, written once. Its mesh is registered with it,
+		/// and let go with its collision
+		std::expected<world::GeneratedMap, std::string> Generated(const world::ChunkContent& content, const math::Vector3d& origin,
 			const world::SkyLight* sky) override;
 
 	private:
@@ -148,6 +165,8 @@ namespace gmx::engine
 		std::size_t budget_;
 		std::uint64_t uses_ = 0;
 		std::map<std::string, Loaded, std::less<>> loaded_;
+		/// Maps made by Generated
+		std::set<std::string, std::less<>> generated_;
 	};
 
 	/// Hooks the hunk and the displacement physics while BSP-inserts load

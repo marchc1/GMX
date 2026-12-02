@@ -1,0 +1,251 @@
+#include "gmx/world/bsp_insert_mesh.h"
+#include "gmx/world/chunk_compiler.h"
+#include "gmx/world/mesh_trace.h"
+#include "gmx/world/noise_ground.h"
+#include "gmx/world/relight.h"
+#include "gmx/world/triangle_mesh.h"
+
+#include "gmxbsplib.h"
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <map>
+#include <set>
+#include <tuple>
+
+using namespace gmx;
+using namespace gmx::world;
+
+namespace
+{
+	/// A square from (0, 0) to (size, size) at height z, facing up
+	TriangleMesh Square(double size, double z)
+	{
+		TriangleMesh mesh;
+		auto material = mesh.Material("gm_construct/flatgrass");
+		for (auto [x, y] : {std::pair{0.0, 0.0}, std::pair{size, 0.0}, std::pair{size, size}, std::pair{0.0, size}})
+			mesh.vertices.push_back({{x, y, z}, {static_cast<float>(x), static_cast<float>(y)}});
+		mesh.triangles.push_back({{0, 2, 1}, material});
+		mesh.triangles.push_back({{0, 3, 2}, material});
+		return mesh;
+	}
+
+	NoiseGenerator Hills(double height = 0.0)
+	{
+		NoiseGenerator::Settings settings;
+		settings.height = height;
+		settings.material = "gm_construct/flatgrass";
+		settings.amplitude = 1024.0;
+		settings.wavelength = 16384.0;
+		settings.seed = 7;
+		return NoiseGenerator(settings);
+	}
+
+	ChunkRequest RequestFor(const ChunkKey& key)
+	{
+		ChunkRequest request;
+		request.key = key;
+		request.bounds = {{key.x * 8192.0, key.y * 8192.0, key.z * 8192.0}, {(key.x + 1) * 8192.0, (key.y + 1) * 8192.0, (key.z + 1) * 8192.0}};
+		return request;
+	}
+
+	SkyLight Noon()
+	{
+		SkyLight sky;
+		sky.direction = math::Normalized({0.3, 0.2, -1.0});
+		sky.sun = {200.0, 200.0, 200.0};
+		sky.ambient = {50.0, 60.0, 80.0};
+		return sky;
+	}
+}
+
+TEST(TriangleMesh, LumpRoundTrip)
+{
+	auto mesh = Square(100.0, 5.0);
+	mesh.vertices[1].position.x = 8589934592.25;
+	auto lump = MeshLumpOf(mesh);
+	auto back = MeshFromLump(lump);
+	ASSERT_TRUE(back) << back.error();
+	ASSERT_EQ(back->vertices.size(), 4u);
+	EXPECT_EQ(back->vertices[1].position.x, 8589934592.25);
+	EXPECT_EQ(back->vertices[2].texture[1], 100.0f);
+	ASSERT_EQ(back->triangles.size(), 2u);
+	EXPECT_EQ(back->triangles[0].vertices[1], 2u);
+	EXPECT_EQ(back->materials, std::vector<std::string>{"gm_construct/flatgrass"});
+
+	lump.resize(lump.size() - 3);
+	EXPECT_FALSE(MeshFromLump(lump));
+}
+
+TEST(TriangleMesh, FrontIsClockwiseFromAbove)
+{
+	auto mesh = Square(10.0, 0.0);
+	auto normal = TriangleNormal(mesh, mesh.triangles[0]);
+	EXPECT_NEAR(normal.z, 1.0, 1e-12);
+	for (const auto& n : VertexNormals(mesh))
+		EXPECT_NEAR(n.z, 1.0, 1e-12);
+}
+
+TEST(NoiseGround, EveryCellOnceAndChunksShareTheirEdges)
+{
+	auto hills = Hills();
+	LayerReads reads;
+	// a column of chunks, each cell in the one its lowest corner is in
+	std::size_t triangles = 0;
+	std::map<std::pair<double, double>, double> heightAt;
+	for (std::int64_t x = 0; x < 2; ++x)
+	{
+		for (std::int64_t z = -2; z < 2; ++z)
+		{
+			ChunkContent content;
+			hills.Generate(RequestFor({x, 0, z}), {}, reads, content);
+			if (x == 0)
+				triangles += content.mesh.triangles.size();
+			for (const auto& vertex : content.mesh.vertices)
+			{
+				auto [at, added] = heightAt.try_emplace(std::pair{vertex.position.x, vertex.position.y}, vertex.position.z);
+				EXPECT_EQ(at->second, vertex.position.z);
+			}
+		}
+	}
+	EXPECT_EQ(triangles, 64u * 64u * 2u);
+	EXPECT_TRUE(heightAt.contains({8192.0, 0.0}));
+	EXPECT_EQ((heightAt[{8192.0, 4096.0}]), hills.HeightAt(8192.0, 4096.0));
+}
+
+TEST(NoiseGround, CoarserDetailHasFewerTriangles)
+{
+	auto hills = Hills();
+	LayerReads reads;
+	std::size_t full = 0;
+	std::size_t coarse = 0;
+	for (std::int64_t z = -2; z < 2; ++z)
+	{
+		ChunkContent content;
+		auto request = RequestFor({0, 0, z});
+		hills.Generate(request, {}, reads, content);
+		full += content.mesh.triangles.size();
+		ChunkContent less;
+		request.detail = 2;
+		hills.Generate(request, {}, reads, less);
+		coarse += less.mesh.triangles.size();
+	}
+	EXPECT_EQ(coarse * 16, full);
+}
+
+TEST(NoiseGround, ClearStampsLeaveCellsOut)
+{
+	auto hills = Hills();
+	LayerReads reads;
+	Stamp clear{Stamp::Kind::Clear, {{0.0, 0.0, -100000.0}, {1024.0, 1024.0, 100000.0}}, 0.0, 1};
+	std::size_t triangles = 0;
+	for (std::int64_t z = -2; z < 2; ++z)
+	{
+		ChunkContent content;
+		hills.Generate(RequestFor({0, 0, z}), std::span(&clear, 1), reads, content);
+		triangles += content.mesh.triangles.size();
+	}
+	EXPECT_EQ(triangles, (64u * 64u - 8u * 8u) * 2u);
+}
+
+TEST(MeshTrace, BoxLandsOnTheSquare)
+{
+	MeshTraceTree tree(std::make_shared<const TriangleMesh>(Square(1000.0, 0.0)));
+	math::Vector3d extents{16.0, 16.0, 36.0};
+	auto hit = tree.Sweep({500.0, 500.0, 100.0}, {0.0, 0.0, -200.0}, extents);
+	ASSERT_TRUE(hit);
+	EXPECT_FALSE(hit->startSolid);
+	EXPECT_NEAR(hit->normal.z, 1.0, 1e-12);
+	EXPECT_NEAR(hit->distance, 0.0, 1e-12);
+	// stops DIST_EPSILON above it
+	EXPECT_NEAR(100.0 - 200.0 * hit->fraction - 36.0, TraceEpsilon, 1e-9);
+
+	// from below, a ray
+	auto under = tree.Sweep({200.0, 300.0, -50.0}, {0.0, 0.0, 100.0}, {});
+	ASSERT_TRUE(under);
+	EXPECT_NEAR(under->normal.z, -1.0, 1e-12);
+
+	EXPECT_FALSE(tree.Sweep({1500.0, 500.0, 100.0}, {0.0, 0.0, -200.0}, extents));
+	EXPECT_FALSE(tree.Sweep({500.0, 500.0, 100.0}, {0.0, 0.0, -50.0}, extents));
+
+	// standing in it
+	auto inside = tree.Sweep({500.0, 500.0, 10.0}, {}, extents);
+	ASSERT_TRUE(inside);
+	EXPECT_TRUE(inside->startSolid);
+	// leaving it upwards is free
+	EXPECT_FALSE(tree.Sweep({500.0, 500.0, 10.0}, {0.0, 0.0, 50.0}, extents));
+}
+
+TEST(MeshTrace, SlidesAlongASlope)
+{
+	auto mesh = Square(1000.0, 0.0);
+	// raise one edge: a slope up along x
+	mesh.vertices[1].position.z = 500.0;
+	mesh.vertices[2].position.z = 500.0;
+	MeshTraceTree tree(std::make_shared<const TriangleMesh>(mesh));
+	auto hit = tree.Sweep({800.0, 500.0, 600.0}, {0.0, 0.0, -600.0}, {16.0, 16.0, 16.0});
+	ASSERT_TRUE(hit);
+	EXPECT_LT(hit->normal.x, 0.0);
+	EXPECT_GT(hit->normal.z, 0.8);
+}
+
+TEST(ChunkCompiler, AMeshChunkKeepsItsMeshBeside)
+{
+	// all in one chunk's height
+	auto hills = Hills(4096.0);
+	LayerReads reads;
+	ChunkKey key{3, -2, 0};
+	ChunkContent content;
+	for (key.z = -2; key.z < 2 && content.mesh.Empty(); ++key.z)
+		hills.Generate(RequestFor(key), {}, reads, content);
+	--key.z;
+	ASSERT_FALSE(content.mesh.Empty());
+	auto origin = RequestFor(key).bounds.min;
+	auto sky = Noon();
+	auto compiled = CompileChunk(content, origin, &sky);
+	ASSERT_TRUE(compiled) << compiled.error();
+	// in the chunk's coordinates
+	auto bounds = BoundsOf(compiled->mesh);
+	ASSERT_TRUE(bounds);
+	EXPECT_EQ(bounds->min.x, 0.0);
+	EXPECT_EQ(bounds->max.x, 8192.0);
+	EXPECT_NEAR(compiled->bounds.min.z, bounds->min.z, 0.01);
+
+	gmxbsp::Map map;
+	std::string error;
+	ASSERT_TRUE(gmxbsp::LoadMemory(compiled->bsp.data(), compiled->bsp.size(), map, &error)) << error;
+	EXPECT_TRUE(map.faces.empty());
+	// the mesh's material and the placeholder brush's nodraw
+	ASSERT_EQ(map.texinfo.size(), 2u);
+	EXPECT_NEAR(map.models[0].maxs[2], bounds->max.z, 0.01);
+
+	auto mesh = BuildBspInsertMesh(map, {.mesh = &compiled->mesh});
+	ASSERT_TRUE(mesh) << mesh.error();
+	ASSERT_FALSE(mesh->charts.empty());
+	std::size_t charted = 0;
+	for (const auto& chart : mesh->charts)
+		charted += chart.triangles.size();
+	EXPECT_EQ(charted, compiled->mesh.triangles.size());
+	std::size_t indices = 0;
+	for (const auto& batch : mesh->batches)
+		indices += batch.indices.size();
+	EXPECT_EQ(indices, compiled->mesh.triangles.size() * 3);
+
+	BspInsertRelighter relighter(map, *mesh, false, &compiled->mesh);
+	EXPECT_GT(relighter.Luxels(), 0u);
+	std::atomic<bool> stop{false};
+	auto lit = relighter.Light(sky, CoarseRelight, 2, stop);
+	ASSERT_TRUE(lit);
+	// the middle of the biggest chart is lit
+	const auto* biggest = &mesh->charts.front();
+	for (const auto& chart : mesh->charts)
+	{
+		if (chart.triangles.size() > biggest->triangles.size())
+			biggest = &chart;
+	}
+	const auto& page = lit->pages[static_cast<std::size_t>(biggest->page)];
+	const auto& texel = page.texels[static_cast<std::size_t>(biggest->y + biggest->height / 2) * static_cast<std::size_t>(page.width) +
+		static_cast<std::size_t>(biggest->x + biggest->width / 2)];
+	EXPECT_GT(texel.x, 0.05f);
+}

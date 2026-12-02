@@ -1,5 +1,6 @@
 #include "gmx/world/chunk_compiler.h"
 
+#include "gmx/world/boxes.h"
 #include "gmx/world/brush_faces.h"
 
 #include "gmxbsplib.h"
@@ -168,14 +169,26 @@ namespace gmx::world
 		};
 	}
 
-	std::expected<CompiledChunk, std::string> CompileChunk(std::span<const Brush> brushes, const math::Vector3d& origin,
+	std::expected<CompiledChunk, std::string> CompileChunk(const ChunkContent& content, const math::Vector3d& origin,
 		const SkyLight* sky)
 	{
-		if (brushes.empty())
-			return std::unexpected("no brushes");
+		if (content.brushes.empty() && content.mesh.Empty())
+			return std::unexpected("no brushes or mesh");
 		// in the chunk's coordinates from here on: faces are cut from squares a billion units across, and the floats a
 		// stock map holds stay exact
-		std::vector<Brush> local(brushes.begin(), brushes.end());
+		std::vector<Brush> local(content.brushes.begin(), content.brushes.end());
+		TriangleMesh mesh;
+		Append(mesh, content.mesh, -origin);
+		// the engine's loader fails a map without a brush in a leaf (its error says "no planes"): one that holds nothing
+		if (local.empty())
+		{
+			auto corner = BoundsOf(mesh)->min;
+			BrushSide hidden;
+			hidden.material = "tools/toolsnodraw";
+			auto placeholder = BoxBrush({corner, corner + math::Vector3d{1.0, 1.0, 1.0}}, hidden, hidden.material);
+			placeholder.contents = 0;
+			local.push_back(std::move(placeholder));
+		}
 		for (auto& brush : local)
 		{
 			for (auto& side : brush.sides)
@@ -256,6 +269,14 @@ namespace gmx::world
 		auto brushCount = static_cast<std::uint32_t>(brushBytes.size() / 12);
 		if (brushCount == 0)
 			return std::unexpected("no brush has any volume");
+		for (const auto& vertex : mesh.vertices)
+			grow(vertex.position);
+		for (const auto& material : mesh.materials)
+		{
+			BrushSide side;
+			side.material = material;
+			b.Texinfo(side);
+		}
 
 		// faces from the drawn sides, lit as open ground
 		std::vector<std::uint8_t> lighting;
@@ -405,6 +426,13 @@ namespace gmx::world
 		compiled.hash = 14695981039346656037ull;
 		for (auto byte : compiled.bsp)
 			compiled.hash = (compiled.hash ^ byte) * 1099511628211ull;
+		if (!mesh.Empty())
+		{
+			for (auto byte : MeshLumpOf(mesh))
+				compiled.hash = (compiled.hash ^ byte) * 1099511628211ull;
+		}
+		compiled.mesh = std::move(mesh);
+		compiled.bounds = {lo, hi};
 		return compiled;
 	}
 }

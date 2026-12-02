@@ -51,10 +51,10 @@ namespace
 			return std::make_shared<FakePiece>(bspInsert.bounds);
 		}
 
-		std::expected<std::string, std::string> GeneratedMap(std::span<const Brush> brushes, const math::Vector3d&, const SkyLight*) override
+		std::expected<GeneratedMap, std::string> Generated(const ChunkContent& content, const math::Vector3d&, const SkyLight*) override
 		{
-			generated += static_cast<int>(brushes.size());
-			return "generated";
+			generated += static_cast<int>(content.brushes.size() + content.mesh.triangles.size());
+			return GeneratedMap{"generated", {{0.0, 0.0, 0.0}, {8192.0, 8192.0, 8192.0}}};
 		}
 
 		int generated = 0;

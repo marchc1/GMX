@@ -49,6 +49,6 @@ namespace gmx::world
 
 	void AddBuiltInGenerators(GeneratorRegistry& registry);
 
-	/// flat, island and island_grid
+	/// flat, noise, island and island_grid
 	const GeneratorRegistry& BuiltInGenerators();
 }

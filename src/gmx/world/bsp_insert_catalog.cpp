@@ -356,6 +356,7 @@ namespace gmx::world
 		{
 			std::mutex mutex;
 			std::map<std::string, std::filesystem::path, std::less<>> files;
+			std::map<std::string, std::shared_ptr<const TriangleMesh>, std::less<>> meshes;
 		};
 
 		RegisteredMaps& Registered()
@@ -365,11 +366,32 @@ namespace gmx::world
 		}
 	}
 
-	void RegisterMapFile(std::string map, std::filesystem::path file)
+	void RegisterMapFile(std::string map, std::filesystem::path file, std::shared_ptr<const TriangleMesh> mesh)
 	{
 		auto& maps = Registered();
 		std::scoped_lock lock(maps.mutex);
+		if (mesh)
+			maps.meshes.insert_or_assign(map, std::move(mesh));
+		else
+			maps.meshes.erase(map);
 		maps.files.insert_or_assign(std::move(map), std::move(file));
+	}
+
+	std::shared_ptr<const TriangleMesh> RegisteredMapMesh(std::string_view map)
+	{
+		auto& maps = Registered();
+		std::scoped_lock lock(maps.mutex);
+		if (auto found = maps.meshes.find(map); found != maps.meshes.end())
+			return found->second;
+		return nullptr;
+	}
+
+	void ForgetMapMesh(std::string_view map)
+	{
+		auto& maps = Registered();
+		std::scoped_lock lock(maps.mutex);
+		if (auto found = maps.meshes.find(map); found != maps.meshes.end())
+			maps.meshes.erase(found);
 	}
 
 	std::optional<std::filesystem::path> RegisteredMapFile(std::string_view map)

@@ -37,6 +37,13 @@ namespace gmx::world
 		virtual const partition::Bounds& Bounds() const = 0;
 	};
 
+	struct GeneratedMap
+	{
+		std::string map;
+		/// What's in it, in its coordinates
+		partition::Bounds bounds;
+	};
+
 	/// Makes pieces from what layers placed
 	class PieceSource
 	{
@@ -45,8 +52,8 @@ namespace gmx::world
 
 		virtual std::expected<std::shared_ptr<const CollisionPiece>, std::string> BspInsertCollision(const BspInsertPlacement& bspInsert) = 0;
 
-		/// Generated brushes compiled into a map BSP-inserts can be made of, in coordinates from origin. Its name
-		virtual std::expected<std::string, std::string> GeneratedMap(std::span<const Brush> brushes, const math::Vector3d& origin,
+		/// Generated brushes and mesh compiled into a map BSP-inserts can be made of, in coordinates from origin
+		virtual std::expected<GeneratedMap, std::string> Generated(const ChunkContent& content, const math::Vector3d& origin,
 			const SkyLight* sky) = 0;
 	};
 

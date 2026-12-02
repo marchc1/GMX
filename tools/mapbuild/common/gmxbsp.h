@@ -32,6 +32,10 @@ namespace gmxbsp
 		WorldLump = 1,
 		/// The map's brushwork: a whole GMX BSP, loaded as a BSP-insert at the origin
 		BrushworkLump = 2,
+		/// Triangles beside the brushes, wound clockwise from the front: int32 vertex, triangle and material counts and
+		/// a zero, then the vertices (double x, y, z, float s, t in texels), the triangles (uint32 a, b, c, material),
+		/// and the material names, each ending in a zero byte
+		MeshesLump = 3,
 	};
 
 	struct StockLump

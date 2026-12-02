@@ -37,9 +37,10 @@ namespace
 TEST(ChunkCompiler, GroundIsOneBrushAndItsTopFace)
 {
 	math::Vector3d origin{8192.0 * 1000000.0, -8192.0, -16384.0};
-	Brush brushes[] = {GroundSlab(origin.x, origin.y)};
+	ChunkContent content;
+	content.brushes = {GroundSlab(origin.x, origin.y)};
 	auto sky = Noon();
-	auto compiled = CompileChunk(brushes, origin, &sky);
+	auto compiled = CompileChunk(content, origin, &sky);
 	ASSERT_TRUE(compiled) << compiled.error();
 
 	gmxbsp::Map map;
@@ -76,7 +77,8 @@ TEST(ChunkCompiler, GroundIsOneBrushAndItsTopFace)
 
 TEST(ChunkCompiler, SameContentSameBytes)
 {
-	Brush a[] = {GroundSlab(0.0, 0.0)};
+	ChunkContent a;
+	a.brushes = {GroundSlab(0.0, 0.0)};
 	auto first = CompileChunk(a, {0.0, 0.0, -16384.0}, nullptr);
 	auto second = CompileChunk(a, {0.0, 0.0, -16384.0}, nullptr);
 	ASSERT_TRUE(first && second);
