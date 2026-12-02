@@ -91,6 +91,7 @@ namespace gmx::client
 	inline constexpr int RenderContextAddRefSlot = 0;
 	inline constexpr int RenderContextReleaseSlot = 1;
 	inline constexpr int MaterialView = 0;
+	inline constexpr int MaterialProjection = 1;
 	inline constexpr int MaterialModel = 10;
 	/// NUM_ENT_ENTRIES: networked entities first (MAX_EDICTS of them), then client-only ones
 	inline constexpr int EntityEntries = 1 << 14;

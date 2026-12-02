@@ -110,6 +110,7 @@ add_library(gmx STATIC
 	gmx/world/face_mesh.cpp
 	gmx/world/flat_ground.cpp
 	gmx/client/render_thread.cpp
+	gmx/client/static_props.cpp
 	gmx/world/mesh_trace.cpp
 	gmx/world/noise_ground.cpp
 	gmx/world/generator_registry.cpp

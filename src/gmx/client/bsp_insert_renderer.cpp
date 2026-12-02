@@ -1,5 +1,7 @@
 #include "gmx/client/bsp_insert_renderer.h"
 
+#include "gmx/client/static_props.h"
+
 #include "gmx/engine/chunk_streaming.h"
 #include "gmx/engine/client_view_patch.h"
 #include "gmx/engine/double_queries.h"
@@ -193,6 +195,8 @@ namespace gmx::client
 			std::shared_ptr<RelightJob> relight;
 			/// Drawn with the texture origins, made again when they change
 			bool meshed = false;
+			/// Null without any
+			std::shared_ptr<const StaticProps> props;
 		};
 
 		/// Opaque and unlit, coloured by its vertices: what BSP-inserts past the loaded chunks are drawn with
@@ -240,6 +244,8 @@ namespace gmx::client
 			math::Vector3d origin;
 			int turns = 0;
 			partition::Bounds bounds;
+			/// What it's a placement of, for its props up close. Null far away
+			const BspInsertGraphics* source = nullptr;
 		};
 
 		/// With -gmx_island_stats: per frame averages, logged every few seconds
@@ -698,6 +704,8 @@ namespace gmx::client
 			{
 				graphics.lighting = std::make_shared<const world::ModelLighting>(graphics.lighting->WithSamples(relit->lit.probes));
 				++state.lightingVersion;
+				if (graphics.props)
+					graphics.props = Relit(*graphics.props, *graphics.lighting);
 			}
 			int unused = 0;
 			if (auto distant = Upload(state, relit->distant, unused))
@@ -809,9 +817,13 @@ namespace gmx::client
 			auto lighting = std::make_shared<const world::ModelLighting>(
 				world::ModelLighting::FromMap(bsp, hdr, world::OldAmbientLighting(path, hdr)));
 			bool meshed = triangles != nullptr;
+			auto props = StaticPropsOf(bsp, *lighting);
+			if (!bsp.staticProps.props.empty())
+				Log::Info("insert {}: {} static props of {} models, {} drawn", map, bsp.staticProps.props.size(), bsp.staticProps.names.size(),
+					props ? PropCount(*props) : 0);
 			auto relight = StartRelight(state, map, std::move(loaded), std::move(*mesh), std::move(opaque), hdr, lighting->SamplePositions(),
 				std::move(triangles), chunk);
-			return BspInsertGraphics{std::move(*full), std::move(*distant), std::move(lighting), std::move(relight), meshed};
+			return BspInsertGraphics{std::move(*full), std::move(*distant), std::move(lighting), std::move(relight), meshed, std::move(props)};
 		}
 
 		/// The map's graphics, loaded the first time: null if it can't be
@@ -998,6 +1010,15 @@ namespace gmx::client
 						DrawPlaced(c, *placement, frame, batch.mesh);
 				}
 			}
+
+			// their props, before anything see-through
+			std::vector<PropPlacement> props;
+			for (const auto* placement : inView)
+			{
+				if (placement->source && placement->source->props)
+					props.push_back({placement->source->props, placement->origin, placement->turns});
+			}
+			DrawStaticProps(props);
 
 			// translucent: the farthest placement first
 			std::sort(inView.begin(), inView.end(), [&](const Placement* a, const Placement* b) { return distance(a) > distance(b); });
@@ -1214,6 +1235,7 @@ namespace gmx::client
 				for (auto& [map, graphics] : state.maps)
 					Release(state, graphics);
 				state.maps.clear();
+				ForgetStaticPropFiles();
 				++state.lightingVersion;
 				state.failed.clear();
 				ReleaseChunks(state);
@@ -1283,7 +1305,7 @@ namespace gmx::client
 					closeBy.placed.insert({map, {origin.x, origin.y, origin.z}});
 					// solid chunks under the ground have nothing to draw
 					if (graphics->full && !graphics->full->batches.empty())
-						closeBy.placements.push_back({graphics->full, origin, bspInsert->QuarterTurns(), bspInsert->Bounds()});
+						closeBy.placements.push_back({graphics->full, origin, bspInsert->QuarterTurns(), bspInsert->Bounds(), graphics});
 				}
 			}
 			auto placements = state.closeBy.placements;

@@ -1,0 +1,50 @@
+#pragma once
+
+#include "gmx/math/vector.h"
+
+#include <memory>
+#include <span>
+
+namespace gmxbsp
+{
+	struct Map;
+}
+
+namespace gmx::world
+{
+	class ModelLighting;
+}
+
+// BSP-inserts' static props, drawn instanced with GMX's own shaders on the game's device (render_thread.h): in each insert
+// placement, a draw for each mesh of each model, with all its props. Those in a 3D skybox aren't drawn. Lit by the
+// insert's ambient light at each prop and the world's sun, as the engine lights a prop without local lights. Materials
+// take $basetexture, $detail (its scale, blend factor and mod2x blend), $color2, $alphatest and $nocull. Models,
+// materials and textures are read once and kept until the world changes.
+// Not drawn yet: bump maps, $selfillum, fog, HDR tone mapping, fading out with distance, LODs
+
+namespace gmx::client
+{
+	/// An insert map's props, and the light at each
+	class StaticProps;
+
+	/// Null when the map has none. Main thread
+	std::shared_ptr<const StaticProps> StaticPropsOf(const gmxbsp::Map& map, const world::ModelLighting& lighting);
+
+	std::size_t PropCount(const StaticProps& props);
+
+	/// The same props in another light
+	std::shared_ptr<const StaticProps> Relit(const StaticProps& props, const world::ModelLighting& lighting);
+
+	struct PropPlacement
+	{
+		std::shared_ptr<const StaticProps> props;
+		math::Vector3d origin;
+		int quarterTurns = 0;
+	};
+
+	/// The placements' props, in the view being drawn. Main thread
+	void DrawStaticProps(std::span<const PropPlacement> placements);
+
+	/// Lets every model, material and texture go, as when the world changes. Main thread
+	void ForgetStaticPropFiles();
+}
