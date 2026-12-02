@@ -699,7 +699,15 @@ namespace gmx::engine
 		auto compiled = world::CompileChunk(content, origin, sky);
 		if (!compiled)
 			return std::unexpected(compiled.error());
-		auto name = std::format("gmx_chunk_{:016x}", compiled->hash);
+		auto hash = compiled->hash;
+		for (double at : {origin.x, origin.y, origin.z})
+		{
+			std::uint8_t bytes[sizeof(double)];
+			std::memcpy(bytes, &at, sizeof(at));
+			for (auto byte : bytes)
+				hash = (hash ^ byte) * 1099511628211ull;
+		}
+		auto name = std::format("gmx_chunk_{:016x}", hash);
 		generated_.insert(name);
 		world::GeneratedMap made{name, compiled->bounds};
 		if (world::RegisteredMapFile(name) && (compiled->mesh.Empty() || world::RegisteredMapMesh(name)))

@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -27,7 +28,8 @@ namespace gmxbsp
 // but not by its 3D skybox, and a ray that reaches the BSP-insert's sky shell reaches the sky. Static props don't block it,
 // and other BSP-inserts and the world's ground don't shade it.
 // Its triangle mesh is lit at each luxel of its charts, at the nearest point of the chart's triangles, and blocks and
-// bounces light from its front
+// bounces light from its front. Surroundings given in its coordinates, as a generated chunk's neighbours, block and
+// bounce light the same way without being lit
 
 namespace gmx::world
 {
@@ -56,7 +58,8 @@ namespace gmx::world
 	{
 	public:
 		/// hdr picks the map's HDR lights where it has them. triangles is what mesh's charts were made from
-		BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles = nullptr);
+		BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles = nullptr,
+			const TriangleMesh* surroundings = nullptr);
 
 		std::size_t Luxels() const { return luxelCount_; }
 
@@ -135,9 +138,9 @@ namespace gmx::world
 		};
 
 		BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles,
-			Occluders&& occluders);
+			const TriangleMesh* surroundings, Occluders&& occluders);
 
-		static Occluders OccludersOf(const gmxbsp::Map& map, const TriangleMesh* triangles);
+		static Occluders OccludersOf(const gmxbsp::Map& map, std::initializer_list<const TriangleMesh*> meshes);
 		/// Triangles halved until no side is over 1024: a few huge ones (the ground, big nodraw brushes) slow every ray
 		static Occluders Split(Occluders occluders);
 

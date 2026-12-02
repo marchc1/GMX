@@ -147,8 +147,8 @@ namespace gmx::engine
 		std::expected<std::shared_ptr<const world::CollisionPiece>, std::string> BspInsertCollision(
 			const world::BspInsertPlacement& bspInsert) override;
 
-		/// Compiled into the cache's chunks folder as gmx_chunk_<hash>, written once. Its mesh is registered with it,
-		/// and let go with its collision
+		/// Compiled into the cache's chunks folder as gmx_chunk_<hash of its content and origin>, written once: a map
+		/// per chunk, lit among its neighbours. Its mesh is registered with it, and let go with its collision
 		std::expected<world::GeneratedMap, std::string> Generated(const world::ChunkContent& content, const math::Vector3d& origin,
 			const world::SkyLight* sky) override;
 

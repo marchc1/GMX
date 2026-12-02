@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -111,6 +112,18 @@ namespace gmx::world
 		std::size_t faces = 0;
 	};
 
+	/// What's taken off meshes' texture coordinates where they're drawn, by material: the same for every mesh drawn with
+	/// it, so meshes meet without a seam whatever its layers repeat at. The first coordinates drawn set it
+	class TextureOrigins
+	{
+	public:
+		std::array<double, 2> Of(const std::string& material, const double (&first)[2]);
+		void Clear() { origins_.clear(); }
+
+	private:
+		std::map<std::string, std::array<double, 2>, std::less<>> origins_;
+	};
+
 	struct BspInsertMeshOptions
 	{
 		/// The HDR lighting lump where the map has one
@@ -121,6 +134,8 @@ namespace gmx::world
 		bool splitClusters = true;
 		/// Drawn with the map, in its coordinates
 		const TriangleMesh* mesh = nullptr;
+		/// Without, a mesh's texture coordinates are drawn as they are
+		TextureOrigins* textureOrigins = nullptr;
 		/// World units between a mesh's luxels
 		double meshLuxelSize = 64.0;
 		/// Walls this deep hung down from the mesh's open edges and drawn, lit as the edge is: they hide cracks against

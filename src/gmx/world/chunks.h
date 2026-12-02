@@ -24,4 +24,8 @@ namespace gmx::world
 
 	/// Empty only if no layer could have anything there, Full if any layer is solid all through
 	Occupancy OccupancyOf(const World& world, const partition::Bounds& region);
+
+	/// What the chunks within rings of key make, as triangles in coordinates from origin: their meshes and their brushes'
+	/// drawn faces, for lighting key among them. The BSP-inserts they place aren't in it
+	TriangleMesh SurroundingsOf(const World& world, const ChunkKey& key, const math::Vector3d& origin, int rings = 1);
 }

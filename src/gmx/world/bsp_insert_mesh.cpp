@@ -268,6 +268,11 @@ namespace gmx::world
 		}
 	}
 
+	std::array<double, 2> TextureOrigins::Of(const std::string& material, const double (&first)[2])
+	{
+		return origins_.try_emplace(material, std::array{std::floor(first[0]), std::floor(first[1])}).first->second;
+	}
+
 	int LeafAt(const gmxbsp::Map& map, const math::Vector3d& point)
 	{
 		int node = map.models.empty() ? 0 : map.models[0].headnode;
@@ -678,8 +683,11 @@ namespace gmx::world
 							auto tangentS = math::Normalized(tangent);
 							vertex.tangentS = Narrow(tangentS);
 							vertex.tangentT = Narrow(math::Normalized(math::Cross(normal, tangentS)));
-							vertex.base[0] = source.texture[0];
-							vertex.base[1] = source.texture[1];
+							std::array<double, 2> drawnFrom{};
+							if (options.textureOrigins)
+								drawnFrom = options.textureOrigins->Of(triangles.materials[triangle.material], source.texture);
+							vertex.base[0] = static_cast<float>(source.texture[0] - drawnFrom[0]);
+							vertex.base[1] = static_cast<float>(source.texture[1] - drawnFrom[1]);
 							vertex.lightmap[0] = static_cast<float>((chart.x + math::Dot(chart.axes[0], p) + chart.offsets[0]) / pageWidth);
 							vertex.lightmap[1] = static_cast<float>((chart.y + math::Dot(chart.axes[1], p) + chart.offsets[1]) / pageHeight);
 							for (std::size_t axis = 0; axis < 3; ++axis)

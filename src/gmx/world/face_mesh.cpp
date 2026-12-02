@@ -21,7 +21,7 @@ namespace gmx::world
 	}
 
 	BspInsertMesh FaceMesh(std::span<const BrushFace> faces, const math::Vector3d& origin, const math::Vector3d& anchor,
-		const SkyLight* sky, const TriangleMesh* triangles)
+		const SkyLight* sky, const TriangleMesh* triangles, TextureOrigins* textureOrigins)
 	{
 		BspInsertMesh mesh;
 		mesh.faces = faces.size();
@@ -120,8 +120,11 @@ namespace gmx::world
 				auto tangentS = math::Normalized(math::Cross(normal, across));
 				vertex.tangentS = Narrow(tangentS);
 				vertex.tangentT = Narrow(math::Normalized(math::Cross(normal, tangentS)));
-				vertex.base[0] = source.texture[0];
-				vertex.base[1] = source.texture[1];
+				std::array<double, 2> drawnFrom{};
+				if (textureOrigins)
+					drawnFrom = textureOrigins->Of(triangles->materials[triangle.material], source.texture);
+				vertex.base[0] = static_cast<float>(source.texture[0] - drawnFrom[0]);
+				vertex.base[1] = static_cast<float>(source.texture[1] - drawnFrom[1]);
 				vertex.lightmap[0] = (static_cast<float>(column) + 0.5f) / static_cast<float>(page.width);
 				vertex.lightmap[1] = (static_cast<float>(row) + 0.5f) / static_cast<float>(page.height);
 				batch.vertices.push_back(vertex);

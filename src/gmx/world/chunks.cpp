@@ -1,5 +1,6 @@
 #include "gmx/world/chunks.h"
 
+#include "gmx/world/brush_faces.h"
 #include "gmx/world/world.h"
 
 #include <cmath>
@@ -7,6 +8,34 @@
 
 namespace gmx::world
 {
+	TriangleMesh SurroundingsOf(const World& world, const ChunkKey& key, const math::Vector3d& origin, int rings)
+	{
+		TriangleMesh out;
+		for (auto x = key.x - rings; x <= key.x + rings; ++x)
+			for (auto y = key.y - rings; y <= key.y + rings; ++y)
+				for (auto z = key.z - rings; z <= key.z + rings; ++z)
+				{
+					ChunkKey around{x, y, z};
+					if (around == key || OccupancyOf(world, ChunkBounds(around, world.chunkSize)) == Occupancy::Empty)
+						continue;
+					auto generated = GenerateChunk(world, around);
+					for (const auto& layer : generated.layers)
+					{
+						Append(out, layer.mesh, -origin);
+						for (const auto& face : FacesOf(layer.brushes))
+						{
+							auto material = out.Material(face.side->material);
+							auto first = static_cast<std::uint32_t>(out.vertices.size());
+							for (const auto& point : face.points)
+								out.vertices.push_back({point - origin, {0.0f, 0.0f}});
+							for (std::uint32_t i = 2; i < face.points.size(); ++i)
+								out.triangles.push_back({{first, first + i - 1, first + i}, material});
+						}
+					}
+				}
+		return out;
+	}
+
 	ChunkKey ChunkAt(const math::Vector3d& point, double chunkSize)
 	{
 		auto cell = [&](double value) { return static_cast<std::int64_t>(std::floor(value / chunkSize)); };

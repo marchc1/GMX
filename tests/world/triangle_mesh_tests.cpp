@@ -1,9 +1,11 @@
 #include "gmx/world/bsp_insert_mesh.h"
 #include "gmx/world/chunk_compiler.h"
+#include "gmx/world/chunks.h"
 #include "gmx/world/mesh_trace.h"
 #include "gmx/world/noise_ground.h"
 #include "gmx/world/relight.h"
 #include "gmx/world/triangle_mesh.h"
+#include "gmx/world/world.h"
 
 #include "gmxbsplib.h"
 
@@ -25,7 +27,7 @@ namespace
 		TriangleMesh mesh;
 		auto material = mesh.Material("gm_construct/flatgrass");
 		for (auto [x, y] : {std::pair{0.0, 0.0}, std::pair{size, 0.0}, std::pair{size, size}, std::pair{0.0, size}})
-			mesh.vertices.push_back({{x, y, z}, {static_cast<float>(x), static_cast<float>(y)}});
+			mesh.vertices.push_back({{x, y, z}, {x, y}});
 		mesh.triangles.push_back({{0, 2, 1}, material});
 		mesh.triangles.push_back({{0, 3, 2}, material});
 		return mesh;
@@ -69,7 +71,7 @@ TEST(TriangleMesh, LumpRoundTrip)
 	ASSERT_TRUE(back) << back.error();
 	ASSERT_EQ(back->vertices.size(), 4u);
 	EXPECT_EQ(back->vertices[1].position.x, 8589934592.25);
-	EXPECT_EQ(back->vertices[2].texture[1], 100.0f);
+	EXPECT_EQ(back->vertices[2].texture[1], 100.0);
 	ASSERT_EQ(back->triangles.size(), 2u);
 	EXPECT_EQ(back->triangles[0].vertices[1], 2u);
 	EXPECT_EQ(back->materials, std::vector<std::string>{"gm_construct/flatgrass"});
@@ -269,4 +271,43 @@ TEST(ChunkCompiler, AMeshChunkKeepsItsMeshBeside)
 	const auto& texel = page.texels[static_cast<std::size_t>(biggest->y + biggest->height / 2) * static_cast<std::size_t>(page.width) +
 		static_cast<std::size_t>(biggest->x + biggest->width / 2)];
 	EXPECT_GT(texel.x, 0.05f);
+}
+
+TEST(NoiseGround, SurroundingsAreTheNeighboursInTheChunksCoordinates)
+{
+	gmxbsp::Map map;
+	std::string lump = "{\n\"classname\" \"gmx_world\"\n}\n{\n\"classname\" \"gmx_layer\"\n\"generator\" \"noise\"\n"
+					   "\"material\" \"gm_construct/flatgrass\"\n\"height\" \"4096\"\n\"amplitude\" \"512\"\n}\n";
+	map.gmxLumps[gmxbsp::WorldLump].data.assign(lump.begin(), lump.end());
+	map.gmxLumps[gmxbsp::WorldLump].data.push_back(0);
+	map.stock[0].data = {'\0'};
+	auto world = WorldOf("gmx_test", map, nullptr);
+	ASSERT_TRUE(world) << world.error();
+	ChunkKey key{5, -3, 0};
+	auto origin = ChunkBounds(key, (*world)->chunkSize).min;
+	auto around = SurroundingsOf(**world, key, origin);
+	// the eight columns around it, each 64 by 64 cells
+	EXPECT_EQ(around.triangles.size(), 8u * 64u * 64u * 2u);
+	auto bounds = BoundsOf(around);
+	ASSERT_TRUE(bounds);
+	EXPECT_EQ(bounds->min.x, -8192.0);
+	EXPECT_EQ(bounds->max.y, 16384.0);
+}
+
+TEST(TriangleMesh, NeighboursSmoothTheEdgeNormals)
+{
+	// two squares meeting at x = 10, the second tipped up
+	auto left = Square(10.0, 0.0);
+	TriangleMesh right;
+	auto material = right.Material("gm_construct/flatgrass");
+	for (auto [x, y, z] : {std::tuple{10.0, 0.0, 0.0}, std::tuple{20.0, 0.0, 10.0}, std::tuple{20.0, 10.0, 10.0}, std::tuple{10.0, 10.0, 0.0}})
+		right.vertices.push_back({{x, y, z}, {0.0f, 0.0f}});
+	right.triangles.push_back({{0, 2, 1}, material});
+	right.triangles.push_back({{0, 3, 2}, material});
+	auto alone = VertexNormals(left);
+	auto among = VertexNormals(left, &right);
+	// vertex 1 is (10, 0, 0), on the shared edge
+	EXPECT_NEAR(alone[1].x, 0.0, 1e-12);
+	EXPECT_LT(among[1].x, -0.1);
+	EXPECT_NEAR(among[0].x, 0.0, 1e-12);
 }

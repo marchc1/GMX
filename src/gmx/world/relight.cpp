@@ -324,7 +324,7 @@ namespace gmx::world
 		}
 	}
 
-	BspInsertRelighter::Occluders BspInsertRelighter::OccludersOf(const gmxbsp::Map& map, const TriangleMesh* triangles)
+	BspInsertRelighter::Occluders BspInsertRelighter::OccludersOf(const gmxbsp::Map& map, std::initializer_list<const TriangleMesh*> meshes)
 	{
 		// vrad's AddBrushesForRayTrace: the world's opaque brushes but ladders, without their sky sides, and its
 		// displacements. Not the 3D skybox's, nor the sky shell's brushes (any with a sky side), which are gone in the world
@@ -449,8 +449,10 @@ namespace gmx::world
 				out.reflectivity.push_back(reflectivity);
 			}
 		}
-		if (triangles)
+		for (const auto* triangles : meshes)
 		{
+			if (!triangles)
+				continue;
 			std::vector<Vector3f> reflectivities;
 			for (const auto& material : triangles->materials)
 				reflectivities.push_back(ReflectivityNamed(map, material));
@@ -507,13 +509,14 @@ namespace gmx::world
 		return out;
 	}
 
-	BspInsertRelighter::BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles)
-		: BspInsertRelighter(map, mesh, hdr, triangles, Split(OccludersOf(map, triangles)))
+	BspInsertRelighter::BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles,
+		const TriangleMesh* surroundings)
+		: BspInsertRelighter(map, mesh, hdr, triangles, surroundings, Split(OccludersOf(map, {triangles, surroundings})))
 	{
 	}
 
 	BspInsertRelighter::BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles,
-		Occluders&& occluders)
+		const TriangleMesh* surroundings, Occluders&& occluders)
 		: scene_(occluders.corners), skyScene_(occluders.sky), reflectivity_(std::move(occluders.reflectivity)),
 		  visibility_(ModelLighting::FromMap(map, hdr))
 	{
@@ -707,7 +710,7 @@ namespace gmx::world
 		// the mesh's charts: each luxel at the nearest point of the chart's triangles, if one's within a luxel of its middle
 		if (triangles)
 		{
-			auto normals = VertexNormals(*triangles);
+			auto normals = VertexNormals(*triangles, surroundings);
 			for (const auto& chart : mesh.charts)
 			{
 				auto pageWidth = static_cast<std::size_t>(mesh.pages[static_cast<std::size_t>(chart.page)].width);

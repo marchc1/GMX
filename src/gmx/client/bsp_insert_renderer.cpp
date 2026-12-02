@@ -191,6 +191,8 @@ namespace gmx::client
 			std::shared_ptr<Graphics> distant;
 			std::shared_ptr<const world::ModelLighting> lighting;
 			std::shared_ptr<RelightJob> relight;
+			/// Drawn with the texture origins, made again when they change
+			bool meshed = false;
 		};
 
 		/// Opaque and unlit, coloured by its vertices: what BSP-inserts past the loaded chunks are drawn with
@@ -275,6 +277,8 @@ namespace gmx::client
 			std::shared_ptr<const world::ChunkSnapshot> snapshot;
 			std::map<FarKey, FarCell> farCells;
 			std::optional<math::Vector3d> anchor;
+			/// Of meshes drawn since the anchor last moved
+			world::TextureOrigins textureOrigins;
 			/// The far cell the viewer was in when they were last updated
 			std::optional<world::ChunkKey> farCentre;
 			int uploads = 0;
@@ -596,9 +600,10 @@ namespace gmx::client
 
 		/// Starts lighting the map again under the world's sky. Even under its own sky: its bake may lack the bounced light
 		/// the relighter adds, and its edges looked out at walls the world doesn't have
+		/// A generated chunk's is lit among what the chunks around it make
 		std::shared_ptr<RelightJob> StartRelight(const State& state, const std::string& map, std::shared_ptr<gmxbsp::Map> bsp,
 			world::BspInsertMesh mesh, std::vector<bool> opaque, bool hdr, std::vector<math::Vector3d> probes,
-			std::shared_ptr<const world::TriangleMesh> triangles)
+			std::shared_ptr<const world::TriangleMesh> triangles, std::optional<world::ChunkKey> chunk)
 		{
 			if (!state.world)
 				return nullptr;
@@ -622,11 +627,15 @@ namespace gmx::client
 					threads = asked;
 			}
 			job->thread = std::jthread([job = job.get(), map, bsp = std::move(bsp), mesh = std::move(mesh), opaque = std::move(opaque),
-										   sky = *worldSky, hdr, probes = std::move(probes), threads, triangles = std::move(triangles)]() mutable {
+										   sky = *worldSky, hdr, probes = std::move(probes), threads, triangles = std::move(triangles), chunk,
+										   layers = state.world]() mutable {
 				auto below = [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); };
 				below();
 				auto start = std::chrono::steady_clock::now();
-				world::BspInsertRelighter relighter(*bsp, mesh, hdr, triangles.get());
+				std::optional<world::TriangleMesh> surroundings;
+				if (chunk)
+					surroundings = world::SurroundingsOf(*layers, *chunk, world::ChunkBounds(*chunk, layers->chunkSize).min);
+				world::BspInsertRelighter relighter(*bsp, mesh, hdr, triangles.get(), surroundings ? &*surroundings : nullptr);
 				int pass = 0;
 				for (const auto& quality : {world::CoarseRelight, world::FineRelight})
 				{
@@ -740,8 +749,9 @@ namespace gmx::client
 		}
 
 		std::expected<BspInsertGraphics, std::string> LoadBspInsert(State& state, const std::string& map, const std::filesystem::path& path,
-			double skirt)
+			std::optional<world::ChunkKey> chunk)
 		{
+			double skirt = chunk && state.world ? SkirtDepth(*state.world, FarFinest) : 0.0;
 			auto file = path.string();
 			auto loaded = std::make_shared<gmxbsp::Map>();
 			auto& bsp = *loaded;
@@ -752,7 +762,7 @@ namespace gmx::client
 			engine::MountBspInsertPakfile(map, path);
 			auto triangles = world::RegisteredMapMesh(map);
 			auto mesh = world::BuildBspInsertMesh(bsp, {.hdr = HdrType(state) != 0, .splitClusters = false, .mesh = triangles.get(),
-				.meshSkirt = skirt});
+				.textureOrigins = &state.textureOrigins, .meshSkirt = skirt});
 			if (!mesh)
 				return std::unexpected(mesh.error());
 			int translucent = 0;
@@ -782,22 +792,23 @@ namespace gmx::client
 			bool hdr = HdrType(state) != 0;
 			auto lighting = std::make_shared<const world::ModelLighting>(
 				world::ModelLighting::FromMap(bsp, hdr, world::OldAmbientLighting(path, hdr)));
+			bool meshed = triangles != nullptr;
 			auto relight = StartRelight(state, map, std::move(loaded), std::move(*mesh), std::move(opaque), hdr, lighting->SamplePositions(),
-				std::move(triangles));
-			return BspInsertGraphics{std::move(*full), std::move(*distant), std::move(lighting), std::move(relight)};
+				std::move(triangles), chunk);
+			return BspInsertGraphics{std::move(*full), std::move(*distant), std::move(lighting), std::move(relight), meshed};
 		}
 
 		/// The map's graphics, loaded the first time: null if it can't be
-		/// skirt hangs walls from its mesh's open edges, as a generated chunk's
+		/// chunk is the generated chunk it is: lit among its neighbours, and skirted where it meets coarser cells
 		const BspInsertGraphics* BspInsertOf(State& state, const std::string& map, const std::function<std::expected<std::filesystem::path, std::string>()>& path,
-			double skirt = 0.0)
+			std::optional<world::ChunkKey> chunk = {})
 		{
 			if (state.failed.contains(map))
 				return nullptr;
 			if (auto known = state.maps.find(map); known != state.maps.end())
 				return &known->second;
 			auto file = path();
-			auto loaded = file ? LoadBspInsert(state, map, *file, skirt) : std::unexpected(file.error());
+			auto loaded = file ? LoadBspInsert(state, map, *file, chunk) : std::unexpected(file.error());
 			if (!loaded)
 			{
 				Log::Warning("insert {}: not drawn: {}", map, loaded.error());
@@ -814,7 +825,8 @@ namespace gmx::client
 			if (faces.empty() && triangles.Empty())
 				return nullptr;
 			auto sky = SkyOf(state, *state.world, HdrType(state) != 0);
-			auto mesh = world::FaceMesh(faces, origin, state.anchor.value_or(math::Vector3d{}), sky ? &*sky : nullptr, &triangles);
+			auto mesh = world::FaceMesh(faces, origin, state.anchor.value_or(math::Vector3d{}), sky ? &*sky : nullptr, &triangles,
+				&state.textureOrigins);
 			int translucent = 0;
 			auto graphics = Upload(state, mesh, translucent);
 			if (!graphics)
@@ -1190,6 +1202,28 @@ namespace gmx::client
 				state.skyChangesSeen = state.skyChanges;
 			}
 
+			if (state.world)
+			{
+				auto anchor = world::ChunkBounds(world::ChunkAt(viewer, AnchorSize), AnchorSize).min;
+				if (state.anchor != anchor)
+				{
+					// meshes' texture coordinates are taken from near the new anchor
+					ReleaseChunks(state);
+					state.textureOrigins.Clear();
+					for (auto it = state.maps.begin(); it != state.maps.end();)
+					{
+						if (!it->second.meshed)
+						{
+							++it;
+							continue;
+						}
+						Release(state, it->second);
+						it = state.maps.erase(it);
+					}
+					state.anchor = anchor;
+				}
+			}
+
 			for (auto& [map, graphics] : state.maps)
 				TakeRelit(state, graphics);
 
@@ -1200,12 +1234,11 @@ namespace gmx::client
 			auto chunks = engine::LoadedChunks();
 			if (chunks)
 			{
-				// generated chunks meet coarser far cells at their edges
-				std::set<const world::CollisionPiece*> generated;
+				std::map<const world::CollisionPiece*, world::ChunkKey> generated;
 				for (const auto& [key, chunk] : chunks->chunks)
 				{
 					if (chunk->generated)
-						generated.insert(chunk->generated.get());
+						generated.emplace(chunk->generated.get(), key);
 				}
 				for (const auto& piece : chunks->pieces)
 				{
@@ -1213,10 +1246,12 @@ namespace gmx::client
 					if (!bspInsert)
 						continue;
 					const auto& map = bspInsert->Collision().Map();
-					double skirt = generated.contains(piece.get()) && state.world ? SkirtDepth(*state.world, FarFinest) : 0.0;
+					std::optional<world::ChunkKey> chunk;
+					if (auto found = generated.find(piece.get()); found != generated.end())
+						chunk = found->second;
 					const auto* graphics = BspInsertOf(state, map, [&] {
 						return std::expected<std::filesystem::path, std::string>(bspInsert->Collision().File());
-					}, skirt);
+					}, chunk);
 					if (!graphics)
 						continue;
 					used.insert(map);
@@ -1227,12 +1262,6 @@ namespace gmx::client
 			}
 			if (state.world && chunks)
 			{
-				auto anchor = world::ChunkBounds(world::ChunkAt(viewer, AnchorSize), AnchorSize).min;
-				if (state.anchor != anchor)
-				{
-					ReleaseChunks(state);
-					state.anchor = anchor;
-				}
 				auto farCentre = world::ChunkAt(viewer, std::ldexp(state.world->chunkSize, FarFinest));
 				if (chunks != state.snapshot || farCentre != state.farCentre)
 				{

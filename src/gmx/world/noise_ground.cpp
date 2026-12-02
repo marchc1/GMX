@@ -12,9 +12,6 @@ namespace gmx::world
 {
 	namespace
 	{
-		/// Texels: whole repeats of any power-of-two texture up to this size
-		constexpr double TexturePeriod = 16384.0;
-
 		std::uint64_t Mix(std::uint64_t x)
 		{
 			// splitmix64's finaliser
@@ -55,11 +52,6 @@ namespace gmx::world
 			return bottom + (top - bottom) * v;
 		}
 
-		/// The texture offset for a chunk: a whole number of periods. Texels stay small and line up across chunks
-		double PeriodsBefore(double texel)
-		{
-			return std::floor(texel / TexturePeriod) * TexturePeriod;
-		}
 	}
 
 	NoiseGenerator::NoiseGenerator(Settings settings) : settings_(std::move(settings))
@@ -127,8 +119,6 @@ namespace gmx::world
 
 		auto& mesh = content.mesh;
 		auto material = mesh.Material(settings_.material);
-		double uShift = PeriodsBefore(settings_.u.At(bounds.min));
-		double vShift = PeriodsBefore(settings_.v.At(bounds.min));
 		std::vector<std::uint32_t> made(columns * rows, ~0u);
 		auto vertex = [&](std::size_t i, std::size_t j) {
 			auto index = j * columns + i;
@@ -138,8 +128,8 @@ namespace gmx::world
 				static_cast<double>(firstY + static_cast<std::int64_t>(j)) * spacing, heights[index]};
 			MeshVertex out;
 			out.position = position;
-			out.texture[0] = static_cast<float>(settings_.u.At(position) - uShift);
-			out.texture[1] = static_cast<float>(settings_.v.At(position) - vShift);
+			out.texture[0] = settings_.u.At(position);
+			out.texture[1] = settings_.v.At(position);
 			made[index] = static_cast<std::uint32_t>(mesh.vertices.size());
 			mesh.vertices.push_back(out);
 			return made[index];

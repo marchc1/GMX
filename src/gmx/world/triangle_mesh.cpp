@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <map>
 #include <unordered_map>
 
 namespace gmx::world
@@ -11,7 +12,7 @@ namespace gmx::world
 	namespace
 	{
 		constexpr std::size_t HeaderSize = 16;
-		constexpr std::size_t VertexSize = 32;
+		constexpr std::size_t VertexSize = 40;
 		constexpr std::size_t TriangleSize = 16;
 
 		template <class T>
@@ -91,7 +92,7 @@ namespace gmx::world
 		return length > 0.0 ? normal / length : math::Vector3d{};
 	}
 
-	std::vector<math::Vector3d> VertexNormals(const TriangleMesh& mesh)
+	std::vector<math::Vector3d> VertexNormals(const TriangleMesh& mesh, const TriangleMesh* around)
 	{
 		std::vector<math::Vector3d> normals(mesh.vertices.size());
 		for (const auto& triangle : mesh.triangles)
@@ -99,6 +100,25 @@ namespace gmx::world
 			auto normal = AreaNormal(mesh, triangle);
 			for (auto vertex : triangle.vertices)
 				normals[vertex] += normal;
+		}
+		if (around)
+		{
+			std::map<std::array<double, 3>, std::uint32_t> at;
+			for (std::uint32_t v = 0; v < mesh.vertices.size(); ++v)
+			{
+				const auto& p = mesh.vertices[v].position;
+				at.emplace(std::array{p.x, p.y, p.z}, v);
+			}
+			for (const auto& triangle : around->triangles)
+			{
+				auto normal = AreaNormal(*around, triangle);
+				for (auto corner : triangle.vertices)
+				{
+					const auto& p = around->vertices[corner].position;
+					if (auto found = at.find(std::array{p.x, p.y, p.z}); found != at.end())
+						normals[found->second] += normal;
+				}
+			}
 		}
 		for (auto& normal : normals)
 		{
@@ -206,8 +226,8 @@ namespace gmx::world
 			auto at = HeaderSize + i * VertexSize;
 			auto& vertex = mesh.vertices[i];
 			vertex.position = {Take<double>(lump, at), Take<double>(lump, at + 8), Take<double>(lump, at + 16)};
-			vertex.texture[0] = Take<float>(lump, at + 24);
-			vertex.texture[1] = Take<float>(lump, at + 28);
+			vertex.texture[0] = Take<double>(lump, at + 24);
+			vertex.texture[1] = Take<double>(lump, at + 32);
 		}
 		mesh.triangles.resize(static_cast<std::size_t>(triangleCount));
 		for (std::size_t i = 0; i < mesh.triangles.size(); ++i)
