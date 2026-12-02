@@ -100,6 +100,34 @@ namespace gmx::world
 			return hit;
 		}
 
+		/// Where the box first touches bounds along the sweep, nullopt if it doesn't before limit
+		std::optional<double> Entering(const partition::Bounds& bounds, const math::Vector3d& start, const math::Vector3d& delta,
+			const math::Vector3d& extents, double limit)
+		{
+			double enter = 0.0;
+			double leave = limit;
+			for (std::size_t axis = 0; axis < 3; ++axis)
+			{
+				double low = bounds.min[axis] - extents[axis];
+				double high = bounds.max[axis] + extents[axis];
+				if (std::abs(delta[axis]) < 1e-12)
+				{
+					if (start[axis] < low || start[axis] > high)
+						return std::nullopt;
+					continue;
+				}
+				double t0 = (low - start[axis]) / delta[axis];
+				double t1 = (high - start[axis]) / delta[axis];
+				if (t0 > t1)
+					std::swap(t0, t1);
+				enter = std::max(enter, t0);
+				leave = std::min(leave, t1);
+				if (enter > leave)
+					return std::nullopt;
+			}
+			return enter;
+		}
+
 		partition::Bounds Joined(const partition::Bounds& a, const partition::Bounds& b)
 		{
 			partition::Bounds out = a;
@@ -172,22 +200,41 @@ namespace gmx::world
 	{
 		if (nodes_.empty())
 			return std::nullopt;
-		auto end = start + delta;
-		partition::Bounds swept{start - extents, start + extents};
-		swept = Joined(swept, {end - extents, end + extents});
+		// nearest first, nothing past the best hit so far: a hit stops short of where the box enters a node, by up to
+		// the epsilon, so a node is looked in up to a little past the best
 		std::optional<MeshHit> best;
-		std::vector<std::uint32_t> pending{0};
+		auto limit = [&] {
+			double closing = std::max(math::Length(delta), 1e-9);
+			return best ? std::min(1.0, best->fraction + 2.0 * TraceEpsilon / closing) : 1.0;
+		};
+		auto root = Entering(nodes_[0].bounds, start, delta, extents, 1.0);
+		if (!root)
+			return std::nullopt;
+		std::vector<std::pair<std::uint32_t, double>> pending{{0u, *root}};
 		while (!pending.empty())
 		{
-			const auto& node = nodes_[pending.back()];
-			auto at = pending.back();
+			auto [at, entered] = pending.back();
 			pending.pop_back();
-			if (!partition::Overlaps(node.bounds, swept))
+			if (entered > limit())
 				continue;
+			const auto& node = nodes_[at];
 			if (node.count == 0)
 			{
-				pending.push_back(node.first);
-				pending.push_back(at + 1);
+				auto first = Entering(nodes_[at + 1].bounds, start, delta, extents, limit());
+				auto second = Entering(nodes_[node.first].bounds, start, delta, extents, limit());
+				// the nearer last, so it's looked in first
+				if (first && second && *first < *second)
+				{
+					pending.emplace_back(node.first, *second);
+					pending.emplace_back(at + 1, *first);
+				}
+				else
+				{
+					if (first)
+						pending.emplace_back(at + 1, *first);
+					if (second)
+						pending.emplace_back(node.first, *second);
+				}
 				continue;
 			}
 			for (auto i = node.first; i < node.first + node.count; ++i)

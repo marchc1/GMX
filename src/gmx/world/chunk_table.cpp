@@ -97,6 +97,14 @@ namespace gmx::world
 			reaches.emplace_back(viewer, range);
 		for (const auto& collider : colliders)
 			reaches.emplace_back(collider, colliderRange);
+		double slack = size / 8.0;
+		bool moved = reaches.size() != lookedFrom_.size() || margin != lookedMargin_;
+		for (std::size_t i = 0; i < reaches.size() && !moved; ++i)
+			moved = reaches[i].second != lookedFrom_[i].second || math::Distance(reaches[i].first, lookedFrom_[i].first) > slack;
+		if (!moved)
+			return;
+		lookedFrom_ = reaches;
+		lookedMargin_ = margin;
 
 		// drop what's past every viewer's and collider's reach
 		for (auto it = loaded_.begin(); it != loaded_.end();)
@@ -116,7 +124,7 @@ namespace gmx::world
 		for (const auto& [viewer, distance] : reaches)
 		{
 			auto centre = ChunkAt(viewer, size);
-			auto reach = static_cast<std::int64_t>(std::ceil(distance / size));
+			auto reach = static_cast<std::int64_t>(std::ceil((distance + slack) / size));
 			for (auto x = centre.x - reach; x <= centre.x + reach; ++x)
 				for (auto y = centre.y - reach; y <= centre.y + reach; ++y)
 					for (auto z = centre.z - reach; z <= centre.z + reach; ++z)
@@ -125,7 +133,7 @@ namespace gmx::world
 						if (loaded_.contains(key) || empty.contains(key))
 							continue;
 						auto bounds = ChunkBounds(key, size);
-						if (DistanceTo(bounds, viewer) > distance)
+						if (DistanceTo(bounds, viewer) > distance + slack)
 							continue;
 						if (OccupancyOf(*world_, bounds) == Occupancy::Empty)
 						{

@@ -266,6 +266,15 @@ namespace gmx::client
 			return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 		}
 
+		struct NearInserts
+		{
+			std::shared_ptr<const world::ChunkSnapshot> of;
+			std::vector<Placement> placements;
+			std::set<std::string, std::less<>> maps;
+			/// Each by its map and origin
+			std::set<std::pair<std::string, std::tuple<double, double, double>>> placed;
+		};
+
 		struct State
 		{
 			Stats stats;
@@ -277,6 +286,10 @@ namespace gmx::client
 			std::shared_ptr<const world::ChunkSnapshot> snapshot;
 			std::map<FarKey, FarCell> farCells;
 			std::optional<math::Vector3d> anchor;
+			/// The loaded chunks' BSP-inserts, made again when the chunks or their graphics change
+			NearInserts closeBy;
+			/// Counts changes to the maps' model lighting
+			std::uint64_t lightingVersion = 0;
 			/// Of meshes drawn since the anchor last moved
 			world::TextureOrigins textureOrigins;
 			/// The far cell the viewer was in when they were last updated
@@ -682,7 +695,10 @@ namespace gmx::client
 				pages[i] = texture;
 			}
 			if (graphics.lighting && !relit->lit.probes.empty())
+			{
 				graphics.lighting = std::make_shared<const world::ModelLighting>(graphics.lighting->WithSamples(relit->lit.probes));
+				++state.lightingVersion;
+			}
 			int unused = 0;
 			if (auto distant = Upload(state, relit->distant, unused))
 			{
@@ -815,6 +831,7 @@ namespace gmx::client
 				state.failed.insert(map);
 				return nullptr;
 			}
+			++state.lightingVersion;
 			return &state.maps.emplace(map, std::move(*loaded)).first->second;
 		}
 
@@ -1193,9 +1210,11 @@ namespace gmx::client
 			if (world != state.world || state.skyChanges != state.skyChangesSeen)
 			{
 				state.placements.clear();
+				state.closeBy = {};
 				for (auto& [map, graphics] : state.maps)
 					Release(state, graphics);
 				state.maps.clear();
+				++state.lightingVersion;
 				state.failed.clear();
 				ReleaseChunks(state);
 				state.world = world;
@@ -1209,6 +1228,7 @@ namespace gmx::client
 				{
 					// meshes' texture coordinates are taken from near the new anchor
 					ReleaseChunks(state);
+					state.closeBy = {};
 					state.textureOrigins.Clear();
 					for (auto it = state.maps.begin(); it != state.maps.end();)
 					{
@@ -1219,6 +1239,7 @@ namespace gmx::client
 						}
 						Release(state, it->second);
 						it = state.maps.erase(it);
+						++state.lightingVersion;
 					}
 					state.anchor = anchor;
 				}
@@ -1227,13 +1248,16 @@ namespace gmx::client
 			for (auto& [map, graphics] : state.maps)
 				TakeRelit(state, graphics);
 
-			std::vector<Placement> placements;
-			std::set<std::string, std::less<>> used;
 			// BSP-inserts up close: the loaded chunks'
-			std::set<std::pair<std::string, std::tuple<double, double, double>>> close;
 			auto chunks = engine::LoadedChunks();
-			if (chunks)
+			if (chunks != state.closeBy.of)
 			{
+				state.closeBy = {};
+				state.closeBy.of = chunks;
+			}
+			if (chunks && state.closeBy.placements.empty() && state.closeBy.maps.empty())
+			{
+				auto& closeBy = state.closeBy;
 				std::map<const world::CollisionPiece*, world::ChunkKey> generated;
 				for (const auto& [key, chunk] : chunks->chunks)
 				{
@@ -1254,12 +1278,17 @@ namespace gmx::client
 					}, chunk);
 					if (!graphics)
 						continue;
-					used.insert(map);
+					closeBy.maps.insert(map);
 					const auto& origin = bspInsert->Origin();
-					close.insert({map, {origin.x, origin.y, origin.z}});
-					placements.push_back({graphics->full, origin, bspInsert->QuarterTurns(), bspInsert->Bounds()});
+					closeBy.placed.insert({map, {origin.x, origin.y, origin.z}});
+					// solid chunks under the ground have nothing to draw
+					if (graphics->full && !graphics->full->batches.empty())
+						closeBy.placements.push_back({graphics->full, origin, bspInsert->QuarterTurns(), bspInsert->Bounds()});
 				}
 			}
+			auto placements = state.closeBy.placements;
+			auto used = state.closeBy.maps;
+			const auto& close = state.closeBy.placed;
 			if (state.world && chunks)
 			{
 				auto farCentre = world::ChunkAt(viewer, std::ldexp(state.world->chunkSize, FarFinest));
@@ -1328,6 +1357,7 @@ namespace gmx::client
 				}
 				Release(state, it->second);
 				it = state.maps.erase(it);
+				++state.lightingVersion;
 			}
 		}
 
@@ -1389,6 +1419,11 @@ namespace gmx::client
 		const auto& maps = Current().maps;
 		auto known = maps.find(map);
 		return known != maps.end() ? known->second.lighting : nullptr;
+	}
+
+	std::uint64_t BspInsertLightingVersion()
+	{
+		return Current().lightingVersion;
 	}
 
 	void UpdateBspInsertRenderer(const math::Vector3d& viewer)

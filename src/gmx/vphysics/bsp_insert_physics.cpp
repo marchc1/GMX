@@ -186,6 +186,8 @@ namespace gmx::vphysics
 			std::map<const engine::BspInsertCollision*, CachedHulls> hulls;
 			/// Destroyed, but kept until the environment's dead objects no longer use their collides
 			std::vector<Bodies> retired;
+			/// The chunks every BSP-insert has its bodies for
+			std::shared_ptr<const world::ChunkSnapshot> made;
 		};
 
 		State& Current()
@@ -747,6 +749,7 @@ namespace gmx::vphysics
 			state.hulls.clear();
 			state.slots.reset();
 			state.worldEntity = nullptr;
+			state.made = nullptr;
 			state.environment = environment;
 		}
 		if (!environment)
@@ -761,6 +764,8 @@ namespace gmx::vphysics
 		});
 
 		auto chunks = engine::LoadedChunks();
+		if (chunks == state.made && state.retired.empty())
+			return;
 		std::map<const world::CollisionPiece*, std::shared_ptr<const world::CollisionPiece>> wanted;
 		if (chunks)
 		{
@@ -782,7 +787,10 @@ namespace gmx::vphysics
 			it = state.bodies.erase(it);
 		}
 		if (wanted.size() == state.bodies.size())
+		{
+			state.made = chunks;
 			return;
+		}
 
 		if (!state.worldEntity)
 		{
@@ -802,5 +810,6 @@ namespace gmx::vphysics
 				bodies.fluids.size(), bspInsert.Origin().x, bspInsert.Origin().y, bspInsert.Origin().z);
 			state.bodies.emplace(key, std::move(bodies));
 		}
+		state.made = chunks;
 	}
 }

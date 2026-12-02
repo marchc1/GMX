@@ -700,12 +700,16 @@ namespace gmx::engine
 		if (!compiled)
 			return std::unexpected(compiled.error());
 		auto hash = compiled->hash;
-		for (double at : {origin.x, origin.y, origin.z})
+		// a mesh is lit among its neighbours: a map of its own. Brushes alone share theirs with chunks like them
+		if (!compiled->mesh.Empty())
 		{
-			std::uint8_t bytes[sizeof(double)];
-			std::memcpy(bytes, &at, sizeof(at));
-			for (auto byte : bytes)
-				hash = (hash ^ byte) * 1099511628211ull;
+			for (double at : {origin.x, origin.y, origin.z})
+			{
+				std::uint8_t bytes[sizeof(double)];
+				std::memcpy(bytes, &at, sizeof(at));
+				for (auto byte : bytes)
+					hash = (hash ^ byte) * 1099511628211ull;
+			}
 		}
 		auto name = std::format("gmx_chunk_{:016x}", hash);
 		generated_.insert(name);

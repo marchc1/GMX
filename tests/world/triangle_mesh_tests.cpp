@@ -311,3 +311,45 @@ TEST(TriangleMesh, NeighboursSmoothTheEdgeNormals)
 	EXPECT_LT(among[1].x, -0.1);
 	EXPECT_NEAR(among[0].x, 0.0, 1e-12);
 }
+
+TEST(MeshTrace, TheTreeFindsWhatEveryTriangleWould)
+{
+	auto hills = Hills(4096.0);
+	ChunkContent content;
+	hills.Generate(RequestFor({0, 0, 0}), {}, LayerReads{}, content);
+	auto mesh = std::make_shared<const TriangleMesh>(content.mesh);
+	MeshTraceTree tree(mesh);
+	std::uint64_t seed = 12345;
+	auto next = [&] {
+		seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+		return static_cast<double>(seed >> 11) / 9007199254740992.0;
+	};
+	int hits = 0;
+	for (int i = 0; i < 300; ++i)
+	{
+		math::Vector3d start{next() * 8192.0, next() * 8192.0, 4096.0 + 3000.0 * next()};
+		math::Vector3d delta{(next() - 0.5) * 16000.0, (next() - 0.5) * 16000.0, -6000.0 * next()};
+		math::Vector3d extents = i % 2 ? math::Vector3d{16.0, 16.0, 36.0} : math::Vector3d{};
+		auto fast = tree.Sweep(start, delta, extents);
+		// every triangle, each as a tree of its own
+		std::optional<MeshHit> slow;
+		for (const auto& triangle : mesh->triangles)
+		{
+			auto one = std::make_shared<TriangleMesh>();
+			one->materials = mesh->materials;
+			for (auto corner : triangle.vertices)
+				one->vertices.push_back(mesh->vertices[corner]);
+			one->triangles.push_back({{0, 1, 2}, triangle.material});
+			auto hit = MeshTraceTree(one).Sweep(start, delta, extents);
+			if (hit && (!slow || hit->fraction < slow->fraction))
+				slow = hit;
+		}
+		ASSERT_EQ(fast.has_value(), slow.has_value()) << i;
+		if (fast)
+		{
+			EXPECT_NEAR(fast->fraction, slow->fraction, 1e-9) << i;
+			++hits;
+		}
+	}
+	EXPECT_GT(hits, 50);
+}

@@ -2,6 +2,7 @@
 
 #include "gmx/math/vector.h"
 
+#include <cstdint>
 #include <expected>
 #include <memory>
 #include <optional>
@@ -44,6 +45,8 @@ namespace gmx::client
 
 	/// What lights models on a map's BSP-inserts, read with its graphics. Null until they're loaded. Main thread
 	std::shared_ptr<const world::ModelLighting> BspInsertModelLighting(std::string_view map);
+	/// Changes whenever any map's BspInsertModelLighting does. Main thread
+	std::uint64_t BspInsertLightingVersion();
 
 	/// The current world's sun and sky, HDR or not as drawn: gmx.sky's when set. Main thread
 	std::optional<world::SkyLight> WorldSky();

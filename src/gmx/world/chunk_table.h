@@ -90,7 +90,8 @@ namespace gmx::world
 		ChunkTable(std::shared_ptr<const World> world, PieceSource& source);
 
 		/// Loads every chunk within range of a viewer, or within colliderRange of a collider, and drops the ones further
-		/// than that plus margin from all of them. Chunks no layer has anything in aren't kept. Main thread only
+		/// than that plus margin from all of them. Chunks no layer has anything in aren't kept. Looks again only once one
+		/// has moved an eighth of a chunk, loading that much further. Main thread only
 		void Update(std::span<const math::Vector3d> viewers, double range, double margin, std::span<const math::Vector3d> colliders = {},
 			double colliderRange = 0.0);
 
@@ -107,6 +108,9 @@ namespace gmx::world
 		std::map<ChunkKey, std::shared_ptr<const LoadedChunk>> loaded_;
 		std::map<std::string, std::weak_ptr<const CollisionPiece>, std::less<>> bspInserts_;
 		std::map<std::string, std::string, std::less<>> failed_;
+		/// Where the viewers and colliders were when last looked around, and at what distances
+		std::vector<std::pair<math::Vector3d, double>> lookedFrom_;
+		double lookedMargin_ = 0.0;
 		std::atomic<std::shared_ptr<const ChunkSnapshot>> snapshot_;
 	};
 

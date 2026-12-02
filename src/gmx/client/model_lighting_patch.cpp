@@ -111,6 +111,9 @@ namespace gmx::client
 
 			// main thread
 			std::vector<std::pair<const void*, const void*>> key;
+			/// The chunks and the BSP-inserts' lighting version key was made from
+			std::shared_ptr<const world::ChunkSnapshot> keyChunks;
+			std::uint64_t keyVersion = 0;
 			std::optional<math::Vector3d> frame;
 			std::optional<world::SkyLight> sky;
 			std::deque<std::pair<std::shared_ptr<const Snapshot>, int>> retired;
@@ -322,6 +325,16 @@ namespace gmx::client
 
 		auto chunks = engine::LoadedChunks();
 		auto frame = engine::ClientFrame().value_or(math::Vector3d{});
+		auto sky = WorldSky();
+		auto sameSky = [](const std::optional<world::SkyLight>& a, const std::optional<world::SkyLight>& b) {
+			return a.has_value() == b.has_value() && (!a || (a->sun == b->sun && a->ambient == b->ambient && a->direction == b->direction));
+		};
+		auto version = BspInsertLightingVersion();
+		// nothing that goes into the key changed
+		if (state.keyChunks && chunks == state.keyChunks && version == state.keyVersion && state.frame == frame && sameSky(sky, state.sky))
+			return;
+		state.keyChunks = chunks;
+		state.keyVersion = version;
 		std::vector<std::pair<const engine::BspInsertPiece*, std::shared_ptr<const world::ModelLighting>>> bspInserts;
 		std::vector<std::pair<const void*, const void*>> key;
 		if (chunks)
@@ -338,10 +351,6 @@ namespace gmx::client
 				bspInserts.emplace_back(bspInsert, std::move(lighting));
 			}
 		}
-		auto sky = WorldSky();
-		auto sameSky = [](const std::optional<world::SkyLight>& a, const std::optional<world::SkyLight>& b) {
-			return a.has_value() == b.has_value() && (!a || (a->sun == b->sun && a->ambient == b->ambient && a->direction == b->direction));
-		};
 		if (key == state.key && state.frame == frame && sameSky(sky, state.sky))
 			return;
 		if (!sameSky(sky, state.sky))
