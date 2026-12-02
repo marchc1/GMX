@@ -61,7 +61,6 @@ namespace gmx::world
 		}
 		if (content.brushes.empty() && content.mesh.Empty())
 			return chunk;
-		chunk->generated = true;
 		auto bounds = ChunkBounds(key, world_->chunkSize);
 		auto id = std::format("chunk {},{},{}", key.x, key.y, key.z);
 		auto map = source_.Generated(content, bounds.min, world_->skyLdr ? &*world_->skyLdr : nullptr);
@@ -83,6 +82,7 @@ namespace gmx::world
 			failed_.emplace(id, piece.error());
 			return chunk;
 		}
+		chunk->generated = *piece;
 		chunk->collision.push_back(std::move(*piece));
 		return chunk;
 	}

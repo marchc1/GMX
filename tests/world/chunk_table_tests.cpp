@@ -212,8 +212,9 @@ TEST(ChunkTable, GeneratedContentIsABspInsertAndCollidersLoadIt)
 	EXPECT_GT(source.generated, 0);
 	for (const auto& [key, chunk] : snapshot->chunks)
 	{
-		EXPECT_TRUE(chunk->generated);
+		ASSERT_TRUE(chunk->generated != nullptr);
 		ASSERT_EQ(chunk->collision.size(), 1u);
+		EXPECT_EQ(chunk->collision[0], chunk->generated);
 		auto bounds = ChunkBounds(key, world->chunkSize);
 		EXPECT_EQ(chunk->collision[0]->Bounds().min.x, bounds.min.x);
 	}

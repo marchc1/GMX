@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // Triangles in a BSP-insert beside its brushes, in its coordinates. Each has a material, and the material's
@@ -55,6 +56,14 @@ namespace gmx::world
 
 	/// The normals of the triangles around each vertex, weighted by their areas
 	std::vector<math::Vector3d> VertexNormals(const TriangleMesh& mesh);
+
+	/// Edges only one triangle has, as that triangle and the edge's first corner in it: from vertices[k] to
+	/// vertices[(k + 1) % 3]
+	std::vector<std::pair<std::uint32_t, int>> OpenEdges(const TriangleMesh& mesh);
+
+	/// The mesh with walls depth deep hung straight down from its open edges, facing both ways. For drawing only: they
+	/// hide the cracks where meshes of different detail meet
+	TriangleMesh WithSkirts(const TriangleMesh& mesh, double depth);
 
 	std::vector<std::uint8_t> MeshLumpOf(const TriangleMesh& mesh);
 	std::expected<TriangleMesh, std::string> MeshFromLump(std::span<const std::uint8_t> lump);

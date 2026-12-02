@@ -609,6 +609,12 @@ namespace gmx::world
 		{
 			const auto& triangles = *options.mesh;
 			auto normals = VertexNormals(triangles);
+			std::vector<std::vector<int>> openEdges(triangles.triangles.size());
+			if (options.meshSkirt > 0.0)
+			{
+				for (auto [t, k] : OpenEdges(triangles))
+					openEdges[t].push_back(k);
+			}
 			auto tangents = TextureTangents(triangles);
 			// materials as the map's texdata has them
 			std::map<std::string, math::Vector3f> reflectivities;
@@ -683,6 +689,23 @@ namespace gmx::world
 							batch.vertices.push_back(vertex);
 						}
 						batch.indices.push_back(at->second);
+					}
+					for (auto k : openEdges[t])
+					{
+						// the edge's two vertices and the two below them, both ways round
+						auto top = static_cast<std::uint16_t>(made.at({batchIndex, triangle.vertices[static_cast<std::size_t>(k)]}));
+						auto next = static_cast<std::uint16_t>(made.at({batchIndex, triangle.vertices[static_cast<std::size_t>((k + 1) % 3)]}));
+						auto below = static_cast<std::uint16_t>(batch.vertices.size());
+						for (auto from : {top, next})
+						{
+							auto vertex = batch.vertices[from];
+							vertex.position.z -= static_cast<float>(options.meshSkirt);
+							batch.bounds.min.z = std::min(batch.bounds.min.z, static_cast<double>(vertex.position.z));
+							batch.vertices.push_back(vertex);
+						}
+						auto nextBelow = static_cast<std::uint16_t>(below + 1);
+						for (auto index : {top, next, nextBelow, top, nextBelow, below, top, nextBelow, next, top, below, nextBelow})
+							batch.indices.push_back(index);
 					}
 				}
 				mesh.charts.push_back(std::move(chart));

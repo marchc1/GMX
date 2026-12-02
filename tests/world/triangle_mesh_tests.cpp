@@ -78,6 +78,27 @@ TEST(TriangleMesh, LumpRoundTrip)
 	EXPECT_FALSE(MeshFromLump(lump));
 }
 
+TEST(TriangleMesh, SkirtsHangFromOpenEdgesOnly)
+{
+	auto mesh = Square(10.0, 0.0);
+	// the diagonal is shared
+	EXPECT_EQ(OpenEdges(mesh).size(), 4u);
+	auto skirted = WithSkirts(mesh, 50.0);
+	EXPECT_EQ(skirted.triangles.size(), 2u + 4u * 4u);
+	EXPECT_EQ(skirted.vertices.size(), 4u + 4u * 2u);
+	EXPECT_EQ(BoundsOf(skirted)->min.z, -50.0);
+
+	auto map = std::make_shared<TriangleMesh>(mesh);
+	gmxbsp::Map empty;
+	empty.models.emplace_back();
+	auto drawn = BuildBspInsertMesh(empty, {.mesh = map.get(), .meshSkirt = 50.0});
+	ASSERT_TRUE(drawn) << drawn.error();
+	std::size_t indices = 0;
+	for (const auto& batch : drawn->batches)
+		indices += batch.indices.size();
+	EXPECT_EQ(indices, (2u + 4u * 4u) * 3u);
+}
+
 TEST(TriangleMesh, FrontIsClockwiseFromAbove)
 {
 	auto mesh = Square(10.0, 0.0);

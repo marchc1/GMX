@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <unordered_map>
 
 namespace gmx::world
 {
@@ -105,6 +106,54 @@ namespace gmx::world
 			normal = length > 0.0 ? normal / length : math::Vector3d{0.0, 0.0, 1.0};
 		}
 		return normals;
+	}
+
+	std::vector<std::pair<std::uint32_t, int>> OpenEdges(const TriangleMesh& mesh)
+	{
+		std::unordered_map<std::uint64_t, int> uses;
+		auto key = [](std::uint32_t a, std::uint32_t b) {
+			return (static_cast<std::uint64_t>(std::min(a, b)) << 32) | std::max(a, b);
+		};
+		for (const auto& triangle : mesh.triangles)
+		{
+			for (int k = 0; k < 3; ++k)
+				++uses[key(triangle.vertices[static_cast<std::size_t>(k)], triangle.vertices[static_cast<std::size_t>((k + 1) % 3)])];
+		}
+		std::vector<std::pair<std::uint32_t, int>> open;
+		for (std::uint32_t t = 0; t < mesh.triangles.size(); ++t)
+		{
+			const auto& corners = mesh.triangles[t].vertices;
+			for (int k = 0; k < 3; ++k)
+			{
+				if (uses[key(corners[static_cast<std::size_t>(k)], corners[static_cast<std::size_t>((k + 1) % 3)])] == 1)
+					open.emplace_back(t, k);
+			}
+		}
+		return open;
+	}
+
+	TriangleMesh WithSkirts(const TriangleMesh& mesh, double depth)
+	{
+		auto out = mesh;
+		for (auto [t, k] : OpenEdges(mesh))
+		{
+			const auto& triangle = mesh.triangles[t];
+			auto a = triangle.vertices[static_cast<std::size_t>(k)];
+			auto b = triangle.vertices[static_cast<std::size_t>((k + 1) % 3)];
+			auto first = static_cast<std::uint32_t>(out.vertices.size());
+			for (auto corner : {a, b})
+			{
+				auto below = mesh.vertices[corner];
+				below.position.z -= depth;
+				out.vertices.push_back(below);
+			}
+			auto aBelow = first;
+			auto bBelow = first + 1;
+			for (const auto& corners : {std::array{a, b, bBelow}, std::array{a, bBelow, aBelow}, std::array{a, bBelow, b},
+					 std::array{a, aBelow, bBelow}})
+				out.triangles.push_back({corners, triangle.material});
+		}
+		return out;
 	}
 
 	std::vector<std::uint8_t> MeshLumpOf(const TriangleMesh& mesh)

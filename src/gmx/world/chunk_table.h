@@ -62,8 +62,8 @@ namespace gmx::world
 		ChunkKey key;
 		LoadLevel level = LoadLevel::None;
 		std::vector<std::shared_ptr<const CollisionPiece>> collision;
-		/// Whether layers generated anything in it, which is then one of its BSP-inserts
-		bool generated = false;
+		/// What layers generated in it, one of its BSP-inserts. Null without any
+		std::shared_ptr<const CollisionPiece> generated;
 	};
 
 	/// What's loaded at one moment. Never changes once made, so traces on any thread can hold one
