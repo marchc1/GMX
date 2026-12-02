@@ -27,4 +27,33 @@ namespace gmx::client
 	/// The current render context's projection times its view, as the material system keeps matrices: row major, for
 	/// column vectors. Nullopt until the binary is set
 	std::optional<std::array<float, 16>> CurrentViewProjection();
+
+	/// Where the current view's eye is, from its view matrix
+	std::optional<std::array<float, 3>> CurrentEye();
+
+	/// MaterialFogMode_t
+	enum class FogMode
+	{
+		None = 0,
+		Linear = 1,
+		/// Water's: how much of the way to a point is under fogZ
+		LinearBelowFogZ = 2,
+	};
+
+	/// The fog the render context has for the view being drawn
+	struct ViewFog
+	{
+		FogMode mode = FogMode::None;
+		float start = 0.0f;
+		float end = 0.0f;
+		float fogZ = 0.0f;
+		float maxDensity = 1.0f;
+		std::array<unsigned char, 3> colour{};
+	};
+
+	/// Nullopt until the binary is set. Main thread
+	std::optional<ViewFog> CurrentFog();
+
+	/// The HDR tone mapping scale shaders multiply their colour by, 1 without HDR. Main thread
+	float ToneMappingScale();
 }

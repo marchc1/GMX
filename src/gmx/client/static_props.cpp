@@ -358,6 +358,8 @@ struct VsOut
 	float4 position : POSITION;
 	float2 uv : TEXCOORD0;
 	float3 light : TEXCOORD1;
+	// x projected z, as range fog takes it, y the height
+	float2 fogPlace : TEXCOORD2;
 };
 
 VsOut Vs(VsIn i)
@@ -367,6 +369,7 @@ VsOut Vs(VsIn i)
 	float4 local = float4(dot(i.row0, model), dot(i.row1, model), dot(i.row2, model), 1.0);
 	float4 world = float4(dot(placement[0], local), dot(placement[1], local), dot(placement[2], local), 1.0);
 	o.position = float4(dot(viewProjection[0], world), dot(viewProjection[1], world), dot(viewProjection[2], world), dot(viewProjection[3], world));
+	o.fogPlace = float2(o.position.z, world.z);
 	o.uv = i.uv;
 	float3 normal = normalize(float3(dot(i.row0.xyz, i.normal), dot(i.row1.xyz, i.normal), dot(i.row2.xyz, i.normal)));
 	float3 turned = float3(dot(placement[0].xyz, normal), dot(placement[1].xyz, normal), dot(placement[2].xyz, normal));
@@ -385,6 +388,24 @@ sampler2D detailTexture : register(s1);
 float4 colour : register(c0);
 // x scale, y blend factor, z alpha test reference
 float4 detailAndAlpha : register(c1);
+// as the shader API sets PSREG_FOG_PARAMS: start / (end - start), the water's height, max density, 1 / (end - start)
+float4 fogParams : register(c2);
+// linear, w 1 for water's fog
+float4 fogColour : register(c3);
+// x the eye's height, y the HDR tone mapping scale
+float4 eyeAndScale : register(c4);
+
+// common_ps_fxc.h's CalcPixelFogFactor and BlendPixelFog
+float3 Fogged(float3 colour, VsOut i)
+{
+	if (fogColour.w > 0)
+	{
+		float underWater = saturate((fogParams.y - i.fogPlace.y) / (eyeAndScale.x - i.fogPlace.y));
+		return lerp(colour, fogColour.rgb, saturate(underWater * i.fogPlace.x * fogParams.w));
+	}
+	float fog = saturate(min(fogParams.z, i.fogPlace.x * fogParams.w - fogParams.x));
+	return lerp(colour, fogColour.rgb, fog * fog);
+}
 
 float4 Ps(VsOut i) : COLOR
 {
@@ -396,7 +417,7 @@ float4 Ps(VsOut i) : COLOR
 	float3 detail = tex2D(detailTexture, i.uv * detailAndAlpha.x).rgb;
 	albedo.rgb *= lerp(float3(1, 1, 1), 2.0 * detail, detailAndAlpha.y);
 #endif
-	return float4(albedo.rgb * colour.rgb * i.light, 1.0);
+	return float4(Fogged(albedo.rgb * colour.rgb * i.light * eyeAndScale.y, i), 1.0);
 }
 )";
 
@@ -605,6 +626,38 @@ float4 Ps(VsOut i) : COLOR
 			return texture.gpu != nullptr;
 		}
 
+		float SrgbToLinear(float c)
+		{
+			return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+		}
+
+		/// The pixel shader's c2 to c4 for the view being drawn, as CShaderAPIDx8's SetPixelShaderFogParams and
+		/// UpdatePixelFogColorConstant make them with sRGB writes on. Main thread
+		std::array<float, 12> FogConstants()
+		{
+			auto fog = CurrentFog().value_or(ViewFog{});
+			float scale = ToneMappingScale();
+			std::array<float, 12> out{};
+			// no fog: the factor comes out 0
+			out[2] = 1.0f;
+			out[8] = CurrentEye().value_or(std::array<float, 3>{})[2];
+			out[9] = scale;
+			if (fog.mode == FogMode::None)
+				return out;
+			float range = fog.end != fog.start ? 1.0f / (fog.end - fog.start) : 1.0f;
+			bool water = fog.mode == FogMode::LinearBelowFogZ;
+			out[0] = water ? 0.0f : fog.start * range;
+			out[1] = fog.fogZ;
+			out[2] = water ? 1.0f : std::clamp(fog.maxDensity, 0.0f, 1.0f);
+			out[3] = range;
+			// integer HDR tone maps in the shaders, so the fog does too
+			float hdr = CurrentHdrType() == 1 ? scale : 1.0f;
+			for (std::size_t c = 0; c < 3; ++c)
+				out[4 + c] = SrgbToLinear(fog.colour[c] / 255.0f) * hdr;
+			out[7] = water ? 1.0f : 0.0f;
+			return out;
+		}
+
 		bool MakeModel(IDirect3DDevice9& device, Model& model)
 		{
 			if (model.gpuMade)
@@ -755,7 +808,8 @@ float4 Ps(VsOut i) : COLOR
 			sunDirection = {static_cast<float>(d.x), static_cast<float>(d.y), static_cast<float>(d.z), 0.0f};
 			sunColour = {static_cast<float>(sky->sun.x / 255.0), static_cast<float>(sky->sun.y / 255.0), static_cast<float>(sky->sun.z / 255.0), 0.0f};
 		}
-		OnRenderThread([placed = std::move(placed), viewProjection = *viewProjection, sunDirection, sunColour](IDirect3DDevice9& device) {
+		auto fog = FogConstants();
+		OnRenderThread([placed = std::move(placed), viewProjection = *viewProjection, sunDirection, sunColour, fog](IDirect3DDevice9& device) {
 			{
 				std::vector<IUnknown*> letGo;
 				{
@@ -774,6 +828,7 @@ float4 Ps(VsOut i) : COLOR
 			device.SetVertexShaderConstantF(0, viewProjection.data(), 4);
 			device.SetVertexShaderConstantF(7, sunDirection.data(), 1);
 			device.SetVertexShaderConstantF(8, sunColour.data(), 1);
+			device.SetPixelShaderConstantF(2, fog.data(), 3);
 			device.SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
 			device.SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
 			device.SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);

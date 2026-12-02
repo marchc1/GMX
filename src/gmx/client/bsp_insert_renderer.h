@@ -51,6 +51,9 @@ namespace gmx::client
 	/// The current world's sun and sky, HDR or not as drawn: gmx.sky's when set. Main thread
 	std::optional<world::SkyLight> WorldSky();
 
+	/// HDRType_t: 0 none, 1 integer, 2 float. Main thread
+	int CurrentHdrType();
+
 	/// A sun and sky over the world's own (gmx.sky), until the map changes: BSP-inserts and the ground are lit again by
 	/// it, and models. Nullopt goes back to the map's. Main thread
 	void SetSkyOverride(std::optional<world::SkyKeys> keys);

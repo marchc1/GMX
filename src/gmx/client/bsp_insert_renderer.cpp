@@ -1417,6 +1417,11 @@ namespace gmx::client
 		return SkyOf(state, *world, HdrType(state) != 0);
 	}
 
+	int CurrentHdrType()
+	{
+		return HdrType(Current());
+	}
+
 	void SetSkyOverride(std::optional<world::SkyKeys> keys)
 	{
 		auto& state = Current();
