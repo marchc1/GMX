@@ -10,7 +10,8 @@ namespace gmx::world
 	namespace
 	{
 		// VTFFileHeader_t
-		constexpr std::size_t Version = 8;
+		/// major, then minor
+		constexpr std::size_t Version = 4;
 		constexpr std::size_t HeaderSize = 12;
 		constexpr std::size_t Width = 16;
 		constexpr std::size_t Height = 18;

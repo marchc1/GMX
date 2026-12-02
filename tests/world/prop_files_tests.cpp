@@ -179,6 +179,38 @@ TEST(Vtf, Bgr888BecomesBgraWithEveryMip)
 	EXPECT_EQ(texture->mips[1][0], 9);
 }
 
+TEST(Vtf, AnOldVersionSkipsItsThumbnail)
+{
+	// 7.1: a 64-byte header, then a 4x4 DXT1 thumbnail, then a 4x4 DXT1 image with its 2x2 and 1x1 mips
+	Bytes vtf(64);
+	std::memcpy(vtf.data.data(), "VTF", 4);
+	vtf.Put<std::uint32_t>(4, 7);
+	vtf.Put<std::uint32_t>(8, 1);
+	vtf.Put<std::uint32_t>(12, 64);
+	vtf.Put<std::uint16_t>(16, 4);
+	vtf.Put<std::uint16_t>(18, 4);
+	vtf.Put<std::uint16_t>(24, 1);
+	vtf.Put<std::int32_t>(52, 13);
+	vtf.Put<std::uint8_t>(56, 3);
+	vtf.Put<std::int32_t>(57, 13);
+	vtf.Put<std::uint8_t>(61, 4);
+	vtf.Put<std::uint8_t>(62, 4);
+	// garbage where 7.2 keeps its depth
+	vtf.Put<std::uint16_t>(63, 999);
+	for (int i = 0; i < 8; ++i)
+		vtf.Put<std::uint8_t>(64 + i, 0xEE);
+	for (int mip = 0; mip < 3; ++mip)
+		for (int i = 0; i < 8; ++i)
+			vtf.Put<std::uint8_t>(72 + mip * 8 + i, static_cast<std::uint8_t>(mip));
+	auto texture = ParseVtf(vtf.data);
+	ASSERT_TRUE(texture) << texture.error();
+	EXPECT_EQ(texture->format, TexelFormat::Dxt1);
+	ASSERT_EQ(texture->mips.size(), 3u);
+	// smallest first in the file: the 1x1 is mip 0's bytes there
+	EXPECT_EQ(texture->mips[2][0], 0);
+	EXPECT_EQ(texture->mips[0][0], 2);
+}
+
 TEST(Vmt, ParametersAndPatches)
 {
 	auto material = ParseVmt(R"("VertexLitGeneric"
