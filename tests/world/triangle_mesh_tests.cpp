@@ -297,7 +297,8 @@ TEST(Features, PathsLieOnTheGroundAndBridgesCross)
 	// a road across two chunks, and a bridge from (0, 4096) to (12288, 4096)
 	file.Add(0, 0, 256.0f, {{1000.0, 1000.0}, {12000.0, 1000.0}});
 	file.Add(1, Feature::Bridge, 512.0f, {{0.0, 4096.0}, {12288.0, 4096.0}});
-	auto paths = MadeOn("paths", {{"materials", "concrete/concretefloor001a;concrete/concretefloor002a"}, {"lift", "4"}}, file.bytes, ground);
+	auto paths = MadeOn("paths", {{"materials", "concrete/concretefloor001a;concrete/concretefloor002a"}, {"lift", "4"}, {"deck", "0"}},
+		file.bytes, ground);
 	ASSERT_TRUE(paths);
 	std::size_t triangles = 0;
 	for (std::int64_t x = 0; x < 2; ++x)
@@ -318,6 +319,68 @@ TEST(Features, PathsLieOnTheGroundAndBridgesCross)
 		triangles += content.mesh.triangles.size();
 	}
 	EXPECT_GT(triangles, 0u);
+}
+
+TEST(Features, BridgeDecksFaceOutward)
+{
+	auto ground = GroundAt100();
+	FeatureBytes file;
+	file.Add(0, Feature::Bridge, 512.0f, {{0.0, 4096.0}, {4096.0, 4096.0}});
+	auto paths = MadeOn("paths", {{"materials", "concrete/concretefloor001a"}, {"lift", "4"}, {"deck", "48"}}, file.bytes, ground);
+	ASSERT_TRUE(paths);
+	ChunkContent content;
+	paths->Generate(RequestFor({0, 0, 0}), {}, {}, content);
+	int up = 0, down = 0, sides = 0;
+	for (const auto& triangle : content.mesh.triangles)
+	{
+		auto a = content.mesh.vertices[triangle.vertices[0]].position, b = content.mesh.vertices[triangle.vertices[1]].position,
+			 c = content.mesh.vertices[triangle.vertices[2]].position;
+		// clockwise seen from the front
+		auto normal = math::Cross(c - a, b - a);
+		double y = (a.y + b.y + c.y) / 3.0 - 4096.0;
+		if (normal.z > 0.0)
+		{
+			++up;
+			EXPECT_DOUBLE_EQ(a.z, 104.0);
+		}
+		else if (normal.z < 0.0)
+		{
+			++down;
+			EXPECT_DOUBLE_EQ(a.z, 56.0);
+		}
+		else
+		{
+			++sides;
+			EXPECT_GT(normal.y * y, 0.0);
+		}
+	}
+	EXPECT_GT(up, 0);
+	EXPECT_EQ(up, down);
+	EXPECT_EQ(2 * up, sides);
+}
+
+TEST(Features, BridgesRiseOnPiers)
+{
+	auto ground = GroundAt100();
+	FeatureBytes file;
+	file.Add(0, Feature::Bridge, 512.0f, {{0.0, 4096.0}, {4096.0, 4096.0}});
+	auto paths = MadeOn("paths",
+		{{"materials", "concrete/concretefloor001a"}, {"lift", "4"}, {"rise", "1000"}, {"piers", "1000"}, {"pierwidth", "16"}}, file.bytes,
+		ground);
+	ASSERT_TRUE(paths);
+	ChunkContent content;
+	paths->Generate(RequestFor({0, 0, 0}), {}, {}, content);
+	double high = 0.0;
+	int pierFeet = 0;
+	for (const auto& vertex : content.mesh.vertices)
+	{
+		high = std::max(high, vertex.position.z);
+		pierFeet += vertex.position.z == 96.0;
+	}
+	// no steeper than 6%
+	EXPECT_NEAR(high, 104.0 + 0.06 * 4096.0 / 3.14159265358979, 1e-6);
+	// four spread along it, but only the middle two clear the ground by their width
+	EXPECT_EQ(pierFeet, 2 * 4 * 2);
 }
 
 TEST(Features, FootprintsStandOnTheGround)
