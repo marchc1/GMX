@@ -253,6 +253,10 @@ namespace gmx::client
 			bool built = false;
 			/// The loaded chunks changed since its graphics were made
 			bool stale = false;
+			/// Where the viewer was when its mesh was last morphed
+			math::Vector3d morphedFrom;
+			/// Its mesh has morphs
+			bool morphs = false;
 		};
 
 		struct Placement
@@ -279,6 +283,8 @@ namespace gmx::client
 			long long placements = 0;
 			double drawMs = 0.0;
 			double updateMs = 0.0;
+			int wants = 0;
+			double wantMs = 0.0;
 		};
 
 		constexpr std::string_view StatsOption = "-gmx_island_stats";
@@ -1288,7 +1294,7 @@ namespace gmx::client
 		}
 
 		/// A made far cell's graphics, with the loaded chunks in cutBy cut out of it
-		void BuildFarCell(State& state, const world::FarKey& key, FarCell& cell, std::vector<world::ChunkKey> cutBy)
+		void BuildFarCell(State& state, const world::FarKey& key, FarCell& cell, std::vector<world::ChunkKey> cutBy, const math::Vector3d& viewer)
 		{
 			const auto& world = *state.world;
 			if (cell.graphics)
@@ -1324,6 +1330,16 @@ namespace gmx::client
 			world::TriangleMesh kept;
 			kept.vertices = cell.mesh.vertices;
 			kept.materials = cell.mesh.materials;
+			auto morph = world::FarMorphOf(world.chunkSize, key.detail);
+			cell.morphs = false;
+			for (auto& vertex : kept.vertices)
+			{
+				if (vertex.morph == 0.0)
+					continue;
+				cell.morphs = true;
+				vertex.position.z += vertex.morph * morph.At(math::Length(vertex.position - viewer));
+			}
+			cell.morphedFrom = viewer;
 			for (const auto& triangle : cell.mesh.triangles)
 			{
 				math::Vector3d middle{};
@@ -1364,17 +1380,29 @@ namespace gmx::client
 			return cuts;
 		}
 
-		/// Far cells wanted around the viewer, made on worker threads
-		void WantFar(State& state, const math::Vector3d& viewer)
+		/// Far cells picked around the viewer on a worker thread
+		void PickFar(State& state, const math::Vector3d& viewer)
 		{
-			const auto& world = *state.world;
 			if (!state.farMaker)
 			{
 				auto threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency() / 4));
 				state.farMaker = std::make_unique<world::FarCellMaker>(state.world, threads,
 					[] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); });
 			}
-			state.farWanted = world::WantedFarCells(world, viewer, world.farRange);
+			state.farMaker->Pick(viewer, state.world->farRange);
+		}
+
+		/// Takes in the latest pick, and has the cells in it that aren't made made
+		void WantFar(State& state)
+		{
+			if (!state.farMaker)
+				return;
+			auto picked = state.farMaker->TakePicked();
+			if (!picked)
+				return;
+			state.farWanted = std::move(picked->first);
+			state.stats.wantMs += picked->second;
+			++state.stats.wants;
 			std::vector<world::FarKey> missing;
 			for (const auto& key : state.farWanted)
 			{
@@ -1385,7 +1413,26 @@ namespace gmx::client
 		}
 
 		/// Takes in made far cells, builds their graphics within a budget, and picks what's drawn
-		void UpdateFar(State& state, const world::ChunkSnapshot& snapshot, bool chunksChanged)
+		/// Whether the viewer has moved far enough since a cell's mesh was morphed for any of it to move again
+		bool Remorph(const world::World& world, const world::FarKey& key, const FarCell& cell, const math::Vector3d& viewer)
+		{
+			if (!cell.morphs)
+				return false;
+			auto morph = world::FarMorphOf(world.chunkSize, key.detail);
+			if (math::Length(viewer - cell.morphedFrom) < morph.step)
+				return false;
+			const auto& box = cell.bounds;
+			math::Vector3d farthest{std::max(std::abs(viewer.x - box.min.x), std::abs(viewer.x - box.max.x)),
+				std::max(std::abs(viewer.y - box.min.y), std::abs(viewer.y - box.max.y)),
+				std::max(std::abs(viewer.z - box.min.z), std::abs(viewer.z - box.max.z))};
+			// all of it on one side of the band, now and when last morphed
+			auto outside = [&](const math::Vector3d& from) {
+				return world::DistanceTo(box, from) > morph.end + morph.step || math::Length(farthest) < morph.start - morph.step;
+			};
+			return !(outside(viewer) && outside(cell.morphedFrom));
+		}
+
+		void UpdateFar(State& state, const world::ChunkSnapshot& snapshot, bool chunksChanged, const math::Vector3d& viewer)
 		{
 			std::set<world::FarKey> wanted(state.farWanted.begin(), state.farWanted.end());
 			if (state.farMaker)
@@ -1417,7 +1464,8 @@ namespace gmx::client
 			for (const auto& key : state.farWanted)
 			{
 				auto found = state.farCells.find(key);
-				if (found == state.farCells.end() || (found->second.built && !found->second.stale))
+				if (found == state.farCells.end() ||
+					(found->second.built && !found->second.stale && !Remorph(*state.world, key, found->second, viewer)))
 					continue;
 				if (MillisecondsSince(start) > FarBuildMilliseconds)
 					break;
@@ -1427,12 +1475,12 @@ namespace gmx::client
 				if (auto cut = cuts->find(key); cut != cuts->end())
 					cutBy = cut->second;
 				auto& cell = found->second;
-				if (cell.built && cutBy == cell.cutBy)
+				if (cell.built && cutBy == cell.cutBy && !Remorph(*state.world, key, cell, viewer))
 				{
 					cell.stale = false;
 					continue;
 				}
-				BuildFarCell(state, key, cell, std::move(cutBy));
+				BuildFarCell(state, key, cell, std::move(cutBy), viewer);
 			}
 
 			std::vector<world::FarKey> made;
@@ -1557,13 +1605,15 @@ namespace gmx::client
 			const auto& close = state.closeBy.placed;
 			if (state.world && chunks)
 			{
-				auto farCentre = world::ChunkAt(viewer, std::ldexp(state.world->chunkSize, world::FarFinest));
+				// the cells morph from where they were picked, so they're picked again each morph step of the finest
+				auto farCentre = world::ChunkAt(viewer, world::FarMorphOf(state.world->chunkSize, world::FarFinest).step);
 				if (farCentre != state.farCentre)
 				{
-					WantFar(state, viewer);
+					PickFar(state, viewer);
 					state.farCentre = farCentre;
 				}
-				UpdateFar(state, *chunks, chunks != state.snapshot);
+				WantFar(state);
+				UpdateFar(state, *chunks, chunks != state.snapshot, viewer);
 				state.snapshot = chunks;
 				for (const auto& key : state.farDrawn)
 				{
@@ -1648,10 +1698,11 @@ namespace gmx::client
 				return;
 			double frames = stats.frames;
 			Log::Info("insert stats: {:.2f} ms a frame ({:.0f} FPS), {:.1f} passes, {:.0f} draws, {:.0f} binds, {:.1f} cities in view a "
-				"pass, draw {:.2f} ms, update {:.2f} ms; far cells {} wanted, {} made, {} drawn", elapsed / frames,
+				"pass, draw {:.2f} ms, update {:.2f} ms; far cells {} wanted, {} made, {} drawn, picked {} times taking {:.1f} ms", elapsed / frames,
 				frames * 1000.0 / elapsed, stats.passes / frames, static_cast<double>(stats.draws) / frames,
 				static_cast<double>(stats.binds) / frames, stats.passes > 0 ? static_cast<double>(stats.placements) / stats.passes : 0.0,
-				stats.drawMs / frames, stats.updateMs / frames, state.farWanted.size(), state.farCells.size(), state.farDrawn.size());
+				stats.drawMs / frames, stats.updateMs / frames, state.farWanted.size(), state.farCells.size(), state.farDrawn.size(), stats.wants,
+				stats.wants > 0 ? stats.wantMs / stats.wants : 0.0);
 			stats = Stats{.on = true};
 		}
 	}

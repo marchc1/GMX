@@ -148,6 +148,30 @@ namespace gmx::world
 		return chunk;
 	}
 
+	std::optional<double> SurfaceAt(const World& world, double x, double y, int detail)
+	{
+		for (const auto& layer : world.layers)
+		{
+			if (auto height = layer.generator->SurfaceAt(x, y, detail))
+				return height;
+		}
+		return std::nullopt;
+	}
+
+	void SetMorphs(const World& world, GeneratedChunk& chunk)
+	{
+		int detail = chunk.request.detail;
+		for (auto& layer : chunk.layers)
+		{
+			for (auto& vertex : layer.mesh.vertices)
+			{
+				auto here = SurfaceAt(world, vertex.position.x, vertex.position.y, detail);
+				auto coarser = SurfaceAt(world, vertex.position.x, vertex.position.y, detail + 1);
+				vertex.morph = here && coarser ? *coarser - *here : 0.0;
+			}
+		}
+	}
+
 	Occupancy OccupancyOf(const World& world, const partition::Bounds& region)
 	{
 		auto occupancy = Occupancy::Empty;

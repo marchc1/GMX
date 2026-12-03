@@ -29,6 +29,12 @@ namespace gmx::world
 	/// key counts chunks of the world's chunk size times 2^detail
 	GeneratedChunk GenerateChunk(const World& world, const ChunkKey& key, int detail = 0);
 
+	/// The height of the first layer's ground at a point, as its mesh is at a detail. Nullopt where no layer makes ground
+	std::optional<double> SurfaceAt(const World& world, double x, double y, int detail);
+
+	/// Sets each mesh vertex's morph in a chunk generated at detail: to the next coarser detail's ground
+	void SetMorphs(const World& world, GeneratedChunk& chunk);
+
 	/// Empty only if no layer could have anything there, Full if any layer is solid all through
 	Occupancy OccupancyOf(const World& world, const partition::Bounds& region);
 

@@ -26,6 +26,8 @@ namespace gmx::world
 		double texture[2] = {};
 		/// How much of each of a four-way blend material's textures shows, 0 to 255. Other materials don't use it
 		std::array<std::uint8_t, 4> blend{255, 0, 0, 0};
+		/// How far its height moves to be on the next coarser detail's ground, in far cells. Not in the mesh lump
+		double morph = 0.0;
 	};
 
 	struct MeshTriangle

@@ -4,6 +4,7 @@
 #include "gmx/world/world.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <set>
 
@@ -20,6 +21,20 @@ namespace gmx::world
 		}
 	}
 
+	double FarMorph::At(double distance) const
+	{
+		return std::clamp((distance - start) / (end - start), 0.0, 1.0);
+	}
+
+	FarMorph FarMorphOf(double chunkSize, int detail)
+	{
+		double size = std::ldexp(chunkSize, detail);
+		double step = size / 16.0;
+		// a finer cell beside it split from a cell whose nearest point was within FarSplit of this size, and a vertex they
+		// share is at most that cell's diagonal further
+		return {(FarSplit + std::sqrt(3.0)) * size + step, 2.0 * FarSplit * size - step, step};
+	}
+
 	int FarCoarsest(double chunkSize, double reach)
 	{
 		int detail = FarFinest + 2;
@@ -32,7 +47,7 @@ namespace gmx::world
 	{
 		int coarsest = FarCoarsest(world.chunkSize, reach);
 		double size = std::ldexp(world.chunkSize, coarsest);
-		// they're only looked at again when the viewer moves to another cell of the finest detail: a cell's worth more
+		// a coarsest cell's worth past the reach
 		double out = reach + size;
 		std::vector<std::pair<FarKey, double>> wanted;
 		auto split = [&](this auto& self, int detail, const ChunkKey& key) -> void {
@@ -139,6 +154,21 @@ namespace gmx::world
 		wake_.notify_all();
 	}
 
+	void FarCellMaker::Pick(const math::Vector3d& viewer, double reach)
+	{
+		{
+			std::lock_guard lock(mutex_);
+			pick_ = {viewer, reach};
+		}
+		wake_.notify_one();
+	}
+
+	std::optional<std::pair<std::vector<FarKey>, double>> FarCellMaker::TakePicked()
+	{
+		std::lock_guard lock(mutex_);
+		return std::exchange(picked_, std::nullopt);
+	}
+
 	std::vector<std::pair<FarKey, GeneratedChunk>> FarCellMaker::Take()
 	{
 		std::lock_guard lock(mutex_);
@@ -152,14 +182,28 @@ namespace gmx::world
 		for (;;)
 		{
 			FarKey key;
+			std::optional<std::pair<math::Vector3d, double>> pick;
 			{
 				std::unique_lock lock(mutex_);
-				wake_.wait(lock, [&] { return stop_ || next_ < waiting_.size(); });
+				wake_.wait(lock, [&] { return stop_ || pick_ || next_ < waiting_.size(); });
 				if (stop_)
 					return;
-				key = waiting_[next_++];
+				if (pick_)
+					pick = std::exchange(pick_, std::nullopt);
+				else
+					key = waiting_[next_++];
+			}
+			if (pick)
+			{
+				auto start = std::chrono::steady_clock::now();
+				auto wanted = WantedFarCells(*world_, pick->first, pick->second);
+				double milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+				std::lock_guard lock(mutex_);
+				picked_ = {std::move(wanted), milliseconds};
+				continue;
 			}
 			auto chunk = GenerateChunk(*world_, key.key, key.detail);
+			SetMorphs(*world_, chunk);
 			std::lock_guard lock(mutex_);
 			made_.emplace_back(key, std::move(chunk));
 		}

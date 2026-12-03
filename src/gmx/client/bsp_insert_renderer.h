@@ -22,7 +22,8 @@ namespace gmx::world
 // its BSP-inserts is drawn, near or far, and kept while any of them is. Its pakfile is mounted for its materials.
 // A loaded chunk's generated content is a BSP-insert of its own, drawn the same way. Past the loaded chunks, far cells
 // out to the world's far range are generated at lower details, coarser further out, with the loaded chunks cut out
-// (world/far_cells.h). Their graphics are made a few milliseconds' worth a frame.
+// (world/far_cells.h). Their graphics are made a few milliseconds' worth a frame, with their meshes moved onto the next
+// coarser detail's ground toward their outer edge (FarMorph), made again as the viewer moves.
 // Their meshes and the generated chunks' hang skirts from their open edges, hiding the cracks between details.
 // BSP-inserts in far cells are drawn from far away: their opaque faces merged into a few meshes, coloured per vertex with
 // each texture's average colour in the baked light.

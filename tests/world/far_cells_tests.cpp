@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <map>
 #include <thread>
@@ -110,4 +111,48 @@ TEST(FarCells, MakerMakesWhatsWanted)
 	std::ranges::sort(made);
 	std::ranges::sort(keys);
 	EXPECT_EQ(made, keys);
+}
+
+TEST(FarCells, WhereDetailsMeetTheFinerIsMorphedAndTheCoarserIsNot)
+{
+	auto world = FlatWorld();
+	for (const auto& viewer : {gmx::math::Vector3d{1000.0, -3000.0, 200.0}, gmx::math::Vector3d{-77777.0, 123456.0, 5000.0}})
+	{
+		auto wanted = WantedFarCells(*world, viewer, 4194304.0);
+		auto boundsOf = [&](const FarKey& key) { return ChunkBounds(key.key, std::ldexp(world->chunkSize, key.detail)); };
+		int checked = 0;
+		for (const auto& fine : wanted)
+		{
+			auto a = boundsOf(fine);
+			for (const auto& coarse : wanted)
+			{
+				if (coarse.detail <= fine.detail)
+					continue;
+				auto b = boundsOf(coarse);
+				// nothing in a solid cell is seen
+				if (OccupancyOf(*world, a) == Occupancy::Full || OccupancyOf(*world, b) == Occupancy::Full)
+					continue;
+				// the face they share, if they touch
+				gmx::math::Vector3d low{std::max(a.min.x, b.min.x), std::max(a.min.y, b.min.y), std::max(a.min.z, b.min.z)};
+				gmx::math::Vector3d high{std::min(a.max.x, b.max.x), std::min(a.max.y, b.max.y), std::min(a.max.z, b.max.z)};
+				if (low.x > high.x || low.y > high.y || low.z > high.z)
+					continue;
+				auto fineMorph = FarMorphOf(world->chunkSize, fine.detail);
+				auto coarseMorph = FarMorphOf(world->chunkSize, coarse.detail);
+				for (int i = 0; i <= 4; ++i)
+					for (int j = 0; j <= 4; ++j)
+						for (int k = 0; k <= 4; ++k)
+						{
+							gmx::math::Vector3d point{low.x + (high.x - low.x) * i / 4.0, low.y + (high.y - low.y) * j / 4.0,
+								low.z + (high.z - low.z) * k / 4.0};
+							double distance = gmx::math::Length(point - viewer);
+							// a step of the viewer moving either way
+							ASSERT_EQ(fineMorph.At(distance - fineMorph.step), 1.0) << fine.detail << " " << coarse.detail << " " << distance;
+							ASSERT_EQ(coarseMorph.At(distance + coarseMorph.step), 0.0);
+						}
+				++checked;
+			}
+		}
+		EXPECT_GT(checked, 0);
+	}
 }
