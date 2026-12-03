@@ -55,5 +55,10 @@ namespace gmx::world
 		double cellSize_;
 		double margin_;
 		std::vector<std::pair<std::uint64_t, std::uint32_t>> cells_;
+		/// The cells any feature touches lie within these
+		std::int64_t lowX_ = 0;
+		std::int64_t lowY_ = -1;
+		std::int64_t highX_ = 0;
+		std::int64_t highY_ = -2;
 	};
 }

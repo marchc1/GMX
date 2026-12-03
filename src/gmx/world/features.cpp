@@ -76,7 +76,18 @@ namespace gmx::world
 			{
 				for (auto y = static_cast<std::int64_t>(std::floor((f.min.y - margin_) / cellSize_));
 					 y <= static_cast<std::int64_t>(std::floor((f.max.y + margin_) / cellSize_)); ++y)
+				{
+					if (cells_.empty())
+					{
+						lowX_ = highX_ = x;
+						lowY_ = highY_ = y;
+					}
+					lowX_ = std::min(lowX_, x);
+					highX_ = std::max(highX_, x);
+					lowY_ = std::min(lowY_, y);
+					highY_ = std::max(highY_, y);
 					cells_.emplace_back(CellKey(x, y), i);
+				}
 			}
 		}
 		std::ranges::sort(cells_);
@@ -85,13 +96,29 @@ namespace gmx::world
 	std::vector<const Feature*> FeatureGrid::Near(double minX, double minY, double maxX, double maxY) const
 	{
 		std::vector<std::uint32_t> found;
-		for (auto x = static_cast<std::int64_t>(std::floor(minX / cellSize_)); x <= static_cast<std::int64_t>(std::floor(maxX / cellSize_)); ++x)
+		auto fromX = std::max(static_cast<std::int64_t>(std::floor(minX / cellSize_)), lowX_);
+		auto toX = std::min(static_cast<std::int64_t>(std::floor(maxX / cellSize_)), highX_);
+		auto fromY = std::max(static_cast<std::int64_t>(std::floor(minY / cellSize_)), lowY_);
+		auto toY = std::min(static_cast<std::int64_t>(std::floor(maxY / cellSize_)), highY_);
+		if (fromX > toX || fromY > toY)
+			return {};
+		if ((toX - fromX + 1) * (toY - fromY + 1) > static_cast<std::int64_t>(cells_.size()))
 		{
-			for (auto y = static_cast<std::int64_t>(std::floor(minY / cellSize_)); y <= static_cast<std::int64_t>(std::floor(maxY / cellSize_)); ++y)
+			// a region bigger than the cells there are: each feature checked once below
+			found.resize(features_.size());
+			for (std::uint32_t i = 0; i < found.size(); ++i)
+				found[i] = i;
+		}
+		else
+		{
+			for (auto x = fromX; x <= toX; ++x)
 			{
-				auto key = CellKey(x, y);
-				for (auto it = std::ranges::lower_bound(cells_, std::pair{key, 0u}); it != cells_.end() && it->first == key; ++it)
-					found.push_back(it->second);
+				for (auto y = fromY; y <= toY; ++y)
+				{
+					auto key = CellKey(x, y);
+					for (auto it = std::ranges::lower_bound(cells_, std::pair{key, 0u}); it != cells_.end() && it->first == key; ++it)
+						found.push_back(it->second);
+				}
 			}
 		}
 		std::ranges::sort(found);
