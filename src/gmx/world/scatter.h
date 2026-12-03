@@ -33,6 +33,9 @@ namespace gmx::world
 			/// their base
 			double sink = 0.0;
 			int skin = 0;
+			/// As Prop's
+			float fadeMin = -1.0f;
+			float fadeMax = 0.0f;
 			std::uint64_t seed = 0;
 		};
 
@@ -51,6 +54,6 @@ namespace gmx::world
 	};
 
 	/// models ("model.mdl" or "model.mdl:weight", separated by ;) and reads, and optionally density, maxslope, scale ("min
-	/// max"), sink, skin and seed
+	/// max"), sink, skin, fademindist, fademaxdist and seed
 	std::expected<std::unique_ptr<Generator>, std::string> MakeScatterGenerator(const KeyValues& settings, const GeneratorContext& context);
 }

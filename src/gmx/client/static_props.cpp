@@ -152,13 +152,47 @@ namespace gmx::client
 		};
 
 		/// A prop's place in the insert and the light it's in: 3 rows of a 3x4 matrix, then the light from +x, -x, +y,
-		/// -y, +z and -z
+		/// -y, +z and -z, then how faded in it is in the view, 1 solid
 		struct Instance
 		{
 			float rows[3][4];
 			float cube[6][3];
+			float fade = 1.0f;
 		};
-		static_assert(sizeof(Instance) == 120);
+		static_assert(sizeof(Instance) == 124);
+
+		/// STATIC_PROP_FLAG_FADES's distances squared, as CStaticPropMgr keeps them. A negative maxSq never fades
+		struct Fade
+		{
+			float minSq = 0.0f;
+			float maxSq = -1.0f;
+			float falloff = 0.0f;
+		};
+
+		/// STATIC_PROP_FLAG_FADES
+		constexpr std::uint32_t StaticPropFades = 0x1;
+
+		Fade FadeOf(bool fades, float min, float max)
+		{
+			if (!fades)
+				return {};
+			Fade fade{min * min, max * max, 255.0f};
+			if (fade.maxSq != fade.minSq)
+				fade.falloff = 255.0f / (fade.maxSq - fade.minSq);
+			return fade;
+		}
+
+		/// CStaticPropMgr::ComputePropOpacity's alpha, from 0 to 255
+		int AlphaAt(const Fade& fade, float distanceSq)
+		{
+			if (fade.maxSq < 0.0f)
+				return 255;
+			if (distanceSq >= fade.maxSq)
+				return 0;
+			if (distanceSq <= fade.minSq)
+				return 255;
+			return std::clamp(static_cast<int>(fade.falloff * (fade.maxSq - distanceSq)), 0, 255);
+		}
 
 		struct Group
 		{
@@ -169,6 +203,7 @@ namespace gmx::client
 			std::vector<math::Vector3d> lightAt;
 			/// Each instance's bounds as a sphere: lightAt and a radius
 			std::vector<float> radii;
+			std::vector<Fade> fades;
 		};
 
 		struct Files
@@ -369,6 +404,7 @@ struct VsIn
 	float3 cubeYNeg : TEXCOORD7;
 	float3 cubeZPos : COLOR0;
 	float3 cubeZNeg : COLOR1;
+	float fade : BLENDWEIGHT0;
 };
 
 struct VsOut
@@ -376,8 +412,8 @@ struct VsOut
 	float4 position : POSITION;
 	float2 uv : TEXCOORD0;
 	float3 light : TEXCOORD1;
-	// x projected z, as range fog takes it, y the height
-	float2 fogPlace : TEXCOORD2;
+	// x projected z, as range fog takes it, y the height, z the fade
+	float3 fogPlace : TEXCOORD2;
 };
 
 VsOut Vs(VsIn i)
@@ -387,7 +423,7 @@ VsOut Vs(VsIn i)
 	float4 local = float4(dot(i.row0, model), dot(i.row1, model), dot(i.row2, model), 1.0);
 	float4 world = float4(dot(placement[0], local), dot(placement[1], local), dot(placement[2], local), 1.0);
 	o.position = float4(dot(viewProjection[0], world), dot(viewProjection[1], world), dot(viewProjection[2], world), dot(viewProjection[3], world));
-	o.fogPlace = float2(o.position.z, world.z);
+	o.fogPlace = float3(o.position.z, world.z, i.fade);
 	o.uv = i.uv;
 	float3 normal = normalize(float3(dot(i.row0.xyz, i.normal), dot(i.row1.xyz, i.normal), dot(i.row2.xyz, i.normal)));
 	float3 turned = float3(dot(placement[0].xyz, normal), dot(placement[1].xyz, normal), dot(placement[2].xyz, normal));
@@ -425,8 +461,19 @@ float3 Fogged(float3 colour, VsOut i)
 	return lerp(colour, fogColour.rgb, fog * fog);
 }
 
-float4 Ps(VsOut i) : COLOR
+// a 4x4 Bayer matrix from two 2x2 ones, (2x + 3y) mod 4
+float Dither(float2 pixel)
 {
+	float2 fine = fmod(floor(pixel), 2.0);
+	float2 coarse = fmod(floor(pixel * 0.5), 2.0);
+	float rank = 4.0 * fmod(2.0 * fine.x + 3.0 * fine.y, 4.0) + fmod(2.0 * coarse.x + 3.0 * coarse.y, 4.0);
+	return (rank + 0.5) / 16.0;
+}
+
+float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
+{
+	// fading out drops pixels instead of blending
+	clip(i.fogPlace.z - Dither(pixel));
 	float4 albedo = tex2D(baseTexture, i.uv);
 #ifdef ALPHATEST
 	clip(albedo.a - detailAndAlpha.z);
@@ -481,6 +528,7 @@ float4 Ps(VsOut i) : COLOR
 			long long draws = 0;
 			long long instances = 0;
 			long long culled = 0;
+			long long faded = 0;
 			long long skipped = 0;
 			/// Props drawn at each LOD
 			std::array<long long, 8> lods{};
@@ -554,6 +602,7 @@ float4 Ps(VsOut i) : COLOR
 				{1, 84, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 7},
 				{1, 96, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR, 0},
 				{1, 108, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR, 1},
+				{1, 120, D3DDECLTYPE_FLOAT1, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_BLENDWEIGHT, 0},
 				D3DDECL_END(),
 			};
 			if (FAILED(device.CreateVertexDeclaration(elements, &gpu.declaration)))
@@ -734,7 +783,8 @@ float4 Ps(VsOut i) : COLOR
 		constexpr std::size_t MaxLods = 8;
 
 		/// The props in view into gpu.staged, each at the LOD the engine would draw it at. Render thread
-		std::vector<Batch> Choose(Gpu& gpu, IDirect3DDevice9& device, const std::vector<Placed>& placed, const std::array<float, 16>& m)
+		std::vector<Batch> Choose(Gpu& gpu, IDirect3DDevice9& device, const std::vector<Placed>& placed, const std::array<float, 16>& m,
+			const std::array<float, 3>& eye)
 		{
 			auto& stats = StatsNow();
 			gpu.staged.clear();
@@ -763,7 +813,8 @@ float4 Ps(VsOut i) : COLOR
 						value /= length;
 				}
 			}
-			std::array<std::vector<UINT>, MaxLods> chosen;
+			// each prop and its fade
+			std::array<std::vector<std::pair<UINT, float>>, MaxLods> chosen;
 			for (const auto& place : placed)
 			{
 				const auto& r = place.rows;
@@ -800,17 +851,28 @@ float4 Ps(VsOut i) : COLOR
 						}
 						const auto& rows = group.instances[i].rows;
 						auto origin = toView(rows[0][3], rows[1][3], rows[2][3]);
+						float dx = origin[0] - eye[0], dy = origin[1] - eye[1], dz = origin[2] - eye[2];
+						int alpha = AlphaAt(group.fades[i], dx * dx + dy * dy + dz * dz);
+						if (alpha == 0)
+						{
+							++stats.faded;
+							continue;
+						}
 						float w = m[12] * origin[0] + m[13] * origin[1] + m[14] * origin[2] + m[15];
 						float metric = w > 0.001f && pixelsAtOne > 0.0f ? 100.0f * w / pixelsAtOne : 0.0f;
-						chosen[static_cast<std::size_t>(world::LodForMetric(model.lods.front(), lods, metric))].push_back(static_cast<UINT>(i));
+						chosen[static_cast<std::size_t>(world::LodForMetric(model.lods.front(), lods, metric))].push_back(
+							{static_cast<UINT>(i), static_cast<float>(alpha) / 255.0f});
 					}
 					for (std::size_t lod = 0; lod < chosen.size(); ++lod)
 					{
 						if (chosen[lod].empty())
 							continue;
 						batches.push_back({&place, &group, lod, static_cast<UINT>(gpu.staged.size()), static_cast<UINT>(chosen[lod].size())});
-						for (auto i : chosen[lod])
+						for (auto [i, fade] : chosen[lod])
+						{
 							gpu.staged.push_back(group.instances[i]);
+							gpu.staged.back().fade = fade;
+						}
 					}
 				}
 			}
@@ -854,7 +916,7 @@ float4 Ps(VsOut i) : COLOR
 			return nullptr;
 		auto props = std::make_shared<StaticProps>();
 		std::map<std::pair<std::string, int>, std::size_t, std::less<>> groupOf;
-		auto add = [&](std::string_view name, int skin, const math::Vector3d& origin, const float angles[3], double scale) {
+		auto add = [&](std::string_view name, int skin, const math::Vector3d& origin, const float angles[3], double scale, Fade fade) {
 			auto key = std::pair(std::string(name), skin);
 			auto found = groupOf.find(key);
 			if (found == groupOf.end())
@@ -883,6 +945,7 @@ float4 Ps(VsOut i) : COLOR
 				at[r] += rotation[r][0] * middle.x + rotation[r][1] * middle.y + rotation[r][2] * middle.z;
 			group.lightAt.push_back(at);
 			group.radii.push_back(static_cast<float>(math::Length(bounds.max - bounds.min) * 0.5 * scale));
+			group.fades.push_back(fade);
 		};
 		// the 3D skybox's aren't drawn, as its faces aren't
 		auto skybox = world::SkyboxArea(map);
@@ -899,12 +962,14 @@ float4 Ps(VsOut i) : COLOR
 			}
 			const auto& name = data.names[prop.propType];
 			add(std::string_view(name.data(), strnlen(name.data(), name.size())), prop.skin, origin, prop.angles,
-				prop.uniformScale > 0.0f ? prop.uniformScale : 1.0);
+				prop.uniformScale > 0.0f ? prop.uniformScale : 1.0, FadeOf((prop.flags & StaticPropFades) != 0, prop.fadeMinDist, prop.fadeMaxDist));
 		}
 		for (const auto& prop : more)
 		{
 			const float angles[3] = {prop.angles.x, prop.angles.y, prop.angles.z};
-			add(prop.model, prop.skin, prop.origin, angles, prop.scale > 0.0f ? prop.scale : 1.0);
+			// as vbsp turns prop_static's keys into the lump's
+			auto fade = FadeOf(prop.fadeMax > 0.0f, prop.fadeMin < 0.0f ? prop.fadeMax : prop.fadeMin, prop.fadeMax);
+			add(prop.model, prop.skin, prop.origin, angles, prop.scale > 0.0f ? prop.scale : 1.0, fade);
 		}
 		if (props->groups.empty())
 			return nullptr;
@@ -962,7 +1027,8 @@ float4 Ps(VsOut i) : COLOR
 			sunColour = {static_cast<float>(sky->sun.x / 255.0), static_cast<float>(sky->sun.y / 255.0), static_cast<float>(sky->sun.z / 255.0), 0.0f};
 		}
 		auto fog = FogConstants();
-		OnRenderThread([placed = std::move(placed), viewProjection = *viewProjection, sunDirection, sunColour, fog](IDirect3DDevice9& device) {
+		auto eye = CurrentEye().value_or(std::array<float, 3>{});
+		OnRenderThread([placed = std::move(placed), viewProjection = *viewProjection, sunDirection, sunColour, fog, eye](IDirect3DDevice9& device) {
 			{
 				std::vector<IUnknown*> letGo;
 				{
@@ -1002,7 +1068,7 @@ float4 Ps(VsOut i) : COLOR
 				device.SetSamplerState(sampler, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
 				device.SetSamplerState(sampler, D3DSAMP_SRGBTEXTURE, sampler == 0 ? TRUE : FALSE);
 			}
-			auto batches = Choose(gpu, device, placed, viewProjection);
+			auto batches = Choose(gpu, device, placed, viewProjection, eye);
 			if (!Upload(gpu, device))
 				return;
 			const Placed* placedNow = nullptr;
@@ -1066,8 +1132,8 @@ float4 Ps(VsOut i) : COLOR
 				std::string lods;
 				for (auto count : stats.lods)
 					lods += std::format(" {:.0f}", count / passes);
-				Log::Info("static prop stats: {:.1f} draws, {:.0f} props a pass (by LOD{}), {:.0f} out of view, {:.1f} meshes left out",
-					stats.draws / passes, stats.instances / passes, lods, stats.culled / passes, stats.skipped / passes);
+				Log::Info("static prop stats: {:.1f} draws, {:.0f} props a pass (by LOD{}), {:.0f} out of view, {:.0f} faded out, {:.1f} meshes left out",
+					stats.draws / passes, stats.instances / passes, lods, stats.culled / passes, stats.faded / passes, stats.skipped / passes);
 				stats = {};
 			}
 		});

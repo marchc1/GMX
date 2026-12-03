@@ -137,7 +137,8 @@ namespace gmx::world
 					if (cleared)
 						continue;
 					at.z -= settings_.sink * scale;
-					content.props.push_back({model->name, at, {0.0f, static_cast<float>(yaw), 0.0f}, static_cast<float>(scale), settings_.skin});
+					content.props.push_back({model->name, at, {0.0f, static_cast<float>(yaw), 0.0f}, static_cast<float>(scale), settings_.skin,
+						settings_.fadeMin, settings_.fadeMax});
 				}
 			}
 		}
@@ -176,6 +177,14 @@ namespace gmx::world
 			if (*skin < 0.0 || *skin != std::floor(*skin) || *skin > 1000.0)
 				return std::unexpected(std::format("skin {} isn't a whole number from 0", *skin));
 			made.skin = static_cast<int>(*skin);
+		}
+		if (auto fade = settings.Number("fademindist"))
+			made.fadeMin = static_cast<float>(*fade);
+		if (auto fade = settings.Number("fademaxdist"))
+		{
+			if (*fade < 0.0)
+				return std::unexpected(std::format("fademaxdist {} is negative", *fade));
+			made.fadeMax = static_cast<float>(*fade);
 		}
 		if (auto scale = settings.Get("scale"))
 		{

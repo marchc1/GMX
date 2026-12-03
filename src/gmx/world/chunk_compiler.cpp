@@ -447,6 +447,8 @@ namespace gmx::world
 			hash(&prop.angles, sizeof(prop.angles));
 			hash(&prop.scale, sizeof(prop.scale));
 			hash(&prop.skin, sizeof(prop.skin));
+			hash(&prop.fadeMin, sizeof(prop.fadeMin));
+			hash(&prop.fadeMax, sizeof(prop.fadeMax));
 		}
 		compiled.mesh = std::move(mesh);
 		compiled.props = std::move(props);

@@ -21,9 +21,10 @@ namespace gmx::world
 // is the engine's, from its origin's size on screen and the model's switch points. Those in a 3D skybox aren't drawn.
 // Lit by the insert's ambient light at each prop and the world's sun, as the engine lights a prop without local lights.
 // Materials take $basetexture, $detail (its scale, blend factor and mod2x blend), $color2, $alphatest and $nocull. Fog and
-// HDR tone mapping are the view's, as the engine's shaders take them. Models, materials and textures are read once and kept
-// until the world changes.
-// Not drawn yet: bump maps, $selfillum, fading out with distance, $lod's replacement materials, r_lod
+// HDR tone mapping are the view's, as the engine's shaders take them. A prop with fade distances fades out by the engine's
+// alpha, dithered rather than blended. Models, materials and textures are read once and kept until the world changes.
+// Not drawn yet: bump maps, $selfillum, $lod's replacement materials, r_lod, the level's and view's screen size fades,
+// zooming pushing fades further out
 
 namespace gmx::client
 {

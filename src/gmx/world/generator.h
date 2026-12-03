@@ -74,6 +74,10 @@ namespace gmx::world
 		math::Vector3f angles;
 		float scale = 1.0f;
 		int skin = 0;
+		/// prop_static's fademindist and fademaxdist: it fades out between them. A fadeMax of 0 never fades, a negative
+		/// fadeMin is fadeMax
+		float fadeMin = -1.0f;
+		float fadeMax = 0.0f;
 	};
 
 	/// A stock BSP placed in the world
