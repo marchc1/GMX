@@ -5,6 +5,7 @@
 #include "gmx/platform/rtti.h"
 #include "gmx/world/world.h"
 
+#include <algorithm>
 #include <optional>
 
 namespace gmx::client
@@ -36,8 +37,11 @@ namespace gmx::client
 		float GetZFarHook(void* self)
 		{
 			float far = Current().original(self);
-			if (far == StockFar && world::CurrentWorld())
-				return WorldFar;
+			if (far != StockFar)
+				return far;
+			// far cells reach a cell past the far range
+			if (auto world = world::CurrentWorld())
+				return std::max(WorldFar, static_cast<float>(world->farRange * 2.0));
 			return far;
 		}
 	}

@@ -13,6 +13,7 @@
 #include "gmx/world/brush_faces.h"
 #include "gmx/world/chunks.h"
 #include "gmx/world/face_mesh.h"
+#include "gmx/world/far_cells.h"
 #include "gmx/world/bsp_insert_generators.h"
 #include "gmx/world/bsp_insert_mesh.h"
 #include "gmx/world/model_lighting.h"
@@ -225,25 +226,12 @@ namespace gmx::client
 		constexpr const char* GhostMaterial = "debug/debugtranslucentvertexcolor";
 		constexpr float GhostAlpha = 0.45f;
 
-		/// Past the loaded chunks: cells of the coarsest detail out to the far range, each but solid ones split into eight
-		/// of the next detail while the viewer is nearer it than FarSplit of its size, down to the finest
-		constexpr int FarCoarsest = 3;
-		constexpr int FarFinest = 1;
-		constexpr double FarSplit = 1.5;
-
 		/// How deep a mesh's skirts hang at a detail: an eighth of its cells
 		double SkirtDepth(const world::World& world, int detail)
 		{
 			return std::ldexp(world.chunkSize, detail) / 8.0;
 		}
 
-		struct FarKey
-		{
-			int detail = 0;
-			world::ChunkKey key;
-
-			auto operator<=>(const FarKey&) const = default;
-		};
 		/// Chunk faces take their texture coordinates from the corner of the cell this big the viewer is in
 		constexpr double AnchorSize = 262144.0;
 
@@ -256,6 +244,10 @@ namespace gmx::client
 			std::vector<world::ChunkKey> cutBy;
 			std::shared_ptr<Graphics> graphics;
 			partition::Bounds bounds;
+			/// It has graphics
+			bool built = false;
+			/// The loaded chunks changed since its graphics were made
+			bool stale = false;
 		};
 
 		struct Placement
@@ -286,6 +278,8 @@ namespace gmx::client
 		/// BSP-inserts load as usual but aren't drawn
 		constexpr std::string_view HiddenOption = "-gmx_no_island_draw";
 		constexpr double StatsSeconds = 5.0;
+		/// How long a frame spends making far cells' graphics
+		constexpr double FarBuildMilliseconds = 4.0;
 
 		double MillisecondsSince(std::chrono::steady_clock::time_point start)
 		{
@@ -310,7 +304,11 @@ namespace gmx::client
 			std::shared_ptr<const world::World> world;
 			std::map<std::string, BspInsertGraphics, std::less<>> maps;
 			std::shared_ptr<const world::ChunkSnapshot> snapshot;
-			std::map<FarKey, FarCell> farCells;
+			/// The far cells made, wanted or standing in for wanted ones
+			std::map<world::FarKey, FarCell> farCells;
+			std::vector<world::FarKey> farWanted;
+			std::vector<world::FarKey> farDrawn;
+			std::unique_ptr<world::FarCellMaker> farMaker;
 			std::optional<math::Vector3d> anchor;
 			/// The loaded chunks' BSP-inserts, made again when the chunks or their graphics change
 			NearInserts closeBy;
@@ -877,7 +875,7 @@ namespace gmx::client
 		std::expected<BspInsertGraphics, std::string> LoadBspInsert(State& state, const std::string& map, const std::filesystem::path& path,
 			std::optional<world::ChunkKey> chunk)
 		{
-			double skirt = chunk && state.world ? SkirtDepth(*state.world, FarFinest) : 0.0;
+			double skirt = chunk && state.world ? SkirtDepth(*state.world, world::FarFinest) : 0.0;
 			auto file = path.string();
 			auto loaded = std::make_shared<gmxbsp::Map>();
 			auto& bsp = *loaded;
@@ -1212,58 +1210,172 @@ namespace gmx::client
 					Release(state, *cell.graphics);
 			}
 			state.farCells.clear();
+			state.farWanted.clear();
+			state.farDrawn.clear();
 			state.snapshot = nullptr;
 			state.anchor.reset();
 			state.farCentre.reset();
 		}
 
-		/// Coarse cells out to the far range, finer nearer, the loaded chunks cut out of them
-		void UpdateFar(State& state, const world::ChunkSnapshot& snapshot, const math::Vector3d& viewer)
+		/// A made far cell's graphics, with the loaded chunks in cutBy cut out of it
+		void BuildFarCell(State& state, const world::FarKey& key, FarCell& cell, std::vector<world::ChunkKey> cutBy)
 		{
 			const auto& world = *state.world;
-			double size = std::ldexp(world.chunkSize, FarCoarsest);
-			// they're only looked at again when the viewer moves to another cell of the finest detail: a cell's worth more
-			double reach = world.farRange + size;
-			std::set<FarKey> wanted;
-			std::function<void(int, const world::ChunkKey&)> split = [&](int detail, const world::ChunkKey& key) {
-				auto bounds = world::ChunkBounds(key, std::ldexp(world.chunkSize, detail));
-				auto occupancy = world::OccupancyOf(world, bounds);
-				if (occupancy == world::Occupancy::Empty)
-					return;
-				// nothing in a solid cell is seen
-				if (occupancy == world::Occupancy::Maybe && detail > FarFinest &&
-					world::DistanceTo(bounds, viewer) < std::ldexp(world.chunkSize, detail) * FarSplit)
+			if (cell.graphics)
+				Release(state, *cell.graphics);
+			cell.cutBy = std::move(cutBy);
+			std::vector<world::BrushFace> faces;
+			for (const auto& face : world::FacesOf(cell.brushes))
+			{
+				std::vector<world::BrushFace> pieces{face};
+				for (const auto& chunkKey : cell.cutBy)
 				{
-					for (std::int64_t i = 0; i < 8; ++i)
-						split(detail - 1, {key.x * 2 + (i & 1), key.y * 2 + ((i >> 1) & 1), key.z * 2 + ((i >> 2) & 1)});
-					return;
-				}
-				wanted.insert({detail, key});
-			};
-			auto centre = world::ChunkAt(viewer, size);
-			auto cells = static_cast<std::int64_t>(std::ceil(reach / size));
-			for (auto x = centre.x - cells; x <= centre.x + cells; ++x)
-				for (auto y = centre.y - cells; y <= centre.y + cells; ++y)
-					for (auto z = centre.z - cells; z <= centre.z + cells; ++z)
+					auto column = world::ChunkBounds(chunkKey, world.chunkSize);
+					std::vector<world::BrushFace> left;
+					for (const auto& piece : pieces)
 					{
-						world::ChunkKey key{x, y, z};
-						if (world::DistanceTo(world::ChunkBounds(key, size), viewer) <= reach)
-							split(FarCoarsest, key);
+						double low = piece.points.front().z;
+						double high = low;
+						for (const auto& point : piece.points)
+						{
+							low = std::min(low, point.z);
+							high = std::max(high, point.z);
+						}
+						if (high < column.min.z || low > column.max.z)
+							left.push_back(piece);
+						else
+							std::ranges::move(world::OutsideColumn(piece, column), std::back_inserter(left));
 					}
+					pieces = std::move(left);
+				}
+				std::ranges::move(pieces, std::back_inserter(faces));
+			}
+			// triangles in a loaded chunk's column, whatever their height: a chunk's triangles can reach past it
+			world::TriangleMesh kept;
+			kept.vertices = cell.mesh.vertices;
+			kept.materials = cell.mesh.materials;
+			for (const auto& triangle : cell.mesh.triangles)
+			{
+				math::Vector3d middle{};
+				for (auto corner : triangle.vertices)
+					middle += cell.mesh.vertices[corner].position / 3.0;
+				bool cut = std::ranges::any_of(cell.cutBy, [&](const world::ChunkKey& chunkKey) {
+					auto column = world::ChunkBounds(chunkKey, world.chunkSize);
+					return middle.x >= column.min.x && middle.x < column.max.x && middle.y >= column.min.y && middle.y < column.max.y;
+				});
+				if (!cut)
+					kept.triangles.push_back(triangle);
+			}
+			std::set<std::string, std::less<>> water;
+			for (const auto& brush : cell.brushes)
+			{
+				for (const auto& side : brush.sides)
+				{
+					if ((brush.contents & world::ContentsWater) && side.normal.z > 0.5)
+						water.insert(side.material);
+				}
+			}
+			cell.graphics = UploadFaces(state, faces, world::WithSkirts(kept, SkirtDepth(world, key.detail), world.chunkSize), cell.bounds.min, water);
+			cell.built = true;
+			cell.stale = false;
+		}
 
-			// the loaded chunks that cut each far cell, in one pass
-			std::map<FarKey, std::vector<world::ChunkKey>> cuts;
+		/// The loaded chunks that cut each far cell
+		std::map<world::FarKey, std::vector<world::ChunkKey>> FarCuts(const world::ChunkSnapshot& snapshot, int coarsest)
+		{
+			std::map<world::FarKey, std::vector<world::ChunkKey>> cuts;
 			for (const auto& [chunkKey, chunk] : snapshot.chunks)
 			{
 				if (!chunk->generated)
 					continue;
-				for (int detail = FarFinest; detail <= FarCoarsest; ++detail)
+				for (int detail = world::FarFinest; detail <= coarsest; ++detail)
 					cuts[{detail, CellOf(chunkKey, detail)}].push_back(chunkKey);
 			}
+			return cuts;
+		}
 
+		/// Far cells wanted around the viewer, made on worker threads
+		void WantFar(State& state, const math::Vector3d& viewer)
+		{
+			const auto& world = *state.world;
+			if (!state.farMaker)
+			{
+				auto threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency() / 4));
+				state.farMaker = std::make_unique<world::FarCellMaker>(state.world, threads,
+					[] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); });
+			}
+			state.farWanted = world::WantedFarCells(world, viewer, world.farRange);
+			std::vector<world::FarKey> missing;
+			for (const auto& key : state.farWanted)
+			{
+				if (!state.farCells.contains(key))
+					missing.push_back(key);
+			}
+			state.farMaker->Want(std::move(missing));
+		}
+
+		/// Takes in made far cells, builds their graphics within a budget, and picks what's drawn
+		void UpdateFar(State& state, const world::ChunkSnapshot& snapshot, bool chunksChanged)
+		{
+			std::set<world::FarKey> wanted(state.farWanted.begin(), state.farWanted.end());
+			if (state.farMaker)
+			{
+				for (auto& [key, chunk] : state.farMaker->Take())
+				{
+					if (!wanted.contains(key) || state.farCells.contains(key))
+						continue;
+					auto& cell = state.farCells[key];
+					for (auto& layer : chunk.layers)
+					{
+						std::ranges::move(layer.brushes, std::back_inserter(cell.brushes));
+						world::Append(cell.mesh, layer.mesh);
+						std::ranges::move(layer.bspInserts, std::back_inserter(cell.bspInserts));
+					}
+					cell.bounds = chunk.request.bounds;
+				}
+			}
+			if (chunksChanged)
+			{
+				for (auto& [key, cell] : state.farCells)
+					cell.stale = true;
+			}
+
+			int coarsest = state.farWanted.empty() ? world::FarFinest : state.farWanted.front().detail;
+			std::optional<std::map<world::FarKey, std::vector<world::ChunkKey>>> cuts;
+			auto start = std::chrono::steady_clock::now();
+			// coarsest and nearest first, as they're wanted
+			for (const auto& key : state.farWanted)
+			{
+				auto found = state.farCells.find(key);
+				if (found == state.farCells.end() || (found->second.built && !found->second.stale))
+					continue;
+				if (MillisecondsSince(start) > FarBuildMilliseconds)
+					break;
+				if (!cuts)
+					cuts = FarCuts(snapshot, coarsest);
+				std::vector<world::ChunkKey> cutBy;
+				if (auto cut = cuts->find(key); cut != cuts->end())
+					cutBy = cut->second;
+				auto& cell = found->second;
+				if (cell.built && cutBy == cell.cutBy)
+				{
+					cell.stale = false;
+					continue;
+				}
+				BuildFarCell(state, key, cell, std::move(cutBy));
+			}
+
+			std::vector<world::FarKey> made;
+			for (const auto& [key, cell] : state.farCells)
+			{
+				if (cell.built)
+					made.push_back(key);
+			}
+			state.farDrawn = world::FarCellsToDraw(state.farWanted, made);
+			std::set<world::FarKey> drawn(state.farDrawn.begin(), state.farDrawn.end());
 			for (auto it = state.farCells.begin(); it != state.farCells.end();)
 			{
-				if (wanted.contains(it->first))
+				if (wanted.contains(it->first) || drawn.contains(it->first))
 				{
 					++it;
 					continue;
@@ -1271,84 +1383,6 @@ namespace gmx::client
 				if (it->second.graphics)
 					Release(state, *it->second.graphics);
 				it = state.farCells.erase(it);
-			}
-			for (const auto& key : wanted)
-			{
-				auto [at, made] = state.farCells.try_emplace(key);
-				auto& cell = at->second;
-				if (made)
-				{
-					auto generated = world::GenerateChunk(world, key.key, key.detail);
-					for (auto& layer : generated.layers)
-					{
-						std::ranges::move(layer.brushes, std::back_inserter(cell.brushes));
-						world::Append(cell.mesh, layer.mesh);
-						std::ranges::move(layer.bspInserts, std::back_inserter(cell.bspInserts));
-					}
-					cell.bounds = generated.request.bounds;
-				}
-
-				std::vector<world::ChunkKey> cutBy;
-				if (auto found = cuts.find(key); found != cuts.end())
-					cutBy = std::move(found->second);
-				if (!made && cutBy == cell.cutBy)
-					continue;
-				if (cell.graphics)
-					Release(state, *cell.graphics);
-				cell.cutBy = std::move(cutBy);
-
-				std::vector<world::BrushFace> faces;
-				for (const auto& face : world::FacesOf(cell.brushes))
-				{
-					std::vector<world::BrushFace> pieces{face};
-					for (const auto& chunkKey : cell.cutBy)
-					{
-						auto column = world::ChunkBounds(chunkKey, world.chunkSize);
-						std::vector<world::BrushFace> left;
-						for (const auto& piece : pieces)
-						{
-							double low = piece.points.front().z;
-							double high = low;
-							for (const auto& point : piece.points)
-							{
-								low = std::min(low, point.z);
-								high = std::max(high, point.z);
-							}
-							if (high < column.min.z || low > column.max.z)
-								left.push_back(piece);
-							else
-								std::ranges::move(world::OutsideColumn(piece, column), std::back_inserter(left));
-						}
-						pieces = std::move(left);
-					}
-					std::ranges::move(pieces, std::back_inserter(faces));
-				}
-				// triangles in a loaded chunk's column, whatever their height: a chunk's triangles can reach past it
-				world::TriangleMesh kept;
-				kept.vertices = cell.mesh.vertices;
-				kept.materials = cell.mesh.materials;
-				for (const auto& triangle : cell.mesh.triangles)
-				{
-					math::Vector3d middle{};
-					for (auto corner : triangle.vertices)
-						middle += cell.mesh.vertices[corner].position / 3.0;
-					bool cut = std::ranges::any_of(cell.cutBy, [&](const world::ChunkKey& chunkKey) {
-						auto column = world::ChunkBounds(chunkKey, world.chunkSize);
-						return middle.x >= column.min.x && middle.x < column.max.x && middle.y >= column.min.y && middle.y < column.max.y;
-					});
-					if (!cut)
-						kept.triangles.push_back(triangle);
-				}
-				std::set<std::string, std::less<>> water;
-				for (const auto& brush : cell.brushes)
-				{
-					for (const auto& side : brush.sides)
-					{
-						if ((brush.contents & world::ContentsWater) && side.normal.z > 0.5)
-							water.insert(side.material);
-					}
-				}
-				cell.graphics = UploadFaces(state, faces, world::WithSkirts(kept, SkirtDepth(world, key.detail), world.chunkSize), cell.bounds.min, water);
 			}
 		}
 
@@ -1378,6 +1412,7 @@ namespace gmx::client
 				++state.lightingVersion;
 				state.failed.clear();
 				ReleaseChunks(state);
+				state.farMaker.reset();
 				state.world = world;
 				state.skyChangesSeen = state.skyChanges;
 			}
@@ -1452,15 +1487,17 @@ namespace gmx::client
 			const auto& close = state.closeBy.placed;
 			if (state.world && chunks)
 			{
-				auto farCentre = world::ChunkAt(viewer, std::ldexp(state.world->chunkSize, FarFinest));
-				if (chunks != state.snapshot || farCentre != state.farCentre)
+				auto farCentre = world::ChunkAt(viewer, std::ldexp(state.world->chunkSize, world::FarFinest));
+				if (farCentre != state.farCentre)
 				{
-					UpdateFar(state, *chunks, viewer);
-					state.snapshot = chunks;
+					WantFar(state, viewer);
 					state.farCentre = farCentre;
 				}
-				for (const auto& [key, cell] : state.farCells)
+				UpdateFar(state, *chunks, chunks != state.snapshot);
+				state.snapshot = chunks;
+				for (const auto& key : state.farDrawn)
 				{
+					const auto& cell = state.farCells.at(key);
 					if (cell.graphics)
 						placements.push_back({cell.graphics, cell.bounds.min, 0, cell.bounds});
 				}
@@ -1480,9 +1517,9 @@ namespace gmx::client
 
 				// BSP-inserts past the loaded chunks, once each however many far cells they overlap
 				std::set<std::string, std::less<>> distant;
-				for (const auto& [key, cell] : state.farCells)
+				for (const auto& key : state.farDrawn)
 				{
-					for (const auto& bspInsert : cell.bspInserts)
+					for (const auto& bspInsert : state.farCells.at(key).bspInserts)
 					{
 						if (!distant.insert(bspInsert.id).second ||
 							close.contains({bspInsert.map, {bspInsert.origin.x, bspInsert.origin.y, bspInsert.origin.z}}))
@@ -1533,7 +1570,7 @@ namespace gmx::client
 			}
 		}
 
-		void LogStats(Stats& stats)
+		void LogStats(const State& state, Stats& stats)
 		{
 			++stats.frames;
 			auto elapsed = MillisecondsSince(stats.since);
@@ -1541,10 +1578,10 @@ namespace gmx::client
 				return;
 			double frames = stats.frames;
 			Log::Info("insert stats: {:.2f} ms a frame ({:.0f} FPS), {:.1f} passes, {:.0f} draws, {:.0f} binds, {:.1f} cities in view a "
-				"pass, draw {:.2f} ms, update {:.2f} ms", elapsed / frames, frames * 1000.0 / elapsed, stats.passes / frames,
-				static_cast<double>(stats.draws) / frames, static_cast<double>(stats.binds) / frames,
-				stats.passes > 0 ? static_cast<double>(stats.placements) / stats.passes : 0.0, stats.drawMs / frames,
-				stats.updateMs / frames);
+				"pass, draw {:.2f} ms, update {:.2f} ms; far cells {} wanted, {} made, {} drawn", elapsed / frames,
+				frames * 1000.0 / elapsed, stats.passes / frames, static_cast<double>(stats.draws) / frames,
+				static_cast<double>(stats.binds) / frames, stats.passes > 0 ? static_cast<double>(stats.placements) / stats.passes : 0.0,
+				stats.drawMs / frames, stats.updateMs / frames, state.farWanted.size(), state.farCells.size(), state.farDrawn.size());
 			stats = Stats{.on = true};
 		}
 	}
@@ -1655,6 +1692,6 @@ namespace gmx::client
 		if (!state.stats.on)
 			return;
 		state.stats.updateMs += MillisecondsSince(start);
-		LogStats(state.stats);
+		LogStats(state, state.stats);
 	}
 }

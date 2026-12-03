@@ -32,8 +32,8 @@ namespace gmx::world
 	inline constexpr double DefaultChunkSize = 8192.0;
 	/// The full-detail range of a map without range or fog
 	inline constexpr double DefaultRange = 16384.0;
-	/// How far a map without fog is drawn
-	inline constexpr double DefaultFarRange = 262144.0;
+	/// How far a map is drawn without fog that hides everything past its end
+	inline constexpr double DefaultFarRange = 33554432.0;
 
 	struct Layer
 	{
@@ -51,7 +51,8 @@ namespace gmx::world
 		double chunkSize = DefaultChunkSize;
 		/// How far around a player chunks load at full detail: gmx_world's range, or else the map's fog end
 		double range = DefaultRange;
-		/// How far it's drawn at all, the coarser past range: the map's fog end, never less than range
+		/// How far it's drawn at all, the coarser past range: the map's fog end if the fog hides everything past it,
+		/// never less than range
 		double farRange = DefaultFarRange;
 		std::vector<Layer> layers;
 		/// The stub's brushes with sky on a side: the walls sealing it, which the open world replaces

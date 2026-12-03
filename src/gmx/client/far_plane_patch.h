@@ -3,7 +3,8 @@
 #include "gmx/patching/patch.h"
 
 // With r_farz -1 and no farz from the map's fog, the far clipping plane is r_mapextents x sqrt(3): 28,378 units at
-// its default, about 720 m. A GMX world reaches much further, so there the default becomes 2^20 units (26.6 km).
+// its default, about 720 m. A GMX world reaches much further, so there the default becomes twice the world's far range,
+// at least 2^20 units (26.6 km).
 // r_farz, the fog's farz and CalcView's zfar still win, as they do over the stock default
 
 namespace gmx::client

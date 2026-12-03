@@ -21,7 +21,8 @@ namespace gmx::world
 // (bound as the user lightmap). Every placement draws them at its origin. A map's meshes are made the first time one of
 // its BSP-inserts is drawn, near or far, and kept while any of them is. Its pakfile is mounted for its materials.
 // A loaded chunk's generated content is a BSP-insert of its own, drawn the same way. Past the loaded chunks, far cells
-// out to the world's far range are generated at lower details, coarser further out, with the loaded chunks cut out.
+// out to the world's far range are generated at lower details, coarser further out, with the loaded chunks cut out
+// (world/far_cells.h). Their graphics are made a few milliseconds' worth a frame.
 // Their meshes and the generated chunks' hang skirts from their open edges, hiding the cracks between details.
 // BSP-inserts in far cells are drawn from far away: their opaque faces merged into a few meshes, coloured per vertex with
 // each texture's average colour in the baked light.
@@ -36,7 +37,7 @@ namespace gmx::world
 // can be the BSP-inserts' (client/bsp_insert_water.h).
 // Not drawn yet: decals and overlays.
 // -gmx_island_stats logs per frame averages every few seconds (draws, binds, cities in view, time drawing and
-// updating). -gmx_no_island_draw loads BSP-inserts without drawing them
+// updating, far cells). -gmx_no_island_draw loads BSP-inserts without drawing them
 
 namespace gmx::client
 {

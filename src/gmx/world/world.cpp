@@ -204,12 +204,14 @@ namespace gmx::world
 		world->skyHdr = SkyLightOf(entities, true);
 		world->skyKeys = SkyKeysOf(entities);
 		std::optional<double> fogEnd;
+		bool fogHides = false;
 		for (const auto& entity : entities)
 		{
 			auto end = entity.Number("fogend");
 			if (entity.Get("classname") == "env_fog_controller" && end && *end > 0.0)
 			{
 				fogEnd = *end;
+				fogHides = entity.Number("fogmaxdensity").value_or(1.0) >= 1.0;
 				break;
 			}
 		}
@@ -221,7 +223,7 @@ namespace gmx::world
 		}
 		else if (fogEnd)
 			world->range = *fogEnd;
-		world->farRange = std::max(world->range, fogEnd.value_or(DefaultFarRange));
+		world->farRange = std::max(world->range, fogEnd && fogHides ? *fogEnd : DefaultFarRange);
 		return world;
 	}
 

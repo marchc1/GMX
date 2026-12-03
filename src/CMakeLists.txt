@@ -108,6 +108,7 @@ add_library(gmx STATIC
 	gmx/world/chunks.cpp
 	gmx/world/displacement_grid.cpp
 	gmx/world/face_mesh.cpp
+	gmx/world/far_cells.cpp
 	gmx/world/flat_ground.cpp
 	gmx/client/render_thread.cpp
 	gmx/client/bsp_insert_water.cpp
