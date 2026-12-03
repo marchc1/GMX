@@ -127,6 +127,7 @@ namespace gmx::world
 				vertex.base[1] = static_cast<float>(source.texture[1] - drawnFrom[1]);
 				vertex.lightmap[0] = (static_cast<float>(column) + 0.5f) / static_cast<float>(page.width);
 				vertex.lightmap[1] = (static_cast<float>(row) + 0.5f) / static_cast<float>(page.height);
+				vertex.specular = BlendSpecular(source.blend);
 				batch.vertices.push_back(vertex);
 				grow(batch, source.position);
 			}

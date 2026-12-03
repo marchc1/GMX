@@ -158,6 +158,10 @@ namespace gmx::world
 
 	/// The BSP-insert from far away: drawn batches merged into as few as fit 16-bit indices, all in material, each vertex
 	/// coloured with its texture's average colour in its light (gamma 2.2). No pages
+	/// Lightmapped_4WayBlend's vertex specular: green, blue and alpha lay its second, third and fourth textures over
+	/// what's under them. blend is the share of each
+	std::uint32_t BlendSpecular(const std::array<std::uint8_t, 4>& blend);
+
 	BspInsertMesh FarMeshOf(const BspInsertMesh& mesh, const std::vector<bool>& drawn, const std::string& material);
 
 	/// A body of water in a BSP-insert, one of its leaf water data: where its surface and floor are, its surface's

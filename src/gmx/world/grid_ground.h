@@ -20,4 +20,7 @@ namespace gmx::world
 		const TextureAxis& u, const TextureAxis& v, const std::function<double(double x, double y)>& heightAt, ChunkContent& content,
 		const std::string& low = {}, double lowHeight = 0.0,
 		const std::function<std::array<std::uint8_t, 4>(double x, double y)>& blendAt = {});
+
+	/// The height of GridGround's mesh at a point, without stamps: its grid points spacing apart at full detail
+	double GridSurfaceAt(double x, double y, double spacing, int detail, const std::function<double(double x, double y)>& heightAt);
 }

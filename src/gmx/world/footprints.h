@@ -35,7 +35,8 @@ namespace gmx::world
 			ChunkContent& content) const override;
 
 	private:
-		double GroundUnder(double x, double y) const;
+		/// The read layers' mesh at a detail
+		double GroundUnder(double x, double y, int detail = 0) const;
 
 		Settings settings_;
 		FeatureGrid grid_;

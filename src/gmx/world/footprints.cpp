@@ -76,11 +76,11 @@ namespace gmx::world
 	{
 	}
 
-	double FootprintsGenerator::GroundUnder(double x, double y) const
+	double FootprintsGenerator::GroundUnder(double x, double y, int detail) const
 	{
 		for (const auto* ground : ground_)
 		{
-			if (auto height = ground->GroundAt(x, y))
+			if (auto height = ground->SurfaceAt(x, y, detail))
 				return *height;
 		}
 		return 0.0;
@@ -116,10 +116,10 @@ namespace gmx::world
 			math::Vector3d middle{};
 			for (const auto& point : outline)
 				middle += point / static_cast<double>(outline.size());
-			double low = GroundUnder(middle.x, middle.y), high = low;
+			double low = GroundUnder(middle.x, middle.y, request.detail), high = low;
 			for (const auto& point : outline)
 			{
-				double ground = GroundUnder(point.x, point.y);
+				double ground = GroundUnder(point.x, point.y, request.detail);
 				low = std::min(low, ground);
 				high = std::max(high, ground);
 			}

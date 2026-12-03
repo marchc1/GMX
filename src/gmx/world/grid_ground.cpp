@@ -10,6 +10,22 @@
 
 namespace gmx::world
 {
+	double GridSurfaceAt(double x, double y, double fullSpacing, int detail, const std::function<double(double x, double y)>& heightAt)
+	{
+		double spacing = std::ldexp(fullSpacing, detail);
+		double x0 = std::floor(x / spacing) * spacing, y0 = std::floor(y / spacing) * spacing;
+		double fx = (x - x0) / spacing, fy = (y - y0) / spacing;
+		double a = heightAt(x0, y0), c = heightAt(x0 + spacing, y0 + spacing);
+		// the cell's two triangles meet on the diagonal from its lowest corner
+		if (fx >= fy)
+		{
+			double b = heightAt(x0 + spacing, y0);
+			return a + (b - a) * fx + (c - b) * fy;
+		}
+		double d = heightAt(x0, y0 + spacing);
+		return a + (d - a) * fy + (c - d) * fx;
+	}
+
 	void GridGround(const ChunkRequest& request, std::span<const Stamp> stamps, double fullSpacing, const std::string& materialName,
 		const TextureAxis& u, const TextureAxis& v, const std::function<double(double x, double y)>& heightAt, ChunkContent& content,
 		const std::string& low, double lowHeight, const std::function<std::array<std::uint8_t, 4>(double x, double y)>& blendAt)

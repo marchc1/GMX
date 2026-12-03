@@ -12,7 +12,8 @@ namespace gmx::world
 	/// "paths": a ribbon along each line of a features file, its width wide, on the ground of the layers it reads and lifted
 	/// a little off it: roads, runways. A bridge runs from its first point's ground to its last's instead, rising up to
 	/// rise in the middle, a deck thick, on piers down to the ground. Each style is drawn with its material. A triangle
-	/// goes in the chunk its middle is in. Past full detail, only lines at least farwidth wide
+	/// goes in the chunk its middle is in. Past full detail, only lines at least farwidth wide, twice that a detail step
+	/// further, lifted twice as far
 	class PathsGenerator final : public Generator
 	{
 	public:
@@ -44,12 +45,13 @@ namespace gmx::world
 			ChunkContent& content) const override;
 
 	private:
-		double GroundUnder(double x, double y) const;
+		/// The read layers' mesh at a detail
+		double GroundUnder(double x, double y, int detail = 0) const;
 		/// Over the straight line, a distance along a bridge total long
 		double RiseAt(double distance, double total) const;
 		void AddBridge(TriangleMesh& mesh, const partition::Bounds& box, const std::vector<math::Vector3d>& along,
 			const std::vector<double>& distance, const std::vector<std::uint32_t>& left, const std::vector<std::uint32_t>& right,
-			std::uint32_t topMaterial) const;
+			std::uint32_t topMaterial, int detail) const;
 
 		Settings settings_;
 		FeatureGrid grid_;

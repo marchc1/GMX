@@ -93,26 +93,6 @@ namespace gmx::world
 			return {static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z)};
 		}
 
-		/// Lightmapped_4WayBlend's vertex specular: green, blue and alpha lay its second, third and fourth textures over
-		/// what's under them. blend is the share of each
-		std::uint32_t SpecularOf(const std::array<std::uint8_t, 4>& blend)
-		{
-			double total = static_cast<double>(blend[0]) + blend[1] + blend[2] + blend[3];
-			if (total <= 0.0)
-				return 0;
-			// from the top: each layer covers its share of what the ones above leave
-			std::array<std::uint32_t, 4> over{};
-			double left = 1.0;
-			for (std::size_t k = 3; k >= 1; --k)
-			{
-				double share = blend[k] / total;
-				double amount = left > 1e-9 ? std::clamp(share / left, 0.0, 1.0) : 0.0;
-				over[k] = static_cast<std::uint32_t>(std::lround(amount * 255.0));
-				left -= share;
-			}
-			return (over[3] << 24) | (over[1] << 8) | over[2];
-		}
-
 		/// ColorRGBExp32 to linear light
 		math::Vector3f Sample(const gmxbsp::Bytes& lighting, std::size_t offset)
 		{
@@ -713,7 +693,7 @@ namespace gmx::world
 							vertex.base[1] = static_cast<float>(source.texture[1] - drawnFrom[1]);
 							vertex.lightmap[0] = static_cast<float>((chart.x + math::Dot(chart.axes[0], p) + chart.offsets[0]) / pageWidth);
 							vertex.lightmap[1] = static_cast<float>((chart.y + math::Dot(chart.axes[1], p) + chart.offsets[1]) / pageHeight);
-							vertex.specular = SpecularOf(source.blend);
+							vertex.specular = BlendSpecular(source.blend);
 							for (std::size_t axis = 0; axis < 3; ++axis)
 							{
 								batch.bounds.min[axis] = std::min(batch.bounds.min[axis], p[axis]);
@@ -780,6 +760,24 @@ namespace gmx::world
 			out.push_back(std::move(w));
 		}
 		return out;
+	}
+
+	std::uint32_t BlendSpecular(const std::array<std::uint8_t, 4>& blend)
+	{
+		double total = static_cast<double>(blend[0]) + blend[1] + blend[2] + blend[3];
+		if (total <= 0.0)
+			return 0;
+		// from the top: each layer covers its share of what the ones above leave
+		std::array<std::uint32_t, 4> over{};
+		double left = 1.0;
+		for (std::size_t k = 3; k >= 1; --k)
+		{
+			double share = blend[k] / total;
+			double amount = left > 1e-9 ? std::clamp(share / left, 0.0, 1.0) : 0.0;
+			over[k] = static_cast<std::uint32_t>(std::lround(amount * 255.0));
+			left -= share;
+		}
+		return (over[3] << 24) | (over[1] << 8) | over[2];
 	}
 
 	BspInsertMesh FarMeshOf(const BspInsertMesh& mesh, const std::vector<bool>& drawn, const std::string& material)

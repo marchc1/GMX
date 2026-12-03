@@ -84,6 +84,11 @@ namespace gmx::world
 		return Occupancy::Maybe;
 	}
 
+	std::optional<double> NoiseGenerator::SurfaceAt(double x, double y, int detail) const
+	{
+		return GridSurfaceAt(x, y, settings_.spacing, detail, [this](double px, double py) { return HeightAt(px, py); });
+	}
+
 	void NoiseGenerator::Generate(const ChunkRequest& request, std::span<const Stamp> stamps, const LayerReads&,
 		ChunkContent& content) const
 	{

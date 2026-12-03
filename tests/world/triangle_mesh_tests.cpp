@@ -336,6 +336,36 @@ namespace
 	}
 }
 
+TEST(GridGround, SurfaceIsTheMeshAtEachDetail)
+{
+	NoiseGenerator::Settings settings;
+	settings.material = "gm_construct/flatgrass";
+	settings.height = 1000.0;
+	settings.amplitude = 800.0;
+	settings.wavelength = 4096.0;
+	NoiseGenerator noise(settings);
+	for (int detail : {0, 2})
+	{
+		ChunkContent content;
+		noise.Generate(RequestFor({0, 0, 0}), {}, {}, content);
+		if (detail > 0)
+		{
+			content = {};
+			auto request = RequestFor({0, 0, 0});
+			request.detail = detail;
+			noise.Generate(request, {}, {}, content);
+		}
+		ASSERT_FALSE(content.mesh.triangles.empty());
+		for (const auto& triangle : content.mesh.triangles)
+		{
+			math::Vector3d middle{};
+			for (auto corner : triangle.vertices)
+				middle += content.mesh.vertices[corner].position / 3.0;
+			EXPECT_NEAR(*noise.SurfaceAt(middle.x, middle.y, detail), middle.z, 1e-6);
+		}
+	}
+}
+
 TEST(GridGround, LowGroundIsCutAlongItsHeight)
 {
 	ChunkContent content;

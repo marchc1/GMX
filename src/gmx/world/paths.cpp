@@ -47,11 +47,11 @@ namespace gmx::world
 		grid_ = FeatureGrid(std::vector<Feature>(grid_.All()), CellSize, widest * 0.5);
 	}
 
-	double PathsGenerator::GroundUnder(double x, double y) const
+	double PathsGenerator::GroundUnder(double x, double y, int detail) const
 	{
 		for (const auto* ground : ground_)
 		{
-			if (auto height = ground->GroundAt(x, y))
+			if (auto height = ground->SurfaceAt(x, y, detail))
 				return *height;
 		}
 		return 0.0;
@@ -59,7 +59,7 @@ namespace gmx::world
 
 	void PathsGenerator::AddBridge(TriangleMesh& mesh, const partition::Bounds& box, const std::vector<math::Vector3d>& along,
 		const std::vector<double>& distance, const std::vector<std::uint32_t>& left, const std::vector<std::uint32_t>& right,
-		std::uint32_t topMaterial) const
+		std::uint32_t topMaterial, int detail) const
 	{
 		auto material = settings_.bridgeMaterial.empty() ? topMaterial : mesh.Material(settings_.bridgeMaterial);
 		auto at = [&](std::uint32_t vertex) { return mesh.vertices[vertex].position; };
@@ -110,11 +110,11 @@ namespace gmx::world
 			forward = forward / length * (settings_.pierWidth * 0.5);
 			math::Vector3d across{-forward.y, forward.x, 0.0};
 			double top = middle.z - settings_.deck;
-			double ground = GroundUnder(middle.x, middle.y);
+			double ground = GroundUnder(middle.x, middle.y, detail);
 			// none shorter than they're wide
 			if (top - ground < settings_.pierWidth)
 				continue;
-			double bottom = ground - settings_.lift;
+			double bottom = ground - std::ldexp(settings_.lift, detail);
 			// counter-clockwise from above, each wall's outside on the right going round
 			std::array corners{middle - forward - across, middle + forward - across, middle + forward + across, middle - forward + across};
 			double run = 0.0;
@@ -177,8 +177,9 @@ namespace gmx::world
 			if (feature->points.size() < 2 || feature->style >= settings_.materials.size())
 				continue;
 			double width = feature->size;
-			if (request.detail > 0 && width < settings_.farWidth)
+			if (request.detail > 0 && width < std::ldexp(settings_.farWidth, request.detail - 1))
 				continue;
+			double lift = std::ldexp(settings_.lift, request.detail);
 			// points along the line, step apart or closer
 			std::vector<math::Vector3d> along;
 			std::vector<double> distance;
@@ -199,8 +200,8 @@ namespace gmx::world
 			along.push_back(feature->points.back());
 			distance.push_back(total);
 			bool bridge = feature->flags & Feature::Bridge;
-			double startZ = GroundUnder(along.front().x, along.front().y);
-			double endZ = GroundUnder(along.back().x, along.back().y);
+			double startZ = GroundUnder(along.front().x, along.front().y, request.detail);
+			double endZ = GroundUnder(along.back().x, along.back().y, request.detail);
 
 			auto material = mesh.Material(settings_.materials[feature->style]);
 			std::vector<std::uint32_t> left, right;
@@ -217,8 +218,8 @@ namespace gmx::world
 				{
 					math::Vector3d at{along[i].x + side.x * sign, along[i].y + side.y * sign, 0.0};
 					at.z = (bridge ? startZ + (endZ - startZ) * (total > 0.0 ? distance[i] / total : 0.0) + RiseAt(distance[i], total)
-								   : GroundUnder(at.x, at.y)) +
-						settings_.lift;
+								   : GroundUnder(at.x, at.y, request.detail)) +
+						lift;
 					MeshVertex vertex;
 					vertex.position = at;
 					vertex.texture[0] = settings_.u.At(at);
@@ -231,7 +232,7 @@ namespace gmx::world
 			for (std::size_t i = 0; i + 1 < along.size(); ++i)
 				AddQuad(mesh, box, {left[i], left[i + 1], right[i + 1], right[i]}, material);
 			if (bridge)
-				AddBridge(mesh, box, along, distance, left, right, material);
+				AddBridge(mesh, box, along, distance, left, right, material, request.detail);
 		}
 		// vertices no triangle kept
 		std::vector<std::uint32_t> renumber(mesh.vertices.size(), ~0u);
