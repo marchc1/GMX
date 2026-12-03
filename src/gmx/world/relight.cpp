@@ -722,6 +722,7 @@ namespace gmx::world
 				layout.texel = static_cast<std::size_t>(chart.y) * pageWidth + static_cast<std::size_t>(chart.x);
 				layout.pageWidth = pageWidth;
 				layout.displacement = true;
+				layout.mesh = true;
 				layout.axes = chart.axes;
 				layout.offsets = chart.offsets;
 				luxelCount_ += layout.luxels.size();
@@ -1212,13 +1213,67 @@ namespace gmx::world
 			};
 			if (grid.displacement)
 			{
+				// a mesh's buried luxels, as under a road laid over the ground, take their open neighbours' light: the
+				// texture filter would bleed their dark into what shows
+				auto count = static_cast<std::size_t>(grid.width) * static_cast<std::size_t>(grid.height);
+				std::vector<std::array<Vector3f, 4>> light(count);
+				std::vector<char> known(count, 0);
+				for (std::size_t k = 0; k < count; ++k)
+				{
+					auto at = grid.luxels[k];
+					if (at >= 0)
+					{
+						light[k] = lit[static_cast<std::size_t>(at)];
+						known[k] = !grid.mesh || !buried_[static_cast<std::size_t>(at)];
+					}
+				}
+				for (int pass = 0; pass < 8; ++pass)
+				{
+					auto before = known;
+					bool filled = false;
+					for (int y = 0; y < grid.height; ++y)
+					{
+						for (int x = 0; x < grid.width; ++x)
+						{
+							auto k = static_cast<std::size_t>(y) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(x);
+							if (before[k] || grid.luxels[k] < 0)
+								continue;
+							std::array<Vector3f, 4> sum{};
+							float weight = 0.0f;
+							for (int dy = -1; dy <= 1; ++dy)
+							{
+								for (int dx = -1; dx <= 1; ++dx)
+								{
+									int nx = x + dx, ny = y + dy;
+									if (nx < 0 || ny < 0 || nx >= grid.width || ny >= grid.height)
+										continue;
+									auto n = static_cast<std::size_t>(ny) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(nx);
+									if (!before[n])
+										continue;
+									for (std::size_t m = 0; m < 4; ++m)
+										sum[m] = Add(sum[m], light[n][m]);
+									weight += 1.0f;
+								}
+							}
+							if (weight > 0.0f)
+							{
+								for (std::size_t m = 0; m < 4; ++m)
+									light[k][m] = Scale(sum[m], 1.0f / weight);
+								known[k] = 1;
+								filled = true;
+							}
+						}
+					}
+					if (!filled)
+						break;
+				}
 				for (int y = 0; y < grid.height; ++y)
 				{
 					for (int x = 0; x < grid.width; ++x)
 					{
-						auto at = grid.luxels[static_cast<std::size_t>(y) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(x)];
-						if (at >= 0)
-							write(x, y, lit[static_cast<std::size_t>(at)]);
+						auto k = static_cast<std::size_t>(y) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(x);
+						if (grid.luxels[k] >= 0)
+							write(x, y, light[k]);
 					}
 				}
 				return;

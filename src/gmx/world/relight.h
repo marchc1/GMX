@@ -107,6 +107,8 @@ namespace gmx::world
 			bool bumped = false;
 			/// A displacement's or a mesh chart's: its luxels are written as they're lit, not gathered
 			bool displacement = false;
+			/// A mesh chart's. Its buried luxels take their open neighbours' light
+			bool mesh = false;
 			/// Luxel space: s = Dot(axes[0], p) + offsets[0], and the point at s, t is origin + s u + t v
 			std::array<math::Vector3d, 2> axes{};
 			std::array<double, 2> offsets{};
