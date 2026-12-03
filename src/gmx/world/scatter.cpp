@@ -3,9 +3,13 @@
 #include "gmx/world/keyvalue_text.h"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <format>
+#include <limits>
+#include <map>
 #include <numbers>
 
 namespace gmx::world
@@ -57,6 +61,81 @@ namespace gmx::world
 			}
 			return out;
 		}
+
+		bool SameName(std::string_view a, std::string_view b)
+		{
+			return std::ranges::equal(a, b, [](char x, char y) { return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y)); });
+		}
+
+		/// Seen from above
+		double DistanceToTriangle(double x, double y, const std::array<math::Vector3d, 3>& corners)
+		{
+			double nearest = std::numeric_limits<double>::max();
+			int sides = 0;
+			for (std::size_t k = 0; k < 3; ++k)
+			{
+				const auto& a = corners[k];
+				const auto& b = corners[(k + 1) % 3];
+				double ex = b.x - a.x, ey = b.y - a.y;
+				double cross = ex * (y - a.y) - ey * (x - a.x);
+				sides += cross > 0.0 ? 1 : cross < 0.0 ? -1 : 0;
+				double length = ex * ex + ey * ey;
+				double t = length > 0.0 ? std::clamp(((x - a.x) * ex + (y - a.y) * ey) / length, 0.0, 1.0) : 0.0;
+				nearest = std::min(nearest, std::hypot(x - (a.x + ex * t), y - (a.y + ey * t)));
+			}
+			// on the same side of all three edges
+			return std::abs(sides) == 3 ? 0.0 : nearest;
+		}
+
+		/// The avoided layers' triangles by square cells
+		class AvoidGrid
+		{
+		public:
+			static constexpr double Cell = 512.0;
+
+			void Add(const TriangleMesh& mesh)
+			{
+				for (const auto& triangle : mesh.triangles)
+				{
+					std::array corners{mesh.vertices[triangle.vertices[0]].position, mesh.vertices[triangle.vertices[1]].position,
+						mesh.vertices[triangle.vertices[2]].position};
+					auto index = triangles_.size();
+					triangles_.push_back(corners);
+					auto [minX, maxX] = std::minmax({corners[0].x, corners[1].x, corners[2].x});
+					auto [minY, maxY] = std::minmax({corners[0].y, corners[1].y, corners[2].y});
+					for (auto cy = CellOf(minY); cy <= CellOf(maxY); ++cy)
+					{
+						for (auto cx = CellOf(minX); cx <= CellOf(maxX); ++cx)
+							cells_[{cx, cy}].push_back(index);
+					}
+				}
+			}
+
+			bool Near(double x, double y, double clearance) const
+			{
+				for (auto cy = CellOf(y - clearance); cy <= CellOf(y + clearance); ++cy)
+				{
+					for (auto cx = CellOf(x - clearance); cx <= CellOf(x + clearance); ++cx)
+					{
+						auto found = cells_.find({cx, cy});
+						if (found == cells_.end())
+							continue;
+						for (auto index : found->second)
+						{
+							if (DistanceToTriangle(x, y, triangles_[index]) <= clearance)
+								return true;
+						}
+					}
+				}
+				return false;
+			}
+
+		private:
+			static std::int64_t CellOf(double at) { return static_cast<std::int64_t>(std::floor(at / Cell)); }
+
+			std::vector<std::array<math::Vector3d, 3>> triangles_;
+			std::map<std::pair<std::int64_t, std::int64_t>, std::vector<std::size_t>> cells_;
+		};
 	}
 
 	ScatterGenerator::ScatterGenerator(Settings settings, std::vector<std::string> reads, std::vector<const Generator*> readGenerators)
@@ -82,15 +161,30 @@ namespace gmx::world
 		if (request.detail > 0 || totalWeight_ <= 0.0)
 			return;
 		double flattest = std::cos(settings_.maxSlope * std::numbers::pi / 180.0);
+		auto avoided = [&](std::string_view layer) { return std::ranges::find(settings_.avoid, layer) != settings_.avoid.end(); };
+		AvoidGrid avoid;
+		for (const auto& layer : settings_.avoid)
+		{
+			if (const auto* layerContent = reads.Of(layer))
+				avoid.Add(layerContent->mesh);
+		}
 		for (std::size_t r = 0; r < reads_.size(); ++r)
 		{
 			const auto* ground = reads.Of(reads_[r]);
-			if (!ground)
+			if (!ground || avoided(reads_[r]))
 				continue;
 			const auto& mesh = ground->mesh;
+			std::vector<bool> allowed(mesh.materials.size(), settings_.materials.empty());
+			for (std::size_t m = 0; m < mesh.materials.size(); ++m)
+			{
+				for (const auto& name : settings_.materials)
+					allowed[m] = allowed[m] || SameName(name, mesh.materials[m]);
+			}
 			for (std::size_t t = 0; t < mesh.triangles.size(); ++t)
 			{
 				const auto& triangle = mesh.triangles[t];
+				if (triangle.material >= allowed.size() || !allowed[triangle.material])
+					continue;
 				const auto& a = mesh.vertices[triangle.vertices[0]].position;
 				const auto& b = mesh.vertices[triangle.vertices[1]].position;
 				const auto& c = mesh.vertices[triangle.vertices[2]].position;
@@ -134,7 +228,7 @@ namespace gmx::world
 						return stamp.kind == Stamp::Kind::Clear && at.x >= stamp.region.min.x && at.x <= stamp.region.max.x &&
 							at.y >= stamp.region.min.y && at.y <= stamp.region.max.y && at.z >= stamp.region.min.z && at.z <= stamp.region.max.z;
 					});
-					if (cleared)
+					if (cleared || (!settings_.avoid.empty() && avoid.Near(at.x, at.y, settings_.clearance)))
 						continue;
 					at.z -= settings_.sink * scale;
 					content.props.push_back({model->name, at, {0.0f, static_cast<float>(yaw), 0.0f}, static_cast<float>(scale), settings_.skin,
@@ -199,6 +293,20 @@ namespace gmx::world
 			auto [end, error] = std::from_chars(text->data(), text->data() + text->size(), made.seed);
 			if (error != std::errc{} || end != text->data() + text->size())
 				return std::unexpected(std::format("seed \"{}\" isn't a whole number from 0 to 2^64 - 1", *text));
+		}
+		for (auto material : Split(settings.Get("materials").value_or(""), ';'))
+			made.materials.emplace_back(material);
+		for (auto layer : Split(settings.Get("avoid").value_or(""), ' '))
+		{
+			if (std::ranges::find(reads, layer) == reads.end())
+				return std::unexpected(std::format("avoids \"{}\", which it doesn't read", layer));
+			made.avoid.emplace_back(layer);
+		}
+		if (auto clearance = settings.Number("clearance"))
+		{
+			if (!(*clearance >= 0.0))
+				return std::unexpected(std::format("clearance {} is negative", *clearance));
+			made.clearance = *clearance;
 		}
 		std::vector<std::string> names;
 		for (auto read : reads)

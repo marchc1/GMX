@@ -9,8 +9,9 @@
 namespace gmx::world
 {
 	/// "scatter": models stood as props on the meshes of the layers it reads, upright, at random places, turns and sizes.
-	/// Only on triangles no steeper than its slope, and none under other layers' clear stamps. The same props in a chunk
-	/// on every machine. Nothing at a coarser detail
+	/// Only on triangles no steeper than its slope and drawn with its materials, none under other layers' clear stamps and
+	/// none within clearance of the meshes of the layers it avoids. The same props in a chunk on every machine. Nothing at
+	/// a coarser detail
 	class ScatterGenerator final : public Generator
 	{
 	public:
@@ -37,6 +38,11 @@ namespace gmx::world
 			float fadeMin = -1.0f;
 			float fadeMax = 0.0f;
 			std::uint64_t seed = 0;
+			/// Only on these. Any without
+			std::vector<std::string> materials;
+			/// Of the layers it reads, those it keeps clearance from seen from above, rather than standing on
+			std::vector<std::string> avoid;
+			double clearance = 0.0;
 		};
 
 		ScatterGenerator(Settings settings, std::vector<std::string> reads, std::vector<const Generator*> readGenerators);
@@ -54,6 +60,7 @@ namespace gmx::world
 	};
 
 	/// models ("model.mdl" or "model.mdl:weight", separated by ;) and reads, and optionally density, maxslope, scale ("min
-	/// max"), sink, skin, fademindist, fademaxdist and seed
+	/// max"), sink, skin, fademindist, fademaxdist, seed, materials ("a;b"), avoid (layers it reads, separated by spaces) and
+	/// clearance
 	std::expected<std::unique_ptr<Generator>, std::string> MakeScatterGenerator(const KeyValues& settings, const GeneratorContext& context);
 }

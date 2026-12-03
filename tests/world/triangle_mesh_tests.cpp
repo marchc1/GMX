@@ -9,6 +9,7 @@
 #include "gmx/world/mesh_trace.h"
 #include "gmx/world/noise_ground.h"
 #include "gmx/world/relight.h"
+#include "gmx/world/scatter.h"
 #include "gmx/world/triangle_mesh.h"
 #include "gmx/world/world.h"
 
@@ -666,6 +667,42 @@ TEST(MeshTrace, TheTreeFindsWhatEveryTriangleWould)
 		}
 	}
 	EXPECT_GT(hits, 50);
+}
+
+TEST(Scatter, KeepsToItsMaterialsAndClearOfWhatItAvoids)
+{
+	// grass west of x = 6000, sand east of it, and a road along x = 4000 to 4200
+	auto strip = [](double from, double to, std::string_view material) {
+		TriangleMesh mesh;
+		auto drawn = mesh.Material(material);
+		for (auto [x, y] : {std::pair{from, 0.0}, std::pair{to, 0.0}, std::pair{to, 8192.0}, std::pair{from, 8192.0}})
+			mesh.vertices.push_back({{x, y, 0.0}, {x, y}});
+		mesh.triangles.push_back({{0, 2, 1}, drawn});
+		mesh.triangles.push_back({{0, 3, 2}, drawn});
+		return mesh;
+	};
+	ChunkContent ground, road;
+	ground.mesh = strip(0.0, 6000.0, "gm_construct/flatgrass");
+	Append(ground.mesh, strip(6000.0, 8192.0, "nature/sandfloor010a"));
+	road.mesh = strip(4000.0, 4200.0, "concrete/concretefloor001a");
+	ScatterGenerator::Settings settings;
+	settings.models = {{"models/a.mdl", 1.0}};
+	settings.density = 40.0;
+	settings.materials = {"GM_CONSTRUCT/FLATGRASS"};
+	settings.avoid = {"road"};
+	settings.clearance = 50.0;
+	ScatterGenerator scatter(settings, {"ground", "road"}, {});
+	LayerReads reads;
+	reads.Add("ground", &ground);
+	reads.Add("road", &road);
+	ChunkContent content;
+	scatter.Generate(RequestFor({0, 0, 0}), {}, reads, content);
+	EXPECT_GT(content.props.size(), 500u);
+	for (const auto& prop : content.props)
+	{
+		EXPECT_LT(prop.origin.x, 6000.0);
+		EXPECT_FALSE(prop.origin.x > 3950.0 && prop.origin.x < 4250.0) << prop.origin.x;
+	}
 }
 
 TEST(Scatter, PropsOnTheGroundItReads)
