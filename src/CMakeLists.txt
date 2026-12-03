@@ -115,6 +115,8 @@ add_library(gmx STATIC
 	gmx/client/static_props.cpp
 	gmx/world/mesh_trace.cpp
 	gmx/world/noise_ground.cpp
+	gmx/world/grid_ground.cpp
+	gmx/world/heightmap_ground.cpp
 	gmx/world/generator_registry.cpp
 	gmx/world/bsp_insert_catalog.cpp
 	gmx/world/bsp_insert_generators.cpp

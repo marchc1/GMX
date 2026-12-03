@@ -1,9 +1,12 @@
 #include "gmx/world/world.h"
 
+#include "gmx/world/pakfile.h"
+
 #include "gmxbsplib.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <cstring>
 #include <format>
@@ -14,6 +17,7 @@ namespace gmx::world
 	namespace
 	{
 		constexpr int BrushesLump = 18;
+		constexpr int PakfileLump = 40;
 		constexpr std::int32_t SurfSky2d = 0x2;
 		constexpr std::int32_t SurfSky = 0x4;
 
@@ -172,7 +176,23 @@ namespace gmx::world
 				{"map", BrushworkMapName(mapName)}, {"origin", "0 0 0"}, {"clear", "0"}};
 			blocks.insert(blocks.begin(), std::move(brushwork));
 		}
-		auto layers = LayersOf(blocks, GeneratorContext{bspInserts}, registry);
+		// the pakfile is read the first time a layer asks for a file in it
+		std::optional<Pakfile> pakfile;
+		GeneratorContext context{bspInserts};
+		context.mapFile = [&](std::string_view name) -> std::optional<std::vector<std::uint8_t>> {
+			if (!pakfile)
+				pakfile = ReadPakfile(map.stock[PakfileLump].data).value_or(Pakfile{});
+			std::string wanted(name);
+			std::ranges::replace(wanted, '\\', '/');
+			std::ranges::transform(wanted, wanted.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			for (const auto& entry : pakfile->entries)
+			{
+				if (entry.name == wanted)
+					return entry.data;
+			}
+			return std::nullopt;
+		};
+		auto layers = LayersOf(blocks, context, registry);
 		if (!layers)
 			return std::unexpected(layers.error());
 		world->layers = std::move(*layers);

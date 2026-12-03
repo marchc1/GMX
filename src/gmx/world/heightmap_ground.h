@@ -1,0 +1,72 @@
+#pragma once
+
+#include "gmx/world/generator_registry.h"
+#include "gmx/world/ground.h"
+#include "gmx/world/noise_ground.h"
+
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+// A heightmap file: "GMXH", version 1, the samples across and up (uint32 each), the units between samples, the world
+// x and y of the first sample and the units a stored step is (doubles), then int16 heights, rows from south to north,
+// each from west to east. Little endian
+
+namespace gmx::world
+{
+	struct Heightmap
+	{
+		std::uint32_t columns = 0;
+		std::uint32_t rows = 0;
+		double spacing = 1.0;
+		double originX = 0.0;
+		double originY = 0.0;
+		double scale = 1.0;
+		std::vector<std::int16_t> heights;
+
+		/// Between the samples around a point, the edge's past them
+		double At(double x, double y) const;
+	};
+
+	std::expected<Heightmap, std::string> ParseHeightmap(std::span<const std::uint8_t> bytes);
+
+	/// "heightmap": ground from a heightmap the map ships in its pakfile, a triangle mesh over a square grid as "noise"
+	/// makes, with fractal noise added for the detail between the heightmap's samples
+	class HeightmapGenerator final : public Generator
+	{
+	public:
+		struct Settings
+		{
+			/// Between grid points at full detail
+			double spacing = 256.0;
+			std::string material;
+			TextureAxis u;
+			TextureAxis v{{0.0, -1.0, 0.0}};
+			/// The added noise, its height the ground's offset. None without
+			std::optional<NoiseGenerator::Settings> detail;
+		};
+
+		HeightmapGenerator(Settings settings, Heightmap heightmap);
+
+		Occupancy OccupancyIn(const partition::Bounds& region) const override;
+		void Generate(const ChunkRequest& request, std::span<const Stamp> stamps, const LayerReads& reads,
+			ChunkContent& content) const override;
+
+		/// Without stamps
+		double HeightAt(double x, double y) const;
+
+	private:
+		Settings settings_;
+		Heightmap heightmap_;
+		std::optional<NoiseGenerator> detail_;
+		double lowest_ = 0.0;
+		double highest_ = 0.0;
+	};
+
+	/// file (in the map's pakfile) and material, and optionally spacing, uaxis, vaxis, and detail noise: detailamplitude,
+	/// detailwavelength, detailoctaves, detailseed
+	std::expected<std::unique_ptr<Generator>, std::string> MakeHeightmapGenerator(const KeyValues& settings, const GeneratorContext& context);
+}

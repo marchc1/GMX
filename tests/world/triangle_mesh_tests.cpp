@@ -1,6 +1,8 @@
 #include "gmx/world/bsp_insert_mesh.h"
 #include "gmx/world/chunk_compiler.h"
 #include "gmx/world/chunks.h"
+#include "gmx/world/generator_registry.h"
+#include "gmx/world/heightmap_ground.h"
 #include "gmx/world/mesh_trace.h"
 #include "gmx/world/noise_ground.h"
 #include "gmx/world/relight.h"
@@ -12,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cstring>
 #include <map>
 #include <set>
 #include <tuple>
@@ -135,6 +138,68 @@ TEST(NoiseGround, EveryCellOnceAndChunksShareTheirEdges)
 	EXPECT_EQ(triangles, 64u * 64u * 2u);
 	EXPECT_TRUE(heightAt.contains({8192.0, 0.0}));
 	EXPECT_EQ((heightAt[{8192.0, 4096.0}]), hills.HeightAt(8192.0, 4096.0));
+}
+
+namespace
+{
+	/// 3 samples across and 2 up, 4096 apart from (-4096, 0), each stored step 2 units
+	std::vector<std::uint8_t> SmallHeightmap()
+	{
+		std::vector<std::uint8_t> bytes(48);
+		auto put = [&](std::size_t at, const auto& value) { std::memcpy(bytes.data() + at, &value, sizeof(value)); };
+		put(0, std::uint32_t{0x48584d47});
+		put(4, std::uint32_t{1});
+		put(8, std::uint32_t{3});
+		put(12, std::uint32_t{2});
+		put(16, 4096.0);
+		put(24, -4096.0);
+		put(32, 0.0);
+		put(40, 2.0);
+		for (std::int16_t h : {std::int16_t{0}, std::int16_t{10}, std::int16_t{20}, std::int16_t{30}, std::int16_t{40}, std::int16_t{50}})
+		{
+			bytes.resize(bytes.size() + 2);
+			std::memcpy(bytes.data() + bytes.size() - 2, &h, 2);
+		}
+		return bytes;
+	}
+}
+
+TEST(HeightmapGround, SamplesBetweenItsPoints)
+{
+	auto map = ParseHeightmap(SmallHeightmap());
+	ASSERT_TRUE(map) << map.error();
+	EXPECT_EQ(map->At(-4096.0, 0.0), 0.0);
+	EXPECT_EQ(map->At(4096.0, 4096.0), 100.0);
+	EXPECT_EQ(map->At(-2048.0, 2048.0), 40.0);
+	// past the edge it's the edge
+	EXPECT_EQ(map->At(-100000.0, 100000.0), 60.0);
+
+	auto bytes = SmallHeightmap();
+	bytes.pop_back();
+	EXPECT_FALSE(ParseHeightmap(bytes));
+}
+
+TEST(HeightmapGround, GroundFromTheMapsFile)
+{
+	KeyValues settings;
+	settings.pairs = {{"file", "maps/test/heights.gmxh"}, {"material", "gm_construct/flatgrass"}, {"spacing", "512"}};
+	GeneratorContext context;
+	context.mapFile = [](std::string_view name) -> std::optional<std::vector<std::uint8_t>> {
+		if (name == "maps/test/heights.gmxh")
+			return SmallHeightmap();
+		return std::nullopt;
+	};
+	auto made = BuiltInGenerators().Make("heightmap", settings, context);
+	ASSERT_TRUE(made) << made.error();
+	auto map = ParseHeightmap(SmallHeightmap());
+	ChunkContent content;
+	(*made)->Generate(RequestFor({0, 0, 0}), {}, {}, content);
+	ASSERT_FALSE(content.mesh.vertices.empty());
+	for (const auto& vertex : content.mesh.vertices)
+		EXPECT_DOUBLE_EQ(vertex.position.z, map->At(vertex.position.x, vertex.position.y));
+
+	settings.pairs[0].second = "maps/test/missing.gmxh";
+	EXPECT_FALSE(BuiltInGenerators().Make("heightmap", settings, context));
 }
 
 TEST(NoiseGround, CoarserDetailHasFewerTriangles)

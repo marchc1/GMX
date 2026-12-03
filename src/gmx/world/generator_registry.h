@@ -3,10 +3,12 @@
 #include "gmx/world/generator.h"
 #include "gmx/world/keyvalue_text.h"
 
+#include <cstdint>
 #include <expected>
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -29,6 +31,8 @@ namespace gmx::world
 		const BspInsertCatalog* bspInserts = nullptr;
 		/// Of the layers it reads, in order
 		std::vector<const Generator*> reads;
+		/// A file in the map's pakfile, by its name there. Unset where there's no map
+		std::function<std::optional<std::vector<std::uint8_t>>(std::string_view name)> mapFile;
 	};
 
 	using GeneratorFactory =
@@ -51,6 +55,6 @@ namespace gmx::world
 
 	void AddBuiltInGenerators(GeneratorRegistry& registry);
 
-	/// flat, noise, scatter, island and island_grid
+	/// flat, noise, heightmap, scatter, island and island_grid
 	const GeneratorRegistry& BuiltInGenerators();
 }
