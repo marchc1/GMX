@@ -542,6 +542,19 @@ TEST(Features, FootprintsPickTheirWallsAndLineUpStoreys)
 		}
 	}
 	EXPECT_EQ(walls.size(), 2u);
+
+	// further out, the far ones
+	auto far = MadeOn("footprints",
+		{{"walls", "plaster/plasterwall003a"}, {"roof", "concrete/concretefloor008a"}, {"farwalls", "dev/dev_measurewall01a"},
+			{"farroof", "dev/dev_measuregeneric01"}, {"fararea", "1"}},
+		file.bytes, ground);
+	ASSERT_TRUE(far);
+	auto request = RequestFor({0, 0, 0});
+	request.detail = 1;
+	ChunkContent distant;
+	far->Generate(request, {}, {}, distant);
+	ASSERT_FALSE(distant.mesh.triangles.empty());
+	EXPECT_EQ(distant.mesh.materials, (std::vector<std::string>{"dev/dev_measurewall01a", "dev/dev_measuregeneric01"}));
 }
 
 TEST(Features, FootprintsStandOnTheGround)

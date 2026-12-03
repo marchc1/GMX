@@ -130,7 +130,8 @@ namespace gmx::world
 				continue;
 
 			// walls, clockwise seen from outside
-			const auto& choices = settings_.walls[feature->style % settings_.walls.size()];
+			const auto& walls = request.detail > 0 && !settings_.farWalls.empty() ? settings_.farWalls : settings_.walls;
+			const auto& choices = walls[feature->style % walls.size()];
 			// the same pick on every machine
 			auto pick = std::bit_cast<std::uint64_t>(outline[0].x) * 0x9e3779b97f4a7c15ull ^ std::bit_cast<std::uint64_t>(outline[0].y);
 			pick ^= pick >> 29;
@@ -160,7 +161,7 @@ namespace gmx::world
 				run += length;
 			}
 			// the roof
-			auto roof = mesh.Material(settings_.roof);
+			auto roof = mesh.Material(request.detail > 0 && !settings_.farRoof.empty() ? settings_.farRoof : settings_.roof);
 			auto first = static_cast<std::uint32_t>(mesh.vertices.size());
 			for (const auto& point : outline)
 			{
@@ -180,21 +181,28 @@ namespace gmx::world
 	std::expected<std::unique_ptr<Generator>, std::string> MakeFootprintsGenerator(const KeyValues& settings, const GeneratorContext& context)
 	{
 		FootprintsGenerator::Settings made;
-		for (const auto& style : SplitList(settings.Get("walls").value_or("")))
-		{
-			std::vector<std::string> choices;
-			for (auto at = style.begin(); at != style.end();)
+		auto byStyle = [](std::string_view text) {
+			std::vector<std::vector<std::string>> out;
+			for (const auto& style : SplitList(text))
 			{
-				auto comma = std::find(at, style.end(), ',');
-				std::string choice(at, comma);
-				std::erase(choice, ' ');
-				if (!choice.empty())
-					choices.push_back(std::move(choice));
-				at = comma == style.end() ? comma : comma + 1;
+				std::vector<std::string> choices;
+				for (auto at = style.begin(); at != style.end();)
+				{
+					auto comma = std::find(at, style.end(), ',');
+					std::string choice(at, comma);
+					std::erase(choice, ' ');
+					if (!choice.empty())
+						choices.push_back(std::move(choice));
+					at = comma == style.end() ? comma : comma + 1;
+				}
+				if (!choices.empty())
+					out.push_back(std::move(choices));
 			}
-			if (!choices.empty())
-				made.walls.push_back(std::move(choices));
-		}
+			return out;
+		};
+		made.walls = byStyle(settings.Get("walls").value_or(""));
+		made.farWalls = byStyle(settings.Get("farwalls").value_or(""));
+		made.farRoof = std::string(settings.Get("farroof").value_or(""));
 		if (made.walls.empty())
 			return std::unexpected("needs walls");
 		made.roof = std::string(settings.Get("roof").value_or(""));

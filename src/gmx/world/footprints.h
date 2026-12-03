@@ -23,6 +23,9 @@ namespace gmx::world
 			/// By style, each one or more to pick from
 			std::vector<std::vector<std::string>> walls;
 			std::string roof;
+			/// Instead past full detail, where the walls' and roof's own would be too fine to see. The same without
+			std::vector<std::vector<std::string>> farWalls;
+			std::string farRoof;
 			/// Into the ground
 			double sink = 16.0;
 			double farArea = 1.0e6;
@@ -44,7 +47,7 @@ namespace gmx::world
 	};
 
 	/// file (a features file in the map's pakfile), walls ("a;b,c;d", by style, commas between a style's choices), roof
-	/// and reads, and optionally sink and fararea
+	/// and reads, and optionally sink, fararea, farwalls (as walls) and farroof
 	std::expected<std::unique_ptr<Generator>, std::string> MakeFootprintsGenerator(const KeyValues& settings, const GeneratorContext& context);
 
 	/// An outline cut into triangles, each three indices into it, clockwise seen from above. Ear clipping
