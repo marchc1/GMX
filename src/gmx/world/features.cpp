@@ -132,4 +132,32 @@ namespace gmx::world
 		}
 		return out;
 	}
+
+	bool FeatureGrid::Any(double minX, double minY, double maxX, double maxY) const
+	{
+		auto touches = [&](const Feature& f) {
+			return f.max.x + margin_ >= minX && f.min.x - margin_ <= maxX && f.max.y + margin_ >= minY && f.min.y - margin_ <= maxY;
+		};
+		auto fromX = std::max(static_cast<std::int64_t>(std::floor(minX / cellSize_)), lowX_);
+		auto toX = std::min(static_cast<std::int64_t>(std::floor(maxX / cellSize_)), highX_);
+		auto fromY = std::max(static_cast<std::int64_t>(std::floor(minY / cellSize_)), lowY_);
+		auto toY = std::min(static_cast<std::int64_t>(std::floor(maxY / cellSize_)), highY_);
+		if (fromX > toX || fromY > toY)
+			return false;
+		if ((toX - fromX + 1) * (toY - fromY + 1) > static_cast<std::int64_t>(cells_.size()))
+			return std::ranges::any_of(features_, touches);
+		for (auto x = fromX; x <= toX; ++x)
+		{
+			for (auto y = fromY; y <= toY; ++y)
+			{
+				auto key = CellKey(x, y);
+				for (auto it = std::ranges::lower_bound(cells_, std::pair{key, 0u}); it != cells_.end() && it->first == key; ++it)
+				{
+					if (touches(features_[it->second]))
+						return true;
+				}
+			}
+		}
+		return false;
+	}
 }

@@ -88,7 +88,7 @@ namespace gmx::world
 
 	Occupancy FootprintsGenerator::OccupancyIn(const partition::Bounds& region) const
 	{
-		if (grid_.Near(region.min.x, region.min.y, region.max.x, region.max.y).empty())
+		if (!grid_.Any(region.min.x, region.min.y, region.max.x, region.max.y))
 			return Occupancy::Empty;
 		auto grown = region;
 		grown.min.z -= settings_.sink;

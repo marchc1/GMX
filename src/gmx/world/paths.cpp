@@ -44,7 +44,13 @@ namespace gmx::world
 		double widest = 0.0;
 		for (const auto& feature : grid_.All())
 			widest = std::max(widest, static_cast<double>(feature.size));
-		grid_ = FeatureGrid(std::vector<Feature>(grid_.All()), CellSize, widest * 0.5);
+		margin_ = widest * 0.5;
+		grid_ = FeatureGrid(std::vector<Feature>(grid_.All()), CellSize, margin_);
+		for (const auto& feature : grid_.All())
+		{
+			if ((feature.flags & Feature::Bridge) && feature.points.size() >= 2)
+				bridges_.push_back(&feature);
+		}
 	}
 
 	double PathsGenerator::GroundUnder(double x, double y, int detail) const
@@ -143,13 +149,13 @@ namespace gmx::world
 
 	Occupancy PathsGenerator::OccupancyIn(const partition::Bounds& region) const
 	{
-		auto near = grid_.Near(region.min.x, region.min.y, region.max.x, region.max.y);
-		if (near.empty())
+		if (!grid_.Any(region.min.x, region.min.y, region.max.x, region.max.y))
 			return Occupancy::Empty;
 		// a bridge can be over ground in another chunk
-		for (const auto* feature : near)
+		for (const auto* feature : bridges_)
 		{
-			if (!(feature->flags & Feature::Bridge) || feature->points.size() < 2)
+			if (feature->max.x + margin_ < region.min.x || feature->min.x - margin_ > region.max.x || feature->max.y + margin_ < region.min.y ||
+				feature->min.y - margin_ > region.max.y)
 				continue;
 			double a = GroundUnder(feature->points.front().x, feature->points.front().y);
 			double b = GroundUnder(feature->points.back().x, feature->points.back().y);

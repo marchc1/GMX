@@ -55,6 +55,10 @@ namespace gmx::world
 
 		Settings settings_;
 		FeatureGrid grid_;
+		/// In grid_
+		std::vector<const Feature*> bridges_;
+		/// Half the widest path
+		double margin_ = 0.0;
 		std::vector<const Generator*> ground_;
 	};
 

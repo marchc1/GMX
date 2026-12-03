@@ -48,6 +48,9 @@ namespace gmx::world
 		/// Each feature whose bounds, grown by the margin, touch x and y's range, once
 		std::vector<const Feature*> Near(double minX, double minY, double maxX, double maxY) const;
 
+		/// Whether Near would find any
+		bool Any(double minX, double minY, double maxX, double maxY) const;
+
 		const std::vector<Feature>& All() const { return features_; }
 
 	private:
