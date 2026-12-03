@@ -8,11 +8,12 @@
 
 namespace gmx::world
 {
-	/// "scatter": models stood as props on the meshes of the layers it reads, upright, at random places, turns and sizes.
-	/// Only on triangles no steeper than its slope and drawn with its materials, where a four-way blend's texture has at
-	/// least its share when it asks for one, none under other layers' clear stamps and
-	/// none within clearance of the meshes of the layers it avoids. The same props in a chunk on every machine. Nothing at
-	/// a coarser detail
+	/// "scatter": models stood as props on the meshes of the layers it reads, upright, at random turns and sizes: a place
+	/// somewhere in each square of a grid set by the density. Only on triangles no steeper than its slope and drawn with its
+	/// materials, where a four-way blend's texture has at least its share when it asks for one, none under other layers'
+	/// clear stamps and none within clearance of the meshes of the layers it avoids. The same props in a chunk on every
+	/// machine. Up to its far detail, a coarser detail keeps a quarter of the next finer one's places, on its own ground,
+	/// never fading
 	class ScatterGenerator final : public Generator
 	{
 	public:
@@ -47,6 +48,8 @@ namespace gmx::world
 			/// Of the layers it reads, those it keeps clearance from seen from above, rather than standing on
 			std::vector<std::string> avoid;
 			double clearance = 0.0;
+			/// The coarsest detail it places at
+			int farDetail = 0;
 		};
 
 		ScatterGenerator(Settings settings, std::vector<std::string> reads, std::vector<const Generator*> readGenerators);
@@ -65,6 +68,6 @@ namespace gmx::world
 
 	/// models ("model.mdl" or "model.mdl:weight", separated by ;) and reads, and optionally density, maxslope, scale ("min
 	/// max"), sink, skin, fademindist, fademaxdist, seed, materials ("a;b"), onblend ("texture share", texture 1 to 4,
-	/// share 0 to 1), avoid (layers it reads, separated by spaces) and clearance
+	/// share 0 to 1), avoid (layers it reads, separated by spaces), clearance and fardetail
 	std::expected<std::unique_ptr<Generator>, std::string> MakeScatterGenerator(const KeyValues& settings, const GeneratorContext& context);
 }

@@ -11,6 +11,8 @@
 #include <limits>
 #include <map>
 #include <numbers>
+#include <optional>
+#include <bit>
 
 namespace gmx::world
 {
@@ -136,6 +138,68 @@ namespace gmx::world
 			std::vector<std::array<math::Vector3d, 3>> triangles_;
 			std::map<std::pair<std::int64_t, std::int64_t>, std::vector<std::size_t>> cells_;
 		};
+
+		/// A mesh's triangles by square cells, to find the one under a point
+		class TriangleFinder
+		{
+		public:
+			static constexpr double Cell = 512.0;
+
+			struct Found
+			{
+				std::size_t triangle = 0;
+				/// The point is a + (b - a) u + (c - a) v
+				double u = 0.0;
+				double v = 0.0;
+			};
+
+			explicit TriangleFinder(const TriangleMesh& mesh) : mesh_(mesh)
+			{
+				for (std::size_t t = 0; t < mesh.triangles.size(); ++t)
+				{
+					const auto& corners = mesh.triangles[t].vertices;
+					const auto& a = mesh.vertices[corners[0]].position;
+					const auto& b = mesh.vertices[corners[1]].position;
+					const auto& c = mesh.vertices[corners[2]].position;
+					auto [minX, maxX] = std::minmax({a.x, b.x, c.x});
+					auto [minY, maxY] = std::minmax({a.y, b.y, c.y});
+					for (auto cy = CellOf(minY); cy <= CellOf(maxY); ++cy)
+					{
+						for (auto cx = CellOf(minX); cx <= CellOf(maxX); ++cx)
+							cells_[{cx, cy}].push_back(t);
+					}
+				}
+			}
+
+			std::optional<Found> At(double x, double y) const
+			{
+				auto found = cells_.find({CellOf(x), CellOf(y)});
+				if (found == cells_.end())
+					return std::nullopt;
+				for (auto t : found->second)
+				{
+					const auto& corners = mesh_.triangles[t].vertices;
+					const auto& a = mesh_.vertices[corners[0]].position;
+					const auto& b = mesh_.vertices[corners[1]].position;
+					const auto& c = mesh_.vertices[corners[2]].position;
+					double e1x = b.x - a.x, e1y = b.y - a.y, e2x = c.x - a.x, e2y = c.y - a.y;
+					double det = e1x * e2y - e2x * e1y;
+					if (det == 0.0)
+						continue;
+					double u = ((x - a.x) * e2y - e2x * (y - a.y)) / det;
+					double v = (e1x * (y - a.y) - (x - a.x) * e1y) / det;
+					if (u >= 0.0 && v >= 0.0 && u + v <= 1.0)
+						return Found{t, u, v};
+				}
+				return std::nullopt;
+			}
+
+		private:
+			static std::int64_t CellOf(double at) { return static_cast<std::int64_t>(std::floor(at / Cell)); }
+
+			const TriangleMesh& mesh_;
+			std::map<std::pair<std::int64_t, std::int64_t>, std::vector<std::size_t>> cells_;
+		};
 	}
 
 	ScatterGenerator::ScatterGenerator(Settings settings, std::vector<std::string> reads, std::vector<const Generator*> readGenerators)
@@ -158,7 +222,8 @@ namespace gmx::world
 	void ScatterGenerator::Generate(const ChunkRequest& request, std::span<const Stamp> stamps, const LayerReads& reads,
 		ChunkContent& content) const
 	{
-		if (request.detail > 0 || totalWeight_ <= 0.0)
+		int detail = request.detail;
+		if (detail > settings_.farDetail || totalWeight_ <= 0.0 || !(settings_.density > 0.0))
 			return;
 		double flattest = std::cos(settings_.maxSlope * std::numbers::pi / 180.0);
 		auto avoided = [&](std::string_view layer) { return std::ranges::find(settings_.avoid, layer) != settings_.avoid.end(); };
@@ -168,6 +233,20 @@ namespace gmx::world
 			if (const auto* layerContent = reads.Of(layer))
 				avoid.Add(layerContent->mesh);
 		}
+		const auto& box = request.bounds;
+		// a place a square this big, somewhere in it, with its own turn, size and model. A coarser detail keeps one place a
+		// block of 2^detail squares, one the next finer detail keeps too
+		double spacing = 1000.0 / std::sqrt(settings_.density);
+		double blockSize = std::ldexp(spacing, detail);
+		auto chosen = [&](std::int64_t i, std::int64_t j) {
+			for (int level = detail; level > 0; --level)
+			{
+				auto pick = Mix(Mix(settings_.seed, std::bit_cast<std::uint64_t>(i)), Mix(std::bit_cast<std::uint64_t>(j), static_cast<std::uint64_t>(level))) & 3;
+				i = i * 2 + static_cast<std::int64_t>(pick & 1);
+				j = j * 2 + static_cast<std::int64_t>(pick >> 1);
+			}
+			return std::pair{i, j};
+		};
 		for (std::size_t r = 0; r < reads_.size(); ++r)
 		{
 			const auto* ground = reads.Of(reads_[r]);
@@ -180,37 +259,30 @@ namespace gmx::world
 				for (const auto& name : settings_.materials)
 					allowed[m] = allowed[m] || SameName(name, mesh.materials[m]);
 			}
-			for (std::size_t t = 0; t < mesh.triangles.size(); ++t)
+			TriangleFinder finder(mesh);
+			for (auto bx = static_cast<std::int64_t>(std::floor(box.min.x / blockSize)); bx <= static_cast<std::int64_t>(std::floor(box.max.x / blockSize)); ++bx)
 			{
-				const auto& triangle = mesh.triangles[t];
-				if (triangle.material >= allowed.size() || !allowed[triangle.material])
-					continue;
-				const auto& a = mesh.vertices[triangle.vertices[0]].position;
-				const auto& b = mesh.vertices[triangle.vertices[1]].position;
-				const auto& c = mesh.vertices[triangle.vertices[2]].position;
-				auto normal = TriangleNormal(mesh, triangle);
-				if (normal.z < flattest)
-					continue;
-				double area = math::Length(math::Cross(b - a, c - a)) * 0.5;
-				// seeded by the triangle's first corner: the same props whichever chunk asks
-				auto key = Mix(Mix(settings_.seed, std::bit_cast<std::uint64_t>(a.x)), Mix(std::bit_cast<std::uint64_t>(a.y),
-					std::bit_cast<std::uint64_t>(a.z) + r));
-				Random random(key);
-				double expected = area * settings_.density / 1.0e6;
-				auto count = static_cast<int>(expected);
-				if (random.Unit() < expected - count)
-					++count;
-				for (int i = 0; i < count; ++i)
+				for (auto by = static_cast<std::int64_t>(std::floor(box.min.y / blockSize)); by <= static_cast<std::int64_t>(std::floor(box.max.y / blockSize)); ++by)
 				{
-					// uniform in the triangle
-					double u = random.Unit();
-					double v = random.Unit();
-					if (u + v > 1.0)
-					{
-						u = 1.0 - u;
-						v = 1.0 - v;
-					}
+					auto [i, j] = chosen(bx, by);
+					Random random(Mix(Mix(settings_.seed, std::bit_cast<std::uint64_t>(i)), Mix(std::bit_cast<std::uint64_t>(j), r)));
+					double x = (static_cast<double>(i) + random.Unit()) * spacing;
+					double y = (static_cast<double>(j) + random.Unit()) * spacing;
+					if (x < box.min.x || x >= box.max.x || y < box.min.y || y >= box.max.y)
+						continue;
+					auto found = finder.At(x, y);
+					if (!found)
+						continue;
+					const auto& triangle = mesh.triangles[found->triangle];
+					if (triangle.material >= allowed.size() || !allowed[triangle.material] || TriangleNormal(mesh, triangle).z < flattest)
+						continue;
+					double u = found->u, v = found->v;
+					const auto& a = mesh.vertices[triangle.vertices[0]].position;
+					const auto& b = mesh.vertices[triangle.vertices[1]].position;
+					const auto& c = mesh.vertices[triangle.vertices[2]].position;
 					auto at = a + (b - a) * u + (c - a) * v;
+					if (at.z < box.min.z || at.z >= box.max.z)
+						continue;
 					if (settings_.blendTexture > 0)
 					{
 						auto k = static_cast<std::size_t>(settings_.blendTexture - 1);
@@ -243,8 +315,9 @@ namespace gmx::world
 					if (cleared || (!settings_.avoid.empty() && avoid.Near(at.x, at.y, settings_.clearance)))
 						continue;
 					at.z -= settings_.sink * scale;
+					// far away they never fade
 					content.props.push_back({model->name, at, {0.0f, static_cast<float>(yaw), 0.0f}, static_cast<float>(scale), settings_.skin,
-						settings_.fadeMin, settings_.fadeMax});
+						detail == 0 ? settings_.fadeMin : -1.0f, detail == 0 ? settings_.fadeMax : 0.0f});
 				}
 			}
 		}
@@ -328,6 +401,12 @@ namespace gmx::world
 			if (!(*clearance >= 0.0))
 				return std::unexpected(std::format("clearance {} is negative", *clearance));
 			made.clearance = *clearance;
+		}
+		if (auto farDetail = settings.Number("fardetail"))
+		{
+			if (!(*farDetail >= 0.0 && *farDetail <= 16.0))
+				return std::unexpected(std::format("fardetail {} isn't 0 to 16", *farDetail));
+			made.farDetail = static_cast<int>(*farDetail);
 		}
 		std::vector<std::string> names;
 		for (auto read : reads)

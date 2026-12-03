@@ -941,3 +941,52 @@ TEST(Scatter, PropsOnTheGroundItReads)
 	auto without = SurroundingsOf(**world, key, ChunkBounds(key, 8192.0).min, 0);
 	EXPECT_TRUE(without.triangles.empty());
 }
+
+TEST(Scatter, FarDetailsKeepSomeOfTheNearPlaces)
+{
+	// flat, so every detail's ground is the same
+	TriangleMesh mesh;
+	auto material = mesh.Material("gm_construct/flatgrass");
+	for (auto [x, y] : {std::pair{0.0, 0.0}, std::pair{32768.0, 0.0}, std::pair{32768.0, 32768.0}, std::pair{0.0, 32768.0}})
+		mesh.vertices.push_back({{x, y, 100.0}, {x, y}});
+	mesh.triangles.push_back({{0, 2, 1}, material});
+	mesh.triangles.push_back({{0, 3, 2}, material});
+	ChunkContent ground;
+	ground.mesh = mesh;
+	ScatterGenerator::Settings settings;
+	settings.models = {{"models/a.mdl", 1.0}, {"models/b.mdl", 1.0}};
+	settings.density = 2.0;
+	settings.minScale = 0.5;
+	settings.maxScale = 2.0;
+	settings.fadeMin = 1000.0f;
+	settings.fadeMax = 2000.0f;
+	settings.farDetail = 2;
+	ScatterGenerator scatter(settings, {"ground"}, {});
+	LayerReads reads;
+	reads.Add("ground", &ground);
+	auto placed = [&](int detail) {
+		ChunkRequest request;
+		request.detail = detail;
+		request.bounds = {{0.0, 0.0, 0.0}, {32768.0, 32768.0, 32768.0}};
+		ChunkContent content;
+		scatter.Generate(request, {}, reads, content);
+		return content.props;
+	};
+	auto same = [](const Prop& a, const Prop& b) {
+		return a.model == b.model && a.origin.x == b.origin.x && a.origin.y == b.origin.y && a.angles.y == b.angles.y && a.scale == b.scale;
+	};
+	std::vector<std::vector<Prop>> byDetail{placed(0), placed(1), placed(2)};
+	EXPECT_TRUE(placed(3).empty());
+	for (int detail = 1; detail <= 2; ++detail)
+	{
+		const auto& finer = byDetail[static_cast<std::size_t>(detail - 1)];
+		const auto& coarser = byDetail[static_cast<std::size_t>(detail)];
+		EXPECT_NEAR(static_cast<double>(coarser.size()), finer.size() / 4.0, finer.size() / 16.0) << detail;
+		for (const auto& prop : coarser)
+		{
+			EXPECT_TRUE(std::ranges::any_of(finer, [&](const Prop& near) { return same(prop, near); })) << detail;
+			EXPECT_EQ(prop.fadeMax, 0.0f);
+		}
+	}
+	EXPECT_EQ(byDetail[0].front().fadeMax, 2000.0f);
+}
