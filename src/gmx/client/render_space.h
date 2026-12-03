@@ -28,6 +28,9 @@ namespace gmx::client
 	/// column vectors. Nullopt until the binary is set
 	std::optional<std::array<float, 16>> CurrentViewProjection();
 
+	/// The current render context's projection, row major for column vectors. Nullopt until the binary is set
+	std::optional<std::array<float, 16>> CurrentProjection();
+
 	/// Where the current view's eye is, from its view matrix
 	std::optional<std::array<float, 3>> CurrentEye();
 

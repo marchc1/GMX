@@ -90,6 +90,15 @@ namespace gmx::client
 		return out;
 	}
 
+	std::optional<std::array<float, 16>> CurrentProjection()
+	{
+		return WithContext([](void* context) {
+			Matrix out{};
+			Virtual<GetMatrixFn>(context, binary_->getMatrixSlot)(context, MaterialProjection, &out);
+			return out;
+		});
+	}
+
 	std::optional<std::array<float, 3>> CurrentEye()
 	{
 		auto view = WithContext([](void* context) {

@@ -1,6 +1,7 @@
 #include "gmx/client/bsp_insert_renderer.h"
 
 #include "gmx/client/game_files.h"
+#include "gmx/client/render_space.h"
 #include "gmx/client/static_props.h"
 
 #include "gmx/engine/chunk_streaming.h"
@@ -65,12 +66,15 @@ namespace gmx::client
 		constexpr int EndRenderSlot = 1;
 		constexpr int BindSlot = 7;
 		constexpr int BindLightmapPageSlot = 8;
+		constexpr int ClearBuffersSlot = 10;
 		constexpr int MatrixModeSlot = 18;
 		constexpr int PushMatrixSlot = 19;
 		constexpr int PopMatrixSlot = 20;
 		/// MultMatrixLocal(const matrix3x4_t&): the current matrix times it (materialsystem.dll 0x180038c50 in 2026.09.17).
 		/// Slot 23, MultMatrix, multiplies on the other side
 		constexpr int MultMatrixLocalSlot = 25;
+		/// MultMatrix(const matrix3x4_t&): it times the current matrix
+		constexpr int MultMatrixSlot = 23;
 		constexpr int TranslateSlot = 34;
 		constexpr int CreateStaticMeshSlot = 52;
 		constexpr int DestroyStaticMeshSlot = 53;
@@ -93,6 +97,7 @@ namespace gmx::client
 		constexpr int TextureAddRefSlot = 10;
 		constexpr int TextureReleaseSlot = 11;
 
+		constexpr int MaterialProjection = 1;
 		constexpr int MaterialModel = 10;
 		constexpr int WhiteLightmapPage = -1;
 		/// VERTEX_FORMAT_COMPRESSED, which WorldStaticMeshCreate clears
@@ -258,6 +263,8 @@ namespace gmx::client
 			partition::Bounds bounds;
 			/// What it's a placement of, for its props up close. Null far away
 			const BspInsertGraphics* source = nullptr;
+			/// Past the loaded chunks: drawn in the far pass
+			bool farAway = false;
 		};
 
 		/// With -gmx_island_stats: per frame averages, logged every few seconds
@@ -280,6 +287,35 @@ namespace gmx::client
 		constexpr double StatsSeconds = 5.0;
 		/// How long a frame spends making far cells' graphics
 		constexpr double FarBuildMilliseconds = 4.0;
+		/// The far pass's near plane is never nearer
+		constexpr double FarPassNearest = 64.0;
+
+		/// What turns projection's depth into one from nearPlane to its far plane, as a matrix3x4_t to multiply it by.
+		/// Nullopt for a projection it can't read
+		std::optional<std::array<float, 12>> FarPassDepth(const std::array<float, 16>& projection, double nearPlane)
+		{
+			// clip w is the distance d along the view, clip z is a d + b, so depth is a + b / d
+			double w = projection[14];
+			if (std::abs(w) != 1.0 || projection[12] != 0.0f || projection[13] != 0.0f)
+				return std::nullopt;
+			double a = projection[10] / w;
+			double b = projection[11];
+			if (!(b < 0.0) || a > 1.0001)
+				return std::nullopt;
+			// a of 1 is the engine's projection with no far plane
+			double b2 = -nearPlane;
+			if (a < 0.9999)
+			{
+				double farPlane = b / (1.0 - a);
+				if (!(farPlane > nearPlane))
+					return std::nullopt;
+				b2 = nearPlane * farPlane / (nearPlane - farPlane);
+			}
+			double a2 = -b2 / nearPlane;
+			double scale = b2 / b;
+			return std::array<float, 12>{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, static_cast<float>(scale),
+				static_cast<float>(a2 - scale * a)};
+		}
 
 		double MillisecondsSince(std::chrono::steady_clock::time_point start)
 		{
@@ -1041,31 +1077,12 @@ namespace gmx::client
 			Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
 		}
 
-		void DrawBspInserts(unsigned long flags, const math::Vector3d& view);
-		void DrawGhost(void* c, const math::Vector3d& frame);
-
-		void Draw(unsigned long flags, const math::Vector3d& view)
+		/// Opaque batches nearest first, then their props, water's surface and translucent batches farthest first
+		void DrawPlacements(void* c, std::vector<const Placement*> inView, unsigned long flags, const math::Vector3d& view,
+			const math::Vector3d& frame, const std::optional<std::array<engine::FrustumPlane, 6>>& frustum)
 		{
-			auto& state = Current();
-			if (state.hidden)
+			if (inView.empty())
 				return;
-			auto start = std::chrono::steady_clock::now();
-			DrawBspInserts(flags, view);
-			++state.stats.passes;
-			state.stats.drawMs += MillisecondsSince(start);
-		}
-
-		void DrawBspInserts(unsigned long flags, const math::Vector3d& view)
-		{
-			auto& state = Current();
-			if ((flags & ShadowDepthPass) || (state.placements.empty() && !state.ghost) || !state.materials || !world::CurrentWorld())
-				return;
-			RenderContext context(state.materials);
-			if (!context)
-				return;
-			auto* c = *context;
-			auto frame = engine::ClientFrame().value_or(math::Vector3d{});
-			auto frustum = engine::ViewFrustum();
 			auto batchInView = [&](const Placement& placement, const Batch& batch) {
 				if (!batch.mesh)
 					return false;
@@ -1075,18 +1092,6 @@ namespace gmx::client
 				auto offset = placement.origin - frame;
 				return InView(*frustum, mins + offset, maxs + offset);
 			};
-			std::vector<const Placement*> inView;
-			for (const auto& placement : state.placements)
-			{
-				if (!frustum || InView(*frustum, placement.bounds.min - frame, placement.bounds.max - frame))
-					inView.push_back(&placement);
-			}
-			if (inView.empty())
-			{
-				DrawGhost(c, frame);
-				return;
-			}
-			state.stats.placements += static_cast<long long>(inView.size());
 			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
 
 			auto distance = [&](const Placement* placement) {
@@ -1159,6 +1164,71 @@ namespace gmx::client
 					DrawPlaced(c, *placement, frame, batch.mesh);
 				}
 			}
+		}
+
+		void DrawBspInserts(unsigned long flags, const math::Vector3d& view);
+		void DrawGhost(void* c, const math::Vector3d& frame);
+
+		void Draw(unsigned long flags, const math::Vector3d& view)
+		{
+			auto& state = Current();
+			if (state.hidden)
+				return;
+			auto start = std::chrono::steady_clock::now();
+			DrawBspInserts(flags, view);
+			++state.stats.passes;
+			state.stats.drawMs += MillisecondsSince(start);
+		}
+
+		void DrawBspInserts(unsigned long flags, const math::Vector3d& view)
+		{
+			auto& state = Current();
+			if ((flags & ShadowDepthPass) || (state.placements.empty() && !state.ghost) || !state.materials || !world::CurrentWorld())
+				return;
+			RenderContext context(state.materials);
+			if (!context)
+				return;
+			auto* c = *context;
+			auto frame = engine::ClientFrame().value_or(math::Vector3d{});
+			auto frustum = engine::ViewFrustum();
+			std::vector<const Placement*> inView;
+			for (const auto& placement : state.placements)
+			{
+				if (!frustum || InView(*frustum, placement.bounds.min - frame, placement.bounds.max - frame))
+					inView.push_back(&placement);
+			}
+			if (inView.empty())
+			{
+				DrawGhost(c, frame);
+				return;
+			}
+			state.stats.placements += static_cast<long long>(inView.size());
+			std::vector<const Placement*> farAway;
+			std::vector<const Placement*> closer;
+			for (const auto* placement : inView)
+				(placement->farAway ? farAway : closer).push_back(placement);
+			if (!farAway.empty())
+			{
+				// in a depth range of their own, behind what's near
+				auto projection = CurrentProjection();
+				double nearPlane = std::max(FarPassNearest, (state.world->range - state.world->chunkSize) * 0.5);
+				auto squeeze = projection ? FarPassDepth(*projection, nearPlane) : std::nullopt;
+				if (squeeze)
+				{
+					Virtual<void (*)(void*, bool, bool, bool)>(c, ClearBuffersSlot)(c, false, true, false);
+					Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialProjection);
+					Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
+					Virtual<void (*)(void*, const float*)>(c, MultMatrixSlot)(c, squeeze->data());
+				}
+				DrawPlacements(c, farAway, flags, view, frame, frustum);
+				if (squeeze)
+				{
+					Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialProjection);
+					Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
+					Virtual<void (*)(void*, bool, bool, bool)>(c, ClearBuffersSlot)(c, false, true, false);
+				}
+			}
+			DrawPlacements(c, closer, flags, view, frame, frustum);
 			DrawGhost(c, frame);
 		}
 
@@ -1499,7 +1569,7 @@ namespace gmx::client
 				{
 					const auto& cell = state.farCells.at(key);
 					if (cell.graphics)
-						placements.push_back({cell.graphics, cell.bounds.min, 0, cell.bounds});
+						placements.push_back({cell.graphics, cell.bounds.min, 0, cell.bounds, nullptr, true});
 				}
 
 				// BSP-inserts placed while the map runs, past the loaded chunks
@@ -1512,7 +1582,7 @@ namespace gmx::client
 					if (!graphics)
 						continue;
 					used.insert(bspInsert.map);
-					placements.push_back({graphics->distant, bspInsert.origin, bspInsert.quarterTurns, bspInsert.bounds});
+					placements.push_back({graphics->distant, bspInsert.origin, bspInsert.quarterTurns, bspInsert.bounds, nullptr, true});
 				}
 
 				// BSP-inserts past the loaded chunks, once each however many far cells they overlap
@@ -1528,7 +1598,7 @@ namespace gmx::client
 						if (!graphics)
 							continue;
 						used.insert(bspInsert.map);
-						placements.push_back({graphics->distant, bspInsert.origin, bspInsert.quarterTurns, bspInsert.bounds});
+						placements.push_back({graphics->distant, bspInsert.origin, bspInsert.quarterTurns, bspInsert.bounds, nullptr, true});
 					}
 				}
 			}

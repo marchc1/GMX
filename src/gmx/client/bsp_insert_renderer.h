@@ -27,7 +27,9 @@ namespace gmx::world
 // BSP-inserts in far cells are drawn from far away: their opaque faces merged into a few meshes, coloured per vertex with
 // each texture's average colour in the baked light.
 // Placements and batches outside the view's frustum are skipped. No vis. Opaque placements are drawn nearest first, the
-// translucent faces after them, the farthest placement first.
+// translucent faces after them, the farthest placement first. Those past the loaded chunks go first, in a pass with its
+// near plane half the full-detail range out, and the depth is cleared after it, so the far world gets the depth buffer's
+// precision to itself.
 // Each BSP-insert map is lit again under the world's sky on worker threads (world/relight.h), a coarse pass then a fine
 // one, and its pages and its models' ambient light are swapped in as each pass lands. Until then it shows its own
 // bake. -gmx_light_threads N sets the threads, 2 by default.
