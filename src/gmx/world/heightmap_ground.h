@@ -60,6 +60,7 @@ namespace gmx::world
 
 		/// Without stamps
 		double HeightAt(double x, double y) const;
+		std::optional<double> GroundAt(double x, double y) const override { return HeightAt(x, y); }
 
 	private:
 		Settings settings_;

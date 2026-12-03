@@ -152,10 +152,25 @@ namespace gmx::world
 		return open;
 	}
 
-	TriangleMesh WithSkirts(const TriangleMesh& mesh, double depth)
+	std::vector<std::pair<std::uint32_t, int>> BorderEdges(const TriangleMesh& mesh, double grid)
+	{
+		auto edges = OpenEdges(mesh);
+		if (!(grid > 0.0))
+			return edges;
+		auto onLine = [grid](double a, double b) { return a == b && std::abs(a - std::round(a / grid) * grid) < 1e-6; };
+		std::erase_if(edges, [&](const std::pair<std::uint32_t, int>& edge) {
+			const auto& triangle = mesh.triangles[edge.first];
+			const auto& a = mesh.vertices[triangle.vertices[static_cast<std::size_t>(edge.second)]].position;
+			const auto& b = mesh.vertices[triangle.vertices[static_cast<std::size_t>((edge.second + 1) % 3)]].position;
+			return !onLine(a.x, b.x) && !onLine(a.y, b.y);
+		});
+		return edges;
+	}
+
+	TriangleMesh WithSkirts(const TriangleMesh& mesh, double depth, double grid)
 	{
 		auto out = mesh;
-		for (auto [t, k] : OpenEdges(mesh))
+		for (auto [t, k] : BorderEdges(mesh, grid))
 		{
 			const auto& triangle = mesh.triangles[t];
 			auto a = triangle.vertices[static_cast<std::size_t>(k)];

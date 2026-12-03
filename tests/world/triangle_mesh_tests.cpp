@@ -1,6 +1,8 @@
 #include "gmx/world/bsp_insert_mesh.h"
 #include "gmx/world/chunk_compiler.h"
 #include "gmx/world/chunks.h"
+#include "gmx/world/flat_ground.h"
+#include "gmx/world/footprints.h"
 #include "gmx/world/generator_registry.h"
 #include "gmx/world/heightmap_ground.h"
 #include "gmx/world/mesh_trace.h"
@@ -92,6 +94,9 @@ TEST(TriangleMesh, SkirtsHangFromOpenEdgesOnly)
 	EXPECT_EQ(skirted.triangles.size(), 2u + 4u * 4u);
 	EXPECT_EQ(skirted.vertices.size(), 4u + 4u * 2u);
 	EXPECT_EQ(BoundsOf(skirted)->min.z, -50.0);
+	// on a grid only the edges along its lines: x = 0 and y = 0 on one 1000 apart
+	EXPECT_EQ(BorderEdges(mesh, 10.0).size(), 4u);
+	EXPECT_EQ(BorderEdges(mesh, 1000.0).size(), 2u);
 
 	auto map = std::make_shared<TriangleMesh>(mesh);
 	gmxbsp::Map empty;
@@ -200,6 +205,145 @@ TEST(HeightmapGround, GroundFromTheMapsFile)
 
 	settings.pairs[0].second = "maps/test/missing.gmxh";
 	EXPECT_FALSE(BuiltInGenerators().Make("heightmap", settings, context));
+}
+
+namespace
+{
+	/// One feature a call: style, flags, size, points
+	struct FeatureBytes
+	{
+		std::vector<std::uint8_t> bytes{'G', 'M', 'X', 'F', 1, 0, 0, 0, 0, 0, 0, 0};
+
+		void Add(std::uint8_t style, std::uint8_t flags, float size, std::initializer_list<std::pair<double, double>> points)
+		{
+			auto put = [&](const auto& value) {
+				auto at = bytes.size();
+				bytes.resize(at + sizeof(value));
+				std::memcpy(bytes.data() + at, &value, sizeof(value));
+			};
+			put(style);
+			put(flags);
+			put(size);
+			put(static_cast<std::uint32_t>(points.size()));
+			for (auto [x, y] : points)
+			{
+				put(x);
+				put(y);
+			}
+			++bytes[8];
+		}
+	};
+
+	/// Made with the map file at "maps/test/features.gmxf", on flat ground at 100
+	std::unique_ptr<Generator> MadeOn(std::string_view name, std::vector<std::pair<std::string, std::string>> pairs, std::vector<std::uint8_t> file,
+		const FlatGenerator& ground)
+	{
+		KeyValues settings;
+		settings.pairs = std::move(pairs);
+		settings.pairs.push_back({"file", "maps/test/features.gmxf"});
+		GeneratorContext context;
+		context.reads = {&ground};
+		context.mapFile = [file](std::string_view wanted) -> std::optional<std::vector<std::uint8_t>> {
+			if (wanted == "maps/test/features.gmxf")
+				return file;
+			return std::nullopt;
+		};
+		auto made = BuiltInGenerators().Make(name, settings, context);
+		EXPECT_TRUE(made) << (made ? "" : made.error());
+		return made ? std::move(*made) : nullptr;
+	}
+
+	FlatGenerator GroundAt100()
+	{
+		GroundSurface surface;
+		surface.height = 100.0;
+		surface.material = "gm_construct/flatgrass";
+		return FlatGenerator(surface);
+	}
+}
+
+TEST(Features, OutlinesTriangulateInsideOut)
+{
+	// an L, counter-clockwise
+	std::vector<math::Vector3d> outline{{0, 0, 0}, {2, 0, 0}, {2, 1, 0}, {1, 1, 0}, {1, 2, 0}, {0, 2, 0}};
+	auto triangles = Triangulate(outline);
+	ASSERT_EQ(triangles.size(), 4u);
+	double area = 0.0;
+	for (const auto& t : triangles)
+	{
+		const auto &a = outline[t[0]], &b = outline[t[1]], &c = outline[t[2]];
+		double cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+		// clockwise seen from above
+		EXPECT_LT(cross, 0.0);
+		area -= cross * 0.5;
+	}
+	EXPECT_DOUBLE_EQ(area, 3.0);
+
+	FeatureBytes file;
+	file.Add(1, 0, 64.0f, {{0.0, 0.0}, {10.0, 0.0}});
+	auto features = ParseFeatures(file.bytes);
+	ASSERT_TRUE(features) << features.error();
+	ASSERT_EQ(features->size(), 1u);
+	EXPECT_EQ((*features)[0].style, 1);
+	EXPECT_EQ((*features)[0].max.x, 10.0);
+	file.bytes.pop_back();
+	EXPECT_FALSE(ParseFeatures(file.bytes));
+}
+
+TEST(Features, PathsLieOnTheGroundAndBridgesCross)
+{
+	auto ground = GroundAt100();
+	FeatureBytes file;
+	// a road across two chunks, and a bridge from (0, 4096) to (12288, 4096)
+	file.Add(0, 0, 256.0f, {{1000.0, 1000.0}, {12000.0, 1000.0}});
+	file.Add(1, Feature::Bridge, 512.0f, {{0.0, 4096.0}, {12288.0, 4096.0}});
+	auto paths = MadeOn("paths", {{"materials", "concrete/concretefloor001a;concrete/concretefloor002a"}, {"lift", "4"}}, file.bytes, ground);
+	ASSERT_TRUE(paths);
+	std::size_t triangles = 0;
+	for (std::int64_t x = 0; x < 2; ++x)
+	{
+		ChunkContent content;
+		paths->Generate(RequestFor({x, 0, 0}), {}, {}, content);
+		for (const auto& vertex : content.mesh.vertices)
+			EXPECT_DOUBLE_EQ(vertex.position.z, 104.0);
+		for (const auto& triangle : content.mesh.triangles)
+		{
+			// each in the chunk its middle is in
+			double middle = 0.0;
+			for (auto corner : triangle.vertices)
+				middle += content.mesh.vertices[corner].position.x / 3.0;
+			EXPECT_GE(middle, x * 8192.0);
+			EXPECT_LT(middle, (x + 1) * 8192.0);
+		}
+		triangles += content.mesh.triangles.size();
+	}
+	EXPECT_GT(triangles, 0u);
+}
+
+TEST(Features, FootprintsStandOnTheGround)
+{
+	auto ground = GroundAt100();
+	FeatureBytes file;
+	file.Add(0, 0, 300.0f, {{100.0, 100.0}, {600.0, 100.0}, {600.0, 400.0}, {100.0, 400.0}});
+	auto buildings = MadeOn("footprints", {{"walls", "plaster/plasterwall003a"}, {"roof", "concrete/concretefloor008a"}, {"sink", "16"}},
+		file.bytes, ground);
+	ASSERT_TRUE(buildings);
+	ChunkContent content;
+	buildings->Generate(RequestFor({0, 0, 0}), {}, {}, content);
+	// four walls of two triangles and a roof of two
+	ASSERT_EQ(content.mesh.triangles.size(), 10u);
+	double low = 1e9, high = -1e9;
+	for (const auto& vertex : content.mesh.vertices)
+	{
+		low = std::min(low, vertex.position.z);
+		high = std::max(high, vertex.position.z);
+	}
+	EXPECT_EQ(low, 84.0);
+	EXPECT_EQ(high, 400.0);
+	// in the chunk below, nothing
+	ChunkContent below;
+	buildings->Generate(RequestFor({0, 0, -1}), {}, {}, below);
+	EXPECT_TRUE(below.mesh.triangles.empty());
 }
 
 TEST(NoiseGround, CoarserDetailHasFewerTriangles)

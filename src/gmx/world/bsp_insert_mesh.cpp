@@ -620,7 +620,7 @@ namespace gmx::world
 			std::vector<std::vector<int>> openEdges(triangles.triangles.size());
 			if (options.meshSkirt > 0.0)
 			{
-				for (auto [t, k] : OpenEdges(triangles))
+				for (auto [t, k] : BorderEdges(triangles, options.meshSkirtGrid))
 					openEdges[t].push_back(k);
 			}
 			auto tangents = TextureTangents(triangles);

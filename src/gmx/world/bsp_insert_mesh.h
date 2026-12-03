@@ -140,9 +140,10 @@ namespace gmx::world
 		TextureOrigins* textureOrigins = nullptr;
 		/// World units between a mesh's luxels
 		double meshLuxelSize = 64.0;
-		/// Walls this deep hung down from the mesh's open edges and drawn, lit as the edge is: they hide cracks against
-		/// coarser terrain beside it. Nothing collides with them, and the relighter doesn't see them
+		/// Walls this deep hung down from the mesh's border edges (BorderEdges, on this grid) and drawn, lit as the edge is:
+		/// they hide cracks against coarser terrain beside it. Nothing collides with them, and the relighter doesn't see them
 		double meshSkirt = 0.0;
+		double meshSkirtGrid = 0.0;
 	};
 
 	std::expected<BspInsertMesh, std::string> BuildBspInsertMesh(const gmxbsp::Map& map, const BspInsertMeshOptions& options = {});

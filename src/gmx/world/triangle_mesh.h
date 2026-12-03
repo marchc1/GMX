@@ -62,9 +62,13 @@ namespace gmx::world
 	/// vertices[(k + 1) % 3]
 	std::vector<std::pair<std::uint32_t, int>> OpenEdges(const TriangleMesh& mesh);
 
-	/// The mesh with walls depth deep hung straight down from its open edges, facing both ways. For drawing only: they
+	/// Open edges along a line x or y = a multiple of grid: where a chunk's mesh meets its neighbours'. All of them without
+	/// a grid
+	std::vector<std::pair<std::uint32_t, int>> BorderEdges(const TriangleMesh& mesh, double grid);
+
+	/// The mesh with walls depth deep hung straight down from its border edges, facing both ways. For drawing only: they
 	/// hide the cracks where meshes of different detail meet
-	TriangleMesh WithSkirts(const TriangleMesh& mesh, double depth);
+	TriangleMesh WithSkirts(const TriangleMesh& mesh, double depth, double grid = 0.0);
 
 	std::vector<std::uint8_t> MeshLumpOf(const TriangleMesh& mesh);
 	std::expected<TriangleMesh, std::string> MeshFromLump(std::span<const std::uint8_t> lump);

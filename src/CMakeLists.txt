@@ -118,6 +118,9 @@ add_library(gmx STATIC
 	gmx/world/grid_ground.cpp
 	gmx/world/heightmap_ground.cpp
 	gmx/world/sea.cpp
+	gmx/world/features.cpp
+	gmx/world/paths.cpp
+	gmx/world/footprints.cpp
 	gmx/world/generator_registry.cpp
 	gmx/world/bsp_insert_catalog.cpp
 	gmx/world/bsp_insert_generators.cpp

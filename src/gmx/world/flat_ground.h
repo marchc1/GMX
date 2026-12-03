@@ -14,6 +14,7 @@ namespace gmx::world
 		explicit FlatGenerator(GroundSurface surface) : surface_(std::move(surface)) {}
 
 		Occupancy OccupancyIn(const partition::Bounds& region) const override;
+		std::optional<double> GroundAt(double, double) const override { return surface_.height; }
 		void Generate(const ChunkRequest& request, std::span<const Stamp> stamps, const LayerReads& reads,
 			ChunkContent& content) const override;
 	private:

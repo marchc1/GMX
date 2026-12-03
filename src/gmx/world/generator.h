@@ -8,6 +8,7 @@
 #include <compare>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -146,6 +147,9 @@ namespace gmx::world
 
 		/// From the generator's own settings only
 		virtual void StampsIn(const ChunkRequest&, std::vector<Stamp>&) const {}
+
+		/// The height of the ground it makes at a point, for layers that stand things on it. Nullopt where it makes none
+		virtual std::optional<double> GroundAt(double, double) const { return std::nullopt; }
 
 		/// stamps are the other layers' that touch the chunk
 		virtual void Generate(const ChunkRequest& request, std::span<const Stamp> stamps, const LayerReads& reads,

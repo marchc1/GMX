@@ -820,7 +820,7 @@ namespace gmx::client
 			if (additions && !additions->mesh.Empty())
 				triangles = std::shared_ptr<const world::TriangleMesh>(additions, &additions->mesh);
 			auto mesh = world::BuildBspInsertMesh(bsp, {.hdr = HdrType(state) != 0, .splitClusters = false, .mesh = triangles.get(),
-				.textureOrigins = &state.textureOrigins, .meshSkirt = skirt});
+				.textureOrigins = &state.textureOrigins, .meshSkirt = skirt, .meshSkirtGrid = state.world ? state.world->chunkSize : 0.0});
 			if (!mesh)
 				return std::unexpected(mesh.error());
 			int translucent = 0;
@@ -1277,7 +1277,7 @@ namespace gmx::client
 							water.insert(side.material);
 					}
 				}
-				cell.graphics = UploadFaces(state, faces, world::WithSkirts(kept, SkirtDepth(world, key.detail)), cell.bounds.min, water);
+				cell.graphics = UploadFaces(state, faces, world::WithSkirts(kept, SkirtDepth(world, key.detail), world.chunkSize), cell.bounds.min, water);
 			}
 		}
 

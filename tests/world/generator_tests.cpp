@@ -118,7 +118,7 @@ TEST(GeneratorRegistry, NamesAreTakenOnce)
 	GeneratorRegistry registry;
 	AddBuiltInGenerators(registry);
 	EXPECT_FALSE(registry.Add("flat", &MakeFlatGenerator));
-	EXPECT_EQ(registry.Names().size(), 7u);
+	EXPECT_EQ(registry.Names().size(), 9u);
 }
 
 TEST(Boxes, SubtractKeepsTheRestAndNothingOverlaps)
