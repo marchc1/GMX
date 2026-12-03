@@ -39,6 +39,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
 #include <thread>
 #include <optional>
 #include <set>
@@ -186,23 +187,147 @@ namespace gmx::client
 			world::BspInsertMesh distant;
 			/// The static props' light, a state for each of their LightingPoints
 			std::vector<world::ModelLightState> props;
+			/// 1 for the coarse pass, 2 for the fine one
+			int pass = 0;
 		};
 
-		/// A map lit again with the world's sky on a worker thread, coarse then fine. Each pass waits in ready for the
-		/// main thread
+		/// A map lit again with the world's sky by the relight queue, coarse then fine. Each pass waits in ready for the main
+		/// thread
 		struct RelightJob
 		{
 			std::atomic<bool> stop{false};
 			std::mutex mutex;
 			std::optional<RelitPass> ready;
-			std::jthread thread;
+			/// Runs a pass, 0 coarse and 1 fine. False when stopped
+			std::function<bool(int pass)> run;
+			/// The queue's: the passes it's run, and whether one is running
+			int passes = 0;
+			bool busy = false;
+			/// Where it is, to light the nearest first. Without, before the rest
+			std::optional<math::Vector3d> at;
 
 			~RelightJob() { stop = true; }
 		};
 
+		constexpr int RelightPasses = 2;
+
+		/// A few passes at a time, each on a share of the light threads: every map's coarse pass before any fine one, the
+		/// nearest to the viewer first. A map's first pass makes its relighter on one thread, so several run together
+		class RelightQueue
+		{
+		public:
+			static constexpr int Workers = 4;
+
+			~RelightQueue()
+			{
+				{
+					std::scoped_lock lock(mutex_);
+					quitting_ = true;
+					for (const auto& weak : jobs_)
+					{
+						if (auto job = weak.lock(); job && job->busy)
+							job->stop = true;
+					}
+				}
+				wake_.notify_all();
+			}
+
+			void Add(const std::shared_ptr<RelightJob>& job)
+			{
+				{
+					std::scoped_lock lock(mutex_);
+					jobs_.push_back(job);
+					while (workers_.size() < Workers)
+						workers_.emplace_back([this] { Work(); });
+				}
+				wake_.notify_all();
+			}
+
+			void SetViewer(const math::Vector3d& viewer)
+			{
+				std::scoped_lock lock(mutex_);
+				viewer_ = viewer;
+			}
+
+		private:
+			void Work()
+			{
+				SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+				for (;;)
+				{
+					std::shared_ptr<RelightJob> job;
+					{
+						std::unique_lock lock(mutex_);
+						wake_.wait(lock, [&] { return quitting_ || Next(); });
+						if (quitting_)
+							return;
+						job = Next();
+						job->busy = true;
+					}
+					bool done = job->run(job->passes);
+					{
+						std::scoped_lock lock(mutex_);
+						job->busy = false;
+						++job->passes;
+						if (!done)
+							job->passes = RelightPasses;
+					}
+					wake_.notify_all();
+				}
+			}
+
+			/// Under the lock
+			std::shared_ptr<RelightJob> Next()
+			{
+				std::erase_if(jobs_, [](const std::weak_ptr<RelightJob>& job) {
+					auto held = job.lock();
+					return !held || held->passes >= RelightPasses || !held->run;
+				});
+				std::shared_ptr<RelightJob> best;
+				double bestDistance = 0.0;
+				for (const auto& weak : jobs_)
+				{
+					auto job = weak.lock();
+					if (job->busy)
+						continue;
+					double distance = job->at ? math::Length(*job->at - viewer_) : 0.0;
+					if (!best || job->passes < best->passes || (job->passes == best->passes && distance < bestDistance))
+					{
+						best = job;
+						bestDistance = distance;
+					}
+				}
+				return best;
+			}
+
+			std::mutex mutex_;
+			std::condition_variable wake_;
+			std::vector<std::weak_ptr<RelightJob>> jobs_;
+			math::Vector3d viewer_;
+			bool quitting_ = false;
+			std::vector<std::jthread> workers_;
+		};
+
+		RelightQueue& Relights()
+		{
+			static RelightQueue queue;
+			return queue;
+		}
+
 		/// -gmx_light_threads N: how many threads light a BSP-insert, below normal priority
 		constexpr std::string_view LightThreadsOption = "-gmx_light_threads";
-		constexpr int DefaultLightThreads = 2;
+
+		/// Half the CPU's threads, unless the launch option says
+		int LightThreads()
+		{
+			if (auto value = platform::LaunchOptionValue(LightThreadsOption))
+			{
+				int asked = 0;
+				if (std::from_chars(value->data(), value->data() + value->size(), asked).ec == std::errc{} && asked > 0)
+					return asked;
+			}
+			return static_cast<int>(std::max(1u, std::thread::hardware_concurrency() / 2));
+		}
 
 		/// A BSP-insert map up close, and from past the loaded chunks
 		struct BspInsertGraphics
@@ -211,6 +336,8 @@ namespace gmx::client
 			std::shared_ptr<Graphics> distant;
 			std::shared_ptr<const world::ModelLighting> lighting;
 			std::shared_ptr<RelightJob> relight;
+			/// The latest pass taken in, kept to take in again when it's made again
+			std::shared_ptr<const RelitPass> relit;
 			/// Drawn with the texture origins, made again when they change
 			bool meshed = false;
 			/// Null without any
@@ -354,6 +481,8 @@ namespace gmx::client
 			std::shared_ptr<const world::World> world;
 			std::map<std::string, BspInsertGraphics, std::less<>> maps;
 			std::shared_ptr<const world::ChunkSnapshot> snapshot;
+			/// Maps' latest relight passes from when the anchor moved and they were made again, until they're loaded again
+			std::map<std::string, std::shared_ptr<const RelitPass>, std::less<>> keptRelit;
 			/// The far cells made, wanted or standing in for wanted ones
 			std::map<world::FarKey, FarCell> farCells;
 			std::vector<world::FarKey> farWanted;
@@ -754,10 +883,11 @@ namespace gmx::client
 		/// the relighter adds, and its edges looked out at walls the world doesn't have
 		/// A generated chunk's is lit among what the chunks around it make
 		/// The props at propPoints are lit from lighting with its samples relit, their lights traced through the map
+		/// kept is a pass of the same map from before it was made again: taken in at once, and only the passes after it run
 		std::shared_ptr<RelightJob> StartRelight(const State& state, const std::string& map, std::shared_ptr<gmxbsp::Map> bsp,
 			world::BspInsertMesh mesh, std::vector<bool> opaque, bool hdr, std::vector<math::Vector3d> probes,
 			std::shared_ptr<const world::TriangleMesh> triangles, std::optional<world::ChunkKey> chunk,
-			std::shared_ptr<const world::ModelLighting> lighting, std::vector<math::Vector3d> propPoints)
+			std::shared_ptr<const world::ModelLighting> lighting, std::vector<math::Vector3d> propPoints, std::shared_ptr<const RelitPass> kept)
 		{
 			if (!state.world)
 				return nullptr;
@@ -773,55 +903,79 @@ namespace gmx::client
 			for (auto& page : mesh.pages)
 				page.texels.clear();
 			auto job = std::make_shared<RelightJob>();
-			int threads = DefaultLightThreads;
-			if (auto value = platform::LaunchOptionValue(LightThreadsOption))
+			if (kept)
 			{
-				int asked = 0;
-				if (std::from_chars(value->data(), value->data() + value->size(), asked).ec == std::errc{} && asked > 0)
-					threads = asked;
+				job->ready = *kept;
+				job->passes = kept->pass;
 			}
-			job->thread = std::jthread([job = job.get(), map, bsp = std::move(bsp), mesh = std::move(mesh), opaque = std::move(opaque),
-										   sky = *worldSky, hdr, probes = std::move(probes), threads, triangles = std::move(triangles), chunk,
-										   layers = state.world, lighting = std::move(lighting), propPoints = std::move(propPoints)]() mutable {
+			if (chunk)
+			{
+				auto bounds = world::ChunkBounds(*chunk, state.world->chunkSize);
+				job->at = (bounds.min + bounds.max) * 0.5;
+			}
+			struct Work
+			{
+				std::shared_ptr<gmxbsp::Map> bsp;
+				world::BspInsertMesh mesh;
+				std::vector<bool> opaque;
+				world::SkyLight sky;
+				bool hdr = false;
+				std::vector<math::Vector3d> probes;
+				std::shared_ptr<const world::TriangleMesh> triangles;
+				std::optional<world::ChunkKey> chunk;
+				std::shared_ptr<const world::World> layers;
+				std::shared_ptr<const world::ModelLighting> lighting;
+				std::vector<math::Vector3d> propPoints;
+				std::unique_ptr<world::BspInsertRelighter> relighter;
+				std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+			};
+			auto work = std::make_shared<Work>(Work{std::move(bsp), std::move(mesh), std::move(opaque), *worldSky, hdr, std::move(probes),
+				std::move(triangles), chunk, state.world, std::move(lighting), std::move(propPoints)});
+			int threads = std::max(1, LightThreads() / RelightQueue::Workers);
+			job->run = [job = job.get(), work, map, threads](int pass) {
 				auto below = [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); };
-				below();
-				auto start = std::chrono::steady_clock::now();
-				std::optional<world::TriangleMesh> surroundings;
-				world::TriangleMesh propShadows;
-				auto shapes = [](std::string_view model) { return PropShapes().Of(model); };
-				if (chunk)
-					surroundings = world::SurroundingsOf(*layers, *chunk, world::ChunkBounds(*chunk, layers->chunkSize).min, 1, shapes, &propShadows);
-				else
-					propShadows = world::StaticPropShadows(*bsp, shapes);
-				world::BspInsertRelighter relighter(*bsp, mesh, hdr, triangles.get(), surroundings ? &*surroundings : nullptr, &propShadows);
-				int pass = 0;
-				for (const auto& quality : {world::CoarseRelight, world::FineRelight})
+				auto& w = *work;
+				auto began = std::chrono::steady_clock::now();
+				if (!w.relighter)
 				{
-					auto lit = relighter.Light(sky, quality, threads, job->stop, probes, below);
-					if (!lit)
-						return;
-					// far away it's coloured by the same light
-					for (std::size_t i = 0; i < mesh.pages.size() && i < lit->pages.size(); ++i)
-						mesh.pages[i].texels = lit->pages[i].texels;
-					auto distant = world::FarMeshOf(mesh, opaque, DistantMaterial);
-					for (auto& page : mesh.pages)
-						page.texels.clear();
-					std::vector<world::ModelLightState> props;
-					if (lighting && !propPoints.empty())
-					{
-						auto relit = lit->probes.empty() ? *lighting : lighting->WithSamples(lit->probes);
-						auto sun = SunOf(sky);
-						auto reaches = [&](int light, const math::Vector3d& point) { return relighter.Reaches(relit, sun.direction, light, point); };
-						props.reserve(propPoints.size());
-						for (const auto& point : propPoints)
-							props.push_back(world::LightModel(relit, point, sun, reaches));
-					}
-					Log::Info("insert {}: relit, pass {}, {} luxels, after {:.1f} s", map, ++pass, relighter.Luxels(),
-						std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
-					std::scoped_lock lock(job->mutex);
-					job->ready = RelitPass{std::move(*lit), std::move(distant), std::move(props)};
+					std::optional<world::TriangleMesh> surroundings;
+					world::TriangleMesh propShadows;
+					auto shapes = [](std::string_view model) { return PropShapes().Of(model); };
+					if (w.chunk)
+						surroundings = world::SurroundingsOf(*w.layers, *w.chunk, world::ChunkBounds(*w.chunk, w.layers->chunkSize).min, 1, shapes, &propShadows);
+					else
+						propShadows = world::StaticPropShadows(*w.bsp, shapes);
+					w.relighter = std::make_unique<world::BspInsertRelighter>(*w.bsp, w.mesh, w.hdr, w.triangles.get(),
+						surroundings ? &*surroundings : nullptr, &propShadows);
 				}
-			});
+				auto lit = w.relighter->Light(w.sky, pass == 0 ? world::CoarseRelight : world::FineRelight, threads, job->stop, w.probes, below);
+				if (!lit)
+					return false;
+				// far away it's coloured by the same light
+				for (std::size_t i = 0; i < w.mesh.pages.size() && i < lit->pages.size(); ++i)
+					w.mesh.pages[i].texels = lit->pages[i].texels;
+				auto distant = world::FarMeshOf(w.mesh, w.opaque, DistantMaterial);
+				for (auto& page : w.mesh.pages)
+					page.texels.clear();
+				std::vector<world::ModelLightState> props;
+				if (w.lighting && !w.propPoints.empty())
+				{
+					auto relit = lit->probes.empty() ? *w.lighting : w.lighting->WithSamples(lit->probes);
+					auto sun = SunOf(w.sky);
+					auto reaches = [&](int light, const math::Vector3d& point) { return w.relighter->Reaches(relit, sun.direction, light, point); };
+					props.reserve(w.propPoints.size());
+					for (const auto& point : w.propPoints)
+						props.push_back(world::LightModel(relit, point, sun, reaches));
+				}
+				Log::Info("insert {}: relit, pass {}, {} luxels, in {:.2f} s, {:.1f} s after it was asked for", map, pass + 1,
+					w.relighter->Luxels(), std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count(),
+					std::chrono::duration<double>(std::chrono::steady_clock::now() - w.start).count());
+				std::scoped_lock lock(job->mutex);
+				job->ready = RelitPass{std::move(*lit), std::move(distant), std::move(props), pass + 1};
+				return true;
+			};
+			if (job->passes < RelightPasses)
+				Relights().Add(job);
 			return job;
 		}
 
@@ -863,6 +1017,7 @@ namespace gmx::client
 					Release(state, *graphics.distant);
 				graphics.distant = std::move(*distant);
 			}
+			graphics.relit = std::make_shared<const RelitPass>(std::move(*relit));
 		}
 
 		/// A mesh's pages and batches made through the material system
@@ -979,10 +1134,16 @@ namespace gmx::client
 				Log::Info("insert {}: {} static props of {} models, {} drawn", map, bsp.staticProps.props.size(), bsp.staticProps.names.size(),
 					props ? PropCount(*props) : 0);
 			auto water = world::WaterOf(bsp);
+			std::shared_ptr<const RelitPass> kept;
+			if (auto found = state.keptRelit.find(map); found != state.keptRelit.end())
+			{
+				kept = std::move(found->second);
+				state.keptRelit.erase(found);
+			}
 			auto relight = StartRelight(state, map, std::move(loaded), std::move(*mesh), std::move(opaque), hdr, lighting->SamplePositions(),
-				std::move(triangles), chunk, lighting, props ? LightingPoints(*props) : std::vector<math::Vector3d>{});
-			return BspInsertGraphics{std::move(*full), std::move(*distant), std::move(lighting), std::move(relight), meshed, std::move(props),
-				std::move(water)};
+				std::move(triangles), chunk, lighting, props ? LightingPoints(*props) : std::vector<math::Vector3d>{}, std::move(kept));
+			return BspInsertGraphics{std::move(*full), std::move(*distant), std::move(lighting), std::move(relight), nullptr, meshed,
+				std::move(props), std::move(water)};
 		}
 
 		/// The map's graphics, loaded the first time: null if it can't be
@@ -1544,6 +1705,7 @@ namespace gmx::client
 
 		void UpdateBspInserts(State& state, const math::Vector3d& viewer)
 		{
+			Relights().SetViewer(viewer);
 			if (!state.materials)
 			{
 				state.materials = Interface("materialsystem.dll", MaterialSystemVersion);
@@ -1564,6 +1726,7 @@ namespace gmx::client
 				for (auto& [map, graphics] : state.maps)
 					Release(state, graphics);
 				state.maps.clear();
+				state.keptRelit.clear();
 				ForgetStaticPropFiles();
 				++state.lightingVersion;
 				state.failed.clear();
@@ -1584,6 +1747,7 @@ namespace gmx::client
 						cell.stale = cell.anchorMoved = true;
 					state.closeBy = {};
 					state.textureOrigins.Clear();
+					state.keptRelit.clear();
 					for (auto it = state.maps.begin(); it != state.maps.end();)
 					{
 						if (!it->second.meshed)
@@ -1591,6 +1755,9 @@ namespace gmx::client
 							++it;
 							continue;
 						}
+						// its light doesn't change, only its texture coordinates
+						if (it->second.relit)
+							state.keptRelit[it->first] = it->second.relit;
 						Release(state, it->second);
 						it = state.maps.erase(it);
 						++state.lightingVersion;
