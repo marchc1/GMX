@@ -345,4 +345,272 @@ namespace gmx::world
 		std::size_t rowBytes = (static_cast<std::size_t>(clusters_) + 7) / 8;
 		return (pvs_[rowBytes * from + to / 8] >> (to % 8)) & 1;
 	}
+
+	namespace
+	{
+		/// r_worldlightmin
+		constexpr double WorldLightMin = 0.0002;
+		/// s_Grayscale
+		constexpr math::Vector3d Grayscale{0.299, 0.587, 0.114};
+		/// HASH_GRID_SIZEX, Y and Z: a light cache cell's size in bits
+		constexpr int CellBits[3] = {5, 5, 7};
+
+		math::Vector3d Wide(const math::Vector3f& v)
+		{
+			return math::Vector3d(v);
+		}
+
+		/// ComputeLightcacheBounds: the light cache cell a point is in
+		void CellAround(const math::Vector3d& point, math::Vector3d& mins, math::Vector3d& maxs)
+		{
+			for (std::size_t k = 0; k < 3; ++k)
+			{
+				int cell = static_cast<int>(std::fabs(point[k])) >> CellBits[k];
+				int low = (point[k] >= 0.0 ? cell : -(cell + 1)) * (1 << CellBits[k]);
+				mins[k] = low;
+				maxs[k] = low + (1 << CellBits[k]);
+			}
+		}
+
+		/// IsSphereIntersectingCone
+		bool SphereMeetsCone(const math::Vector3d& centre, double radius, const math::Vector3d& apex, const math::Vector3d& axis, double sine,
+			double cosine)
+		{
+			auto back = apex - axis * (radius / sine);
+			auto delta = centre - back;
+			if (math::Dot(axis, delta) < math::Length(delta) * cosine)
+				return false;
+			delta = centre - apex;
+			double length = math::Length(delta);
+			if (-math::Dot(axis, delta) >= length * sine)
+				return length <= radius;
+			return true;
+		}
+
+		/// Engine_WorldLightDistanceFalloff without its radius check, which emit_surface keeps
+		double Falloff(const ModelLight& light, const math::Vector3d& delta)
+		{
+			double distanceSq = math::Dot(delta, delta);
+			switch (light.type)
+			{
+			case EmitSurface:
+				if (light.radius != 0.0f && distanceSq > static_cast<double>(light.radius) * light.radius)
+					return 0.0;
+				return 1.0 / std::max(1.0, distanceSq);
+			case EmitQuakeLight:
+				return std::max(0.0, light.linearAttn - std::sqrt(distanceSq));
+			case EmitPoint:
+			case EmitSpotlight:
+			{
+				double distance = std::sqrt(distanceSq);
+				return 1.0 / (light.constantAttn + light.linearAttn * distance + light.quadraticAttn * distanceSq);
+			}
+			default:
+				return 1.0;
+			}
+		}
+
+		/// Engine_WorldLightAngle
+		double Angle(const ModelLight& light, const math::Vector3d& surfaceNormal, const math::Vector3d& delta)
+		{
+			auto normal = Wide(light.normal);
+			switch (light.type)
+			{
+			case EmitSurface:
+			{
+				double dot = math::Dot(surfaceNormal, delta);
+				if (dot < 0.0)
+					return 0.0;
+				double dot2 = -math::Dot(delta, normal);
+				// ON_EPSILON / 10
+				if (dot2 <= 0.001)
+					return 0.0;
+				return dot * dot2;
+			}
+			case EmitPoint:
+			case EmitQuakeLight:
+				return std::max(0.0, math::Dot(surfaceNormal, delta));
+			case EmitSkyAmbient:
+				return 1.0;
+			case EmitSpotlight:
+			{
+				double dot = math::Dot(surfaceNormal, delta);
+				if (dot < 0.0)
+					return 0.0;
+				double dot2 = -math::Dot(delta, normal);
+				if (dot2 <= light.stopdot2)
+					return 0.0;
+				if (dot2 >= light.stopdot)
+					return dot;
+				double t = (dot2 - light.stopdot2) / (light.stopdot - light.stopdot2);
+				return dot * (light.exponent == 0.0f || light.exponent == 1.0f ? t : std::pow(t, light.exponent));
+			}
+			case EmitSkylight:
+				return std::max(0.0, -math::Dot(surfaceNormal, normal));
+			default:
+				return 0.0;
+			}
+		}
+
+		/// AddWorldLightToLightCube
+		void AddToCube(LightCube& cube, const ModelLight& light, const math::Vector3d& direction, double ratio)
+		{
+			if (ratio == 0.0)
+				return;
+			for (std::size_t face = 0; face < 6; ++face)
+			{
+				double t = math::Dot(FaceDirections[face], direction);
+				if (t > 0.0)
+					AddScaled(cube.faces[face], light.intensity, static_cast<float>(ratio * t));
+			}
+		}
+	}
+
+	ModelLightState LightModel(const ModelLighting& lighting, const math::Vector3d& point, const std::optional<Sun>& sun,
+		const LightReaches& reaches)
+	{
+		ModelLightState state;
+		int leaf = lighting.LeafAt(point);
+		bool ambient = lighting.AmbientAt(leaf, point, state.cube);
+		if (!ambient)
+			state.cube = {};
+		int cluster = lighting.ClusterOf(leaf);
+		ModelLight sunLight;
+		if (sun)
+		{
+			sunLight.type = EmitSkylight;
+			sunLight.normal = sun->direction;
+			sunLight.intensity = sun->intensity;
+		}
+		const auto& lights = lighting.Lights();
+		auto lightOf = [&](int index) -> const ModelLight& { return index == SunLight ? sunLight : lights[static_cast<std::size_t>(index)]; };
+		math::Vector3d mins, maxs;
+		CellAround(point, mins, maxs);
+		std::array<double, MaxLocalLights> illums{};
+		bool hasSkylight = false;
+
+		// LightIntensityAndDirectionInBox, then LightIntensityAndDirectionAtPoint without its radius check
+		auto ratioOf = [&](int index, const ModelLight& light, math::Vector3d& direction) -> double {
+			direction = {};
+			auto origin = light.origin;
+			switch (light.type)
+			{
+			case EmitSpotlight:
+			case EmitSurface:
+			{
+				double sphere = math::Length(maxs - point);
+				if (math::Length(origin - point) > sphere + light.radius)
+					return 0.0;
+				double cosine = light.type == EmitSpotlight ? light.stopdot2 : 0.0;
+				double sine = light.type == EmitSpotlight ? std::sin(std::acos(cosine)) : 1.0;
+				if (!SphereMeetsCone(point, sphere, origin, Wide(light.normal), sine, cosine))
+					return 0.0;
+				if (light.type == EmitSurface)
+					break;
+				[[fallthrough]];
+			}
+			case EmitPoint:
+			{
+				double distanceSq = 0.0;
+				for (std::size_t k = 0; k < 3; ++k)
+				{
+					double d = origin[k] < mins[k] ? mins[k] - origin[k] : origin[k] > maxs[k] ? origin[k] - maxs[k] : 0.0;
+					distanceSq += d * d;
+				}
+				if (distanceSq > static_cast<double>(light.radius) * light.radius)
+					return 0.0;
+				break;
+			}
+			case EmitSkylight:
+				if (!reaches(index, point))
+					return 0.0;
+				direction = -Wide(light.normal);
+				return 1.0;
+			case EmitSkyAmbient:
+				return 0.0;
+			default:
+				break;
+			}
+			auto delta = origin - point;
+			double ratio = Falloff(light, delta);
+			double brightest = std::max({light.intensity.x, light.intensity.y, light.intensity.z});
+			if (light.type != EmitSurface && brightest * ratio < WorldLightMin)
+				return 0.0;
+			double distance = math::Length(delta);
+			direction = distance > 0.0 ? delta * (1.0 / distance) : delta;
+			if (!reaches(index, point))
+				return 0.0;
+			return ratio;
+		};
+
+		// AddWorldLightToLightingState
+		auto add = [&](int index) {
+			const ModelLight* light = &lightOf(index);
+			if (light->type == EmitSkylight && hasSkylight)
+				return;
+			math::Vector3d direction;
+			double ratio = ratioOf(index, *light, direction);
+			if (ratio <= 0.0)
+				return;
+			if (light->type == EmitSkylight)
+				hasSkylight = true;
+			double angular = Angle(*light, direction, direction);
+			double illum = ratio * math::Dot(Wide(light->intensity), Grayscale);
+			if (light->type == EmitSurface || illum >= WorldLightMin)
+			{
+				if (state.count < MaxLocalLights)
+				{
+					state.locals[static_cast<std::size_t>(state.count)] = index;
+					illums[static_cast<std::size_t>(state.count)] = illum;
+					++state.count;
+					return;
+				}
+				// FindDarkestWorldLight: swapped with the dimmest, which goes into the cube instead
+				int darkest = -1;
+				double least = illum;
+				for (int j = 0; j < state.count; ++j)
+				{
+					if (illums[static_cast<std::size_t>(j)] < least)
+					{
+						least = illums[static_cast<std::size_t>(j)];
+						darkest = j;
+					}
+				}
+				if (darkest != -1)
+				{
+					std::swap(index, state.locals[static_cast<std::size_t>(darkest)]);
+					std::swap(illum, illums[static_cast<std::size_t>(darkest)]);
+					light = &lightOf(index);
+					double gray = math::Dot(Wide(light->intensity), Grayscale);
+					ratio = gray != 0.0 ? illum / gray : 0.0;
+					if (light->type == EmitSkylight)
+					{
+						direction = {};
+						angular = 1.0;
+					}
+					else
+					{
+						direction = math::Normalized(light->origin - point);
+						angular = Angle(*light, direction, direction);
+					}
+				}
+			}
+			AddToCube(state.cube, *light, direction, ratio * angular);
+		};
+
+		for (std::size_t i = 0; i < lights.size(); ++i)
+		{
+			const auto& light = lights[i];
+			if (light.type == EmitSkylight || light.type == EmitSkyAmbient || light.style != 0)
+				continue;
+			if (ambient && (light.flags & LightInAmbientCube))
+				continue;
+			if (!lighting.ClusterSees(cluster, light.cluster))
+				continue;
+			add(static_cast<int>(i));
+		}
+		if (sun)
+			add(SunLight);
+		return state;
+	}
 }

@@ -5,6 +5,8 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -131,4 +133,36 @@ namespace gmx::world
 		/// clusters_ rows of clusters_ bits
 		std::vector<std::uint8_t> pvs_;
 	};
+
+	/// The world's sun as the engine's emit_skylight: the way it travels, and its colour as a light's
+	struct Sun
+	{
+		math::Vector3f direction;
+		math::Vector3f intensity;
+	};
+
+	/// r_worldlights, and the most the hardware takes: the lights that light a model one by one
+	inline constexpr int MaxLocalLights = 4;
+	/// The sun among a model's local lights
+	inline constexpr int SunLight = -1;
+
+	/// A LightingState_t: the ambient cube with the lights that didn't make it folded in, and the brightest few
+	struct ModelLightState
+	{
+		LightCube cube;
+		/// Indices into Lights(), or SunLight
+		std::array<int, MaxLocalLights> locals{};
+		int count = 0;
+	};
+
+	/// Whether a light gets to a point: a trace to a light's origin, blocked short of it by more than 8 units, or to the
+	/// sky. light is an index into Lights() or SunLight
+	using LightReaches = std::function<bool(int light, const math::Vector3d& point)>;
+
+	/// What the engine lights a model at point with, the middle of its bounds (ComputeStaticLightingForCacheEntry and
+	/// AddStaticLighting, as the model lighting patch runs them on a BSP-insert): the leaf's ambient, then each light
+	/// without a light style the leaf's cluster sees, then the sun, through AddWorldLightToLightingState. The map's own
+	/// sun and sky lights aren't used
+	ModelLightState LightModel(const ModelLighting& lighting, const math::Vector3d& point, const std::optional<Sun>& sun,
+		const LightReaches& reaches);
 }

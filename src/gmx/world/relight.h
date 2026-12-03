@@ -68,6 +68,9 @@ namespace gmx::world
 		std::optional<RelitBspInsert> Light(const SkyLight& sky, const RelightQuality& quality, int threads, const std::atomic<bool>& stop,
 			std::span<const math::Vector3d> probes = {}, const std::function<void()>& onWorker = {}) const;
 
+		/// LightReaches through the BSP-insert's scene, for lighting's lights and the sun going sunDirection
+		bool Reaches(const ModelLighting& lighting, const math::Vector3f& sunDirection, int light, const math::Vector3d& point) const;
+
 	private:
 		/// Where a face is lit, vrad's sample: the middle of the face's part of the square from luxel x, y to x + 1, y + 1.
 		/// A displacement's is at its luxel

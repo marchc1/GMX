@@ -168,6 +168,8 @@ namespace gmx::client
 		{
 			world::RelitBspInsert lit;
 			world::BspInsertMesh distant;
+			/// The static props' light, a state for each of their LightingPoints
+			std::vector<world::ModelLightState> props;
 		};
 
 		/// A map lit again with the world's sky on a worker thread, coarse then fine. Each pass waits in ready for the
@@ -620,9 +622,11 @@ namespace gmx::client
 		/// Starts lighting the map again under the world's sky. Even under its own sky: its bake may lack the bounced light
 		/// the relighter adds, and its edges looked out at walls the world doesn't have
 		/// A generated chunk's is lit among what the chunks around it make
+		/// The props at propPoints are lit from lighting with its samples relit, their lights traced through the map
 		std::shared_ptr<RelightJob> StartRelight(const State& state, const std::string& map, std::shared_ptr<gmxbsp::Map> bsp,
 			world::BspInsertMesh mesh, std::vector<bool> opaque, bool hdr, std::vector<math::Vector3d> probes,
-			std::shared_ptr<const world::TriangleMesh> triangles, std::optional<world::ChunkKey> chunk)
+			std::shared_ptr<const world::TriangleMesh> triangles, std::optional<world::ChunkKey> chunk,
+			std::shared_ptr<const world::ModelLighting> lighting, std::vector<math::Vector3d> propPoints)
 		{
 			if (!state.world)
 				return nullptr;
@@ -647,7 +651,7 @@ namespace gmx::client
 			}
 			job->thread = std::jthread([job = job.get(), map, bsp = std::move(bsp), mesh = std::move(mesh), opaque = std::move(opaque),
 										   sky = *worldSky, hdr, probes = std::move(probes), threads, triangles = std::move(triangles), chunk,
-										   layers = state.world]() mutable {
+										   layers = state.world, lighting = std::move(lighting), propPoints = std::move(propPoints)]() mutable {
 				auto below = [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); };
 				below();
 				auto start = std::chrono::steady_clock::now();
@@ -667,10 +671,20 @@ namespace gmx::client
 					auto distant = world::FarMeshOf(mesh, opaque, DistantMaterial);
 					for (auto& page : mesh.pages)
 						page.texels.clear();
+					std::vector<world::ModelLightState> props;
+					if (lighting && !propPoints.empty())
+					{
+						auto relit = lit->probes.empty() ? *lighting : lighting->WithSamples(lit->probes);
+						auto sun = SunOf(sky);
+						auto reaches = [&](int light, const math::Vector3d& point) { return relighter.Reaches(relit, sun.direction, light, point); };
+						props.reserve(propPoints.size());
+						for (const auto& point : propPoints)
+							props.push_back(world::LightModel(relit, point, sun, reaches));
+					}
 					Log::Info("insert {}: relit, pass {}, {} luxels, after {:.1f} s", map, ++pass, relighter.Luxels(),
 						std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 					std::scoped_lock lock(job->mutex);
-					job->ready = RelitPass{std::move(*lit), std::move(distant)};
+					job->ready = RelitPass{std::move(*lit), std::move(distant), std::move(props)};
 				}
 			});
 			return job;
@@ -704,8 +718,8 @@ namespace gmx::client
 			{
 				graphics.lighting = std::make_shared<const world::ModelLighting>(graphics.lighting->WithSamples(relit->lit.probes));
 				++state.lightingVersion;
-				if (graphics.props)
-					graphics.props = Relit(*graphics.props, *graphics.lighting);
+				if (graphics.props && !relit->props.empty())
+					graphics.props = Relit(*graphics.props, relit->props);
 			}
 			int unused = 0;
 			if (auto distant = Upload(state, relit->distant, unused))
@@ -820,13 +834,16 @@ namespace gmx::client
 			auto lighting = std::make_shared<const world::ModelLighting>(
 				world::ModelLighting::FromMap(bsp, hdr, world::OldAmbientLighting(path, hdr)));
 			bool meshed = triangles != nullptr;
+			std::optional<world::Sun> sun;
+			if (auto sky = state.world ? SkyOf(state, *state.world, hdr) : std::nullopt)
+				sun = SunOf(*sky);
 			auto props = StaticPropsOf(bsp, additions ? std::span<const world::Prop>(additions->props) : std::span<const world::Prop>(),
-				*lighting);
+				*lighting, sun);
 			if (!bsp.staticProps.props.empty())
 				Log::Info("insert {}: {} static props of {} models, {} drawn", map, bsp.staticProps.props.size(), bsp.staticProps.names.size(),
 					props ? PropCount(*props) : 0);
 			auto relight = StartRelight(state, map, std::move(loaded), std::move(*mesh), std::move(opaque), hdr, lighting->SamplePositions(),
-				std::move(triangles), chunk);
+				std::move(triangles), chunk, lighting, props ? LightingPoints(*props) : std::vector<math::Vector3d>{});
 			return BspInsertGraphics{std::move(*full), std::move(*distant), std::move(lighting), std::move(relight), meshed, std::move(props)};
 		}
 

@@ -1,9 +1,13 @@
 #pragma once
 
 #include "gmx/math/vector.h"
+#include "gmx/world/model_lighting.h"
+#include "gmx/world/sky_light.h"
 
 #include <memory>
+#include <optional>
 #include <span>
+#include <vector>
 
 namespace gmxbsp
 {
@@ -12,33 +16,42 @@ namespace gmxbsp
 
 namespace gmx::world
 {
-	class ModelLighting;
 	struct Prop;
 }
 
 // BSP-inserts' static props, drawn instanced with GMX's own shaders on the game's device (render_thread.h): in each insert
 // placement, a draw for each mesh of each model at each level of detail, with its props in view at that LOD. A prop's LOD
 // is the engine's, from its origin's size on screen and the model's switch points. Those in a 3D skybox aren't drawn.
-// Lit by the insert's ambient light at each prop and the world's sun, as the engine lights a prop without local lights.
-// Materials take $basetexture, $detail (its scale, blend factor and mod2x blend), $color2, $alphatest and $nocull. Fog and
-// HDR tone mapping are the view's, as the engine's shaders take them. A prop with fade distances fades out by the engine's
-// alpha, dithered rather than blended. Models, materials and textures are read once and kept until the world changes.
-// Not drawn yet: bump maps, $selfillum, $lod's replacement materials, r_lod, the level's and view's screen size fades,
-// zooming pushing fades further out
+// Lit as the engine lights a prop (world::LightModel): the insert's ambient light at it, with up to 4 of the insert's
+// lights and the world's sun that reach it lighting each vertex. Bumped ones are lit a pixel at a time by the cube and the
+// sun, as a bumped VertexLitGeneric is; their other lights come from one direction per vertex, the sum of theirs.
+// Materials take $basetexture, $detail (its scale, blend factor and mod2x blend), $color2, $alphatest, $nocull, $bumpmap,
+// $halflambert, $selfillum, $selfillumtint and $selfillummask. Fog and HDR tone mapping are the view's, as the engine's
+// shaders take them. A prop with fade distances fades out by the engine's alpha, dithered rather than blended. Models,
+// materials and textures are read once and kept until the world changes.
+// Not drawn yet: $phong, $envmap, $lod's replacement materials, r_lod, light styles, the level's and view's screen size
+// fades, zooming pushing fades further out
 
 namespace gmx::client
 {
 	/// An insert map's props, and the light at each
 	class StaticProps;
 
-	/// The map's own and more, in its coordinates. Null when there are none. Main thread
+	/// The world's sun as a light for models
+	world::Sun SunOf(const world::SkyLight& sky);
+
+	/// The map's own and more, in its coordinates, lit as world::LightModel lights them with nothing blocking the lights.
+	/// Null when there are none. Main thread
 	std::shared_ptr<const StaticProps> StaticPropsOf(const gmxbsp::Map& map, std::span<const world::Prop> more,
-		const world::ModelLighting& lighting);
+		const world::ModelLighting& lighting, const std::optional<world::Sun>& sun);
 
 	std::size_t PropCount(const StaticProps& props);
 
-	/// The same props in another light
-	std::shared_ptr<const StaticProps> Relit(const StaticProps& props, const world::ModelLighting& lighting);
+	/// Where each prop's light is worked out, the middle of its bounds, in the order Relit takes them
+	std::vector<math::Vector3d> LightingPoints(const StaticProps& props);
+
+	/// The same props in another light, a state for each of LightingPoints
+	std::shared_ptr<const StaticProps> Relit(const StaticProps& props, std::span<const world::ModelLightState> states);
 
 	struct PropPlacement
 	{

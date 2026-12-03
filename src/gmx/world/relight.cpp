@@ -869,6 +869,23 @@ namespace gmx::world
 		return scene_.Occluded(origin, direction, maxDistance);
 	}
 
+	bool BspInsertRelighter::Reaches(const ModelLighting& lighting, const Vector3f& sunDirection, int light, const math::Vector3d& point) const
+	{
+		// the engine's light cache: the sky from the point, a light from the point to 8 units short of it
+		constexpr float Slack = 8.0f;
+		auto origin = Narrow(point);
+		if (light == SunLight)
+			return !BlocksSky(origin, Scale(sunDirection, -1.0f), Far);
+		const auto& lights = lighting.Lights();
+		if (light < 0 || static_cast<std::size_t>(light) >= lights.size())
+			return false;
+		auto toLight = Sub(Narrow(lights[static_cast<std::size_t>(light)].origin), origin);
+		float distance = std::sqrt(Dot(toLight, toLight));
+		if (distance <= Slack)
+			return true;
+		return !scene_.Occluded(origin, Scale(toLight, 1.0f / distance), distance - Slack);
+	}
+
 	std::array<Vector3f, 4> BspInsertRelighter::Direct(const Vector3f& position, const Vector3f& normal,
 		const std::array<Vector3f, 3>* bump, const SkyLight& sky, const Sampling& sampling, int cluster, unsigned terms) const
 	{

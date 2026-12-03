@@ -54,6 +54,27 @@ namespace
 		map.leafAmbientLighting = {Sample(0, -10.0), Sample(1, -20.0), Sample(4, 10.0)};
 		return map;
 	}
+
+	/// A white point light in cluster 1 with no falloff
+	gmxbsp::WorldLight Lamp(double x, double y, double z, float brightness)
+	{
+		gmxbsp::WorldLight light{};
+		light.origin[0] = x;
+		light.origin[1] = y;
+		light.origin[2] = z;
+		for (auto& c : light.intensity)
+			c = brightness;
+		light.cluster = 1;
+		light.type = EmitPoint;
+		light.radius = 1000.0f;
+		light.constantAttn = 1.0f;
+		return light;
+	}
+
+	bool Everywhere(int, const math::Vector3d&)
+	{
+		return true;
+	}
 }
 
 TEST(ModelLighting, FindsTheLeafDownTheTree)
@@ -171,3 +192,38 @@ TEST(ModelLighting, OldMapsHaveACubeALeaf)
 	ASSERT_TRUE(lighting.AmbientAt(0, {-5.0, 0.0, 0.0}, cube));
 	EXPECT_EQ(cube.faces[3].x, 0.0f);
 }
+
+TEST(ModelLighting, BrightestFourLightAModelTheRestGoInTheCube)
+{
+	auto map = TwoLeaves();
+	map.worldLights = {Lamp(5, 0, 50, 2.0f), Lamp(5, 100, 0, 1.0f), Lamp(5, 0, 60, 3.0f), Lamp(5, 0, 70, 4.0f), Lamp(5, 0, 80, 5.0f)};
+	auto lighting = ModelLighting::FromMap(map, false);
+	auto state = LightModel(lighting, {5.0, 0.0, 0.0}, std::nullopt, Everywhere);
+	ASSERT_EQ(state.count, 4);
+	// the dimmest, from +y, went into the cube once the list was full
+	EXPECT_EQ(state.locals[1], 4);
+	EXPECT_NEAR(state.cube.faces[2].y, 1.0f, 1e-5);
+	// the leaf's own ambient is kept
+	EXPECT_NEAR(state.cube.faces[4].x, 1.0f, 1e-5);
+	EXPECT_EQ(state.cube.faces[4].y, 0.0f);
+}
+
+TEST(ModelLighting, LightsThatDontReachOrHaveStylesAreLeftOut)
+{
+	auto map = TwoLeaves();
+	map.worldLights = {Lamp(5, 0, 50, 2.0f), Lamp(5, 0, 60, 3.0f)};
+	map.worldLights[1].style = 5;
+	auto lighting = ModelLighting::FromMap(map, false);
+	Sun sun{{0.0f, 0.0f, -1.0f}, {1.0f, 1.0f, 1.0f}};
+
+	auto open = LightModel(lighting, {5.0, 0.0, 0.0}, sun, Everywhere);
+	ASSERT_EQ(open.count, 2);
+	EXPECT_EQ(open.locals[0], 0);
+	EXPECT_EQ(open.locals[1], SunLight);
+
+	auto shaded = LightModel(lighting, {5.0, 0.0, 0.0}, sun, [](int light, const math::Vector3d&) { return light != SunLight; });
+	ASSERT_EQ(shaded.count, 1);
+	EXPECT_EQ(shaded.locals[0], 0);
+	EXPECT_EQ(shaded.cube.faces[4].y, 0.0f);
+}
+
