@@ -7,6 +7,7 @@
 #include "gmxbsplib.h"
 
 #include <algorithm>
+#include <map>
 #include <array>
 #include <cctype>
 #include <cmath>
@@ -870,12 +871,13 @@ namespace gmx::world
 
 	BspInsertRelighter::~BspInsertRelighter() = default;
 
-	void BspInsertRelighter::UseGpu(bool use)
+	void BspInsertRelighter::UseGpu(bool use, float share)
 	{
+		gpuShare_ = share;
 		if (!use)
 			gpu_.reset();
 		else if (!gpu_ && gpu::RayTracingAvailable())
-			gpu_ = gpu::RayTracer::Make(gpuCorners_, gpuPropsFrom_);
+			gpu_ = gpu::RayTracer::Make(gpuCorners_, gpuPropsFrom_, gpuShellFrom_);
 	}
 
 	class BspInsertRelighter::Rays
@@ -1237,15 +1239,63 @@ namespace gmx::world
 			}
 		};
 
+		// on the GPU, a pass's points lit in one go: point i at position, facing normal, with bump normals or none, in a cluster
+		static const auto jitter = SpherePoints(30);
+		std::vector<gpu::ShadeLamp> lamps;
+		for (const auto& light : lights_)
+		{
+			lamps.push_back({light.origin, light.type, light.intensity, light.stopdot, light.normal, light.stopdot2, light.exponent,
+				light.constantAttn, light.linearAttn, light.quadraticAttn});
+		}
+		auto shaded = [&](std::size_t count, auto&& pointOf, std::uint32_t terms, const Sampling& with, int bounceRays,
+						  std::span<const Vector3f> bouncedOnGpu) -> std::optional<std::vector<gpu::ShadeLight>> {
+			std::vector<gpu::ShadePoint> points(count);
+			std::map<int, std::uint32_t> rows;
+			for (std::size_t i = 0; i < count; ++i)
+			{
+				int cluster = 0;
+				pointOf(i, points[i], cluster);
+				points[i].row = rows.try_emplace(cluster, static_cast<std::uint32_t>(rows.size())).first->second;
+			}
+			std::vector<std::uint8_t> sees(rows.size() * lights_.size());
+			for (const auto& [cluster, row] : rows)
+			{
+				for (std::size_t l = 0; l < lights_.size(); ++l)
+					sees[row * lights_.size() + l] = visibility_.ClusterSees(cluster, lights_[l].cluster) ? 1 : 0;
+			}
+			gpu::ShadeSettings settings{(terms & SunTerm) ? Narrow(sky.sun) : Vector3f{}, static_cast<float>(sky.sunSpread),
+				Scale(Narrow(sky.direction), -1.0f), static_cast<std::uint32_t>(std::max(1, with.sunRays)),
+				(terms & SkyTerm) ? Narrow(sky.ambient) : Vector3f{}, terms, static_cast<std::uint32_t>(std::max(0, bounceRays)), Lift, gpuShare_};
+			std::vector<gpu::ShadeLight> out(count);
+			if (stop || !gpu_->Shade(points, settings, with.sky, jitter, lamps, sees, bouncedOnGpu, out))
+				return std::nullopt;
+			return out;
+		};
+
 		// light reaching each triangle, for what it bounces
 		std::vector<Vector3f> bounced;
 		if (quality.bounceRays > 0 || !probes.empty())
 		{
 			bounced.resize(triangleNormals_.size());
-			traced(triangleNormals_.size(), [&](std::size_t i, Rays* rays) {
-				auto direct = Direct(triangleCentres_[i], triangleNormals_[i], nullptr, sky, coarse, triangleClusters_[i], AllTerms, rays)[0];
-				bounced[i] = Mul(direct, reflectivity_[i]);
-			});
+			std::optional<std::vector<gpu::ShadeLight>> onGpu;
+			if (gpu_)
+			{
+				onGpu = shaded(triangleNormals_.size(), [&](std::size_t i, gpu::ShadePoint& point, int& cluster) {
+					point.position = triangleCentres_[i];
+					point.normal = triangleNormals_[i];
+					cluster = triangleClusters_[i];
+				}, AllTerms, coarse, 0, {});
+			}
+			if (onGpu)
+			{
+				for (std::size_t i = 0; i < bounced.size(); ++i)
+					bounced[i] = Mul((*onGpu)[i][0], reflectivity_[i]);
+			}
+			else
+				traced(triangleNormals_.size(), [&](std::size_t i, Rays* rays) {
+					auto direct = Direct(triangleCentres_[i], triangleNormals_[i], nullptr, sky, coarse, triangleClusters_[i], AllTerms, rays)[0];
+					bounced[i] = Mul(direct, reflectivity_[i]);
+				});
 			if (stop)
 				return std::nullopt;
 		}
@@ -1278,19 +1328,60 @@ namespace gmx::world
 			buried_.assign(luxels_.size(), 0);
 			parallel(luxels_.size(), [&](std::size_t i) { buried_[i] = Buried(luxels_[i]) ? 1 : 0; });
 		});
+		auto luxelPoint = [&](std::size_t i, gpu::ShadePoint& point, int& cluster) {
+			const auto& luxel = luxels_[i];
+			point.position = luxel.position;
+			point.normal = luxel.normal;
+			point.bumped = luxel.bumped ? 1 : 0;
+			point.bump = luxel.bump;
+			point.spin = static_cast<float>((i * 2654435761u) % 6283) / 1000.0f;
+			cluster = luxel.cluster;
+		};
+		// the bounce on the GPU reads the triangles as it has them: the solid ones, the sky shell's, then the props'
+		std::vector<Vector3f> bouncedOnGpu;
+		if (gpu_ && !bounced.empty())
+		{
+			bouncedOnGpu.assign(gpuCorners_.size() / 3, Vector3f{});
+			for (std::size_t i = 0; i < bounced.size(); ++i)
+				bouncedOnGpu[i < gpuShellFrom_ ? i : i + (gpuPropsFrom_ - gpuShellFrom_)] = bounced[i];
+		}
 		std::vector<std::array<Vector3f, 4>> smooth(luxels_.size());
-		traced(luxels_.size(), [&](std::size_t i, Rays* rays) {
-			if (worked(luxels_[i]))
-				smooth[i] = gentle(i, rays);
-		});
+		std::optional<std::vector<gpu::ShadeLight>> smoothOnGpu;
+		std::vector<std::size_t> workedLuxels;
+		if (gpu_)
+		{
+			for (std::size_t i = 0; i < luxels_.size(); ++i)
+			{
+				if (worked(luxels_[i]))
+					workedLuxels.push_back(i);
+			}
+			smoothOnGpu = shaded(workedLuxels.size(), [&](std::size_t k, gpu::ShadePoint& point, int& cluster) { luxelPoint(workedLuxels[k], point, cluster); },
+				SkyTerm, sampling, quality.bounceRays, bouncedOnGpu);
+		}
+		if (smoothOnGpu)
+		{
+			for (std::size_t k = 0; k < workedLuxels.size(); ++k)
+				smooth[workedLuxels[k]] = (*smoothOnGpu)[k];
+		}
+		else
+			traced(luxels_.size(), [&](std::size_t i, Rays* rays) {
+				if (worked(luxels_[i]))
+					smooth[i] = gentle(i, rays);
+			});
+		if (stop)
+			return std::nullopt;
+		std::optional<std::vector<gpu::ShadeLight>> directOnGpu;
+		if (gpu_)
+			directOnGpu = shaded(luxels_.size(), luxelPoint, SunTerm | LampTerm | SurfaceTerm, sampling, 0, {});
 		if (stop)
 			return std::nullopt;
 
 		std::vector<std::array<Vector3f, 4>> lit(luxels_.size());
-		traced(luxels_.size(), [&](std::size_t i, Rays* rays) {
+		auto combine = [&](std::size_t i, Rays* rays) {
 			const auto& luxel = luxels_[i];
-			auto light = Direct(luxel.position, luxel.normal, luxel.bumped ? &luxel.bump : nullptr, sky, sampling, luxel.cluster,
-				SunTerm | LampTerm | SurfaceTerm, rays);
+			auto light = directOnGpu ? (*directOnGpu)[i]
+									 : Direct(luxel.position, luxel.normal, luxel.bumped ? &luxel.bump : nullptr, sky, sampling, luxel.cluster,
+										   SunTerm | LampTerm | SurfaceTerm, rays);
 			auto between = smooth[i];
 			if (!worked(luxel))
 			{
@@ -1326,7 +1417,11 @@ namespace gmx::world
 			}
 			for (std::size_t m = 0; m < 4; ++m)
 				lit[i][m] = Add(light[m], between[m]);
-		});
+		};
+		if (directOnGpu)
+			parallel(luxels_.size(), [&](std::size_t i) { combine(i, nullptr); });
+		else
+			traced(luxels_.size(), combine);
 		if (stop)
 			return std::nullopt;
 

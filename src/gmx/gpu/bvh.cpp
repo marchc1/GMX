@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <future>
 #include <cmath>
 #include <limits>
 
@@ -17,6 +18,9 @@ namespace gmx::gpu
 
 		constexpr int Bins = 12;
 		constexpr std::uint32_t LeafSize = 4;
+		/// Subtrees this shallow and this big are built two at a time
+		constexpr int ParallelDepth = 4;
+		constexpr std::uint32_t ParallelCount = 4096;
 
 		struct Box
 		{
@@ -56,7 +60,6 @@ namespace gmx::gpu
 			std::vector<Box> boxes;
 			std::vector<math::Vector3f> centres;
 			std::vector<std::uint32_t> order;
-			std::vector<BvhNode> nodes;
 
 			Box BoundsOf(std::uint32_t first, std::uint32_t count) const
 			{
@@ -66,7 +69,36 @@ namespace gmx::gpu
 				return box;
 			}
 
-			void Build(std::uint32_t node, std::uint32_t first, std::uint32_t count)
+			std::vector<BvhNode> Subtree(std::uint32_t first, std::uint32_t count, int depth)
+			{
+				std::vector<BvhNode> nodes(1);
+				Build(nodes, 0, first, count, depth);
+				return nodes;
+			}
+
+			/// left and right's roots as node's children, side by side, then the rest of them
+			static void Join(std::vector<BvhNode>& nodes, std::uint32_t node, const std::vector<BvhNode>& left, const std::vector<BvhNode>& right)
+			{
+				auto base = static_cast<std::uint32_t>(nodes.size());
+				auto leftSize = static_cast<std::uint32_t>(left.size());
+				auto place = [&](const std::vector<BvhNode>& side, std::uint32_t root, std::uint32_t rest) {
+					auto at = [&](std::uint32_t i) { return i == 0 ? root : rest + i - 1; };
+					for (std::uint32_t i = 0; i < side.size(); ++i)
+					{
+						auto copy = side[i];
+						if (copy.count == 0)
+							copy.first = at(copy.first);
+						nodes[at(i)] = copy;
+					}
+				};
+				nodes.resize(base + left.size() + right.size());
+				place(left, base, base + 2);
+				place(right, base + 1, base + 2 + leftSize - 1);
+				nodes[node].first = base;
+				nodes[node].count = 0;
+			}
+
+			void Build(std::vector<BvhNode>& nodes, std::uint32_t node, std::uint32_t first, std::uint32_t count, int depth)
 			{
 				auto box = BoundsOf(first, count);
 				nodes[node].min = box.min;
@@ -137,13 +169,21 @@ namespace gmx::gpu
 				if (middle == first || middle == first + count)
 					middle = first + count / 2;
 
+				// the halves of big ones on threads of their own
+				if (depth < ParallelDepth && count >= ParallelCount)
+				{
+					auto right = std::async(std::launch::async, [&, middle] { return Subtree(middle, first + count - middle, depth + 1); });
+					auto left = Subtree(first, middle - first, depth + 1);
+					Join(nodes, node, left, right.get());
+					return;
+				}
 				auto child = static_cast<std::uint32_t>(nodes.size());
 				nodes.emplace_back();
 				nodes.emplace_back();
 				nodes[node].first = child;
 				nodes[node].count = 0;
-				Build(child, first, middle - first);
-				Build(child + 1, middle, first + count - middle);
+				Build(nodes, child, first, middle - first, depth + 1);
+				Build(nodes, child + 1, middle, first + count - middle, depth + 1);
 			}
 		};
 
@@ -180,10 +220,7 @@ namespace gmx::gpu
 			builder.centres[t] = {(box.min.x + box.max.x) * 0.5f, (box.min.y + box.max.y) * 0.5f, (box.min.z + box.max.z) * 0.5f};
 			builder.order[t] = t;
 		}
-		builder.nodes.reserve(count * 2);
-		builder.nodes.emplace_back();
-		builder.Build(0, 0, count);
-		bvh.nodes = std::move(builder.nodes);
+		bvh.nodes = builder.Subtree(0, count, 0);
 		bvh.triangles.reserve(count);
 		for (auto t : builder.order)
 		{

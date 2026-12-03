@@ -316,6 +316,11 @@ namespace gmx::client
 
 		/// -gmx_light_threads N: how many threads light a BSP-insert, below normal priority
 		constexpr std::string_view LightThreadsOption = "-gmx_light_threads";
+		/// Relit on the CPU only, never the GPU
+		constexpr std::string_view CpuLightOption = "-gmx_cpu_light";
+		/// The share of the GPU's time relighting takes, the rest left for drawing. Its batches are short enough that frames
+		/// get through between them
+		constexpr float GpuLightShare = 1.0f;
 
 		/// Half the CPU's threads, unless the launch option says
 		int LightThreads()
@@ -953,6 +958,7 @@ namespace gmx::client
 						propShadows = world::StaticPropShadows(*w.bsp, shapes);
 					w.relighter = std::make_unique<world::BspInsertRelighter>(*w.bsp, w.mesh, w.hdr, w.triangles.get(),
 						surroundings ? &*surroundings : nullptr, &propShadows);
+					w.relighter->UseGpu(!platform::HasLaunchOption(CpuLightOption), GpuLightShare);
 				}
 				auto lit = w.relighter->Light(w.sky, pass == 0 ? world::CoarseRelight : world::FineRelight, threads, job->stop, w.probes, below);
 				if (!lit)

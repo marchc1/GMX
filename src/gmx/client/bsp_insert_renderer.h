@@ -36,6 +36,7 @@ namespace gmx::world
 // one, and its pages and its models' ambient light are swapped in as each pass lands. Until then it shows its own
 // bake. A few passes run at a time, every map's coarse pass before any fine one, the nearest chunk first.
 // -gmx_light_threads N sets the threads, half the CPU's by default. A chunk made again when the anchor moves keeps its light.
+// Rays are traced on the GPU where there's a DirectX 11 one (gpu/ray_tracer.h), unless -gmx_cpu_light.
 // BSP-inserts placed while the map runs (engine/chunk_streaming.h) are drawn as the world's own are, and a preview of one
 // can be drawn see-through.
 // Water's surface is drawn only in the view's water pass, not into its own reflection or refraction, and the view's water

@@ -352,6 +352,8 @@ TEST(Relight, GpuLightsAsTheCpuDoes)
 			std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 		return lit;
 	};
+	// once first, for what's worked out the first time either way lights
+	ASSERT_TRUE(relighter.Light(*sky, CoarseRelight, threads, stop));
 	auto onGpu = timed(true);
 	auto onCpu = timed(false);
 	ASSERT_TRUE(onGpu && onCpu);

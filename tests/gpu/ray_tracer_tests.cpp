@@ -95,7 +95,10 @@ TEST(RayTracer, TracesAsTheBvhDoes)
 	std::mt19937 random(11);
 	auto corners = Scene(random, 20000);
 	std::size_t propsFrom = corners.size() / 3 - 4000;
+	auto built = std::chrono::steady_clock::now();
 	auto bvh = gpu::BuildBvh(corners);
+	std::printf("BVH of %zu triangles in %.1f ms\n", corners.size() / 3,
+		std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - built).count());
 	auto tracer = gpu::RayTracer::Make(corners, propsFrom);
 	ASSERT_TRUE(tracer);
 	auto rays = Rays(random, 200000);

@@ -68,10 +68,11 @@ namespace gmx::world
 
 		std::size_t Luxels() const { return luxelCount_; }
 
-		/// Whether Light traces its rays on the GPU (gpu/ray_tracer.h). Only when asked to and there's one. It casts every ray
-		/// where the CPU skips those its first few agree on, and runs each luxel's maths twice, to note its rays and to use them
+		/// Whether Light lights on the GPU (gpu/ray_tracer.h): its luxels and the light its triangles bounce, by Shade, and its
+		/// probes by rays noted, traced there and answered. Only when asked to and there's one
 		bool OnGpu() const { return gpu_ != nullptr; }
-		void UseGpu(bool use);
+		/// share is the share of the GPU's time it may take
+		void UseGpu(bool use, float share = 1.0f);
 
 		/// The mesh's pages lit again, and ambient cubes at probes, or nullopt when stopped. onWorker runs first on each of
 		/// its threads
@@ -222,6 +223,7 @@ namespace gmx::world
 		std::vector<math::Vector3f> gpuCorners_;
 		std::uint32_t gpuShellFrom_ = 0;
 		std::uint32_t gpuPropsFrom_ = 0;
+		float gpuShare_ = 1.0f;
 		/// The scene's triangles: their normals, middles and textures' reflectivity
 		std::vector<math::Vector3f> triangleNormals_;
 		std::vector<math::Vector3f> triangleCentres_;
