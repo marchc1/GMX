@@ -253,6 +253,8 @@ namespace gmx::client
 			bool built = false;
 			/// The loaded chunks changed since its graphics were made
 			bool stale = false;
+			/// Its texture coordinates are from an old anchor
+			bool anchorMoved = false;
 			/// Where the viewer was when its mesh was last morphed
 			math::Vector3d morphedFrom;
 			/// Its mesh has morphs
@@ -1364,6 +1366,7 @@ namespace gmx::client
 			cell.graphics = UploadFaces(state, faces, world::WithSkirts(kept, SkirtDepth(world, key.detail), world.chunkSize), cell.bounds.min, water);
 			cell.built = true;
 			cell.stale = false;
+			cell.anchorMoved = false;
 		}
 
 		/// The loaded chunks that cut each far cell
@@ -1475,7 +1478,7 @@ namespace gmx::client
 				if (auto cut = cuts->find(key); cut != cuts->end())
 					cutBy = cut->second;
 				auto& cell = found->second;
-				if (cell.built && cutBy == cell.cutBy && !Remorph(*state.world, key, cell, viewer))
+				if (cell.built && cutBy == cell.cutBy && !cell.anchorMoved && !Remorph(*state.world, key, cell, viewer))
 				{
 					cell.stale = false;
 					continue;
@@ -1540,8 +1543,10 @@ namespace gmx::client
 				auto anchor = world::ChunkBounds(world::ChunkAt(viewer, AnchorSize), AnchorSize).min;
 				if (state.anchor != anchor)
 				{
-					// meshes' texture coordinates are taken from near the new anchor
-					ReleaseChunks(state);
+					// meshes' texture coordinates are taken from near the new anchor. Far cells are drawn as they were until
+					// they're made again
+					for (auto& [key, cell] : state.farCells)
+						cell.stale = cell.anchorMoved = true;
 					state.closeBy = {};
 					state.textureOrigins.Clear();
 					for (auto it = state.maps.begin(); it != state.maps.end();)
