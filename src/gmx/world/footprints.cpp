@@ -1,7 +1,9 @@
 #include "gmx/world/footprints.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <format>
 
 namespace gmx::world
@@ -128,7 +130,13 @@ namespace gmx::world
 				continue;
 
 			// walls, clockwise seen from outside
-			auto wall = mesh.Material(settings_.walls[feature->style % settings_.walls.size()]);
+			const auto& choices = settings_.walls[feature->style % settings_.walls.size()];
+			// the same pick on every machine
+			auto pick = std::bit_cast<std::uint64_t>(outline[0].x) * 0x9e3779b97f4a7c15ull ^ std::bit_cast<std::uint64_t>(outline[0].y);
+			pick ^= pick >> 29;
+			pick *= 0xbf58476d1ce4e5b9ull;
+			pick ^= pick >> 32;
+			auto wall = mesh.Material(choices[pick % choices.size()]);
 			bool counter = SignedArea(outline) > 0.0;
 			double run = 0.0;
 			for (std::size_t i = 0; i < outline.size(); ++i)
@@ -141,7 +149,7 @@ namespace gmx::world
 					MeshVertex vertex;
 					vertex.position = {at.x, at.y, z};
 					vertex.texture[0] = s / 0.25;
-					vertex.texture[1] = -z / 0.25;
+					vertex.texture[1] = -(z - low) / 0.25;
 					mesh.vertices.push_back(vertex);
 					return static_cast<std::uint32_t>(mesh.vertices.size() - 1);
 				};
@@ -172,7 +180,21 @@ namespace gmx::world
 	std::expected<std::unique_ptr<Generator>, std::string> MakeFootprintsGenerator(const KeyValues& settings, const GeneratorContext& context)
 	{
 		FootprintsGenerator::Settings made;
-		made.walls = SplitList(settings.Get("walls").value_or(""));
+		for (const auto& style : SplitList(settings.Get("walls").value_or("")))
+		{
+			std::vector<std::string> choices;
+			for (auto at = style.begin(); at != style.end();)
+			{
+				auto comma = std::find(at, style.end(), ',');
+				std::string choice(at, comma);
+				std::erase(choice, ' ');
+				if (!choice.empty())
+					choices.push_back(std::move(choice));
+				at = comma == style.end() ? comma : comma + 1;
+			}
+			if (!choices.empty())
+				made.walls.push_back(std::move(choices));
+		}
 		if (made.walls.empty())
 			return std::unexpected("needs walls");
 		made.roof = std::string(settings.Get("roof").value_or(""));

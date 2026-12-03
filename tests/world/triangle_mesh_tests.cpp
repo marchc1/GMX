@@ -411,6 +411,37 @@ TEST(Features, BridgesRiseOnPiers)
 	EXPECT_EQ(pierFeet, 2 * 4 * 2);
 }
 
+TEST(Features, FootprintsPickTheirWallsAndLineUpStoreys)
+{
+	auto ground = GroundAt100();
+	FeatureBytes file;
+	for (int i = 0; i < 16; ++i)
+	{
+		double x = 100.0 + i * 400.0;
+		file.Add(0, 0, 256.0f, {{x, 100.0}, {x + 300.0, 100.0}, {x + 300.0, 400.0}, {x, 400.0}});
+	}
+	auto buildings = MadeOn("footprints", {{"walls", "plaster/plasterwall003a, brick/brickwall003a"}, {"roof", "concrete/concretefloor008a"}},
+		file.bytes, ground);
+	ASSERT_TRUE(buildings);
+	ChunkContent content;
+	buildings->Generate(RequestFor({0, 0, 0}), {}, {}, content);
+	auto roof = content.mesh.Material("concrete/concretefloor008a");
+	std::set<std::uint32_t> walls;
+	for (const auto& triangle : content.mesh.triangles)
+	{
+		if (triangle.material == roof)
+			continue;
+		walls.insert(triangle.material);
+		for (auto corner : triangle.vertices)
+		{
+			const auto& vertex = content.mesh.vertices[corner];
+			// a quarter unit a texel from the ground up
+			EXPECT_DOUBLE_EQ(vertex.texture[1], -(vertex.position.z - 100.0) / 0.25);
+		}
+	}
+	EXPECT_EQ(walls.size(), 2u);
+}
+
 TEST(Features, FootprintsStandOnTheGround)
 {
 	auto ground = GroundAt100();

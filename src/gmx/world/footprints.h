@@ -11,7 +11,8 @@
 namespace gmx::world
 {
 	/// "footprints": a building on each outline of a features file: walls up from a little under the lowest ground of the
-	/// layers it reads to its size over the highest, and a flat roof. Each style's walls are drawn with its material. A
+	/// layers it reads to its size over the highest, and a flat roof. Each style's walls are drawn with one of its
+	/// materials, picked by where the building is, their textures starting at the lowest ground so storeys line up. A
 	/// building goes in the chunk its outline's middle is in, at its foot. Past full detail, only those at least farArea in
 	/// area, four times that a detail step further
 	class FootprintsGenerator final : public Generator
@@ -19,8 +20,8 @@ namespace gmx::world
 	public:
 		struct Settings
 		{
-			/// By style
-			std::vector<std::string> walls;
+			/// By style, each one or more to pick from
+			std::vector<std::vector<std::string>> walls;
 			std::string roof;
 			/// Into the ground
 			double sink = 16.0;
@@ -41,8 +42,8 @@ namespace gmx::world
 		std::vector<const Generator*> ground_;
 	};
 
-	/// file (a features file in the map's pakfile), walls ("a;b;c", by style), roof and reads, and optionally sink and
-	/// fararea
+	/// file (a features file in the map's pakfile), walls ("a;b,c;d", by style, commas between a style's choices), roof
+	/// and reads, and optionally sink and fararea
 	std::expected<std::unique_ptr<Generator>, std::string> MakeFootprintsGenerator(const KeyValues& settings, const GeneratorContext& context);
 
 	/// An outline cut into triangles, each three indices into it, clockwise seen from above. Ear clipping
