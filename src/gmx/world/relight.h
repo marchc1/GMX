@@ -57,9 +57,10 @@ namespace gmx::world
 	class BspInsertRelighter
 	{
 	public:
-		/// hdr picks the map's HDR lights where it has them. triangles is what mesh's charts were made from
+		/// hdr picks the map's HDR lights where it has them. triangles is what mesh's charts were made from. props shadow
+		/// the lightmaps but not the models Reaches is asked about, as the engine's light cache only sees the world
 		BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles = nullptr,
-			const TriangleMesh* surroundings = nullptr);
+			const TriangleMesh* surroundings = nullptr, const TriangleMesh* props = nullptr);
 
 		std::size_t Luxels() const { return luxelCount_; }
 
@@ -140,10 +141,13 @@ namespace gmx::world
 			std::vector<math::Vector3f> reflectivity;
 			/// The sky shell's sky sides, three corners a triangle
 			std::vector<math::Vector3f> sky;
+			/// The first of the props' triangles, all after it
+			std::size_t propsFrom = SIZE_MAX;
 		};
 
 		BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles,
 			const TriangleMesh* surroundings, Occluders&& occluders);
+		static Occluders WithProps(Occluders occluders, const gmxbsp::Map& map, const TriangleMesh* props);
 
 		static Occluders OccludersOf(const gmxbsp::Map& map, std::initializer_list<const TriangleMesh*> meshes);
 		/// Triangles halved until no side is over 1024: a few huge ones (the ground, big nodraw brushes) slow every ray
@@ -176,7 +180,7 @@ namespace gmx::world
 		int ClusterAt(const math::Vector3f& point) const;
 
 		/// Whether something blocks a ray before it reaches the sky shell, or within maxDistance without one
-		bool BlocksSky(const math::Vector3f& origin, const math::Vector3f& direction, float maxDistance) const;
+		bool BlocksSky(const math::Vector3f& origin, const math::Vector3f& direction, float maxDistance, bool props = true) const;
 
 		/// Whether a luxel's point is inside a brush, as where a face runs under another: most short rays from it hit
 		/// the inside of a triangle

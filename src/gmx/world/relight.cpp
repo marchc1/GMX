@@ -473,6 +473,8 @@ namespace gmx::world
 		std::vector<std::array<Vector3f, 3>> pending;
 		for (std::size_t t = 0; t < occluders.reflectivity.size(); ++t)
 		{
+			if (t == occluders.propsFrom)
+				out.propsFrom = out.reflectivity.size();
 			pending.push_back({occluders.corners[t * 3], occluders.corners[t * 3 + 1], occluders.corners[t * 3 + 2]});
 			while (!pending.empty())
 			{
@@ -510,14 +512,31 @@ namespace gmx::world
 	}
 
 	BspInsertRelighter::BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles,
-		const TriangleMesh* surroundings)
-		: BspInsertRelighter(map, mesh, hdr, triangles, surroundings, Split(OccludersOf(map, {triangles, surroundings})))
+		const TriangleMesh* surroundings, const TriangleMesh* props)
+		: BspInsertRelighter(map, mesh, hdr, triangles, surroundings, Split(WithProps(OccludersOf(map, {triangles, surroundings}), map, props)))
 	{
+	}
+
+	BspInsertRelighter::Occluders BspInsertRelighter::WithProps(Occluders occluders, const gmxbsp::Map& map, const TriangleMesh* props)
+	{
+		if (!props || props->Empty())
+			return occluders;
+		occluders.propsFrom = occluders.reflectivity.size();
+		std::vector<Vector3f> reflectivities;
+		for (const auto& material : props->materials)
+			reflectivities.push_back(ReflectivityNamed(map, material));
+		for (const auto& triangle : props->triangles)
+		{
+			for (auto corner : triangle.vertices)
+				occluders.corners.push_back(Narrow(props->vertices[corner].position));
+			occluders.reflectivity.push_back(reflectivities[triangle.material]);
+		}
+		return occluders;
 	}
 
 	BspInsertRelighter::BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles,
 		const TriangleMesh* surroundings, Occluders&& occluders)
-		: scene_(occluders.corners), skyScene_(occluders.sky), reflectivity_(std::move(occluders.reflectivity)),
+		: scene_(occluders.corners, occluders.propsFrom), skyScene_(occluders.sky), reflectivity_(std::move(occluders.reflectivity)),
 		  visibility_(ModelLighting::FromMap(map, hdr))
 	{
 		for (std::size_t i = 0; i + 2 < occluders.corners.size(); i += 3)
@@ -863,11 +882,11 @@ namespace gmx::world
 		return inside * 2 > static_cast<int>(std::size(directions));
 	}
 
-	bool BspInsertRelighter::BlocksSky(const Vector3f& origin, const Vector3f& direction, float maxDistance) const
+	bool BspInsertRelighter::BlocksSky(const Vector3f& origin, const Vector3f& direction, float maxDistance, bool props) const
 	{
 		if (auto shell = skyScene_.Closest(origin, direction, maxDistance))
 			maxDistance = shell->distance;
-		return scene_.Occluded(origin, direction, maxDistance);
+		return scene_.Occluded(origin, direction, maxDistance, props);
 	}
 
 	bool BspInsertRelighter::Reaches(const ModelLighting& lighting, const Vector3f& sunDirection, int light, const math::Vector3d& point) const
@@ -876,7 +895,7 @@ namespace gmx::world
 		constexpr float Slack = 8.0f;
 		auto origin = Narrow(point);
 		if (light == SunLight)
-			return !BlocksSky(origin, Scale(sunDirection, -1.0f), Far);
+			return !BlocksSky(origin, Scale(sunDirection, -1.0f), Far, false);
 		const auto& lights = lighting.Lights();
 		if (light < 0 || static_cast<std::size_t>(light) >= lights.size())
 			return false;
@@ -884,7 +903,7 @@ namespace gmx::world
 		float distance = std::sqrt(Dot(toLight, toLight));
 		if (distance <= Slack)
 			return true;
-		return !scene_.Occluded(origin, Scale(toLight, 1.0f / distance), distance - Slack);
+		return !scene_.Occluded(origin, Scale(toLight, 1.0f / distance), distance - Slack, false);
 	}
 
 	std::array<Vector3f, 4> BspInsertRelighter::Direct(const Vector3f& position, const Vector3f& normal,

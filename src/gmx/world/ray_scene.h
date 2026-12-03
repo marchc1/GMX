@@ -2,6 +2,7 @@
 
 #include "gmx/math/vector.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -25,8 +26,8 @@ namespace gmx::world
 	class RayScene
 	{
 	public:
-		/// Three corners a triangle
-		explicit RayScene(std::span<const math::Vector3f> corners);
+		/// Three corners a triangle. The triangles from propsFrom on are props', which rays can pass through
+		explicit RayScene(std::span<const math::Vector3f> corners, std::size_t propsFrom = SIZE_MAX);
 		~RayScene();
 		RayScene(RayScene&& other) noexcept;
 		RayScene& operator=(RayScene&& other) noexcept;
@@ -35,14 +36,18 @@ namespace gmx::world
 
 		std::size_t Triangles() const { return triangles_; }
 
-		/// Whether anything is hit between origin and origin + direction * maxDistance. direction is a unit vector
-		bool Occluded(const math::Vector3f& origin, const math::Vector3f& direction, float maxDistance) const;
+		/// Whether anything is hit between origin and origin + direction * maxDistance, props only when asked. direction is a
+		/// unit vector
+		bool Occluded(const math::Vector3f& origin, const math::Vector3f& direction, float maxDistance, bool props = true) const;
 
 		/// The nearest hit, by the index of its triangle as given
 		std::optional<RayHit> Closest(const math::Vector3f& origin, const math::Vector3f& direction, float maxDistance) const;
 
 	private:
 		RTCSceneTy* scene_ = nullptr;
+		/// Without the props, where Embree can't mask them out of a ray
+		RTCSceneTy* solid_ = nullptr;
 		std::size_t triangles_ = 0;
+		std::size_t propsFrom_ = SIZE_MAX;
 	};
 }

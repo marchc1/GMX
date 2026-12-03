@@ -934,8 +934,10 @@ TEST(Scatter, PropsOnTheGroundItReads)
 	shape.vertices = {{{0.0, 0.0, 0.0}, {0.0, 0.0}}, {{10.0, 0.0, 0.0}, {0.0, 0.0}}, {{0.0, 0.0, 10.0}, {0.0, 0.0}}};
 	shape.triangles.push_back({{0, 1, 2}, material});
 	auto shapes = [&](std::string_view model) { return model == "models/b.mdl" ? &shape : nullptr; };
-	auto around = SurroundingsOf(**world, key, ChunkBounds(key, 8192.0).min, 0, shapes);
-	EXPECT_EQ(around.triangles.size(), b);
+	TriangleMesh shadows;
+	auto around = SurroundingsOf(**world, key, ChunkBounds(key, 8192.0).min, 0, shapes, &shadows);
+	EXPECT_TRUE(around.triangles.empty());
+	EXPECT_EQ(shadows.triangles.size(), b);
 	auto without = SurroundingsOf(**world, key, ChunkBounds(key, 8192.0).min, 0);
 	EXPECT_TRUE(without.triangles.empty());
 }

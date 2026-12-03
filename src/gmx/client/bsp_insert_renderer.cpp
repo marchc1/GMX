@@ -739,10 +739,13 @@ namespace gmx::client
 				below();
 				auto start = std::chrono::steady_clock::now();
 				std::optional<world::TriangleMesh> surroundings;
+				world::TriangleMesh propShadows;
+				auto shapes = [](std::string_view model) { return PropShapes().Of(model); };
 				if (chunk)
-					surroundings = world::SurroundingsOf(*layers, *chunk, world::ChunkBounds(*chunk, layers->chunkSize).min, 1,
-						[](std::string_view model) { return PropShapes().Of(model); });
-				world::BspInsertRelighter relighter(*bsp, mesh, hdr, triangles.get(), surroundings ? &*surroundings : nullptr);
+					surroundings = world::SurroundingsOf(*layers, *chunk, world::ChunkBounds(*chunk, layers->chunkSize).min, 1, shapes, &propShadows);
+				else
+					propShadows = world::StaticPropShadows(*bsp, shapes);
+				world::BspInsertRelighter relighter(*bsp, mesh, hdr, triangles.get(), surroundings ? &*surroundings : nullptr, &propShadows);
 				int pass = 0;
 				for (const auto& quality : {world::CoarseRelight, world::FineRelight})
 				{

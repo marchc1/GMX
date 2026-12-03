@@ -64,6 +64,23 @@ TEST(RayScene, FloorAboveAndBelow)
 	EXPECT_GE(between->triangle, 2u);
 }
 
+TEST(RayScene, PropsCanBeSeenThrough)
+{
+	// the floor at z 10 a prop's, the one at z 50 solid, the props given last
+	std::vector<math::Vector3f> corners{{-100, -100, 50}, {100, -100, 50}, {100, 100, 50}, {-100, -100, 50}, {100, 100, 50}, {-100, 100, 50},
+		{-100, -100, 10}, {100, -100, 10}, {100, 100, 10}, {-100, -100, 10}, {100, 100, 10}, {-100, 100, 10}};
+	RayScene scene(corners, 2);
+	EXPECT_TRUE(scene.Occluded({5, 5, 0}, {0, 0, 1}, 20.0f));
+	EXPECT_FALSE(scene.Occluded({5, 5, 0}, {0, 0, 1}, 20.0f, false));
+	EXPECT_TRUE(scene.Occluded({5, 5, 0}, {0, 0, 1}, 60.0f, false));
+	auto hit = scene.Closest({5, 5, 0}, {0, 0, 1}, 1000.0f);
+	ASSERT_TRUE(hit);
+	EXPECT_GE(hit->triangle, 2u);
+	auto above = scene.Closest({5, 5, 20}, {0, 0, 1}, 1000.0f);
+	ASSERT_TRUE(above);
+	EXPECT_LT(above->triangle, 2u);
+}
+
 TEST(RayScene, MatchesBruteForceOnRandomTriangles)
 {
 	std::mt19937 random(7);

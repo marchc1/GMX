@@ -4,32 +4,65 @@
 #include "gmx/world/brush_faces.h"
 #include "gmx/world/world.h"
 
+#include "gmxbsplib.h"
+
 #include <cmath>
+#include <cstring>
 #include <ranges>
 
 namespace gmx::world
 {
-	TriangleMesh SurroundingsOf(const World& world, const ChunkKey& key, const math::Vector3d& origin, int rings, const PropShapes& propShapes)
+	namespace
+	{
+		/// STATIC_PROP_NO_SHADOW
+		constexpr std::uint32_t NoShadow = 0x10;
+
+		void AddShape(TriangleMesh& out, const TriangleMesh& shape, const math::Angle& angles, const math::Vector3d& origin, double scale)
+		{
+			auto placed = math::AngleMatrix(angles, origin);
+			auto first = static_cast<std::uint32_t>(out.vertices.size());
+			for (const auto& vertex : shape.vertices)
+				out.vertices.push_back({math::VectorTransform(vertex.position * scale, placed), {0.0, 0.0}});
+			std::vector<std::uint32_t> materials;
+			for (const auto& name : shape.materials)
+				materials.push_back(out.Material(name));
+			for (const auto& triangle : shape.triangles)
+				out.triangles.push_back({{first + triangle.vertices[0], first + triangle.vertices[1], first + triangle.vertices[2]},
+					materials[triangle.material]});
+		}
+	}
+
+	TriangleMesh StaticPropShadows(const gmxbsp::Map& map, const PropShapes& propShapes)
 	{
 		TriangleMesh out;
+		const auto& props = map.staticProps;
+		for (const auto& prop : props.props)
+		{
+			if ((prop.flags & NoShadow) || prop.propType >= props.names.size())
+				continue;
+			const auto& name = props.names[prop.propType];
+			const auto* shape = propShapes(std::string_view(name.data(), strnlen(name.data(), name.size())));
+			if (!shape || shape->Empty())
+				continue;
+			double scale = prop.uniformScale > 0.0f ? prop.uniformScale : 1.0;
+			AddShape(out, *shape, {prop.angles[0], prop.angles[1], prop.angles[2]}, {prop.origin[0], prop.origin[1], prop.origin[2]}, scale);
+		}
+		return out;
+	}
+
+	TriangleMesh SurroundingsOf(const World& world, const ChunkKey& key, const math::Vector3d& origin, int rings, const PropShapes& propShapes,
+		TriangleMesh* props)
+	{
+		TriangleMesh out;
+		bool withProps = propShapes && props;
 		auto addProps = [&](const ChunkContent& layer) {
-			if (!propShapes)
+			if (!withProps)
 				return;
 			for (const auto& prop : layer.props)
 			{
 				const auto* shape = propShapes(prop.model);
-				if (!shape || shape->Empty())
-					continue;
-				auto placed = math::AngleMatrix({prop.angles.x, prop.angles.y, prop.angles.z}, prop.origin - origin);
-				auto first = static_cast<std::uint32_t>(out.vertices.size());
-				for (const auto& vertex : shape->vertices)
-					out.vertices.push_back({math::VectorTransform(vertex.position * static_cast<double>(prop.scale), placed), {0.0, 0.0}});
-				std::vector<std::uint32_t> materials;
-				for (const auto& name : shape->materials)
-					materials.push_back(out.Material(name));
-				for (const auto& triangle : shape->triangles)
-					out.triangles.push_back({{first + triangle.vertices[0], first + triangle.vertices[1], first + triangle.vertices[2]},
-						materials[triangle.material]});
+				if (shape && !shape->Empty())
+					AddShape(*props, *shape, {prop.angles.x, prop.angles.y, prop.angles.z}, prop.origin - origin, prop.scale);
 			}
 		};
 		for (auto x = key.x - rings; x <= key.x + rings; ++x)
@@ -37,7 +70,7 @@ namespace gmx::world
 				for (auto z = key.z - rings; z <= key.z + rings; ++z)
 				{
 					ChunkKey around{x, y, z};
-					if ((around == key && !propShapes) || OccupancyOf(world, ChunkBounds(around, world.chunkSize)) == Occupancy::Empty)
+					if ((around == key && !withProps) || OccupancyOf(world, ChunkBounds(around, world.chunkSize)) == Occupancy::Empty)
 						continue;
 					auto generated = GenerateChunk(world, around);
 					for (const auto& layer : generated.layers)

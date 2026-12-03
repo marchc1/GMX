@@ -6,6 +6,11 @@
 #include <string_view>
 #include <vector>
 
+namespace gmxbsp
+{
+	struct Map;
+}
+
 namespace gmx::world
 {
 	struct World;
@@ -31,8 +36,11 @@ namespace gmx::world
 	using PropShapes = std::function<const TriangleMesh*(std::string_view model)>;
 
 	/// What the chunks within rings of key make, as triangles in coordinates from origin: their meshes and their brushes'
-	/// drawn faces, for lighting key among them. With propShapes, their props and key's own as those shapes too. The
-	/// BSP-inserts they place aren't in it
+	/// drawn faces, for lighting key among them. With props and propShapes, their props and key's own go in props as
+	/// those shapes. The BSP-inserts they place aren't in it
 	TriangleMesh SurroundingsOf(const World& world, const ChunkKey& key, const math::Vector3d& origin, int rings = 1,
-		const PropShapes& propShapes = {});
+		const PropShapes& propShapes = {}, TriangleMesh* props = nullptr);
+
+	/// A map's static props as their shapes, in its coordinates: those vrad lets cast shadows
+	TriangleMesh StaticPropShadows(const gmxbsp::Map& map, const PropShapes& propShapes);
 }
