@@ -6,6 +6,7 @@
 
 #include "gmxbsplib.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <ranges>
@@ -50,8 +51,31 @@ namespace gmx::world
 		return out;
 	}
 
+	ChunkCache::ChunkCache(std::shared_ptr<const World> world, std::size_t keep) : world_(std::move(world)), keep_(keep) {}
+
+	std::shared_ptr<const GeneratedChunk> ChunkCache::Of(const ChunkKey& key)
+	{
+		{
+			std::scoped_lock lock(mutex_);
+			if (auto found = chunks_.find(key); found != chunks_.end())
+			{
+				found->second.second = ++asked_;
+				return found->second.first;
+			}
+		}
+		auto made = std::make_shared<const GeneratedChunk>(GenerateChunk(*world_, key));
+		std::scoped_lock lock(mutex_);
+		chunks_[key] = {made, ++asked_};
+		while (chunks_.size() > keep_)
+		{
+			auto oldest = std::ranges::min_element(chunks_, {}, [](const auto& entry) { return entry.second.second; });
+			chunks_.erase(oldest);
+		}
+		return made;
+	}
+
 	TriangleMesh SurroundingsOf(const World& world, const ChunkKey& key, const math::Vector3d& origin, int rings, const PropShapes& propShapes,
-		TriangleMesh* props)
+		TriangleMesh* props, ChunkCache* cache)
 	{
 		TriangleMesh out;
 		bool withProps = propShapes && props;
@@ -72,8 +96,9 @@ namespace gmx::world
 					ChunkKey around{x, y, z};
 					if ((around == key && !withProps) || OccupancyOf(world, ChunkBounds(around, world.chunkSize)) == Occupancy::Empty)
 						continue;
-					auto generated = GenerateChunk(world, around);
-					for (const auto& layer : generated.layers)
+					std::shared_ptr<const GeneratedChunk> generated =
+						cache ? cache->Of(around) : std::make_shared<const GeneratedChunk>(GenerateChunk(world, around));
+					for (const auto& layer : generated->layers)
 					{
 						addProps(layer);
 						// key's own make up the BSP-insert being lit

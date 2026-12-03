@@ -428,6 +428,8 @@ namespace gmx::client
 		constexpr double StatsSeconds = 5.0;
 		/// How long a frame spends making far cells' graphics
 		constexpr double FarBuildMilliseconds = 4.0;
+		/// Generated chunks kept for lighting neighbours
+		constexpr std::size_t ChunksKept = 256;
 		/// The far pass's near plane is never nearer
 		constexpr double FarPassNearest = 64.0;
 
@@ -481,6 +483,8 @@ namespace gmx::client
 			std::shared_ptr<const world::World> world;
 			std::map<std::string, BspInsertGraphics, std::less<>> maps;
 			std::shared_ptr<const world::ChunkSnapshot> snapshot;
+			/// Chunks generated for lighting their neighbours
+			std::shared_ptr<world::ChunkCache> chunkCache;
 			/// Maps' latest relight passes from when the anchor moved and they were made again, until they're loaded again
 			std::map<std::string, std::shared_ptr<const RelitPass>, std::less<>> keptRelit;
 			/// The far cells made, wanted or standing in for wanted ones
@@ -924,13 +928,14 @@ namespace gmx::client
 				std::shared_ptr<const world::TriangleMesh> triangles;
 				std::optional<world::ChunkKey> chunk;
 				std::shared_ptr<const world::World> layers;
+				std::shared_ptr<world::ChunkCache> chunks;
 				std::shared_ptr<const world::ModelLighting> lighting;
 				std::vector<math::Vector3d> propPoints;
 				std::unique_ptr<world::BspInsertRelighter> relighter;
 				std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 			};
 			auto work = std::make_shared<Work>(Work{std::move(bsp), std::move(mesh), std::move(opaque), *worldSky, hdr, std::move(probes),
-				std::move(triangles), chunk, state.world, std::move(lighting), std::move(propPoints)});
+				std::move(triangles), chunk, state.world, state.chunkCache, std::move(lighting), std::move(propPoints)});
 			int threads = std::max(1, LightThreads() / RelightQueue::Workers);
 			job->run = [job = job.get(), work, map, threads](int pass) {
 				auto below = [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); };
@@ -942,7 +947,8 @@ namespace gmx::client
 					world::TriangleMesh propShadows;
 					auto shapes = [](std::string_view model) { return PropShapes().Of(model); };
 					if (w.chunk)
-						surroundings = world::SurroundingsOf(*w.layers, *w.chunk, world::ChunkBounds(*w.chunk, w.layers->chunkSize).min, 1, shapes, &propShadows);
+						surroundings = world::SurroundingsOf(*w.layers, *w.chunk, world::ChunkBounds(*w.chunk, w.layers->chunkSize).min, 1, shapes,
+							&propShadows, w.chunks.get());
 					else
 						propShadows = world::StaticPropShadows(*w.bsp, shapes);
 					w.relighter = std::make_unique<world::BspInsertRelighter>(*w.bsp, w.mesh, w.hdr, w.triangles.get(),
@@ -1732,6 +1738,7 @@ namespace gmx::client
 				state.failed.clear();
 				ReleaseChunks(state);
 				state.farMaker.reset();
+				state.chunkCache = world ? std::make_shared<world::ChunkCache>(world, ChunksKept) : nullptr;
 				state.world = world;
 				state.skyChangesSeen = state.skyChanges;
 			}
