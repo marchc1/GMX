@@ -7,7 +7,9 @@
 #pragma warning(pop)
 
 #include <algorithm>
+#include <format>
 #include <limits>
+#include <thread>
 #include <utility>
 
 #include <windows.h>
@@ -23,10 +25,13 @@ namespace gmx::world
 
 	namespace
 	{
-		/// One for the process. Its own threads only build scenes
+		/// One for the process. Its own threads only build scenes, half the CPU's
 		RTCDevice Device()
 		{
-			static RTCDevice device = rtcNewDevice("threads=2");
+			static RTCDevice device = [] {
+				auto config = std::format("threads={}", std::max(2u, std::thread::hardware_concurrency() / 2));
+				return rtcNewDevice(config.c_str());
+			}();
 			return device;
 		}
 
@@ -86,7 +91,8 @@ namespace gmx::world
 			return;
 		auto make = [&](bool props) {
 			auto scene = rtcNewScene(device);
-			rtcSetSceneBuildQuality(scene, RTC_BUILD_QUALITY_HIGH);
+			// chunks are lit soon after they're made, with few rays each: a quick build over the fastest rays
+			rtcSetSceneBuildQuality(scene, RTC_BUILD_QUALITY_MEDIUM);
 			// the solid triangles are geometry 0, the props 1
 			if (propsFrom_ > 0)
 				Attach(device, scene, corners, 0, propsFrom_, SolidMask);
