@@ -12,6 +12,7 @@
 #include "gmx/log.h"
 #include "gmx/platform/process.h"
 #include "gmx/world/brush_faces.h"
+#include "gmx/world/chunk_compiler.h"
 #include "gmx/world/chunks.h"
 #include "gmx/world/face_mesh.h"
 #include "gmx/world/far_cells.h"
@@ -246,6 +247,9 @@ namespace gmx::client
 			std::vector<world::Brush> brushes;
 			world::TriangleMesh mesh;
 			std::vector<world::BspInsertPlacement> bspInserts;
+			std::vector<world::Prop> props;
+			/// Its props, in its coordinates from the bounds' corner
+			std::shared_ptr<const StaticProps> staticProps;
 			std::vector<world::ChunkKey> cutBy;
 			std::shared_ptr<Graphics> graphics;
 			partition::Bounds bounds;
@@ -271,6 +275,8 @@ namespace gmx::client
 			const BspInsertGraphics* source = nullptr;
 			/// Past the loaded chunks: drawn in the far pass
 			bool farAway = false;
+			/// Without a source, props of its own
+			std::shared_ptr<const StaticProps> props;
 		};
 
 		/// With -gmx_island_stats: per frame averages, logged every few seconds
@@ -1112,7 +1118,7 @@ namespace gmx::client
 			std::vector<const Graphics*> shown;
 			for (const auto* placement : inView)
 			{
-				if (std::ranges::find(shown, placement->graphics.get()) == shown.end())
+				if (placement->graphics && std::ranges::find(shown, placement->graphics.get()) == shown.end())
 					shown.push_back(placement->graphics.get());
 			}
 			std::vector<const Placement*> drawn;
@@ -1142,6 +1148,8 @@ namespace gmx::client
 			{
 				if (placement->source && placement->source->props)
 					props.push_back({placement->source->props, placement->origin, placement->turns});
+				else if (placement->props)
+					props.push_back({placement->props, placement->origin, placement->turns});
 			}
 			DrawStaticProps(props, (flags & ReflectionPass) != 0);
 
@@ -1150,6 +1158,8 @@ namespace gmx::client
 			{
 				for (const auto* placement : inView)
 				{
+					if (!placement->graphics)
+						continue;
 					for (const auto& batch : placement->graphics->batches)
 					{
 						if (!batch.water || batch.translucent || !batchInView(*placement, batch))
@@ -1164,6 +1174,8 @@ namespace gmx::client
 			std::sort(inView.begin(), inView.end(), [&](const Placement* a, const Placement* b) { return distance(a) > distance(b); });
 			for (const auto* placement : inView)
 			{
+				if (!placement->graphics)
+					continue;
 				for (const auto& batch : placement->graphics->batches)
 				{
 					if (!batch.translucent || !batchInView(*placement, batch))
@@ -1295,6 +1307,26 @@ namespace gmx::client
 			state.farCentre.reset();
 		}
 
+		/// A far cell's props, lit as a chunk is before it's relit: by the open sky and the sun
+		std::shared_ptr<const StaticProps> FarProps(const State& state, const FarCell& cell)
+		{
+			bool hdr = HdrType(state) != 0;
+			auto sky = SkyOf(state, *state.world, hdr);
+			world::ChunkContent content;
+			content.props = cell.props;
+			auto compiled = world::CompileChunk(content, cell.bounds.min, sky ? &*sky : nullptr);
+			if (!compiled)
+				return nullptr;
+			gmxbsp::Map map;
+			if (!gmxbsp::LoadMemory(compiled->bsp.data(), compiled->bsp.size(), map))
+				return nullptr;
+			auto lighting = world::ModelLighting::FromMap(map, hdr);
+			std::optional<world::Sun> sun;
+			if (sky)
+				sun = SunOf(*sky);
+			return StaticPropsOf(map, compiled->props, lighting, sun);
+		}
+
 		/// A made far cell's graphics, with the loaded chunks in cutBy cut out of it
 		void BuildFarCell(State& state, const world::FarKey& key, FarCell& cell, std::vector<world::ChunkKey> cutBy, const math::Vector3d& viewer)
 		{
@@ -1364,6 +1396,8 @@ namespace gmx::client
 				}
 			}
 			cell.graphics = UploadFaces(state, faces, world::WithSkirts(kept, SkirtDepth(world, key.detail), world.chunkSize), cell.bounds.min, water);
+			if (!cell.staticProps && !cell.props.empty())
+				cell.staticProps = FarProps(state, cell);
 			cell.built = true;
 			cell.stale = false;
 			cell.anchorMoved = false;
@@ -1450,6 +1484,7 @@ namespace gmx::client
 						std::ranges::move(layer.brushes, std::back_inserter(cell.brushes));
 						world::Append(cell.mesh, layer.mesh);
 						std::ranges::move(layer.bspInserts, std::back_inserter(cell.bspInserts));
+						std::ranges::move(layer.props, std::back_inserter(cell.props));
 					}
 					cell.bounds = chunk.request.bounds;
 				}
@@ -1623,8 +1658,8 @@ namespace gmx::client
 				for (const auto& key : state.farDrawn)
 				{
 					const auto& cell = state.farCells.at(key);
-					if (cell.graphics)
-						placements.push_back({cell.graphics, cell.bounds.min, 0, cell.bounds, nullptr, true});
+					if (cell.graphics || cell.staticProps)
+						placements.push_back({cell.graphics, cell.bounds.min, 0, cell.bounds, nullptr, true, cell.staticProps});
 				}
 
 				// BSP-inserts placed while the map runs, past the loaded chunks
