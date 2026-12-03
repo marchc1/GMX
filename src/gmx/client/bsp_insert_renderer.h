@@ -34,7 +34,7 @@ namespace gmx::world
 // precision to itself.
 // Each BSP-insert map is lit again under the world's sky on worker threads (world/relight.h), a coarse pass then a fine
 // one, and its pages and its models' ambient light are swapped in as each pass lands. Until then it shows its own
-// bake. One pass runs at a time, every map's coarse pass before any fine one, the nearest chunk first.
+// bake. A few passes run at a time, every map's coarse pass before any fine one, the nearest chunk first.
 // -gmx_light_threads N sets the threads, half the CPU's by default. A chunk made again when the anchor moves keeps its light.
 // BSP-inserts placed while the map runs (engine/chunk_streaming.h) are drawn as the world's own are, and a preview of one
 // can be drawn see-through.
