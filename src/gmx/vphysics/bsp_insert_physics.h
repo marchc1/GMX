@@ -6,7 +6,7 @@
 // The solids are rebuilt from the BSP-insert's brushes the way vbsp builds them, without the sky and 3D skybox brushes
 // its collision opened, once per map. Their triangles keep the map's own materials: vphysics has one table from a
 // triangle's material number to a surface, filled from the main map, so a BSP-insert's surfaces take free numbers in it.
-// The fluids are the map's.
+// The fluids are the map's. A generated map's water brushes are one fluid, as vbsp would write it.
 // Its displacements are triangle soups in their materials' surfaces, made once per map, the 3D skybox's left out
 
 namespace gmx::vphysics

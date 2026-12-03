@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <functional>
 #include <map>
 #include <memory>
@@ -87,6 +88,7 @@ namespace gmx::vphysics
 		constexpr double SmallestTriangle = 1e-3;
 		/// CONTENTS_SOLID, for a displacement without contents
 		constexpr unsigned SolidContents = 0x1;
+		constexpr unsigned WaterContents = 0x20;
 
 		using KeyParserCreateFn = void* (*)(void* collision, const char* keyValues);
 		using KeyParserDestroyFn = void (*)(void* collision, void* parser);
@@ -475,6 +477,31 @@ namespace gmx::vphysics
 			Virtual<KeyParserDestroyFn>(collision, KeyParserDestroySlot)(collision, parser);
 		}
 
+		/// A generated map's water as vbsp would write its fluid: solid index 1, its top as the surface. Nullopt without any
+		std::optional<FluidBlock> GeneratedFluid(void* collision, const engine::BspInsertCollision& bspInsert)
+		{
+			std::optional<float> top;
+			for (const auto& brush : bspInsert.WorldBrushes(static_cast<int>(WaterContents)))
+			{
+				for (std::size_t p = 0; p + 3 < brush.planes.size(); p += 4)
+				{
+					if (brush.planes[p + 2] > 0.99f)
+						top = std::max(top.value_or(brush.planes[p + 3]), brush.planes[p + 3]);
+				}
+			}
+			if (!top)
+				return std::nullopt;
+			auto text = std::format("fluid\n{{\n\"index\" \"1\"\n\"surfaceprop\" \"water\"\n\"damping\" \"0.2\"\n"
+				"\"surfaceplane\" \"0 0 1 {}\"\n\"currentvelocity\" \"0 0 0\"\n\"contents\" \"{}\"\n}}\n", *top, WaterContents);
+			std::vector<SolidBlock> solids;
+			std::vector<FluidBlock> fluids;
+			MaterialTable materials;
+			ParseBlocks(collision, text.c_str(), solids, fluids, materials);
+			if (fluids.empty())
+				return std::nullopt;
+			return fluids.front();
+		}
+
 		/// The slots as the main map left them
 		MaterialSlots MainMaterialSlots(void* collision)
 		{
@@ -652,8 +679,14 @@ namespace gmx::vphysics
 			}
 			else
 			{
-				// a generated map has no collision models: its solid brushes are one solid
+				// a generated map has no collision models: its solid brushes are one solid, its water another, a fluid's
 				solidBlocks.push_back({0, SolidContents});
+				if (auto fluid = GeneratedFluid(interfaces.collision, bspInsert.Collision()))
+				{
+					solidBlocks.push_back({1, WaterContents});
+					fluidBlocks.push_back(*fluid);
+					solidCount = 2;
+				}
 			}
 			bodies.hulls = HullsOf(state, bspInsert.Collision(), solidBlocks, solids, solidCount, materials);
 
@@ -689,6 +722,9 @@ namespace gmx::vphysics
 
 			for (const auto& block : solidBlocks)
 			{
+				// a generated map's water is only its fluid's
+				if (!solids && (block.contents & WaterContents))
+					continue;
 				auto rebuilt = bodies.hulls->solids.find(block.index);
 				if (rebuilt == bodies.hulls->solids.end())
 					continue;
@@ -708,9 +744,15 @@ namespace gmx::vphysics
 			for (auto& fluid : fluidBlocks)
 			{
 				auto index = Get<int>(fluid.data, 0);
-				if (index <= 0 || index >= solidCount)
+				if (index <= 0 || (solids && index >= solidCount))
 					continue;
-				auto* object = make(solids[index], surface(reinterpret_cast<const char*>(fluid.data + FluidSurfaceProp)), "gmx insert fluid");
+				const void* solid = solids ? solids[index] : nullptr;
+				if (!solids)
+				{
+					auto rebuilt = bodies.hulls->solids.find(index);
+					solid = rebuilt != bodies.hulls->solids.end() ? rebuilt->second : nullptr;
+				}
+				auto* object = make(solid, surface(reinterpret_cast<const char*>(fluid.data + FluidSurfaceProp)), "gmx insert fluid");
 				if (!object)
 					continue;
 				// the controller takes its plane in world space, as the object is now

@@ -46,6 +46,7 @@ namespace gmx::world
 	};
 
 	inline constexpr std::int32_t ContentsSolid = 0x1;
+	inline constexpr std::int32_t ContentsWater = 0x20;
 
 	/// Solid behind the plane: dot(point, normal) <= distance
 	struct BrushSide
@@ -63,6 +64,8 @@ namespace gmx::world
 		std::vector<BrushSide> sides;
 		std::int32_t contents = ContentsSolid;
 		std::string surfaceProp = "default";
+		/// Water's: what its top is drawn with from below, as a water material's $bottommaterial. None without
+		std::string underside;
 	};
 
 	/// A model standing as a static prop

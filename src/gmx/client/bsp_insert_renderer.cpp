@@ -888,14 +888,17 @@ namespace gmx::client
 		}
 
 		/// Faces and triangles drawn from origin, lit by the world's sky
+		/// water names the materials of water's surfaces among them
 		std::shared_ptr<Graphics> UploadFaces(State& state, std::span<const world::BrushFace> faces, const world::TriangleMesh& triangles,
-			const math::Vector3d& origin)
+			const math::Vector3d& origin, const std::set<std::string, std::less<>>& water = {})
 		{
 			if (faces.empty() && triangles.Empty())
 				return nullptr;
 			auto sky = SkyOf(state, *state.world, HdrType(state) != 0);
 			auto mesh = world::FaceMesh(faces, origin, state.anchor.value_or(math::Vector3d{}), sky ? &*sky : nullptr, &triangles,
 				&state.textureOrigins);
+			for (auto& batch : mesh.batches)
+				batch.water = water.contains(batch.material);
 			int translucent = 0;
 			auto graphics = Upload(state, mesh, translucent);
 			if (!graphics)
@@ -1265,7 +1268,16 @@ namespace gmx::client
 					if (!cut)
 						kept.triangles.push_back(triangle);
 				}
-				cell.graphics = UploadFaces(state, faces, world::WithSkirts(kept, SkirtDepth(world, key.detail)), cell.bounds.min);
+				std::set<std::string, std::less<>> water;
+				for (const auto& brush : cell.brushes)
+				{
+					for (const auto& side : brush.sides)
+					{
+						if ((brush.contents & world::ContentsWater) && side.normal.z > 0.5)
+							water.insert(side.material);
+					}
+				}
+				cell.graphics = UploadFaces(state, faces, world::WithSkirts(kept, SkirtDepth(world, key.detail)), cell.bounds.min, water);
 			}
 		}
 

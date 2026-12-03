@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -32,6 +33,8 @@ namespace gmx::world
 		// texinfo flags
 		constexpr std::int32_t SurfSky2d = 0x2;
 		constexpr std::int32_t SurfSky = 0x4;
+		/// vbsp's mark on water's surfaces
+		constexpr std::int32_t SurfWarp = 0x8;
 		constexpr std::int32_t SurfNoDraw = 0x80;
 		constexpr std::int32_t SurfNoLight = 0x400;
 		/// LEAF_FLAGS_SKY2D
@@ -130,10 +133,11 @@ namespace gmx::world
 				return index;
 			}
 
-			std::int32_t Texinfo(const BrushSide& side)
+			/// water marks a water surface, unlit
+			std::int32_t Texinfo(const BrushSide& side, bool water = false)
 			{
-				auto key = std::format("{}|{} {} {} {} {}|{} {} {} {} {}", side.material, side.u.axis.x, side.u.axis.y, side.u.axis.z,
-					side.u.shift, side.u.scale, side.v.axis.x, side.v.axis.y, side.v.axis.z, side.v.shift, side.v.scale);
+				auto key = std::format("{}|{} {} {} {} {}|{} {} {} {} {}|{}", side.material, side.u.axis.x, side.u.axis.y, side.u.axis.z,
+					side.u.shift, side.u.scale, side.v.axis.x, side.v.axis.y, side.v.axis.z, side.v.shift, side.v.scale, water);
 				if (auto found = texinfo.find(key); found != texinfo.end())
 					return found->second;
 				gmxbsp::TexInfo info{};
@@ -160,6 +164,8 @@ namespace gmx::world
 					info.flags = SurfSky2d | SurfNoLight;
 				else if (lower.starts_with("tools/"))
 					info.flags = SurfNoDraw | SurfNoLight;
+				else if (water)
+					info.flags = SurfWarp | SurfNoLight;
 				info.texdata = Texdata(side.material);
 				auto index = static_cast<std::int32_t>(map.texinfo.size());
 				map.texinfo.push_back(info);
@@ -283,15 +289,47 @@ namespace gmx::world
 			b.Texinfo(side);
 		}
 
-		// faces from the drawn sides, lit as open ground
+		// faces from the drawn sides, lit as open ground. Water's top is unlit, and drawn from below too
 		std::vector<std::uint8_t> lighting;
 		std::vector<std::int32_t> surfedges;
-		for (const auto& face : FacesOf(local))
+		auto faces = FacesOf(local);
+		std::vector<bool> water(faces.size(), false);
+		std::deque<BrushSide> undersides;
+		for (const auto& brush : local)
 		{
+			if (!(brush.contents & ContentsWater))
+				continue;
+			for (std::size_t f = 0, count = faces.size(); f < count; ++f)
+			{
+				const auto& face = faces[f];
+				if (face.side < brush.sides.data() || face.side >= brush.sides.data() + brush.sides.size() || face.normal.z < 0.5)
+					continue;
+				water[f] = true;
+				double bottom = Huge;
+				for (const auto& side : brush.sides)
+				{
+					if (side.normal.z < -0.5)
+						bottom = std::min(bottom, -side.distance);
+				}
+				map.leafWaterData.push_back({face.side->distance, bottom == Huge ? face.side->distance : bottom, b.Texinfo(*face.side, true), 0});
+				if (brush.underside.empty())
+					continue;
+				auto& under = undersides.emplace_back(*face.side);
+				under.normal = -face.side->normal;
+				under.distance = -face.side->distance;
+				under.material = brush.underside;
+				BrushFace below{{face.points.rbegin(), face.points.rend()}, under.normal, &under};
+				faces.push_back(std::move(below));
+				water.push_back(true);
+			}
+		}
+		for (std::size_t f = 0; f < faces.size(); ++f)
+		{
+			const auto& face = faces[f];
 			const auto& points = face.points;
 			gmxbsp::Face out{};
 			out.planenum = b.Plane(face.side->normal, face.side->distance);
-			out.texinfo = b.Texinfo(*face.side);
+			out.texinfo = b.Texinfo(*face.side, water[f]);
 			out.firstedge = static_cast<std::int32_t>(surfedges.size());
 			out.numedges = static_cast<std::int32_t>(points.size());
 			out.dispinfo = -1;
@@ -324,6 +362,13 @@ namespace gmx::world
 				}
 				out.lightmapMins[axis] = static_cast<std::int64_t>(std::floor(low));
 				out.lightmapSize[axis] = static_cast<std::int32_t>(std::ceil(high) - std::floor(low));
+			}
+			if (water[f])
+			{
+				out.lightofs = -1;
+				out.styles[0] = 255;
+				map.faces.push_back(out);
+				continue;
 			}
 			out.lightofs = static_cast<std::int32_t>(lighting.size());
 			auto light = sky ? OpenGroundLight(*sky, face.normal) : math::Vector3d{1.0, 1.0, 1.0};
@@ -361,7 +406,7 @@ namespace gmx::world
 		}
 		open.numleaffaces = static_cast<std::uint32_t>(map.faces.size());
 		open.numleafbrushes = brushCount;
-		open.leafWaterDataID = -1;
+		open.leafWaterDataID = map.leafWaterData.empty() ? -1 : 0;
 		map.leafs.push_back(open);
 		for (std::uint32_t i = 0; i < map.faces.size(); ++i)
 			map.leafFaces.push_back(i);

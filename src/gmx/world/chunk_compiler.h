@@ -13,7 +13,8 @@
 // and lighting. In the chunk's own coordinates, from origin. vbsp's work cut down to what generated content needs:
 // no CSG (brushes are kept as they come), one leaf holding every brush and face, one cluster that sees itself, faces
 // from the brushes' drawn sides with lightmaps of open ground light under sky, and the leaf's ambient the same.
-// Brushes get axial bevels, not vbsp's edge bevels.
+// Brushes get axial bevels, not vbsp's edge bevels. A water brush's top is water's surface as vbsp marks it, unlit, and
+// drawn from below with the brush's underside too; it gives the leaf its water data.
 // The chunk's mesh and props stay beside the BSP. Each of the mesh's materials gets a texinfo in the BSP, where the
 // engine looks up its surface, and the BSP's bounds take the mesh and the props' origins in
 

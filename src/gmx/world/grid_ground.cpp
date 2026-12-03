@@ -8,7 +8,8 @@
 namespace gmx::world
 {
 	void GridGround(const ChunkRequest& request, std::span<const Stamp> stamps, double fullSpacing, const std::string& materialName,
-		const TextureAxis& u, const TextureAxis& v, const std::function<double(double x, double y)>& heightAt, ChunkContent& content)
+		const TextureAxis& u, const TextureAxis& v, const std::function<double(double x, double y)>& heightAt, ChunkContent& content,
+		const std::string& low, double lowHeight)
 	{
 		const auto& bounds = request.bounds;
 		double spacing = std::ldexp(fullSpacing, request.detail);
@@ -44,6 +45,7 @@ namespace gmx::world
 
 		auto& mesh = content.mesh;
 		auto material = mesh.Material(materialName);
+		auto lowMaterial = low.empty() ? material : mesh.Material(low);
 		std::vector<std::uint32_t> made(columns * rows, ~0u);
 		auto vertex = [&](std::size_t i, std::size_t j) {
 			auto index = j * columns + i;
@@ -86,8 +88,10 @@ namespace gmx::world
 				auto c = vertex(i + 1, j + 1);
 				auto d = vertex(i, j + 1);
 				// clockwise seen from above
-				mesh.triangles.push_back({{a, c, b}, material});
-				mesh.triangles.push_back({{a, d, c}, material});
+				double highest = *std::max_element(std::begin(corners), std::end(corners));
+				auto drawn = highest < lowHeight ? lowMaterial : material;
+				mesh.triangles.push_back({{a, c, b}, drawn});
+				mesh.triangles.push_back({{a, d, c}, drawn});
 			}
 		}
 	}

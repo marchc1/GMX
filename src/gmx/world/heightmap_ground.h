@@ -43,6 +43,9 @@ namespace gmx::world
 			/// Between grid points at full detail
 			double spacing = 256.0;
 			std::string material;
+			/// For the ground all below lowheight, as a beach or a sea floor. None without
+			std::string low;
+			double lowHeight = 0.0;
 			TextureAxis u;
 			TextureAxis v{{0.0, -1.0, 0.0}};
 			/// The added noise, its height the ground's offset. None without
@@ -66,7 +69,7 @@ namespace gmx::world
 		double highest_ = 0.0;
 	};
 
-	/// file (in the map's pakfile) and material, and optionally spacing, uaxis, vaxis, and detail noise: detailamplitude,
-	/// detailwavelength, detailoctaves, detailseed
+	/// file (in the map's pakfile) and material, and optionally spacing, uaxis, vaxis, lowmaterial and lowheight, and detail
+	/// noise: detailamplitude, detailwavelength, detailoctaves, detailseed
 	std::expected<std::unique_ptr<Generator>, std::string> MakeHeightmapGenerator(const KeyValues& settings, const GeneratorContext& context);
 }

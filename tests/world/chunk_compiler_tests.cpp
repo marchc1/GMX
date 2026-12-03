@@ -1,6 +1,7 @@
 #include "gmx/world/boxes.h"
 #include "gmx/world/bsp_insert_mesh.h"
 #include "gmx/world/chunk_compiler.h"
+#include "gmx/world/generator_registry.h"
 #include "gmx/world/relight.h"
 
 #include "gmxbsplib.h"
@@ -73,6 +74,45 @@ TEST(ChunkCompiler, GroundIsOneBrushAndItsTopFace)
 	std::atomic<bool> stop{false};
 	auto lit = relighter.Light(sky, CoarseRelight, 1, stop);
 	ASSERT_TRUE(lit);
+}
+
+TEST(ChunkCompiler, SeaIsWaterWithItsSurfaceBothWays)
+{
+	KeyValues settings;
+	settings.pairs = {{"material", "nature/water_coast01"}, {"underside", "nature/water_coast01_beneath"}, {"height", "-100"},
+		{"depth", "1000"}};
+	auto sea = BuiltInGenerators().Make("sea", settings, {});
+	ASSERT_TRUE(sea) << sea.error();
+	ChunkRequest request;
+	request.bounds = {{0.0, 0.0, -8192.0}, {8192.0, 8192.0, 0.0}};
+	ChunkContent content;
+	(*sea)->Generate(request, {}, {}, content);
+	ASSERT_EQ(content.brushes.size(), 1u);
+	EXPECT_EQ(content.brushes[0].contents, ContentsWater);
+	// above it, nothing
+	ChunkContent above;
+	request.bounds = {{0.0, 0.0, 0.0}, {8192.0, 8192.0, 8192.0}};
+	(*sea)->Generate(request, {}, {}, above);
+	EXPECT_TRUE(above.brushes.empty());
+
+	auto compiled = CompileChunk(content, {0.0, 0.0, -8192.0}, nullptr);
+	ASSERT_TRUE(compiled) << compiled.error();
+	gmxbsp::Map map;
+	std::string error;
+	ASSERT_TRUE(gmxbsp::LoadMemory(compiled->bsp.data(), compiled->bsp.size(), map, &error)) << error;
+	// its top, up and down, unlit
+	ASSERT_EQ(map.faces.size(), 2u);
+	for (const auto& face : map.faces)
+	{
+		EXPECT_EQ(face.lightofs, -1);
+		EXPECT_TRUE(map.texinfo[static_cast<std::size_t>(face.texinfo)].flags & 0x8);
+	}
+	ASSERT_EQ(map.leafWaterData.size(), 1u);
+	EXPECT_EQ(map.leafWaterData[0].surfaceZ, 8092.0);
+	EXPECT_EQ(map.leafWaterData[0].minZ, 7092.0);
+	auto water = WaterOf(map);
+	ASSERT_EQ(water.size(), 1u);
+	EXPECT_EQ(water[0].material, "nature/water_coast01");
 }
 
 TEST(ChunkCompiler, SameContentSameBytes)

@@ -94,7 +94,7 @@ namespace gmx::world
 	void HeightmapGenerator::Generate(const ChunkRequest& request, std::span<const Stamp> stamps, const LayerReads&, ChunkContent& content) const
 	{
 		GridGround(request, stamps, settings_.spacing, settings_.material, settings_.u, settings_.v,
-			[this](double x, double y) { return HeightAt(x, y); }, content);
+			[this](double x, double y) { return HeightAt(x, y); }, content, settings_.low, settings_.lowHeight);
 	}
 
 	std::expected<std::unique_ptr<Generator>, std::string> MakeHeightmapGenerator(const KeyValues& settings, const GeneratorContext& context)
@@ -107,6 +107,8 @@ namespace gmx::world
 		if (!material || material->empty())
 			return std::unexpected("needs a material");
 		made.material = std::string(*material);
+		made.low = std::string(settings.Get("lowmaterial").value_or(""));
+		made.lowHeight = settings.Number("lowheight").value_or(0.0);
 		if (auto spacing = settings.Number("spacing"))
 			made.spacing = *spacing;
 		if (made.spacing < 1.0)

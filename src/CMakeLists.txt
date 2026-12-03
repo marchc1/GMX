@@ -117,6 +117,7 @@ add_library(gmx STATIC
 	gmx/world/noise_ground.cpp
 	gmx/world/grid_ground.cpp
 	gmx/world/heightmap_ground.cpp
+	gmx/world/sea.cpp
 	gmx/world/generator_registry.cpp
 	gmx/world/bsp_insert_catalog.cpp
 	gmx/world/bsp_insert_generators.cpp
