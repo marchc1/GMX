@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <thread>
@@ -321,4 +322,42 @@ TEST(Relight, ProbesSeeTheSkyAboveAndTheFaceBelow)
 	EXPECT_EQ(cube.faces[5].x, 0.0f);
 	// sideways: the upper half of the sky, roughly with so few rays
 	EXPECT_NEAR(cube.faces[0].x, 0.5f, 0.1f);
+}
+
+TEST(Relight, GpuLightsAsTheCpuDoes)
+{
+	auto path = MapNamed("gm_bigcity");
+	if (!path)
+		GTEST_SKIP() << "GMX_MAPS_DIR isn't set or has no gm_construct.bsp";
+	gmxbsp::Map map;
+	std::string error;
+	ASSERT_TRUE(gmxbsp::Load(path->string().c_str(), map, &error, {.skipUnwidened = true})) << error;
+	auto mesh = BuildBspInsertMesh(map, {.hdr = false, .splitClusters = false});
+	ASSERT_TRUE(mesh) << mesh.error();
+	auto entities = ParseKeyValueBlocks(std::string_view(reinterpret_cast<const char*>(map.stock[0].data.data()), map.stock[0].data.size()));
+	auto sky = SkyLightOf(entities, false);
+	ASSERT_TRUE(sky);
+
+	BspInsertRelighter relighter(map, *mesh, false);
+	relighter.UseGpu(true);
+	if (!relighter.OnGpu())
+		GTEST_SKIP() << "no GPU: " << gmx::gpu::RayTracingDevice();
+	std::atomic<bool> stop{false};
+	auto threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+	auto timed = [&](bool gpu) {
+		relighter.UseGpu(gpu);
+		auto start = std::chrono::steady_clock::now();
+		auto lit = relighter.Light(*sky, FineRelight, threads, stop);
+		std::printf("%s, %d threads: %.2f s\n", gpu ? gmx::gpu::RayTracingDevice().c_str() : "CPU", threads,
+			std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+		return lit;
+	};
+	auto onGpu = timed(true);
+	auto onCpu = timed(false);
+	ASSERT_TRUE(onGpu && onCpu);
+	// the same rays but all of them, where the CPU skips some
+	auto agreement = AgreementOf(onCpu->pages, onGpu->pages);
+	EXPECT_GT(agreement.median, 0.97);
+	EXPECT_LT(agreement.median, 1.03);
+	EXPECT_GT(agreement.correlation, 0.98);
 }

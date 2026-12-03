@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gmx/gpu/ray_tracer.h"
 #include "gmx/math/vector.h"
 #include "gmx/world/bsp_insert_mesh.h"
 #include "gmx/world/model_lighting.h"
@@ -11,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <initializer_list>
 #include <mutex>
 #include <optional>
@@ -62,7 +64,14 @@ namespace gmx::world
 		BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles = nullptr,
 			const TriangleMesh* surroundings = nullptr, const TriangleMesh* props = nullptr);
 
+		~BspInsertRelighter();
+
 		std::size_t Luxels() const { return luxelCount_; }
+
+		/// Whether Light traces its rays on the GPU (gpu/ray_tracer.h). Only when asked to and there's one. It casts every ray
+		/// where the CPU skips those its first few agree on, and runs each luxel's maths twice, to note its rays and to use them
+		bool OnGpu() const { return gpu_ != nullptr; }
+		void UseGpu(bool use);
 
 		/// The mesh's pages lit again, and ambient cubes at probes, or nullopt when stopped. onWorker runs first on each of
 		/// its threads
@@ -170,11 +179,14 @@ namespace gmx::world
 			AllTerms = 15,
 		};
 
+		/// Where rays go when traced on the GPU: noted, then answered from the GPU's hits in the same order
+		class Rays;
+
 		/// Light arriving at a point, in vrad's units: flat, then the bump bases. Only from lights the point's cluster sees
 		/// in the PVS, as in vrad
 		std::array<math::Vector3f, 4> Direct(const math::Vector3f& position, const math::Vector3f& normal,
 			const std::array<math::Vector3f, 3>* bump, const SkyLight& sky, const Sampling& sampling, int cluster,
-			unsigned terms = AllTerms) const;
+			unsigned terms = AllTerms, Rays* rays = nullptr) const;
 
 		/// The PVS cluster a point is in, -1 in solid
 		int ClusterAt(const math::Vector3f& point) const;
@@ -188,7 +200,13 @@ namespace gmx::world
 
 		/// What reaches a point facing normal off the scene's triangles, by cosine-weighted rays
 		math::Vector3f Bounce(const math::Vector3f& position, const math::Vector3f& normal, const std::vector<math::Vector3f>& bounced,
-			int rays, float spin) const;
+			int count, float spin, Rays* rays = nullptr) const;
+		/// BlocksSky, on the GPU with rays
+		bool SkyBlocked(Rays* rays, const math::Vector3f& origin, const math::Vector3f& direction, float maxDistance, bool props = true) const;
+		/// Whether anything but the sky shell is hit
+		bool Blocked(Rays* rays, const math::Vector3f& origin, const math::Vector3f& direction, float maxDistance) const;
+		/// The scene's triangle a ray hits first, nullopt for none or the sky shell
+		std::optional<std::uint32_t> FirstHit(Rays* rays, const math::Vector3f& origin, const math::Vector3f& direction, float maxDistance) const;
 
 		std::vector<Luxel> luxels_;
 		std::size_t luxelCount_ = 0;
@@ -199,6 +217,11 @@ namespace gmx::world
 		std::vector<Source> lights_;
 		RayScene scene_;
 		RayScene skyScene_;
+		/// The scene's solid triangles, then the sky shell's, then the props'. Null when Light traces on the CPU
+		std::unique_ptr<gpu::RayTracer> gpu_;
+		std::vector<math::Vector3f> gpuCorners_;
+		std::uint32_t gpuShellFrom_ = 0;
+		std::uint32_t gpuPropsFrom_ = 0;
 		/// The scene's triangles: their normals, middles and textures' reflectivity
 		std::vector<math::Vector3f> triangleNormals_;
 		std::vector<math::Vector3f> triangleCentres_;

@@ -63,6 +63,8 @@ namespace gmx::world
 		constexpr float Far = 1.0e6f;
 		/// Luxels a worker takes at a time
 		constexpr std::size_t Chunk = 256;
+		/// Pieces of work whose rays go to the GPU together
+		constexpr std::size_t GpuGroup = 16384;
 
 		/// n points spread evenly over the sphere
 		std::vector<Vector3f> SpherePoints(int n)
@@ -539,6 +541,12 @@ namespace gmx::world
 		: scene_(occluders.corners, occluders.propsFrom), skyScene_(occluders.sky), reflectivity_(std::move(occluders.reflectivity)),
 		  visibility_(ModelLighting::FromMap(map, hdr))
 	{
+		auto solid = std::min(occluders.propsFrom, occluders.corners.size() / 3);
+		gpuCorners_.assign(occluders.corners.begin(), occluders.corners.begin() + static_cast<std::ptrdiff_t>(solid * 3));
+		gpuCorners_.insert(gpuCorners_.end(), occluders.sky.begin(), occluders.sky.end());
+		gpuCorners_.insert(gpuCorners_.end(), occluders.corners.begin() + static_cast<std::ptrdiff_t>(solid * 3), occluders.corners.end());
+		gpuShellFrom_ = static_cast<std::uint32_t>(solid);
+		gpuPropsFrom_ = static_cast<std::uint32_t>(solid + occluders.sky.size() / 3);
 		for (std::size_t i = 0; i + 2 < occluders.corners.size(); i += 3)
 		{
 			const auto& a = occluders.corners[i];
@@ -860,6 +868,70 @@ namespace gmx::world
 		}
 	}
 
+	BspInsertRelighter::~BspInsertRelighter() = default;
+
+	void BspInsertRelighter::UseGpu(bool use)
+	{
+		if (!use)
+			gpu_.reset();
+		else if (!gpu_ && gpu::RayTracingAvailable())
+			gpu_ = gpu::RayTracer::Make(gpuCorners_, gpuPropsFrom_);
+	}
+
+	class BspInsertRelighter::Rays
+	{
+	public:
+		explicit Rays(std::vector<gpu::Ray>* noted) : noted_(noted) {}
+		explicit Rays(std::span<const gpu::Hit> answers) : answers_(answers) {}
+
+		gpu::Hit Ask(const Vector3f& origin, const Vector3f& direction, float maxDistance, bool props)
+		{
+			if (noted_)
+			{
+				noted_->push_back({origin, maxDistance, direction, props ? 1u : 0u});
+				return {maxDistance, gpu::NoHit};
+			}
+			return next_ < answers_.size() ? answers_[next_++] : gpu::Hit{maxDistance, gpu::NoHit};
+		}
+
+	private:
+		std::vector<gpu::Ray>* noted_ = nullptr;
+		std::span<const gpu::Hit> answers_;
+		std::size_t next_ = 0;
+	};
+
+	bool BspInsertRelighter::SkyBlocked(Rays* rays, const Vector3f& origin, const Vector3f& direction, float maxDistance, bool props) const
+	{
+		if (!rays)
+			return BlocksSky(origin, direction, maxDistance, props);
+		auto hit = rays->Ask(origin, direction, maxDistance, props);
+		return hit.triangle != gpu::NoHit && (hit.triangle < gpuShellFrom_ || hit.triangle >= gpuPropsFrom_);
+	}
+
+	bool BspInsertRelighter::Blocked(Rays* rays, const Vector3f& origin, const Vector3f& direction, float maxDistance) const
+	{
+		if (!rays)
+			return scene_.Occluded(origin, direction, maxDistance);
+		auto hit = rays->Ask(origin, direction, maxDistance, true);
+		return hit.triangle != gpu::NoHit && (hit.triangle < gpuShellFrom_ || hit.triangle >= gpuPropsFrom_);
+	}
+
+	std::optional<std::uint32_t> BspInsertRelighter::FirstHit(Rays* rays, const Vector3f& origin, const Vector3f& direction, float maxDistance) const
+	{
+		if (!rays)
+		{
+			float reach = maxDistance;
+			if (auto shell = skyScene_.Closest(origin, direction, maxDistance))
+				reach = shell->distance;
+			auto hit = scene_.Closest(origin, direction, reach);
+			return hit ? std::optional(hit->triangle) : std::nullopt;
+		}
+		auto hit = rays->Ask(origin, direction, maxDistance, true);
+		if (hit.triangle == gpu::NoHit || (hit.triangle >= gpuShellFrom_ && hit.triangle < gpuPropsFrom_))
+			return std::nullopt;
+		return hit.triangle < gpuShellFrom_ ? hit.triangle : hit.triangle - (gpuPropsFrom_ - gpuShellFrom_);
+	}
+
 	int BspInsertRelighter::ClusterAt(const Vector3f& point) const
 	{
 		return visibility_.ClusterOf(visibility_.LeafAt({point.x, point.y, point.z}));
@@ -907,7 +979,7 @@ namespace gmx::world
 	}
 
 	std::array<Vector3f, 4> BspInsertRelighter::Direct(const Vector3f& position, const Vector3f& normal,
-		const std::array<Vector3f, 3>* bump, const SkyLight& sky, const Sampling& sampling, int cluster, unsigned terms) const
+		const std::array<Vector3f, 3>* bump, const SkyLight& sky, const Sampling& sampling, int cluster, unsigned terms, Rays* rays) const
 	{
 		std::array<Vector3f, 4> out{};
 		auto origin = Add(position, Scale(normal, Lift));
@@ -925,10 +997,10 @@ namespace gmx::world
 				// spread round the disc from the first few
 				if (k > 0)
 					direction = Normalized(Add(toSun, Scale(jitter[static_cast<std::size_t>(k * 7) % jitter.size()], static_cast<float>(sky.sunSpread))));
-				return direction.z > 0.0f && !BlocksSky(origin, direction, Far) ? 1.0f : 0.0f;
+				return direction.z > 0.0f && !SkyBlocked(rays, origin, direction, Far) ? 1.0f : 0.0f;
 			};
-			// the rest only where the first few disagree: the shadow's soft edge
-			int first = std::min(samples, FirstSunRays);
+			// the rest only where the first few disagree: the shadow's soft edge. All of them on the GPU
+			int first = rays ? samples : std::min(samples, FirstSunRays);
 			float visible = 0.0f;
 			for (int k = 0; k < first; ++k)
 				visible += sees(k);
@@ -981,7 +1053,7 @@ namespace gmx::world
 				bool open = guess == Guess::Open;
 				if (guess == Guess::Trace)
 				{
-					open = !BlocksSky(origin, direction, Far);
+					open = !SkyBlocked(rays, origin, direction, Far);
 					(open ? anyOpen : anyBlocked) = true;
 				}
 				if (open)
@@ -991,7 +1063,7 @@ namespace gmx::world
 				}
 			};
 			// every few directions first: where they all agree, the rest are taken to agree too
-			std::size_t stride = dome.size() >= AdaptiveSkyRays ? SkyStride : 1;
+			std::size_t stride = dome.size() >= AdaptiveSkyRays && !rays ? SkyStride : 1;
 			for (std::size_t k = 0; k < dome.size(); k += stride)
 				visit(dome[k], Guess::Trace);
 			auto rest = anyOpen && anyBlocked ? Guess::Trace : anyOpen ? Guess::Open : Guess::Blocked;
@@ -1061,7 +1133,7 @@ namespace gmx::world
 				continue;
 			auto toSource = Sub(source, origin);
 			float reach = std::sqrt(Dot(toSource, toSource));
-			if (reach > 0.0f && scene_.Occluded(origin, Scale(toSource, 1.0f / reach), reach - Lift))
+			if (reach > 0.0f && Blocked(rays, origin, Scale(toSource, 1.0f / reach), reach - Lift))
 				continue;
 			out[0] = Add(out[0], Scale(strength, facing));
 			if (bump)
@@ -1075,29 +1147,26 @@ namespace gmx::world
 		return out;
 	}
 
-	Vector3f BspInsertRelighter::Bounce(const Vector3f& position, const Vector3f& normal, const std::vector<Vector3f>& bounced, int rays,
-		float spin) const
+	Vector3f BspInsertRelighter::Bounce(const Vector3f& position, const Vector3f& normal, const std::vector<Vector3f>& bounced, int count,
+		float spin, Rays* rays) const
 	{
 		Vector3f tangent = Normalized(std::abs(normal.z) < 0.9f ? Cross(normal, {0, 0, 1}) : Cross(normal, {1, 0, 0}));
 		Vector3f bitangent = Cross(normal, tangent);
 		auto origin = Add(position, Scale(normal, Lift));
 		Vector3f sum{};
-		for (int k = 0; k < rays; ++k)
+		for (int k = 0; k < count; ++k)
 		{
-			float u = (static_cast<float>(k) + 0.5f) / static_cast<float>(rays);
+			float u = (static_cast<float>(k) + 0.5f) / static_cast<float>(count);
 			float r = std::sqrt(u);
 			float a = static_cast<float>(k) * 2.39996323f + spin;
 			auto direction = Add(Add(Scale(tangent, r * std::cos(a)), Scale(bitangent, r * std::sin(a))),
 				Scale(normal, std::sqrt(std::max(0.0f, 1.0f - u))));
-			float reach = Far;
-			if (auto shell = skyScene_.Closest(origin, direction, Far))
-				reach = shell->distance;
-			auto hit = scene_.Closest(origin, direction, reach);
-			if (!hit || Dot(triangleNormals_[hit->triangle], direction) >= 0.0f)
+			auto hit = FirstHit(rays, origin, direction, Far);
+			if (!hit || Dot(triangleNormals_[*hit], direction) >= 0.0f)
 				continue;
-			sum = Add(sum, bounced[hit->triangle]);
+			sum = Add(sum, bounced[*hit]);
 		}
-		return Scale(sum, 1.0f / static_cast<float>(std::max(rays, 1)));
+		return Scale(sum, 1.0f / static_cast<float>(std::max(count, 1)));
 	}
 
 	std::optional<RelitBspInsert> BspInsertRelighter::Light(const SkyLight& sky, const RelightQuality& quality, int threads,
@@ -1128,13 +1197,53 @@ namespace gmx::world
 			}
 		};
 
+		// on the GPU: a group's rays noted, traced together, then answered in the same order. Each piece of work runs twice
+		// and has to ask for the same rays both times
+		auto traced = [&](std::size_t count, auto&& work) {
+			if (!gpu_)
+			{
+				parallel(count, [&](std::size_t i) { work(i, nullptr); });
+				return;
+			}
+			for (std::size_t from = 0; from < count && !stop; from += GpuGroup)
+			{
+				auto n = std::min(GpuGroup, count - from);
+				std::vector<std::vector<gpu::Ray>> noted(n);
+				parallel(n, [&](std::size_t j) {
+					Rays rays(&noted[j]);
+					work(from + j, &rays);
+				});
+				std::vector<std::size_t> offsets(n + 1, 0);
+				for (std::size_t j = 0; j < n; ++j)
+					offsets[j + 1] = offsets[j] + noted[j].size();
+				std::vector<gpu::Ray> all;
+				all.reserve(offsets[n]);
+				for (auto& each : noted)
+				{
+					all.insert(all.end(), each.begin(), each.end());
+					std::vector<gpu::Ray>().swap(each);
+				}
+				std::vector<gpu::Hit> hits(all.size());
+				if (!gpu_->Closest(all, hits))
+				{
+					// the device is gone: the rest on the CPU
+					parallel(count - from, [&](std::size_t j) { work(from + j, nullptr); });
+					return;
+				}
+				parallel(n, [&](std::size_t j) {
+					Rays rays(std::span<const gpu::Hit>(hits).subspan(offsets[j], offsets[j + 1] - offsets[j]));
+					work(from + j, &rays);
+				});
+			}
+		};
+
 		// light reaching each triangle, for what it bounces
 		std::vector<Vector3f> bounced;
 		if (quality.bounceRays > 0 || !probes.empty())
 		{
 			bounced.resize(triangleNormals_.size());
-			parallel(triangleNormals_.size(), [&](std::size_t i) {
-				auto direct = Direct(triangleCentres_[i], triangleNormals_[i], nullptr, sky, coarse, triangleClusters_[i])[0];
+			traced(triangleNormals_.size(), [&](std::size_t i, Rays* rays) {
+				auto direct = Direct(triangleCentres_[i], triangleNormals_[i], nullptr, sky, coarse, triangleClusters_[i], AllTerms, rays)[0];
 				bounced[i] = Mul(direct, reflectivity_[i]);
 			});
 			if (stop)
@@ -1146,15 +1255,15 @@ namespace gmx::world
 		for (auto& page : pages)
 			page.texels.resize(static_cast<std::size_t>(page.width) * static_cast<std::size_t>(page.height));
 		// the sky and the bounce: slow, and smooth across a face
-		auto gentle = [&](std::size_t i) {
+		auto gentle = [&](std::size_t i, Rays* rays) {
 			const auto& luxel = luxels_[i];
-			auto light = Direct(luxel.position, luxel.normal, luxel.bumped ? &luxel.bump : nullptr, sky, sampling, luxel.cluster, SkyTerm);
+			auto light = Direct(luxel.position, luxel.normal, luxel.bumped ? &luxel.bump : nullptr, sky, sampling, luxel.cluster, SkyTerm, rays);
 			if (quality.bounceRays > 0)
 			{
 				// one bounce, each ray bringing back what the triangle it hits reflects; a rotation per luxel, so
 				// neighbours don't share their misses
 				float spin = static_cast<float>((i * 2654435761u) % 6283) / 1000.0f;
-				auto indirect = Bounce(luxel.position, luxel.normal, bounced, quality.bounceRays, spin);
+				auto indirect = Bounce(luxel.position, luxel.normal, bounced, quality.bounceRays, spin, rays);
 				for (auto& value : light)
 					value = Add(value, indirect);
 			}
@@ -1170,18 +1279,18 @@ namespace gmx::world
 			parallel(luxels_.size(), [&](std::size_t i) { buried_[i] = Buried(luxels_[i]) ? 1 : 0; });
 		});
 		std::vector<std::array<Vector3f, 4>> smooth(luxels_.size());
-		parallel(luxels_.size(), [&](std::size_t i) {
+		traced(luxels_.size(), [&](std::size_t i, Rays* rays) {
 			if (worked(luxels_[i]))
-				smooth[i] = gentle(i);
+				smooth[i] = gentle(i, rays);
 		});
 		if (stop)
 			return std::nullopt;
 
 		std::vector<std::array<Vector3f, 4>> lit(luxels_.size());
-		parallel(luxels_.size(), [&](std::size_t i) {
+		traced(luxels_.size(), [&](std::size_t i, Rays* rays) {
 			const auto& luxel = luxels_[i];
 			auto light = Direct(luxel.position, luxel.normal, luxel.bumped ? &luxel.bump : nullptr, sky, sampling, luxel.cluster,
-				SunTerm | LampTerm | SurfaceTerm);
+				SunTerm | LampTerm | SurfaceTerm, rays);
 			auto between = smooth[i];
 			if (!worked(luxel))
 			{
@@ -1213,7 +1322,7 @@ namespace gmx::world
 						value = Scale(value, 1.0f / weight);
 				}
 				else
-					between = gentle(i);
+					between = gentle(i, rays);
 			}
 			for (std::size_t m = 0; m < 4; ++m)
 				lit[i][m] = Add(light[m], between[m]);
@@ -1400,13 +1509,13 @@ namespace gmx::world
 		// the six faces of a cube at each probe: light from the sky, off the BSP-insert and its glowing surfaces
 		constexpr Vector3f Axes[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
 		int probeRays = std::max(quality.bounceRays, 32);
-		parallel(probes.size(), [&](std::size_t i) {
+		traced(probes.size(), [&](std::size_t i, Rays* rays) {
 			auto at = Narrow(probes[i]);
 			int cluster = ClusterAt(at);
 			for (int face = 0; face < 6; ++face)
 			{
-				auto light = Direct(at, Axes[face], nullptr, sky, sampling, cluster, SkyTerm | SurfaceTerm)[0];
-				light = Add(light, Bounce(at, Axes[face], bounced, probeRays, static_cast<float>(face)));
+				auto light = Direct(at, Axes[face], nullptr, sky, sampling, cluster, SkyTerm | SurfaceTerm, rays)[0];
+				light = Add(light, Bounce(at, Axes[face], bounced, probeRays, static_cast<float>(face), rays));
 				// cube faces are linear, as the engine reads them
 				relit.probes[i].faces[static_cast<std::size_t>(face)] = Scale(light, 1.0f / 255.0f);
 			}
