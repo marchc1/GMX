@@ -44,6 +44,7 @@ add_executable(gmx_tests
 
 if(WIN32)
 	target_sources(gmx_tests PRIVATE
+		gpu/ray_tracer_tests.cpp
 		mirror/divergence_monitor_tests.cpp
 		platform/windows/module_tests.cpp
 		platform/windows/module_watcher_tests.cpp

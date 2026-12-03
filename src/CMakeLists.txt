@@ -107,6 +107,7 @@ add_library(gmx STATIC
 	gmx/world/chunk_table.cpp
 	gmx/world/chunks.cpp
 	gmx/world/displacement_grid.cpp
+	gmx/gpu/bvh.cpp
 	gmx/world/face_mesh.cpp
 	gmx/world/far_cells.cpp
 	gmx/world/flat_ground.cpp
@@ -143,6 +144,7 @@ add_library(gmx STATIC
 
 if(WIN32)
 	target_sources(gmx PRIVATE
+		gmx/gpu/ray_tracer.cpp
 		gmx/platform/windows/code_address.cpp
 		gmx/platform/windows/module.cpp
 		gmx/platform/windows/module_watcher.cpp
