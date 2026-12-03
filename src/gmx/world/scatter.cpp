@@ -211,6 +211,18 @@ namespace gmx::world
 						v = 1.0 - v;
 					}
 					auto at = a + (b - a) * u + (c - a) * v;
+					if (settings_.blendTexture > 0)
+					{
+						auto k = static_cast<std::size_t>(settings_.blendTexture - 1);
+						auto shareAt = [&](std::size_t corner) {
+							const auto& blend = mesh.vertices[triangle.vertices[corner]].blend;
+							double total = static_cast<double>(blend[0]) + blend[1] + blend[2] + blend[3];
+							return total > 0.0 ? blend[k] / total : 0.0;
+						};
+						double share = shareAt(0) * (1.0 - u - v) + shareAt(1) * u + shareAt(2) * v;
+						if (share < settings_.blendShare)
+							continue;
+					}
 					double yaw = random.Unit() * 360.0;
 					double scale = settings_.minScale + (settings_.maxScale - settings_.minScale) * random.Unit();
 					double pick = random.Unit() * totalWeight_;
@@ -296,6 +308,15 @@ namespace gmx::world
 		}
 		for (auto material : Split(settings.Get("materials").value_or(""), ';'))
 			made.materials.emplace_back(material);
+		if (auto text = settings.Get("onblend"))
+		{
+			auto numbers = NumbersIn(*text);
+			if (numbers.size() != 2 || numbers[0] < 1.0 || numbers[0] > 4.0 || numbers[0] != std::floor(numbers[0]) || numbers[1] < 0.0 ||
+				numbers[1] > 1.0)
+				return std::unexpected(std::format("onblend \"{}\" isn't \"texture share\", texture 1 to 4 and share 0 to 1", *text));
+			made.blendTexture = static_cast<int>(numbers[0]);
+			made.blendShare = numbers[1];
+		}
 		for (auto layer : Split(settings.Get("avoid").value_or(""), ' '))
 		{
 			if (std::ranges::find(reads, layer) == reads.end())

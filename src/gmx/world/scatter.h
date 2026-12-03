@@ -9,7 +9,8 @@
 namespace gmx::world
 {
 	/// "scatter": models stood as props on the meshes of the layers it reads, upright, at random places, turns and sizes.
-	/// Only on triangles no steeper than its slope and drawn with its materials, none under other layers' clear stamps and
+	/// Only on triangles no steeper than its slope and drawn with its materials, where a four-way blend's texture has at
+	/// least its share when it asks for one, none under other layers' clear stamps and
 	/// none within clearance of the meshes of the layers it avoids. The same props in a chunk on every machine. Nothing at
 	/// a coarser detail
 	class ScatterGenerator final : public Generator
@@ -40,6 +41,9 @@ namespace gmx::world
 			std::uint64_t seed = 0;
 			/// Only on these. Any without
 			std::vector<std::string> materials;
+			/// Which of a four-way blend's textures, 1 to 4, and the share of it a place needs. Any place at 0
+			int blendTexture = 0;
+			double blendShare = 0.0;
 			/// Of the layers it reads, those it keeps clearance from seen from above, rather than standing on
 			std::vector<std::string> avoid;
 			double clearance = 0.0;
@@ -60,7 +64,7 @@ namespace gmx::world
 	};
 
 	/// models ("model.mdl" or "model.mdl:weight", separated by ;) and reads, and optionally density, maxslope, scale ("min
-	/// max"), sink, skin, fademindist, fademaxdist, seed, materials ("a;b"), avoid (layers it reads, separated by spaces) and
-	/// clearance
+	/// max"), sink, skin, fademindist, fademaxdist, seed, materials ("a;b"), onblend ("texture share", texture 1 to 4,
+	/// share 0 to 1), avoid (layers it reads, separated by spaces) and clearance
 	std::expected<std::unique_ptr<Generator>, std::string> MakeScatterGenerator(const KeyValues& settings, const GeneratorContext& context);
 }

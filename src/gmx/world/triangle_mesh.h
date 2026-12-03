@@ -24,6 +24,8 @@ namespace gmx::world
 		math::Vector3d position;
 		/// In texels, the same in meshes where they meet. Drawn less a material's TextureOrigins, so they can be large
 		double texture[2] = {};
+		/// How much of each of a four-way blend material's textures shows, 0 to 255. Other materials don't use it
+		std::array<std::uint8_t, 4> blend{255, 0, 0, 0};
 	};
 
 	struct MeshTriangle

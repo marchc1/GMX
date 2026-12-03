@@ -113,12 +113,14 @@ namespace gmx::client
 		constexpr std::ptrdiff_t DescPositionSize = 0x00;
 		constexpr std::ptrdiff_t DescNormalSize = 0x0c;
 		constexpr std::ptrdiff_t DescColorSize = 0x10;
+		constexpr std::ptrdiff_t DescSpecularSize = 0x14;
 		constexpr std::ptrdiff_t DescTexCoordSize = 0x18;
 		constexpr std::ptrdiff_t DescTangentSSize = 0x38;
 		constexpr std::ptrdiff_t DescTangentTSize = 0x3c;
 		constexpr std::ptrdiff_t DescPosition = 0x58;
 		constexpr std::ptrdiff_t DescNormal = 0x70;
 		constexpr std::ptrdiff_t DescColor = 0x78;
+		constexpr std::ptrdiff_t DescSpecular = 0x80;
 		constexpr std::ptrdiff_t DescTexCoord = 0x88;
 		constexpr std::ptrdiff_t DescTangentS = 0xc8;
 		constexpr std::ptrdiff_t DescTangentT = 0xd0;
@@ -577,6 +579,8 @@ namespace gmx::client
 					std::memcpy(at, &vertex.normal, sizeof(vertex.normal));
 				if (auto* at = attribute(DescColorSize, DescColor, v))
 					std::memcpy(at, &vertex.color, sizeof(vertex.color));
+				if (auto* at = attribute(DescSpecularSize, DescSpecular, v))
+					std::memcpy(at, &vertex.specular, sizeof(vertex.specular));
 				float base[2] = {vertex.base[0] / width, vertex.base[1] / height};
 				float bump[2] = {vertex.bumpOffset, 0.0f};
 				const float* coords[3] = {base, vertex.lightmap, bump};

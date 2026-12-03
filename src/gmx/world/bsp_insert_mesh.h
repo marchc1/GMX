@@ -40,6 +40,8 @@ namespace gmx::world
 		float bumpOffset = 0.0f;
 		/// 0xAARRGGBB
 		std::uint32_t color = 0xffffffff;
+		/// The engine's vertex specular, 0xAARRGGBB: a four-way blend material's weights
+		std::uint32_t specular = 0xff;
 	};
 
 	struct BspInsertBatch

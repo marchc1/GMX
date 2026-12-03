@@ -12,7 +12,7 @@ namespace gmx::world
 	namespace
 	{
 		constexpr std::size_t HeaderSize = 16;
-		constexpr std::size_t VertexSize = 40;
+		constexpr std::size_t VertexSize = 44;
 		constexpr std::size_t TriangleSize = 16;
 
 		template <class T>
@@ -205,6 +205,7 @@ namespace gmx::world
 			Put(bytes, vertex.position.z);
 			Put(bytes, vertex.texture[0]);
 			Put(bytes, vertex.texture[1]);
+			Put(bytes, vertex.blend);
 		}
 		for (const auto& triangle : mesh.triangles)
 		{
@@ -243,6 +244,7 @@ namespace gmx::world
 			vertex.position = {Take<double>(lump, at), Take<double>(lump, at + 8), Take<double>(lump, at + 16)};
 			vertex.texture[0] = Take<double>(lump, at + 24);
 			vertex.texture[1] = Take<double>(lump, at + 32);
+			vertex.blend = Take<std::array<std::uint8_t, 4>>(lump, at + 40);
 		}
 		mesh.triangles.resize(static_cast<std::size_t>(triangleCount));
 		for (std::size_t i = 0; i < mesh.triangles.size(); ++i)

@@ -12,7 +12,7 @@ namespace gmx::world
 {
 	void GridGround(const ChunkRequest& request, std::span<const Stamp> stamps, double fullSpacing, const std::string& materialName,
 		const TextureAxis& u, const TextureAxis& v, const std::function<double(double x, double y)>& heightAt, ChunkContent& content,
-		const std::string& low, double lowHeight)
+		const std::string& low, double lowHeight, const std::function<std::array<std::uint8_t, 4>(double x, double y)>& blendAt)
 	{
 		const auto& bounds = request.bounds;
 		double spacing = std::ldexp(fullSpacing, request.detail);
@@ -60,6 +60,8 @@ namespace gmx::world
 			out.position = position;
 			out.texture[0] = u.At(position);
 			out.texture[1] = v.At(position);
+			if (blendAt)
+				out.blend = blendAt(position.x, position.y);
 			made[index] = static_cast<std::uint32_t>(mesh.vertices.size());
 			mesh.vertices.push_back(out);
 			return made[index];
@@ -71,13 +73,16 @@ namespace gmx::world
 			auto key = std::minmax(a, b);
 			if (auto found = cuts.find(key); found != cuts.end())
 				return found->second;
-			auto from = mesh.vertices[a].position, to = mesh.vertices[b].position;
+			const auto* from = &mesh.vertices[a];
+			const auto* to = &mesh.vertices[b];
 			// from the same end whichever triangle asks, so neighbouring chunks get the same point
-			if (std::tie(to.x, to.y) < std::tie(from.x, from.y))
+			if (std::tie(to->position.x, to->position.y) < std::tie(from->position.x, from->position.y))
 				std::swap(from, to);
-			double t = (lowHeight - from.z) / (to.z - from.z);
+			double t = (lowHeight - from->position.z) / (to->position.z - from->position.z);
 			MeshVertex out;
-			out.position = from + (to - from) * t;
+			out.position = from->position + (to->position - from->position) * t;
+			for (std::size_t k = 0; k < 4; ++k)
+				out.blend[k] = static_cast<std::uint8_t>(std::lround(from->blend[k] + (to->blend[k] - from->blend[k]) * t));
 			out.position.z = lowHeight;
 			out.texture[0] = u.At(out.position);
 			out.texture[1] = v.At(out.position);

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <functional>
 
 namespace gmx::world
 {
@@ -15,6 +16,8 @@ namespace gmx::world
 		constexpr std::uint32_t Magic = 0x48584d47;
 		constexpr std::uint32_t Version = 1;
 		constexpr std::size_t HeaderSize = 48;
+		constexpr std::uint32_t BlendMagic = 0x57584d47;
+		constexpr std::size_t BlendHeaderSize = 40;
 
 		template <class T>
 		T Read(std::span<const std::uint8_t> bytes, std::size_t at)
@@ -63,7 +66,50 @@ namespace gmx::world
 		return map;
 	}
 
-	HeightmapGenerator::HeightmapGenerator(Settings settings, Heightmap heightmap) : settings_(std::move(settings)), heightmap_(std::move(heightmap))
+	std::array<std::uint8_t, 4> BlendMap::At(double x, double y) const
+	{
+		if (columns == 0 || rows == 0)
+			return {255, 0, 0, 0};
+		double fx = std::clamp((x - originX) / spacing, 0.0, static_cast<double>(columns - 1));
+		double fy = std::clamp((y - originY) / spacing, 0.0, static_cast<double>(rows - 1));
+		auto i = std::min(static_cast<std::uint32_t>(fx), columns - 1);
+		auto j = std::min(static_cast<std::uint32_t>(fy), rows - 1);
+		auto i1 = std::min(i + 1, columns - 1);
+		auto j1 = std::min(j + 1, rows - 1);
+		double tx = fx - i, ty = fy - j;
+		std::array<std::uint8_t, 4> out{};
+		for (std::size_t k = 0; k < 4; ++k)
+		{
+			auto w = [&](std::uint32_t a, std::uint32_t b) { return static_cast<double>(weights[static_cast<std::size_t>(b) * columns + a][k]); };
+			double bottom = w(i, j) + (w(i1, j) - w(i, j)) * tx;
+			double top = w(i, j1) + (w(i1, j1) - w(i, j1)) * tx;
+			out[k] = static_cast<std::uint8_t>(std::lround(bottom + (top - bottom) * ty));
+		}
+		return out;
+	}
+
+	std::expected<BlendMap, std::string> ParseBlendMap(std::span<const std::uint8_t> bytes)
+	{
+		if (bytes.size() < BlendHeaderSize || Read<std::uint32_t>(bytes, 0) != BlendMagic)
+			return std::unexpected("not a blend map");
+		if (Read<std::uint32_t>(bytes, 4) != Version)
+			return std::unexpected(std::format("version {}, not {}", Read<std::uint32_t>(bytes, 4), Version));
+		BlendMap map;
+		map.columns = Read<std::uint32_t>(bytes, 8);
+		map.rows = Read<std::uint32_t>(bytes, 12);
+		map.spacing = Read<double>(bytes, 16);
+		map.originX = Read<double>(bytes, 24);
+		map.originY = Read<double>(bytes, 32);
+		auto samples = static_cast<std::size_t>(map.columns) * map.rows;
+		if (map.columns < 2 || map.rows < 2 || !(map.spacing > 0.0) || bytes.size() != BlendHeaderSize + samples * 4)
+			return std::unexpected("its size doesn't match its header");
+		map.weights.resize(samples);
+		std::memcpy(map.weights.data(), bytes.data() + BlendHeaderSize, samples * 4);
+		return map;
+	}
+
+	HeightmapGenerator::HeightmapGenerator(Settings settings, Heightmap heightmap, std::optional<BlendMap> blend)
+		: settings_(std::move(settings)), heightmap_(std::move(heightmap)), blend_(std::move(blend))
 	{
 		auto [low, high] = std::ranges::minmax(heightmap_.heights);
 		lowest_ = std::min(low * heightmap_.scale, high * heightmap_.scale);
@@ -94,7 +140,9 @@ namespace gmx::world
 	void HeightmapGenerator::Generate(const ChunkRequest& request, std::span<const Stamp> stamps, const LayerReads&, ChunkContent& content) const
 	{
 		GridGround(request, stamps, settings_.spacing, settings_.material, settings_.u, settings_.v,
-			[this](double x, double y) { return HeightAt(x, y); }, content, settings_.low, settings_.lowHeight);
+			[this](double x, double y) { return HeightAt(x, y); }, content, settings_.low, settings_.lowHeight,
+			blend_ ? std::function<std::array<std::uint8_t, 4>(double, double)>([this](double x, double y) { return blend_->At(x, y); })
+				   : std::function<std::array<std::uint8_t, 4>(double, double)>{});
 	}
 
 	std::expected<std::unique_ptr<Generator>, std::string> MakeHeightmapGenerator(const KeyValues& settings, const GeneratorContext& context)
@@ -147,6 +195,17 @@ namespace gmx::world
 		auto heightmap = ParseHeightmap(*bytes);
 		if (!heightmap)
 			return std::unexpected(std::format("{}: {}", *file, heightmap.error()));
-		return std::make_unique<HeightmapGenerator>(std::move(made), std::move(*heightmap));
+		std::optional<BlendMap> blend;
+		if (auto blendFile = settings.Get("blendfile"); blendFile && !blendFile->empty())
+		{
+			auto blendBytes = context.mapFile(*blendFile);
+			if (!blendBytes)
+				return std::unexpected(std::format("the map has no {}", *blendFile));
+			auto parsed = ParseBlendMap(*blendBytes);
+			if (!parsed)
+				return std::unexpected(std::format("{}: {}", *blendFile, parsed.error()));
+			blend = std::move(*parsed);
+		}
+		return std::make_unique<HeightmapGenerator>(std::move(made), std::move(*heightmap), std::move(blend));
 	}
 }

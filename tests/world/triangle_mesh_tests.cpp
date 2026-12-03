@@ -73,12 +73,15 @@ TEST(TriangleMesh, LumpRoundTrip)
 {
 	auto mesh = Square(100.0, 5.0);
 	mesh.vertices[1].position.x = 8589934592.25;
+	mesh.vertices[3].blend = {10, 20, 30, 40};
 	auto lump = MeshLumpOf(mesh);
 	auto back = MeshFromLump(lump);
 	ASSERT_TRUE(back) << back.error();
 	ASSERT_EQ(back->vertices.size(), 4u);
 	EXPECT_EQ(back->vertices[1].position.x, 8589934592.25);
 	EXPECT_EQ(back->vertices[2].texture[1], 100.0);
+	EXPECT_EQ(back->vertices[3].blend, (std::array<std::uint8_t, 4>{10, 20, 30, 40}));
+	EXPECT_EQ(back->vertices[0].blend, (std::array<std::uint8_t, 4>{255, 0, 0, 0}));
 	ASSERT_EQ(back->triangles.size(), 2u);
 	EXPECT_EQ(back->triangles[0].vertices[1], 2u);
 	EXPECT_EQ(back->materials, std::vector<std::string>{"gm_construct/flatgrass"});
@@ -169,6 +172,45 @@ namespace
 		}
 		return bytes;
 	}
+
+	/// 2 by 2 over the same ground: all the first texture to the west, all the fourth to the east
+	std::vector<std::uint8_t> SmallBlendMap()
+	{
+		std::vector<std::uint8_t> bytes(40);
+		auto put = [&](std::size_t at, const auto& value) { std::memcpy(bytes.data() + at, &value, sizeof(value)); };
+		put(0, std::uint32_t{0x57584d47});
+		put(4, std::uint32_t{1});
+		put(8, std::uint32_t{2});
+		put(12, std::uint32_t{2});
+		put(16, 8192.0);
+		put(24, -4096.0);
+		put(32, 0.0);
+		for (int row = 0; row < 2; ++row)
+			bytes.insert(bytes.end(), {255, 0, 0, 0, 0, 0, 0, 255});
+		return bytes;
+	}
+}
+
+TEST(TriangleMesh, BlendWeightsDrawAsLayers)
+{
+	auto mesh = Square(100.0, 0.0);
+	mesh.vertices[0].blend = {128, 0, 0, 127};
+	mesh.vertices[1].blend = {0, 0, 128, 127};
+	gmxbsp::Map empty;
+	empty.models.emplace_back();
+	auto drawn = BuildBspInsertMesh(empty, {.mesh = &mesh});
+	ASSERT_TRUE(drawn) << drawn.error();
+	std::set<std::uint32_t> speculars;
+	for (const auto& batch : drawn->batches)
+	{
+		for (const auto& vertex : batch.vertices)
+			speculars.insert(vertex.specular);
+	}
+	// the fourth over half, then the third over all that's left
+	EXPECT_TRUE(speculars.contains(0x7f000000u));
+	EXPECT_TRUE(speculars.contains(0x7f0000ffu)) << ::testing::PrintToString(speculars);
+	// the first texture alone
+	EXPECT_TRUE(speculars.contains(0u));
 }
 
 TEST(HeightmapGround, SamplesBetweenItsPoints)
@@ -207,6 +249,36 @@ TEST(HeightmapGround, GroundFromTheMapsFile)
 
 	settings.pairs[0].second = "maps/test/missing.gmxh";
 	EXPECT_FALSE(BuiltInGenerators().Make("heightmap", settings, context));
+}
+
+TEST(HeightmapGround, BlendWeightsFromItsBlendMap)
+{
+	auto blend = ParseBlendMap(SmallBlendMap());
+	ASSERT_TRUE(blend) << blend.error();
+	EXPECT_EQ(blend->At(0.0, 100.0), (std::array<std::uint8_t, 4>{128, 0, 0, 128}));
+
+	KeyValues settings;
+	settings.pairs = {{"file", "maps/test/heights.gmxh"}, {"material", "gm_construct/flatgrass"}, {"spacing", "512"},
+		{"blendfile", "maps/test/blend.gmxw"}};
+	GeneratorContext context;
+	context.mapFile = [](std::string_view name) -> std::optional<std::vector<std::uint8_t>> {
+		if (name == "maps/test/heights.gmxh")
+			return SmallHeightmap();
+		if (name == "maps/test/blend.gmxw")
+			return SmallBlendMap();
+		return std::nullopt;
+	};
+	auto made = BuiltInGenerators().Make("heightmap", settings, context);
+	ASSERT_TRUE(made) << made.error();
+	ChunkContent content;
+	(*made)->Generate(RequestFor({0, 0, 0}), {}, {}, content);
+	ASSERT_FALSE(content.mesh.vertices.empty());
+	for (const auto& vertex : content.mesh.vertices)
+		EXPECT_EQ(vertex.blend, blend->At(vertex.position.x, vertex.position.y));
+
+	auto bytes = SmallBlendMap();
+	bytes.pop_back();
+	EXPECT_FALSE(ParseBlendMap(bytes));
 }
 
 namespace
@@ -734,6 +806,36 @@ TEST(Scatter, KeepsToItsMaterialsAndClearOfWhatItAvoids)
 		EXPECT_LT(prop.origin.x, 6000.0);
 		EXPECT_FALSE(prop.origin.x > 3950.0 && prop.origin.x < 4250.0) << prop.origin.x;
 	}
+}
+
+TEST(Scatter, FollowsABlendTexturesShare)
+{
+	// the second texture all over at x = 0, none at x = 8192
+	TriangleMesh mesh;
+	auto material = mesh.Material("gmx/ground");
+	for (auto [x, y] : {std::pair{0.0, 0.0}, std::pair{8192.0, 0.0}, std::pair{8192.0, 8192.0}, std::pair{0.0, 8192.0}})
+	{
+		MeshVertex vertex{{x, y, 0.0}, {x, y}};
+		vertex.blend = x == 0.0 ? std::array<std::uint8_t, 4>{0, 255, 0, 0} : std::array<std::uint8_t, 4>{255, 0, 0, 0};
+		mesh.vertices.push_back(vertex);
+	}
+	mesh.triangles.push_back({{0, 2, 1}, material});
+	mesh.triangles.push_back({{0, 3, 2}, material});
+	ChunkContent ground;
+	ground.mesh = mesh;
+	ScatterGenerator::Settings settings;
+	settings.models = {{"models/a.mdl", 1.0}};
+	settings.density = 40.0;
+	settings.blendTexture = 2;
+	settings.blendShare = 0.75;
+	ScatterGenerator scatter(settings, {"ground"}, {});
+	LayerReads reads;
+	reads.Add("ground", &ground);
+	ChunkContent content;
+	scatter.Generate(RequestFor({0, 0, 0}), {}, reads, content);
+	EXPECT_GT(content.props.size(), 100u);
+	for (const auto& prop : content.props)
+		EXPECT_LE(prop.origin.x, 2048.0 + 1e-6);
 }
 
 TEST(Scatter, PropsOnTheGroundItReads)
