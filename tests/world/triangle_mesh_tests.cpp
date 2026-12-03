@@ -4,6 +4,7 @@
 #include "gmx/world/flat_ground.h"
 #include "gmx/world/footprints.h"
 #include "gmx/world/generator_registry.h"
+#include "gmx/world/grid_ground.h"
 #include "gmx/world/heightmap_ground.h"
 #include "gmx/world/mesh_trace.h"
 #include "gmx/world/noise_ground.h"
@@ -260,6 +261,32 @@ namespace
 		surface.material = "gm_construct/flatgrass";
 		return FlatGenerator(surface);
 	}
+}
+
+TEST(GridGround, LowGroundIsCutAlongItsHeight)
+{
+	ChunkContent content;
+	GridGround(RequestFor({0, 0, 0}), {}, 256.0, "gm_construct/flatgrass", TextureAxis{}, TextureAxis{{0.0, -1.0, 0.0}},
+		[](double x, double y) { return 10.0 + x * 0.01 + y * 0.003; }, content, "nature/sandfloor010a", 40.0);
+	auto low = content.mesh.Material("nature/sandfloor010a");
+	std::set<std::uint32_t> used;
+	int onTheLine = 0;
+	for (const auto& vertex : content.mesh.vertices)
+		onTheLine += vertex.position.z == 40.0;
+	for (const auto& triangle : content.mesh.triangles)
+	{
+		used.insert(triangle.material);
+		for (auto corner : triangle.vertices)
+		{
+			double z = content.mesh.vertices[corner].position.z;
+			if (triangle.material == low)
+				EXPECT_LE(z, 40.0);
+			else
+				EXPECT_GE(z, 40.0);
+		}
+	}
+	EXPECT_EQ(used.size(), 2u);
+	EXPECT_GT(onTheLine, 0);
 }
 
 TEST(Features, OutlinesTriangulateInsideOut)

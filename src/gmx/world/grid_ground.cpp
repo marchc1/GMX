@@ -1,8 +1,11 @@
 #include "gmx/world/grid_ground.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <map>
+#include <utility>
 #include <vector>
 
 namespace gmx::world
@@ -62,6 +65,58 @@ namespace gmx::world
 			return made[index];
 		};
 
+		// where an edge crosses lowHeight, the same from both its triangles
+		std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> cuts;
+		auto cut = [&](std::uint32_t a, std::uint32_t b) {
+			auto key = std::minmax(a, b);
+			if (auto found = cuts.find(key); found != cuts.end())
+				return found->second;
+			auto from = mesh.vertices[a].position, to = mesh.vertices[b].position;
+			// from the same end whichever triangle asks, so neighbouring chunks get the same point
+			if (std::tie(to.x, to.y) < std::tie(from.x, from.y))
+				std::swap(from, to);
+			double t = (lowHeight - from.z) / (to.z - from.z);
+			MeshVertex out;
+			out.position = from + (to - from) * t;
+			out.position.z = lowHeight;
+			out.texture[0] = u.At(out.position);
+			out.texture[1] = v.At(out.position);
+			auto index = static_cast<std::uint32_t>(mesh.vertices.size());
+			mesh.vertices.push_back(out);
+			cuts.emplace(key, index);
+			return index;
+		};
+		auto add = [&](std::array<std::uint32_t, 3> triangle) {
+			std::array<bool, 3> below{};
+			int count = 0;
+			for (std::size_t k = 0; k < 3; ++k)
+			{
+				below[k] = mesh.vertices[triangle[k]].position.z < lowHeight;
+				count += below[k];
+			}
+			if (lowMaterial == material || count == 0 || count == 3)
+			{
+				mesh.triangles.push_back({triangle, count == 3 ? lowMaterial : material});
+				return;
+			}
+			// the corner on its own side, then the other two in winding order
+			std::size_t k = 0;
+			while (below[k] == below[(k + 1) % 3] || below[k] == below[(k + 2) % 3])
+				++k;
+			auto p = triangle[k], q = triangle[(k + 1) % 3], r = triangle[(k + 2) % 3];
+			auto pq = cut(p, q), pr = cut(p, r);
+			auto alone = below[k] ? lowMaterial : material, rest = below[k] ? material : lowMaterial;
+			// a corner right on lowHeight leaves one with no area
+			for (auto [piece, drawn] : {std::pair{std::array{p, pq, pr}, alone}, std::pair{std::array{pq, q, r}, rest}, std::pair{std::array{pq, r, pr}, rest}})
+			{
+				const auto& x = mesh.vertices[piece[0]].position;
+				const auto& y = mesh.vertices[piece[1]].position;
+				const auto& z = mesh.vertices[piece[2]].position;
+				if (x != y && y != z && z != x)
+					mesh.triangles.push_back({piece, drawn});
+			}
+		};
+
 		for (std::size_t j = 0; j + 1 < rows; ++j)
 		{
 			for (std::size_t i = 0; i + 1 < columns; ++i)
@@ -88,10 +143,8 @@ namespace gmx::world
 				auto c = vertex(i + 1, j + 1);
 				auto d = vertex(i, j + 1);
 				// clockwise seen from above
-				double highest = *std::max_element(std::begin(corners), std::end(corners));
-				auto drawn = highest < lowHeight ? lowMaterial : material;
-				mesh.triangles.push_back({{a, c, b}, drawn});
-				mesh.triangles.push_back({{a, d, c}, drawn});
+				add({a, c, b});
+				add({a, d, c});
 			}
 		}
 	}
