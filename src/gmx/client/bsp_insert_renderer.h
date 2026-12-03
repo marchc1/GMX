@@ -32,13 +32,35 @@ namespace gmx::world
 // bake. -gmx_light_threads N sets the threads, 2 by default.
 // BSP-inserts placed while the map runs (engine/chunk_streaming.h) are drawn as the world's own are, and a preview of one
 // can be drawn see-through.
-// Not drawn yet: BSP-insert water, decals and overlays.
+// Water's surface is drawn only in the view's water pass, not into its own reflection or refraction, and the view's water
+// can be the BSP-inserts' (client/bsp_insert_water.h).
+// Not drawn yet: decals and overlays.
 // -gmx_island_stats logs per frame averages every few seconds (draws, binds, cities in view, time drawing and
 // updating). -gmx_no_island_draw loads BSP-inserts without drawing them
 
 namespace gmx::client
 {
 	std::expected<void, std::string> InstallBspInsertRenderer();
+
+	/// Water in a BSP-insert placed up close, as a view sees it
+	struct SeenWater
+	{
+		/// Which, as WaterById takes it, until the placements next change
+		int id = -1;
+		bool eyeIn = false;
+		/// From the eye to its surface
+		double distance = 0.0;
+		/// Its surface's height, in the frame
+		double height = 0.0;
+		/// Its surface's material
+		std::string material;
+	};
+
+	/// The water an eye in the frame is in, else the nearest. Main thread
+	std::optional<SeenWater> WaterSeenFrom(const math::Vector3d& eye);
+	std::optional<SeenWater> WaterById(int id);
+	/// Whether a box in the frame reaches into that water, under its surface. Main thread
+	bool BoxInWater(int id, const math::Vector3d& mins, const math::Vector3d& maxs);
 
 	/// Main thread, after the chunks update. viewer is the local player, in the world
 	void UpdateBspInsertRenderer(const math::Vector3d& viewer);

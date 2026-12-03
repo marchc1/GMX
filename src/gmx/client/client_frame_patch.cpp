@@ -2,6 +2,7 @@
 
 #include "gmx/client/client_binary.h"
 #include "gmx/client/bsp_insert_renderer.h"
+#include "gmx/client/bsp_insert_water.h"
 #include "gmx/client/model_lighting_patch.h"
 #include "gmx/engine/chunk_streaming.h"
 #include "gmx/vphysics/bsp_insert_physics.h"
@@ -505,6 +506,8 @@ namespace gmx::client
 		state.binary = *binary;
 		if (auto renderer = InstallBspInsertRenderer(); !renderer)
 			return renderer;
+		if (auto water = InstallBspInsertWater(); !water)
+			return water;
 		state.image = image;
 		Log::Info("client frame: m_vecOrigin +{:#x}, m_vecAbsOrigin +{:#x}, move parent +{:#x}", binary->localOrigin,
 			binary->absOrigin, binary->moveParent);

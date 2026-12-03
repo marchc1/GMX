@@ -17,7 +17,9 @@
 // What the view sees, the map's own lists and the water it sees are worked out with the view in the leaf it's really
 // in: outside the map that's solid, as in stock, so all of the map is in view and there's no water.
 // With the frame away from the origin, the map's surfaces are still in world space: its lists are built with the view
-// and the frustum moved out by the frame, and drawn moved back by it
+// and the frustum moved out by the frame, and drawn moved back by it.
+// When the map shows the view no water, the view's water can be water the client knows (SetWaterQueries): it's given
+// to the client as a leaf water data index past the map's own, which its fog and the test for a box in it answer for
 
 namespace gmx::engine
 {
@@ -34,6 +36,30 @@ namespace gmx::engine
 
 	/// g_Frustum, the view's, in the frame's coordinates. A point is inside where normal . point >= distance for all six
 	std::optional<std::array<FrustumPlane, 6>> ViewFrustum();
+
+	/// Water the view sees, as VisibleFogVolumeInfo_t has it
+	struct ViewWater
+	{
+		int id = -1;
+		bool eyeIn = false;
+		float distance = 0.0f;
+		/// In the frame
+		float height = 0.0f;
+		/// The IMaterial of its surface, or of its bottom with the eye in it
+		void* material = nullptr;
+	};
+
+	/// Water the client knows. Main thread
+	struct WaterQueries
+	{
+		/// The water an eye in the frame is in, else the one it sees. False for none
+		bool (*seen)(const math::Vector3d& eye, ViewWater& out) = nullptr;
+		/// The fog for looking into that water, as R_SetFogVolumeState sets it. eyeAbove: the eye is out of it
+		void (*setFog)(int id, bool eyeAbove) = nullptr;
+		/// Whether a box in the frame reaches into it
+		bool (*boxIn)(int id, const math::Vector3d& mins, const math::Vector3d& maxs) = nullptr;
+	};
+	void SetWaterQueries(const WaterQueries& queries);
 
 	struct ClientViewSites
 	{
@@ -52,6 +78,9 @@ namespace gmx::engine
 		std::uintptr_t drawSkyBox = 0;
 		/// The renderer's GetVisibleFogVolume
 		std::uintptr_t fogVolume = 0;
+		/// R_SetFogVolumeState, CVRenderView::DoesBoxIntersectWaterVolume
+		std::uintptr_t setFogVolumeState = 0;
+		std::uintptr_t boxInWater = 0;
 		/// Map_VisSetup
 		std::uintptr_t visSetup = 0;
 		/// CSpatialPartition::Init, for the map's bounds

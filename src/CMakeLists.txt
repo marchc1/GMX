@@ -110,6 +110,8 @@ add_library(gmx STATIC
 	gmx/world/face_mesh.cpp
 	gmx/world/flat_ground.cpp
 	gmx/client/render_thread.cpp
+	gmx/client/bsp_insert_water.cpp
+	gmx/client/game_files.cpp
 	gmx/client/static_props.cpp
 	gmx/world/mesh_trace.cpp
 	gmx/world/noise_ground.cpp

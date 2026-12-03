@@ -60,8 +60,9 @@ namespace gmx::client
 		int quarterTurns = 0;
 	};
 
-	/// The placements' props, in the view being drawn. Main thread
-	void DrawStaticProps(std::span<const PropPlacement> placements);
+	/// The placements' props, in the view being drawn. mirrored for a view seen in a mirror, as water's reflection is, which
+	/// turns their faces inside out. Main thread
+	void DrawStaticProps(std::span<const PropPlacement> placements, bool mirrored = false);
 
 	/// Lets every model, material and texture go, as when the world changes. Main thread
 	void ForgetStaticPropFiles();

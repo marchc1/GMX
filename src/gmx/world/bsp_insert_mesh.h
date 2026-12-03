@@ -18,7 +18,7 @@ namespace gmxbsp
 
 // What GMX draws of a BSP-insert: its world faces, displacements and mesh as triangle batches, one material and one
 // lightmap page each, with the vis clusters they're in, and the lightmap pages packed from the map's baked lighting. In
-// the BSP-insert's own coordinates. Water and the 3D skybox's faces aren't in it.
+// the BSP-insert's own coordinates. The 3D skybox's faces aren't in it.
 // A mesh's lightmaps are charts: its triangles facing most along the same axis, joined at their corners, seen down that
 // axis. A chart has a luxel of border all round. The map has no light for them: they start at its leaf ambient's light
 // from above
@@ -50,6 +50,8 @@ namespace gmx::world
 		/// -1 for faces without a lightmap, drawn fully lit
 		int page = -1;
 		bool bumped = false;
+		/// Water's surface, drawn with the water and not into its reflection or refraction
+		bool water = false;
 		std::vector<BspInsertVertex> vertices;
 		std::vector<std::uint16_t> indices;
 		/// Sorted. The batch is visible when any is
@@ -154,4 +156,17 @@ namespace gmx::world
 	/// The BSP-insert from far away: drawn batches merged into as few as fit 16-bit indices, all in material, each vertex
 	/// coloured with its texture's average colour in its light (gamma 2.2). No pages
 	BspInsertMesh FarMeshOf(const BspInsertMesh& mesh, const std::vector<bool>& drawn, const std::string& material);
+
+	/// A body of water in a BSP-insert, one of its leaf water data: where its surface and floor are, its surface's
+	/// material, and the bounds of the leaves it fills
+	struct BspInsertWater
+	{
+		double surfaceZ = 0.0;
+		double minZ = 0.0;
+		std::string material;
+		partition::Bounds bounds;
+	};
+
+	/// Those of the map's water with leaves, by leaf water data
+	std::vector<BspInsertWater> WaterOf(const gmxbsp::Map& map);
 }

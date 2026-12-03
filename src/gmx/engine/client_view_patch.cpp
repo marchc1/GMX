@@ -74,6 +74,23 @@ namespace gmx::engine
 		// CVRenderView::GetVisibleFogVolume(eye, info), forwarding to the renderer's (0x1800f6a40 in 2026.09.17)
 		constexpr int GetVisibleFogVolumeSlot = 10;
 		constexpr const char* GetVisibleFogVolumePattern = "48 8B CA 49 8B D0 E9";
+		// CVRenderView::SetFogVolumeState(fogVolume, useHeightFog), forwarding to R_SetFogVolumeState (0x1800f77d0 in
+		// 2026.09.17)
+		constexpr int SetFogVolumeStateSlot = 30;
+		constexpr const char* SetFogVolumeStatePattern = "8B CA 41 0F B6 D0 E9";
+		// CVRenderView::DoesBoxIntersectWaterVolume(mins, maxs, leafWaterDataID) (0x180152a80 in 2026.09.17)
+		constexpr int BoxInWaterSlot = 34;
+		constexpr const char* BoxInWaterPattern = "48 83 EC 38 48 8B 05 ?? ?? ?? ?? 45 33 DB 44 89 4C 24 44";
+		// VisibleFogVolumeInfo_t: fog volume, its leaf, eye in it, distance to it, its height, its material (filled in by
+		// R_GetVisibleFogVolume, 0x1800f6a40 in 2026.09.17)
+		constexpr std::ptrdiff_t FogInfoVolume = 0x0;
+		constexpr std::ptrdiff_t FogInfoLeaf = 0x4;
+		constexpr std::ptrdiff_t FogInfoEyeIn = 0x8;
+		constexpr std::ptrdiff_t FogInfoDistance = 0xC;
+		constexpr std::ptrdiff_t FogInfoHeight = 0x10;
+		constexpr std::ptrdiff_t FogInfoMaterial = 0x18;
+		/// The client's water is told to the engine from here on, past any map's own
+		constexpr int ClientWaterBase = 0x4000;
 
 		// CEngineClient::IsSkyboxVisibleFromPoint
 		constexpr int SkyboxVisibleSlot = 92;
@@ -107,6 +124,8 @@ namespace gmx::engine
 			bool shadowDepth, float* waterHeight);
 		using DrawWorldListsFn = void (*)(void* self, void* list, unsigned long flags, float waterZAdjust, std::uintptr_t extra);
 		using SkyboxVisibleFn = int (*)(void* self, const float* point);
+		using SetFogVolumeStateFn = void (*)(int fogVolume, bool useHeightFog);
+		using BoxInWaterFn = bool (*)(void* self, const float* mins, const float* maxs, int leafWaterDataID);
 		using DrawSkyBoxFn = void (*)(float zFar, int faces);
 		using InitFn = void (*)(void* self, const float* worldMin, const float* worldMax);
 		using PointContentsFn = int (*)(const float* point, int headNode);
@@ -139,6 +158,9 @@ namespace gmx::engine
 			using VisSetupFn = void (*)(void* world, int count, const float* origins, bool forceNoVis, unsigned* flags);
 			VisSetupFn visSetup = nullptr;
 			FogVolumeFn fogVolume = nullptr;
+			SetFogVolumeStateFn setFogVolumeState = nullptr;
+			BoxInWaterFn boxInWater = nullptr;
+			WaterQueries water;
 			/// CWorldRenderList: whether sky is in view
 			std::ptrdiff_t skyVisible = 0;
 			/// The open leaf, -1 until found for this map
@@ -159,6 +181,11 @@ namespace gmx::engine
 	void OnWorldListsDrawn(WorldListsDrawnFn drawn)
 	{
 		Current().worldListsDrawn = drawn;
+	}
+
+	void SetWaterQueries(const WaterQueries& queries)
+	{
+		Current().water = queries;
 	}
 
 	std::optional<std::array<FrustumPlane, 6>> ViewFrustum()
@@ -558,13 +585,39 @@ namespace gmx::engine
 			stockLeaves = false;
 		}
 
-		/// Which water the view is in or sees: the leaf it's really in decides
+		/// Which water the view is in or sees: the leaf it's really in decides, else the client's water
 		void FogVolumeHook(const float* eye, void* info)
 		{
 			auto& state = Current();
 			stockLeaves = true;
 			state.fogVolume(eye, info);
 			stockLeaves = false;
+			auto* out = static_cast<std::byte*>(info);
+			ViewWater water;
+			if (Get<int>(out, FogInfoVolume) != -1 || !state.water.seen || !state.water.seen(DoubleAt(eye), water))
+				return;
+			Put<int>(out, FogInfoVolume, ClientWaterBase + water.id);
+			Put<int>(out, FogInfoLeaf, OpenLeaf());
+			Put<bool>(out, FogInfoEyeIn, water.eyeIn);
+			Put<float>(out, FogInfoDistance, water.distance);
+			Put<float>(out, FogInfoHeight, water.height);
+			Put<void*>(out, FogInfoMaterial, water.material);
+		}
+
+		void SetFogVolumeStateHook(int fogVolume, bool useHeightFog)
+		{
+			auto& state = Current();
+			if (fogVolume < ClientWaterBase || !state.water.setFog)
+				return state.setFogVolumeState(fogVolume, useHeightFog);
+			state.water.setFog(fogVolume - ClientWaterBase, useHeightFog);
+		}
+
+		bool BoxInWaterHook(void* self, const float* mins, const float* maxs, int leafWaterDataID)
+		{
+			auto& state = Current();
+			if (leafWaterDataID < ClientWaterBase || !state.water.boxIn)
+				return state.boxInWater(self, mins, maxs, leafWaterDataID);
+			return state.water.boxIn(leafWaterDataID - ClientWaterBase, DoubleAt(mins), DoubleAt(maxs));
 		}
 
 		int SkyboxVisibleHook(void* self, const float* point)
@@ -662,6 +715,14 @@ namespace gmx::engine
 		if (!fogForward)
 			return std::unexpected(fogForward.error());
 		sites.fogVolume = RelativeTarget(*fogForward + Signature::Parse(GetVisibleFogVolumePattern)->Size());
+		auto fogState = Slot(*renderView, SetFogVolumeStateSlot, SetFogVolumeStatePattern, "CVRenderView::SetFogVolumeState");
+		if (!fogState)
+			return std::unexpected(fogState.error());
+		sites.setFogVolumeState = RelativeTarget(*fogState + Signature::Parse(SetFogVolumeStatePattern)->Size());
+		auto boxInWater = Slot(*renderView, BoxInWaterSlot, BoxInWaterPattern, "CVRenderView::DoesBoxIntersectWaterVolume");
+		if (!boxInWater)
+			return std::unexpected(boxInWater.error());
+		sites.boxInWater = *boxInWater;
 
 		auto client = platform::FindVTable(image, "CEngineClient");
 		if (!client)
@@ -743,6 +804,8 @@ namespace gmx::engine
 				 hook(sites->skyboxVisible, reinterpret_cast<void*>(&SkyboxVisibleHook), reinterpret_cast<void**>(&state.skyboxVisible)),
 				 hook(sites->drawSkyBox, reinterpret_cast<void*>(&DrawSkyBoxHook), reinterpret_cast<void**>(&state.drawSkyBox)),
 				 hook(sites->fogVolume, reinterpret_cast<void*>(&FogVolumeHook), reinterpret_cast<void**>(&state.fogVolume)),
+				 hook(sites->setFogVolumeState, reinterpret_cast<void*>(&SetFogVolumeStateHook), reinterpret_cast<void**>(&state.setFogVolumeState)),
+				 hook(sites->boxInWater, reinterpret_cast<void*>(&BoxInWaterHook), reinterpret_cast<void**>(&state.boxInWater)),
 				 hook(sites->visSetup, reinterpret_cast<void*>(&VisSetupHook), reinterpret_cast<void**>(&state.visSetup)),
 				 hook(sites->partitionInit, reinterpret_cast<void*>(&InitHook), reinterpret_cast<void**>(&state.init)),
 			 })

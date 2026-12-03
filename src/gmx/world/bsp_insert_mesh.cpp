@@ -44,6 +44,8 @@ namespace gmx::world
 		constexpr std::int32_t SurfNoDraw = 0x80;
 		constexpr std::int32_t SurfHint = 0x100;
 		constexpr std::int32_t SurfSkip = 0x200;
+		/// vbsp's mark on water's surfaces
+		constexpr std::int32_t SurfWarp = 0x8;
 		constexpr std::int32_t SurfNoLight = 0x400;
 		constexpr std::int32_t SurfBumpLight = 0x800;
 		constexpr std::int32_t NotDrawn = SurfSky2d | SurfSky | SurfTrigger | SurfNoDraw | SurfHint | SurfSkip;
@@ -480,6 +482,7 @@ namespace gmx::world
 			auto at = static_cast<std::size_t>(texinfo.texdata) * TexdataSize + TexdataReflectivity;
 			math::Vector3f reflectivity{At<float>(texdata, at), At<float>(texdata, at + 4), At<float>(texdata, at + 8)};
 			auto& batch = batchFor(material, reflectivity, page, info.bumped, first);
+			batch.water = (texinfo.flags & SurfWarp) != 0;
 			for (auto cluster : clusters[info.index])
 			{
 				if (!std::ranges::binary_search(batch.clusters, cluster))
@@ -721,6 +724,41 @@ namespace gmx::world
 			}
 		}
 		return mesh;
+	}
+
+	std::vector<BspInsertWater> WaterOf(const gmxbsp::Map& map)
+	{
+		std::vector<BspInsertWater> water(map.leafWaterData.size());
+		std::vector<bool> filled(water.size(), false);
+		for (const auto& leaf : map.leafs)
+		{
+			if (leaf.leafWaterDataID < 0 || static_cast<std::size_t>(leaf.leafWaterDataID) >= water.size())
+				continue;
+			auto& bounds = water[static_cast<std::size_t>(leaf.leafWaterDataID)].bounds;
+			partition::Bounds box{{leaf.mins[0], leaf.mins[1], leaf.mins[2]}, {leaf.maxs[0], leaf.maxs[1], leaf.maxs[2]}};
+			if (!filled[static_cast<std::size_t>(leaf.leafWaterDataID)])
+				bounds = box;
+			for (std::size_t k = 0; k < 3; ++k)
+			{
+				bounds.min[k] = std::min(bounds.min[k], box.min[k]);
+				bounds.max[k] = std::max(bounds.max[k], box.max[k]);
+			}
+			filled[static_cast<std::size_t>(leaf.leafWaterDataID)] = true;
+		}
+		std::vector<BspInsertWater> out;
+		for (std::size_t i = 0; i < water.size(); ++i)
+		{
+			if (!filled[i])
+				continue;
+			const auto& data = map.leafWaterData[i];
+			auto& w = water[i];
+			w.surfaceZ = data.surfaceZ;
+			w.minZ = data.minZ;
+			if (data.surfaceTexInfoID >= 0 && static_cast<std::size_t>(data.surfaceTexInfoID) < map.texinfo.size())
+				w.material = MaterialOf(map, map.texinfo[static_cast<std::size_t>(data.surfaceTexInfoID)].texdata);
+			out.push_back(std::move(w));
+		}
+		return out;
 	}
 
 	BspInsertMesh FarMeshOf(const BspInsertMesh& mesh, const std::vector<bool>& drawn, const std::string& material)

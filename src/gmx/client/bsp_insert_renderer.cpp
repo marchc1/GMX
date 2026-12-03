@@ -97,6 +97,10 @@ namespace gmx::client
 		constexpr std::uint64_t VertexPosition = 0x1;
 		/// DRAWWORLDLISTS_DRAW_SHADOWDEPTH
 		constexpr unsigned long ShadowDepthPass = 0x40;
+		/// DRAWWORLDLISTS_DRAW_WATERSURFACE, DRAWWORLDLISTS_DRAW_REFRACTION and DRAWWORLDLISTS_DRAW_REFLECTION
+		constexpr unsigned long WaterSurfacePass = 0x8;
+		constexpr unsigned long RefractionPass = 0x80;
+		constexpr unsigned long ReflectionPass = 0x100;
 		// ImageFormat
 		constexpr int Rgba8888 = 0;
 		constexpr int Rgba16161616F = 24;
@@ -151,6 +155,7 @@ namespace gmx::client
 			void* mesh = nullptr;
 			int page = WhiteLightmapPage;
 			bool translucent = false;
+			bool water = false;
 			/// In the map's coordinates
 			math::Vector3f mins;
 			math::Vector3f maxs;
@@ -199,6 +204,15 @@ namespace gmx::client
 			bool meshed = false;
 			/// Null without any
 			std::shared_ptr<const StaticProps> props;
+			std::vector<world::BspInsertWater> water;
+		};
+
+		/// A BSP-insert's water where it's placed, in the world
+		struct PlacedWater
+		{
+			partition::Bounds bounds;
+			double surfaceZ = 0.0;
+			std::string material;
 		};
 
 		/// Opaque and unlit, coloured by its vertices: what BSP-inserts past the loaded chunks are drawn with
@@ -305,6 +319,8 @@ namespace gmx::client
 			int uploads = 0;
 			std::set<std::string, std::less<>> failed;
 			std::vector<Placement> placements;
+			/// The placements' water up close
+			std::vector<PlacedWater> water;
 			std::optional<BspInsertPreview> preview;
 			std::optional<Placement> ghost;
 			void* ghostMaterial = nullptr;
@@ -760,6 +776,7 @@ namespace gmx::client
 				auto* made = MakeMesh(*context, material, batch);
 				Batch drawn{material, made, batch.page};
 				drawn.translucent = Virtual<bool (*)(void*)>(material, IsTranslucentSlot)(material);
+				drawn.water = batch.water;
 				translucent += drawn.translucent ? 1 : 0;
 				if (!batch.vertices.empty())
 				{
@@ -842,9 +859,11 @@ namespace gmx::client
 			if (!bsp.staticProps.props.empty())
 				Log::Info("insert {}: {} static props of {} models, {} drawn", map, bsp.staticProps.props.size(), bsp.staticProps.names.size(),
 					props ? PropCount(*props) : 0);
+			auto water = world::WaterOf(bsp);
 			auto relight = StartRelight(state, map, std::move(loaded), std::move(*mesh), std::move(opaque), hdr, lighting->SamplePositions(),
 				std::move(triangles), chunk, lighting, props ? LightingPoints(*props) : std::vector<math::Vector3d>{});
-			return BspInsertGraphics{std::move(*full), std::move(*distant), std::move(lighting), std::move(relight), meshed, std::move(props)};
+			return BspInsertGraphics{std::move(*full), std::move(*distant), std::move(lighting), std::move(relight), meshed, std::move(props),
+				std::move(water)};
 		}
 
 		/// The map's graphics, loaded the first time: null if it can't be
@@ -1016,7 +1035,7 @@ namespace gmx::client
 			{
 				for (const auto& batch : graphics->batches)
 				{
-					if (batch.translucent)
+					if (batch.translucent || batch.water)
 						continue;
 					drawn.clear();
 					for (const auto* placement : inView)
@@ -1039,7 +1058,22 @@ namespace gmx::client
 				if (placement->source && placement->source->props)
 					props.push_back({placement->source->props, placement->origin, placement->turns});
 			}
-			DrawStaticProps(props);
+			DrawStaticProps(props, (flags & ReflectionPass) != 0);
+
+			// water's surface, not into its own reflection or refraction
+			if ((flags & WaterSurfacePass) && !(flags & (ReflectionPass | RefractionPass)))
+			{
+				for (const auto* placement : inView)
+				{
+					for (const auto& batch : placement->graphics->batches)
+					{
+						if (!batch.water || batch.translucent || !batchInView(*placement, batch))
+							continue;
+						Bind(c, *placement->graphics, batch);
+						DrawPlaced(c, *placement, frame, batch.mesh);
+					}
+				}
+			}
 
 			// translucent: the farthest placement first
 			std::sort(inView.begin(), inView.end(), [&](const Placement* a, const Placement* b) { return distance(a) > distance(b); });
@@ -1252,6 +1286,7 @@ namespace gmx::client
 			if (world != state.world || state.skyChanges != state.skyChangesSeen)
 			{
 				state.placements.clear();
+				state.water.clear();
 				state.closeBy = {};
 				for (auto& [map, graphics] : state.maps)
 					Release(state, graphics);
@@ -1391,6 +1426,17 @@ namespace gmx::client
 				}
 			}
 			state.placements = std::move(placements);
+			state.water.clear();
+			for (const auto& placement : state.placements)
+			{
+				if (!placement.source)
+					continue;
+				for (const auto& water : placement.source->water)
+				{
+					auto [mins, maxs] = Turned(water.bounds.min.ToFloat(), water.bounds.max.ToFloat(), placement.turns);
+					state.water.push_back({{mins + placement.origin, maxs + placement.origin}, water.surfaceZ + placement.origin.z, water.material});
+				}
+			}
 			for (auto it = state.maps.begin(); it != state.maps.end();)
 			{
 				if (used.contains(it->first))
@@ -1418,6 +1464,50 @@ namespace gmx::client
 				stats.updateMs / frames);
 			stats = Stats{.on = true};
 		}
+	}
+
+	std::optional<SeenWater> WaterSeenFrom(const math::Vector3d& eye)
+	{
+		const auto& state = Current();
+		auto frame = engine::ClientFrame().value_or(math::Vector3d{});
+		auto at = eye + frame;
+		std::optional<SeenWater> best;
+		for (std::size_t i = 0; i < state.water.size(); ++i)
+		{
+			const auto& water = state.water[i];
+			const auto& b = water.bounds;
+			bool inside = at.x >= b.min.x && at.x <= b.max.x && at.y >= b.min.y && at.y <= b.max.y && at.z >= b.min.z && at.z <= water.surfaceZ;
+			double dx = std::max({b.min.x - at.x, 0.0, at.x - b.max.x});
+			double dy = std::max({b.min.y - at.y, 0.0, at.y - b.max.y});
+			double dz = at.z - water.surfaceZ;
+			double distance = inside ? 0.0 : std::sqrt(dx * dx + dy * dy + dz * dz);
+			if (best && (best->eyeIn > inside || (best->eyeIn == inside && best->distance <= distance)))
+				continue;
+			best = SeenWater{static_cast<int>(i), inside, distance, water.surfaceZ - frame.z, water.material};
+		}
+		return best;
+	}
+
+	std::optional<SeenWater> WaterById(int id)
+	{
+		const auto& state = Current();
+		if (id < 0 || static_cast<std::size_t>(id) >= state.water.size())
+			return std::nullopt;
+		auto frame = engine::ClientFrame().value_or(math::Vector3d{});
+		const auto& water = state.water[static_cast<std::size_t>(id)];
+		return SeenWater{id, false, 0.0, water.surfaceZ - frame.z, water.material};
+	}
+
+	bool BoxInWater(int id, const math::Vector3d& mins, const math::Vector3d& maxs)
+	{
+		const auto& state = Current();
+		if (id < 0 || static_cast<std::size_t>(id) >= state.water.size())
+			return false;
+		auto frame = engine::ClientFrame().value_or(math::Vector3d{});
+		const auto& water = state.water[static_cast<std::size_t>(id)];
+		auto lo = mins + frame, hi = maxs + frame;
+		const auto& b = water.bounds;
+		return lo.x <= b.max.x && hi.x >= b.min.x && lo.y <= b.max.y && hi.y >= b.min.y && lo.z <= water.surfaceZ && hi.z >= b.min.z;
 	}
 
 	void SetBspInsertPreview(std::optional<BspInsertPreview> preview)
