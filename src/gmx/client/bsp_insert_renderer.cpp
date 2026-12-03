@@ -1,5 +1,6 @@
 #include "gmx/client/bsp_insert_renderer.h"
 
+#include "gmx/client/game_files.h"
 #include "gmx/client/static_props.h"
 
 #include "gmx/engine/chunk_streaming.h"
@@ -16,6 +17,7 @@
 #include "gmx/world/bsp_insert_mesh.h"
 #include "gmx/world/model_lighting.h"
 #include "gmx/world/relight.h"
+#include "gmx/world/studio_model.h"
 #include "gmx/world/world.h"
 
 #include "gmxbsplib.h"
@@ -639,6 +641,67 @@ namespace gmx::client
 			return texture;
 		}
 
+		/// Props' shapes for their shadows: each model's least detailed level, loaded once. The relighters' threads share it
+		class PropShapeCache
+		{
+		public:
+			const world::TriangleMesh* Of(std::string_view model)
+			{
+				std::scoped_lock lock(mutex_);
+				auto [at, added] = shapes_.try_emplace(std::string(model));
+				if (added)
+					at->second = Load(at->first);
+				return at->second ? &*at->second : nullptr;
+			}
+
+		private:
+			static std::optional<world::TriangleMesh> Load(const std::string& model)
+			{
+				auto base = Normalized(model);
+				if (base.ends_with(".mdl"))
+					base.resize(base.size() - 4);
+				auto mdl = ReadGameFile(base + ".mdl");
+				auto vvd = ReadGameFile(base + ".vvd");
+				auto vtx = ReadGameFile(base + ".dx90.vtx");
+				if (!mdl || !vvd || !vtx)
+					return std::nullopt;
+				auto studio = world::ParseStudioModel(*mdl, *vvd, *vtx);
+				if (!studio)
+					return std::nullopt;
+				int coarsest = 0;
+				for (std::size_t lod = 0; lod < studio->switchPoints.size(); ++lod)
+				{
+					if (studio->switchPoints[lod] >= 0.0f)
+						coarsest = static_cast<int>(lod);
+				}
+				if (coarsest > 0)
+				{
+					if (auto coarse = world::ParseStudioModel(*mdl, *vvd, *vtx, coarsest))
+						studio = std::move(coarse);
+				}
+				world::TriangleMesh shape;
+				auto material = shape.Material("prop");
+				for (const auto& mesh : studio->meshes)
+				{
+					auto first = static_cast<std::uint32_t>(shape.vertices.size());
+					for (const auto& vertex : mesh.vertices)
+						shape.vertices.push_back({math::Vector3d(vertex.position), {0.0, 0.0}});
+					for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3)
+						shape.triangles.push_back({{first + mesh.indices[i], first + mesh.indices[i + 1], first + mesh.indices[i + 2]}, material});
+				}
+				return shape;
+			}
+
+			std::mutex mutex_;
+			std::map<std::string, std::optional<world::TriangleMesh>, std::less<>> shapes_;
+		};
+
+		PropShapeCache& PropShapes()
+		{
+			static PropShapeCache cache;
+			return cache;
+		}
+
 		/// Starts lighting the map again under the world's sky. Even under its own sky: its bake may lack the bounced light
 		/// the relighter adds, and its edges looked out at walls the world doesn't have
 		/// A generated chunk's is lit among what the chunks around it make
@@ -677,7 +740,8 @@ namespace gmx::client
 				auto start = std::chrono::steady_clock::now();
 				std::optional<world::TriangleMesh> surroundings;
 				if (chunk)
-					surroundings = world::SurroundingsOf(*layers, *chunk, world::ChunkBounds(*chunk, layers->chunkSize).min);
+					surroundings = world::SurroundingsOf(*layers, *chunk, world::ChunkBounds(*chunk, layers->chunkSize).min, 1,
+						[](std::string_view model) { return PropShapes().Of(model); });
 				world::BspInsertRelighter relighter(*bsp, mesh, hdr, triangles.get(), surroundings ? &*surroundings : nullptr);
 				int pass = 0;
 				for (const auto& quality : {world::CoarseRelight, world::FineRelight})

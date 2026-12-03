@@ -2,6 +2,8 @@
 
 #include "gmx/world/generator.h"
 
+#include <functional>
+#include <string_view>
 #include <vector>
 
 namespace gmx::world
@@ -25,7 +27,12 @@ namespace gmx::world
 	/// Empty only if no layer could have anything there, Full if any layer is solid all through
 	Occupancy OccupancyOf(const World& world, const partition::Bounds& region);
 
+	/// A model's triangles in its own space, nullptr for one there's none of
+	using PropShapes = std::function<const TriangleMesh*(std::string_view model)>;
+
 	/// What the chunks within rings of key make, as triangles in coordinates from origin: their meshes and their brushes'
-	/// drawn faces, for lighting key among them. The BSP-inserts they place aren't in it
-	TriangleMesh SurroundingsOf(const World& world, const ChunkKey& key, const math::Vector3d& origin, int rings = 1);
+	/// drawn faces, for lighting key among them. With propShapes, their props and key's own as those shapes too. The
+	/// BSP-inserts they place aren't in it
+	TriangleMesh SurroundingsOf(const World& world, const ChunkKey& key, const math::Vector3d& origin, int rings = 1,
+		const PropShapes& propShapes = {});
 }

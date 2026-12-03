@@ -1,5 +1,6 @@
 #include "gmx/world/chunks.h"
 
+#include "gmx/math/transform.h"
 #include "gmx/world/brush_faces.h"
 #include "gmx/world/world.h"
 
@@ -8,19 +9,43 @@
 
 namespace gmx::world
 {
-	TriangleMesh SurroundingsOf(const World& world, const ChunkKey& key, const math::Vector3d& origin, int rings)
+	TriangleMesh SurroundingsOf(const World& world, const ChunkKey& key, const math::Vector3d& origin, int rings, const PropShapes& propShapes)
 	{
 		TriangleMesh out;
+		auto addProps = [&](const ChunkContent& layer) {
+			if (!propShapes)
+				return;
+			for (const auto& prop : layer.props)
+			{
+				const auto* shape = propShapes(prop.model);
+				if (!shape || shape->Empty())
+					continue;
+				auto placed = math::AngleMatrix({prop.angles.x, prop.angles.y, prop.angles.z}, prop.origin - origin);
+				auto first = static_cast<std::uint32_t>(out.vertices.size());
+				for (const auto& vertex : shape->vertices)
+					out.vertices.push_back({math::VectorTransform(vertex.position * static_cast<double>(prop.scale), placed), {0.0, 0.0}});
+				std::vector<std::uint32_t> materials;
+				for (const auto& name : shape->materials)
+					materials.push_back(out.Material(name));
+				for (const auto& triangle : shape->triangles)
+					out.triangles.push_back({{first + triangle.vertices[0], first + triangle.vertices[1], first + triangle.vertices[2]},
+						materials[triangle.material]});
+			}
+		};
 		for (auto x = key.x - rings; x <= key.x + rings; ++x)
 			for (auto y = key.y - rings; y <= key.y + rings; ++y)
 				for (auto z = key.z - rings; z <= key.z + rings; ++z)
 				{
 					ChunkKey around{x, y, z};
-					if (around == key || OccupancyOf(world, ChunkBounds(around, world.chunkSize)) == Occupancy::Empty)
+					if ((around == key && !propShapes) || OccupancyOf(world, ChunkBounds(around, world.chunkSize)) == Occupancy::Empty)
 						continue;
 					auto generated = GenerateChunk(world, around);
 					for (const auto& layer : generated.layers)
 					{
+						addProps(layer);
+						// key's own make up the BSP-insert being lit
+						if (around == key)
+							continue;
 						Append(out, layer.mesh, -origin);
 						for (const auto& face : FacesOf(layer.brushes))
 						{

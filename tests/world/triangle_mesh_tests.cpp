@@ -914,4 +914,15 @@ TEST(Scatter, PropsOnTheGroundItReads)
 	auto steep = worldWith("\"models\" \"models/a.mdl\"\n\"density\" \"20\"\n\"maxslope\" \"2\"\n");
 	ASSERT_TRUE(steep) << steep.error();
 	EXPECT_LT(GenerateChunk(**steep, key).layers[1].props.size(), props.size());
+
+	// as shadows around the chunk: a triangle each, standing where it stands
+	TriangleMesh shape;
+	auto material = shape.Material("prop");
+	shape.vertices = {{{0.0, 0.0, 0.0}, {0.0, 0.0}}, {{10.0, 0.0, 0.0}, {0.0, 0.0}}, {{0.0, 0.0, 10.0}, {0.0, 0.0}}};
+	shape.triangles.push_back({{0, 1, 2}, material});
+	auto shapes = [&](std::string_view model) { return model == "models/b.mdl" ? &shape : nullptr; };
+	auto around = SurroundingsOf(**world, key, ChunkBounds(key, 8192.0).min, 0, shapes);
+	EXPECT_EQ(around.triangles.size(), b);
+	auto without = SurroundingsOf(**world, key, ChunkBounds(key, 8192.0).min, 0);
+	EXPECT_TRUE(without.triangles.empty());
 }
