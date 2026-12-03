@@ -4,6 +4,7 @@
 
 #include "gmxbsplib.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -60,7 +61,29 @@ namespace gmx::world
 
 		constexpr math::Vector3d FaceDirections[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
 
-		ModelLight LightOf(const gmxbsp::WorldLight& w)
+		/// ComputeLightRadius (engine gl_drawlights.cpp): where the light falls under LIGHT_MIN_LIGHT_VALUE, halved in HDR
+		float RadiusOf(const ModelLight& light, bool hdr)
+		{
+			constexpr float LightMinLightValue = 0.03f;
+			constexpr float Endless = 2000.0f;
+			float least = hdr ? LightMinLightValue * 0.5f : LightMinLightValue;
+			float intensity = std::sqrt(light.intensity.x * light.intensity.x + light.intensity.y * light.intensity.y + light.intensity.z * light.intensity.z);
+			if (light.quadraticAttn == 0.0f)
+			{
+				if (light.linearAttn == 0.0f)
+					return Endless;
+				return (intensity / least - light.constantAttn) / light.linearAttn;
+			}
+			float a = light.quadraticAttn, b = light.linearAttn, c = light.constantAttn - intensity / least;
+			float discriminant = b * b - 4.0f * a * c;
+			if (discriminant < 0.0f)
+				return Endless;
+			return std::max(0.0f, (-b + std::sqrt(discriminant)) / (2.0f * a));
+		}
+
+		/// With Mod_LoadWorldlights' fixups: no attenuation is quadratic, a spot's exponent at least 1, and a radius under 1
+		/// worked out
+		ModelLight LightOf(const gmxbsp::WorldLight& w, bool hdr)
 		{
 			ModelLight light;
 			light.origin = {w.origin[0], w.origin[1], w.origin[2]};
@@ -78,6 +101,13 @@ namespace gmx::world
 			light.quadraticAttn = w.quadraticAttn;
 			light.flags = w.flags;
 			light.texinfo = w.texinfo;
+			bool noAttenuation = light.constantAttn == 0.0f && light.linearAttn == 0.0f && light.quadraticAttn == 0.0f;
+			if ((light.type == EmitSpotlight || light.type == EmitPoint) && noAttenuation)
+				light.quadraticAttn = 1.0f;
+			if (light.type == EmitSpotlight && light.exponent == 0.0f)
+				light.exponent = 1.0f;
+			if (light.radius < 1.0f)
+				light.radius = RadiusOf(light, hdr);
 			return light;
 		}
 
@@ -205,7 +235,7 @@ namespace gmx::world
 		const auto& worldLights = hdr && !map.worldLightsHdr.empty() ? map.worldLightsHdr : map.worldLights;
 		lights_.reserve(worldLights.size());
 		for (const auto& light : worldLights)
-			lights_.push_back(LightOf(light));
+			lights_.push_back(LightOf(light, hdr));
 
 		const auto& vis = map.stock[VisibilityLump].data;
 		int clusters = At<std::int32_t>(vis, 0);
