@@ -84,6 +84,18 @@ namespace gmx::client
 			std::array<float, 3> selfIllumTint{1.0f, 1.0f, 1.0f};
 			/// $selfillummask, instead of the base's alpha
 			std::shared_ptr<Texture> selfIllumMask;
+			/// $phong: highlights from the sun and the lamps, a pixel at a time, as a phong VertexLitGeneric has them
+			bool phong = false;
+			/// $phongexponent, or negative for $phongexponenttexture's
+			float phongExponent = 5.0f;
+			float phongBoost = 1.0f;
+			std::array<float, 3> phongFresnel{0.0f, 0.5f, 1.0f};
+			std::array<float, 3> phongTint{1.0f, 1.0f, 1.0f};
+			/// $basemapalphaphongmask, instead of the bump map's alpha
+			bool phongBaseMask = false;
+			/// $phongalbedotint, by the exponent texture's green
+			bool phongAlbedoTint = false;
+			std::shared_ptr<Texture> phongExponentTexture;
 		};
 
 		struct GpuMesh
@@ -214,6 +226,20 @@ namespace gmx::client
 			return texture;
 		}
 
+		/// A bump map pointing straight out, alpha 1
+		Texture& FlatNormal()
+		{
+			static Texture flat = [] {
+				Texture made;
+				made.image.width = 1;
+				made.image.height = 1;
+				made.image.format = world::TexelFormat::Bgra8;
+				made.image.mips = {{255, 128, 128, 255}};
+				return made;
+			}();
+			return flat;
+		}
+
 		/// From the first of the folders that has it
 		std::shared_ptr<Material> LoadMaterial(const std::string& name, const std::vector<std::string>& folders)
 		{
@@ -250,6 +276,23 @@ namespace gmx::client
 					material->selfIllumTint = *ColourOf(*tint);
 				if (auto mask = vmt->Get("$selfillummask"); mask && material->selfIllum)
 					material->selfIllumMask = LoadTexture(*mask);
+				material->phong = vmt->Flag("$phong") && !material->unlit;
+				if (material->phong)
+				{
+					if (auto exponent = vmt->Get("$phongexponenttexture"))
+						material->phongExponentTexture = LoadTexture(*exponent);
+					if (auto exponent = vmt->Number("$phongexponent"))
+						material->phongExponent = static_cast<float>(*exponent);
+					else if (material->phongExponentTexture)
+						material->phongExponent = -1.0f;
+					material->phongBoost = static_cast<float>(vmt->Number("$phongboost").value_or(1.0));
+					if (auto ranges = vmt->Get("$phongfresnelranges"); ranges && ColourOf(*ranges))
+						material->phongFresnel = *ColourOf(*ranges);
+					if (auto tint = vmt->Get("$phongtint"); tint && ColourOf(*tint))
+						material->phongTint = *ColourOf(*tint);
+					material->phongBaseMask = vmt->Flag("$basemapalphaphongmask");
+					material->phongAlbedoTint = vmt->Flag("$phongalbedotint");
+				}
 				files.materials.emplace(key, material);
 				return material;
 			}
@@ -368,7 +411,7 @@ struct VsOut
 	float4 tangent : TEXCOORD3;
 	// where the lamps' light comes from, in the view's axes
 	float3 lampDirection : TEXCOORD4;
-	// the cube's 18 values in order
+	// the cube's 18 values in order, then where it is in x and y
 	float4 cube[5] : TEXCOORD5;
 #endif
 };
@@ -460,7 +503,7 @@ VsOut Vs(VsIn i)
 	o.cube[1] = float4(i.cubeXNeg.gb, i.cubeYPos.rg);
 	o.cube[2] = float4(i.cubeYPos.b, i.cubeYNeg);
 	o.cube[3] = float4(i.cubeZPos, i.cubeZNeg.r);
-	o.cube[4] = float4(i.cubeZNeg.gb, 0, 0);
+	o.cube[4] = float4(i.cubeZNeg.gb, world.xy);
 #else
 	float3 n2 = normal * normal;
 	float3 light = n2.x * (normal.x >= 0 ? i.cubeXPos : i.cubeXNeg) + n2.y * (normal.y >= 0 ? i.cubeYPos : i.cubeYNeg) +
@@ -499,6 +542,14 @@ float4 psSunDirection : register(c6);
 float4 psSunColour : register(c7);
 // the placement's first two rows, turning the insert's axes into the view's
 float4 psPlacement[2] : register(c8);
+// in the view's frame
+float4 psEye : register(c10);
+// x $phongexponent, negative for the exponent texture's; y $phongboost; z 1 for $basemapalphaphongmask; w 1 for
+// $phongalbedotint
+float4 phongTerms : register(c11);
+float4 phongFresnel : register(c12);
+float4 phongTint : register(c13);
+sampler2D phongExponent : register(s4);
 
 // common_ps_fxc.h's CalcPixelFogFactor and BlendPixelFog
 float3 Fogged(float3 colour, VsOut i)
@@ -538,7 +589,8 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 #endif
 	albedo.rgb *= modulation.rgb;
 #ifdef BUMP
-	float3 bumped = tex2D(bumpTexture, uv).xyz * 2.0 - 1.0;
+	float4 bumpTexel = tex2D(bumpTexture, uv);
+	float3 bumped = bumpTexel.xyz * 2.0 - 1.0;
 	float3 binormal = cross(i.normal.xyz, i.tangent.xyz) * i.tangent.w;
 	float3 normal = normalize(bumped.x * i.tangent.xyz + bumped.y * binormal + bumped.z * i.normal.xyz);
 	float3 cube[6] = {i.cube[0].xyz, float3(i.cube[0].w, i.cube[1].xy), float3(i.cube[1].zw, i.cube[2].x), i.cube[2].yzw, i.cube[3].xyz,
@@ -555,6 +607,27 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 	float3 light = i.light.rgb;
 #endif
 	float3 colour = albedo.rgb * light;
+#ifdef PHONG
+	// SpecularAndRimTerms and the three-range Fresnel, for the sun and the lamps
+	float3 position = float3(i.cube[4].zw, i.uvFog.w);
+	float3 toEye = normalize(psEye.xyz - position);
+	float3 reflected = reflect(-toEye, turned);
+	float4 exponentTexel = tex2D(phongExponent, uv);
+	float exponent = phongTerms.x >= 0 ? phongTerms.x : exponentTexel.r * 149.0 + 1.0;
+	float3 toSun = -psSunDirection.xyz;
+	float3 specular = i.normal.w * psSunColour.rgb * pow(saturate(dot(reflected, toSun)), exponent) * saturate(dot(turned, toSun));
+	if (lampLength > 0)
+	{
+		float3 toLamps = i.lampDirection / lampLength;
+		specular += i.light.rgb * pow(saturate(dot(reflected, toLamps)), exponent) * saturate(dot(turned, toLamps));
+	}
+	float edge = saturate(1.0 - dot(turned, toEye));
+	edge *= edge;
+	float fresnel = edge > 0.5 ? lerp(phongFresnel.y, phongFresnel.z, 2.0 * edge - 1.0) : lerp(phongFresnel.x, phongFresnel.y, 2.0 * edge);
+	float specularMask = phongTerms.z > 0.5 ? albedo.a : bumpTexel.a;
+	float3 tint = phongTerms.w > 0.5 ? lerp(float3(1, 1, 1), albedo.rgb, exponentTexel.g) : phongTint.rgb;
+	colour += specular * specularMask * fresnel * phongTerms.y * tint;
+#endif
 #ifdef SELFILLUM
 	float3 mask = lerp(albedo.aaa, tex2D(selfIllumMask, uv).rgb, selfIllum.w);
 	colour = lerp(colour, selfIllum.rgb * albedo.rgb, mask);
@@ -573,7 +646,8 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 			UnlitVariant = 4,
 			BumpVariant = 8,
 			SelfIllumVariant = 16,
-			Variants = 32,
+			PhongVariant = 32,
+			Variants = 64,
 		};
 
 		/// Lit, unlit and bumped
@@ -643,6 +717,8 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 				macros.push_back({"BUMP", "1"});
 			if (variant & SelfIllumVariant)
 				macros.push_back({"SELFILLUM", "1"});
+			if (variant & PhongVariant)
+				macros.push_back({"PHONG", "1"});
 			macros.push_back({nullptr, nullptr});
 			ID3DBlob* code = nullptr;
 			ID3DBlob* errors = nullptr;
@@ -1233,6 +1309,8 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 			device.SetPixelShaderConstantF(2, fog.data(), 3);
 			device.SetPixelShaderConstantF(6, sunDirection.data(), 1);
 			device.SetPixelShaderConstantF(7, sunColour.data(), 1);
+			const float eyeAt[4] = {eye[0], eye[1], eye[2], 0.0f};
+			device.SetPixelShaderConstantF(10, eyeAt, 1);
 			device.SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
 			device.SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
 			device.SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
@@ -1290,8 +1368,14 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 					bool detail = material->detail && MakeTexture(device, *material->detail);
 					bool bump = material->bump && MakeTexture(device, *material->bump);
 					bool mask = material->selfIllumMask && MakeTexture(device, *material->selfIllumMask);
+					// phong without a bump map lights a flat one
+					bool phong = material->phong && (bump || MakeTexture(device, FlatNormal()));
+					auto* normalTexture = bump ? material->bump->gpu : phong ? FlatNormal().gpu : nullptr;
+					bool exponentTexture = phong && material->phongExponentTexture && MakeTexture(device, *material->phongExponentTexture);
+					bump = bump || phong;
 					unsigned variant = (detail ? DetailVariant : 0u) | (material->alphaTest ? AlphaTestVariant : 0u) |
-						(material->unlit ? UnlitVariant : 0u) | (bump ? BumpVariant : 0u) | (material->selfIllum ? SelfIllumVariant : 0u);
+						(material->unlit ? UnlitVariant : 0u) | (bump ? BumpVariant : 0u) | (material->selfIllum ? SelfIllumVariant : 0u) |
+						(phong ? PhongVariant : 0u);
 					auto* pixelShader = PixelShader(gpu, device, variant);
 					if (!pixelShader)
 					{
@@ -1310,8 +1394,19 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 					device.SetPixelShaderConstantF(5, selfIllum, 1);
 					device.SetTexture(0, material->base->gpu);
 					device.SetTexture(1, detail ? material->detail->gpu : nullptr);
-					device.SetTexture(2, bump ? material->bump->gpu : nullptr);
+					device.SetTexture(2, normalTexture);
 					device.SetTexture(3, mask ? material->selfIllumMask->gpu : nullptr);
+					if (phong)
+					{
+						const float phongTerms[4] = {exponentTexture ? material->phongExponent : std::max(material->phongExponent, 0.0f),
+							material->phongBoost, material->phongBaseMask ? 1.0f : 0.0f, material->phongAlbedoTint && exponentTexture ? 1.0f : 0.0f};
+						const float fresnel[4] = {material->phongFresnel[0], material->phongFresnel[1], material->phongFresnel[2], 0.0f};
+						const float tint[4] = {material->phongTint[0], material->phongTint[1], material->phongTint[2], 0.0f};
+						device.SetPixelShaderConstantF(11, phongTerms, 1);
+						device.SetPixelShaderConstantF(12, fresnel, 1);
+						device.SetPixelShaderConstantF(13, tint, 1);
+						device.SetTexture(4, exponentTexture ? material->phongExponentTexture->gpu : nullptr);
+					}
 					// Source's models are wound clockwise from the front
 					device.SetRenderState(D3DRS_CULLMODE, material->noCull ? D3DCULL_NONE : mirrored ? D3DCULL_CW : D3DCULL_CCW);
 					device.SetStreamSource(0, buffers.vertices, 0, sizeof(world::StudioVertex));
