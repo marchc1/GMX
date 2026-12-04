@@ -373,9 +373,9 @@ namespace gmx::client
 		}
 
 		/// Chunk faces take their texture coordinates from the corner of the cell this big the viewer is in. Moving it makes
-		/// every BSP-insert drawn again at once, so it's as big as float texture coordinates stay sharp in: a 4 texel a unit
-		/// texture is within a tenth of a texel across it
-		constexpr double AnchorSize = 2097152.0;
+		/// every BSP-insert drawn again at once, so it's as big as float texture coordinates allow: a texture of 4 texels a
+		/// unit is within half a texel at the far corner
+		constexpr double AnchorSize = 1048576.0;
 
 		/// A coarse chunk out past the loaded ones, with the loaded chunks' columns cut out of its faces and mesh
 		struct FarCell
