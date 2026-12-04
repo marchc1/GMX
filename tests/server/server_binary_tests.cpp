@@ -54,26 +54,26 @@ TEST_F(ShippedServer, FindsEverythingTheOriginMirrorNeeds)
 	auto binary = gmx::server::ServerBinary::Find(image_);
 	ASSERT_TRUE(binary) << binary.error();
 
-	// what GMod 2026.09.17 has; a change here after an update is worth a look
-	EXPECT_EQ(Rva(binary->onAddEntity), 0x340DE0u);
-	EXPECT_EQ(Rva(binary->onRemoveEntity), 0x340E70u);
-	EXPECT_EQ(Rva(binary->gameFrame), 0x36F300u);
+	// what GMod 2026.09.17 (10175) has as Steam updated it on 2026-12-03; a change here after an update is worth a look
+	EXPECT_EQ(Rva(binary->onAddEntity), 0x3433C0u);
+	EXPECT_EQ(Rva(binary->onRemoveEntity), 0x343450u);
+	EXPECT_EQ(Rva(binary->gameFrame), 0x3722B0u);
 	EXPECT_EQ(binary->getBaseEntitySlot, 0x28);
 	EXPECT_EQ(binary->absOriginOffset, 0x33C);
 	EXPECT_EQ(binary->physicsObjectOffset, 0x290);
 	EXPECT_EQ(binary->moveTypeOffset, 0x1D6);
 	EXPECT_EQ(binary->engineFlagsOffset, 0x190);
 	EXPECT_EQ(binary->coordinateFrameOffset, 0x2EC);
-	EXPECT_EQ(Rva(binary->vphysicsUpdate), 0x2F2660u);
-	EXPECT_EQ(Rva(binary->initLuaClasses), 0x13B160u);
-	EXPECT_EQ(Rva(binary->luaInterfaceGlobal), 0xD98BD8u);
+	EXPECT_EQ(Rva(binary->vphysicsUpdate), 0x2F3F00u);
+	EXPECT_EQ(Rva(binary->initLuaClasses), 0x13A970u);
+	EXPECT_EQ(Rva(binary->luaInterfaceGlobal), 0xDA4DE8u);
 }
 
 TEST_F(ShippedServer, FindsTheEntityCoordLimit)
 {
 	auto sites = gmx::server::CoordLimitSites::Locate(image_);
 	ASSERT_TRUE(sites) << sites.error();
-	EXPECT_EQ(Rva(reinterpret_cast<std::uintptr_t>(sites->maxEntityPosCoord)), 0xCA63E8u);
+	EXPECT_EQ(Rva(reinterpret_cast<std::uintptr_t>(sites->maxEntityPosCoord)), 0xCB2608u);
 	EXPECT_EQ(*sites->maxEntityPosCoord, gmx::server::StockMaxEntityPosCoord);
 }
 
@@ -102,14 +102,14 @@ TEST_F(ShippedServer, FindsWhereSurroundingBoundsAreKept)
 {
 	auto sites = gmx::server::CollisionPropertySites::Locate(image_);
 	ASSERT_TRUE(sites) << sites.error();
-	EXPECT_EQ(sites->worldSpaceSurroundingBounds - image_.base, 0x3243F0u);
+	EXPECT_EQ(sites->worldSpaceSurroundingBounds - image_.base, 0x3262B0u);
 }
 
 TEST_F(ShippedServer, FindsWhereMovementRuns)
 {
 	auto sites = gmx::server::MovementSites::Locate(image_);
 	ASSERT_TRUE(sites) << sites.error();
-	EXPECT_EQ(sites->processMovement - image_.base, 0x3795D0u);
+	EXPECT_EQ(sites->processMovement - image_.base, 0x37C550u);
 	EXPECT_EQ(sites->moveOrigin, 0x98);
 }
 
@@ -117,8 +117,8 @@ TEST_F(ShippedServer, FindsWherePlayerPhysicsMovesThePlayer)
 {
 	auto sites = gmx::server::PlayerPhysicsSites::Locate(image_);
 	ASSERT_TRUE(sites) << sites.error();
-	EXPECT_EQ(sites->shadowUpdate - image_.base, 0x3FA060u);
-	EXPECT_EQ(sites->postThink - image_.base, 0x3F5680u);
+	EXPECT_EQ(sites->shadowUpdate - image_.base, 0x3FDA20u);
+	EXPECT_EQ(sites->postThink - image_.base, 0x3F9040u);
 	EXPECT_EQ(sites->physicsTarget, 0x2A50);
 	EXPECT_EQ(sites->oldOrigin, 0x2628);
 	EXPECT_EQ(sites->localOrigin, 0x3E4);
@@ -128,37 +128,37 @@ TEST_F(ShippedServer, FindsWhereWeaponsThink)
 {
 	auto sites = gmx::server::WeaponsSites::Locate(image_);
 	ASSERT_TRUE(sites) << sites.error();
-	EXPECT_EQ(sites->itemPostFrame - image_.base, 0x2FF630u);
-	EXPECT_EQ(sites->physgunSimulate - image_.base, 0x138B10u);
-	EXPECT_EQ(sites->grabSimulate - image_.base, 0x6D50C0u);
-	EXPECT_EQ(sites->updateObject - image_.base, 0x6D58A0u);
-	EXPECT_EQ(sites->playerUse - image_.base, 0x8B500u);
-	EXPECT_EQ(sites->pickupUse - image_.base, 0x6CDE50u);
+	EXPECT_EQ(sites->itemPostFrame - image_.base, 0x301070u);
+	EXPECT_EQ(sites->physgunSimulate - image_.base, 0x138320u);
+	EXPECT_EQ(sites->grabSimulate - image_.base, 0x6DEF80u);
+	EXPECT_EQ(sites->updateObject - image_.base, 0x6DF760u);
+	EXPECT_EQ(sites->playerUse - image_.base, 0x8A4A0u);
+	EXPECT_EQ(sites->pickupUse - image_.base, 0x6D7D10u);
 }
 
 TEST_F(ShippedServer, FindsRadiusDamage)
 {
 	auto sites = gmx::server::ExplosionsSites::Locate(image_);
 	ASSERT_TRUE(sites) << sites.error();
-	EXPECT_EQ(sites->radiusDamage - image_.base, 0x2C37D0u);
-	EXPECT_EQ(sites->insertSound - image_.base, 0x455E20u);
-	EXPECT_EQ(sites->worldSpaceCenter - image_.base, 0x2F2A50u);
+	EXPECT_EQ(sites->radiusDamage - image_.base, 0x2C4EE0u);
+	EXPECT_EQ(sites->insertSound - image_.base, 0x45A1C0u);
+	EXPECT_EQ(sites->worldSpaceCenter - image_.base, 0x2F42F0u);
 }
 
 TEST_F(ShippedServer, FindsTheTransmitChecks)
 {
 	auto sites = gmx::server::TransmitSites::Locate(image_);
 	ASSERT_TRUE(sites) << sites.error();
-	EXPECT_EQ(sites->checkTransmit - image_.base, 0x36C730u);
-	EXPECT_EQ(sites->isInPvs - image_.base, 0x44CD90u);
+	EXPECT_EQ(sites->checkTransmit - image_.base, 0x36F6C0u);
+	EXPECT_EQ(sites->isInPvs - image_.base, 0x4510E0u);
 }
 
 TEST_F(ShippedServer, FindsWhereEntitiesSimulate)
 {
 	auto sites = gmx::server::SimulationSites::Locate(image_);
 	ASSERT_TRUE(sites) << sites.error();
-	EXPECT_EQ(sites->physicsSimulate - image_.base, 0x3CD120u);
-	EXPECT_EQ(sites->takeDamage - image_.base, 0x2E90E0u);
-	EXPECT_EQ(sites->acceptInput - image_.base, 0x2D7D50u);
+	EXPECT_EQ(sites->physicsSimulate - image_.base, 0x3D0AE0u);
+	EXPECT_EQ(sites->takeDamage - image_.base, 0x2EA940u);
+	EXPECT_EQ(sites->acceptInput - image_.base, 0x2D9490u);
 	EXPECT_EQ(sites->enemiesOffset, 0x2548);
 }

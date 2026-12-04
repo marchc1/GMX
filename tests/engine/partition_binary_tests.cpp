@@ -49,15 +49,15 @@ TEST_F(ShippedEngine, FindsTheSpatialPartition)
 	auto binary = gmx::engine::PartitionBinary::Find(image_);
 	ASSERT_TRUE(binary) << binary.error();
 
-	// what GMod 2026.09.17 has; a change here after an update is worth a look
-	EXPECT_EQ(Rva(binary->createHandleInserted), 0x219590u);
-	EXPECT_EQ(Rva(binary->insert), 0x21BEA0u);
-	EXPECT_EQ(Rva(binary->enumerateInBox), 0x21AED0u);
-	EXPECT_EQ(Rva(binary->enumerateAlongRay), 0x219A40u);
-	EXPECT_EQ(Rva(binary->init), 0x21BBA0u);
+	// what GMod 2026.09.17 (10175) has as Steam updated it on 2026-12-03; a change here after an update is worth a look
+	EXPECT_EQ(Rva(binary->createHandleInserted), 0x21B900u);
+	EXPECT_EQ(Rva(binary->insert), 0x21E230u);
+	EXPECT_EQ(Rva(binary->enumerateInBox), 0x21D240u);
+	EXPECT_EQ(Rva(binary->enumerateAlongRay), 0x21BDB0u);
+	EXPECT_EQ(Rva(binary->init), 0x21DF30u);
 
 	EXPECT_EQ(binary->clientLists, 0x1ACu);
-	EXPECT_EQ(Rva(binary->mdlCacheGlobal), 0xDB92E8u);
+	EXPECT_EQ(Rva(binary->mdlCacheGlobal), 0xDBD258u);
 	EXPECT_EQ(binary->mdlBeginLockSlot, 0xD0);
 	EXPECT_EQ(binary->mdlEndLockSlot, 0xD8);
 	EXPECT_EQ(binary->rayExtentsOffset, 0x30);
@@ -68,9 +68,9 @@ TEST_F(ShippedEngine, FindsThePvsChecks)
 {
 	auto sites = gmx::engine::PvsSites::Locate(image_);
 	ASSERT_TRUE(sites) << sites.error();
-	EXPECT_EQ(sites->originInPvs - image_.base, 0x173D10u);
-	EXPECT_EQ(sites->boxInPvs - image_.base, 0x173D80u);
-	EXPECT_EQ(sites->recipients - image_.base, 0x165590u);
+	EXPECT_EQ(sites->originInPvs - image_.base, 0x175650u);
+	EXPECT_EQ(sites->boxInPvs - image_.base, 0x1756C0u);
+	EXPECT_EQ(sites->recipients - image_.base, 0x166BA0u);
 }
 
 TEST_F(ShippedEngine, FindsTheTraceClipAndWorldTrace)
@@ -86,25 +86,25 @@ TEST_F(ShippedEngine, FindsTheClientView)
 {
 	auto sites = gmx::engine::ClientViewSites::Locate(image_);
 	ASSERT_TRUE(sites) << sites.error();
-	EXPECT_EQ(Rva(sites->pointLeaf), 0x1884B0u);
-	EXPECT_EQ(Rva(sites->leavesInBox), 0xEFE90u);
-	EXPECT_EQ(Rva(sites->leavesInSphere), 0xEFFD0u);
-	EXPECT_EQ(Rva(sites->leavesAlongRay), 0xF0060u);
-	EXPECT_EQ(Rva(sites->buildWorldLists), 0xEADE0u);
-	EXPECT_EQ(Rva(sites->drawWorldLists), 0xEBF20u);
-	EXPECT_EQ(Rva(sites->skyboxVisible), 0x7F690u);
+	EXPECT_EQ(Rva(sites->pointLeaf), 0x18A0D0u);
+	EXPECT_EQ(Rva(sites->leavesInBox), 0xF0A30u);
+	EXPECT_EQ(Rva(sites->leavesInSphere), 0xF0B70u);
+	EXPECT_EQ(Rva(sites->leavesAlongRay), 0xF0C00u);
+	EXPECT_EQ(Rva(sites->buildWorldLists), 0xEB9A0u);
+	EXPECT_EQ(Rva(sites->drawWorldLists), 0xECAE0u);
+	EXPECT_EQ(Rva(sites->skyboxVisible), 0x7FC20u);
 	EXPECT_EQ(sites->skyVisible, 0x588);
-	EXPECT_EQ(Rva(sites->drawSkyBox), 0x101470u);
+	EXPECT_EQ(Rva(sites->drawSkyBox), 0x102250u);
 }
 
 TEST_F(ShippedEngine, FindsWhereLevelsStart)
 {
 	auto sites = gmx::engine::LevelSwitchSites::Locate(image_);
 	ASSERT_TRUE(sites) << sites.error();
-	EXPECT_EQ(Rva(sites->spawnServer), 0x166EA0u);
-	EXPECT_EQ(Rva(sites->clients), 0x81D9B8u);
-	EXPECT_EQ(Rva(sites->clientCount), 0x81D9C8u);
-	EXPECT_EQ(Rva(sites->stringCmdVTable), 0x39F848u);
+	EXPECT_EQ(Rva(sites->spawnServer), 0x168520u);
+	EXPECT_EQ(Rva(sites->clients), 0x821938u);
+	EXPECT_EQ(Rva(sites->clientCount), 0x821948u);
+	EXPECT_EQ(Rva(sites->stringCmdVTable), 0x3A2988u);
 	EXPECT_EQ(sites->netChannelOffset, 0x198);
 	EXPECT_EQ(sites->clientInterfaceOffset, 0x8);
 	EXPECT_EQ(sites->sendNetMsgOffset, 0xF0);

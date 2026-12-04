@@ -22,8 +22,8 @@ TEST(ShippedLuaShared, FindsNewUserdata)
 	EXPECT_TRUE(sites) << (sites ? "" : sites.error());
 	if (sites)
 	{
-		// what GMod 2026.09.17 has
-		EXPECT_EQ(sites->newUserdata - image.base, 0xE8B0u);
+		// what GMod 2026.09.17 (10175) has as Steam updated it on 2026-12-03
+		EXPECT_EQ(sites->newUserdata - image.base, 0xE8D0u);
 		EXPECT_EQ(sites->stateOffset, 8);
 	}
 	FreeLibrary(module);

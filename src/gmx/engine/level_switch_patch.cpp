@@ -25,26 +25,28 @@ namespace gmx::engine
 			"48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 41 54 41 55 41 56 41 57 48 8D AC 24 90 FD FF FF "
 			"48 81 EC 70 03 00 00 4D 8B F0 4C 8B E2 48 8B F1";
 
-		// CVEngineServer::GetPlayerNetInfo: sv.m_Clients[index - 1]->m_NetChannel
+		// CVEngineServer::GetPlayerNetInfo: sv.m_Clients[index - 1]->m_NetChannel, the index checked against the count twice
 		constexpr int PlayerNetInfoSlot = 20;
 		constexpr const char* PlayerNetInfoPattern =
-			"83 FA 01 7C ?? 3B 15 ?? ?? ?? ?? 7F ?? 48 8B 05 ?? ?? ?? ?? 8D 4A FF 48 8B 04 C8 48 8B 80 ?? ?? ?? ?? C3";
-		constexpr std::size_t PlayerNetInfoCount = 7;
-		constexpr std::size_t PlayerNetInfoClients = 16;
-		constexpr std::size_t PlayerNetInfoChannel = 30;
+			"48 83 EC 28 83 FA 01 7C ?? 8B 05 ?? ?? ?? ?? 3B D0 7F ?? FF CA 3B D0 7C ?? 48 8D 0D ?? ?? ?? ?? FF 15 ?? ?? ?? ?? "
+			"33 C0 48 8B 80 ?? ?? ?? ?? 48 83 C4 28 C3 48 8B 05 ?? ?? ?? ?? 48 8B 04 D0 48 8B 80 ?? ?? ?? ?? 48 83 C4 28 C3";
+		constexpr std::size_t PlayerNetInfoCount = 11;
+		constexpr std::size_t PlayerNetInfoClients = 55;
+		constexpr std::size_t PlayerNetInfoChannel = 66;
 
 		// CVEngineServer::ClientCommand, past its formatting: a NET_StringCmd on the stack, to the client's SendNetMsg
 		constexpr int ClientCommandSlot = 38;
 		constexpr std::size_t ClientCommandSend = 0x52;
 		constexpr const char* ClientCommandPattern =
-			"48 8B CB E8 ?? ?? ?? ?? 83 F8 01 7C ?? 3B 05 ?? ?? ?? ?? 7F ?? 48 8D 0D ?? ?? ?? ?? C6 44 24 28 01 "
-			"48 89 4C 24 20 45 33 C0 8D 48 FF 4C 89 44 24 30 48 8B 05 ?? ?? ?? ?? 48 89 7C 24 40 48 8B 14 C8 "
-			"48 85 D2 48 8D 4A 08 49 0F 44 C8 48 8D 54 24 20 48 8B 01 FF 90";
+			"48 8B CB E8 ?? ?? ?? ?? 83 F8 01 7C ?? 8B 0D ?? ?? ?? ?? 3B C1 7F ?? 33 DB C6 44 24 28 01 FF C8 48 89 5C 24 30 "
+			"48 89 7C 24 40 48 8D 15 ?? ?? ?? ?? 48 89 54 24 20 3B C1 7C ?? 48 8D 0D ?? ?? ?? ?? FF 15 ?? ?? ?? ?? EB ?? "
+			"8B C8 48 8B 05 ?? ?? ?? ?? 48 8B 14 C8 48 85 D2 48 8D 42 08 48 0F 44 C3 48 8B D8 48 8B 03 48 8D 54 24 20 "
+			"45 33 C0 48 8B CB FF 90";
 		constexpr std::size_t ClientCommandCount = 15;
-		constexpr std::size_t ClientCommandVTable = 24;
-		constexpr std::size_t ClientCommandClients = 52;
-		constexpr std::size_t ClientCommandInterface = 71;
-		constexpr std::size_t ClientCommandSlotOffset = 86;
+		constexpr std::size_t ClientCommandVTable = 45;
+		constexpr std::size_t ClientCommandClients = 78;
+		constexpr std::size_t ClientCommandInterface = 92;
+		constexpr std::size_t ClientCommandSlotOffset = 116;
 
 		// IBaseFileSystem: Read, Write, Open, Close
 		constexpr std::ptrdiff_t ReadSlot = 0;

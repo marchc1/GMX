@@ -46,10 +46,11 @@ namespace gmx::engine
 		constexpr const char* FreeTreesPattern = "48 89 5C 24 08 57 48 83 EC 20 33 DB 48 8B F9 39 1D";
 		constexpr std::size_t FreeTreesCount = 17;
 
+		// a negative size is an Error, then the hunk's memory stack
 		constexpr const char* HunkAllocPattern =
-			"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 8B 05 ?? ?? ?? ?? 0F B6 EA 85 C9 74";
+			"40 55 48 83 EC 20 0F B6 EA 85 C9 79 ?? 8B D1 48 8D 0D ?? ?? ?? ?? FF 15 ?? ?? ?? ?? CC 8B 05";
 		constexpr const char* HunkAllocNamePattern =
-			"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 8B 05 ?? ?? ?? ?? 41 0F B6 E8 85 C9 74";
+			"40 55 48 83 EC 20 41 0F B6 E8 85 C9 79 ?? 8B D1 48 8D 0D ?? ?? ?? ?? FF 15 ?? ?? ?? ?? CC 8B 05";
 		constexpr const char* CreateDispPhysicsPattern = "48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 83 EC 40 33 ED";
 
 		// In CM_BoxTrace: unswept, then point or box walks (0x180187644)

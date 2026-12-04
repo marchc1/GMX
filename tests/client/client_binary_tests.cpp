@@ -42,20 +42,20 @@ TEST_F(ShippedClient, FindsTheEntityLayout)
 {
 	auto binary = gmx::client::ClientBinary::Find(image_);
 	ASSERT_TRUE(binary) << binary.error();
-	EXPECT_EQ(Rva(binary->frameStageNotify), 0x206020u);
-	EXPECT_EQ(Rva(binary->levelInitPreEntity), 0x2079D0u);
-	EXPECT_EQ(Rva(binary->setLocalOrigin), 0x1BA230u);
-	EXPECT_EQ(Rva(binary->getLocalPlayer), 0x1C7E20u);
+	EXPECT_EQ(Rva(binary->frameStageNotify), 0x206C20u);
+	EXPECT_EQ(Rva(binary->levelInitPreEntity), 0x2085D0u);
+	EXPECT_EQ(Rva(binary->setLocalOrigin), 0x1BAF20u);
+	EXPECT_EQ(Rva(binary->getLocalPlayer), 0x1C8B10u);
 	EXPECT_EQ(binary->localOrigin, 0x34C);
 	EXPECT_EQ(binary->absOrigin, 0x31C);
 	EXPECT_EQ(binary->moveParent, 0x20C);
 	EXPECT_EQ(binary->renderOriginSet, 0x980);
 	EXPECT_EQ(binary->renderOrigin, 0x984);
 	EXPECT_EQ(binary->originalData, 0x728);
-	EXPECT_EQ(Rva(binary->initLuaClasses), 0xAAFB0u);
-	EXPECT_EQ(Rva(binary->coordinateLimit), 0x878F78u);
+	EXPECT_EQ(Rva(binary->initLuaClasses), 0xAB300u);
+	EXPECT_EQ(Rva(binary->coordinateLimit), 0x87AF78u);
 	EXPECT_EQ(binary->intermediateData, 0x458);
-	EXPECT_EQ(Rva(reinterpret_cast<std::uintptr_t>(binary->vectorHistoryVTable)), 0x695FF0u);
+	EXPECT_EQ(Rva(reinterpret_cast<std::uintptr_t>(binary->vectorHistoryVTable)), 0x6983E0u);
 }
 
 namespace

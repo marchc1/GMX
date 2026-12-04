@@ -6,9 +6,11 @@
 #include <windows.h>
 #include <d3d9.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <utility>
 
 namespace gmx::client
@@ -18,12 +20,12 @@ namespace gmx::client
 		constexpr const char* MaterialSystemVersion = "VMaterialSystem080";
 		constexpr int GetRenderContextSlot = 98;
 		/// IMatRenderContext::GetCallQueue. In GMod's CMatQueuedRenderContext it gives m_queue, the CMatCallQueue itself
-		/// (lea rax, [rcx + 0x2b0] at materialsystem.dll 0x18001cd30 in 2026.09.17), not an ICallQueue. The immediate
-		/// context gives null
+		/// (lea rax, [rcx + 0x2b0] at materialsystem.dll 0x18001ce20 in 2026.09.17 (10175) as Steam updated it on 2026-12-03),
+		/// not an ICallQueue. The immediate context gives null
 		constexpr int GetCallQueueSlot = 145;
-		/// CMatCallQueue::QueueFunctorInternal(queue, functor), materialsystem.dll 0x1800112c0 in 2026.09.17: appends the
-		/// functor to the queue's list, keeping the reference it's given. The render thread runs it at slot 3 then releases it
-		constexpr std::ptrdiff_t QueueFunctorInternal = 0x112c0;
+		/// CMatCallQueue::QueueFunctorInternal(queue, functor), materialsystem.dll 0x180011430 in 2026.09.17 (10175) as Steam
+		/// updated it on 2026-12-03: appends the functor to the queue's list, keeping the reference it's given. The render
+		/// thread runs it at slot 3 then releases it. Found by how it starts, the only function in the module that starts so
 		constexpr std::uint8_t QueueFunctorStart[] = {0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8B, 0x41, 0x10, 0x4C, 0x8D, 0x49, 0x10};
 
 		template <class Fn>
@@ -117,8 +119,12 @@ namespace gmx::client
 			using CreateInterfaceFn = void* (*)(const char* name, int* code);
 			auto create = reinterpret_cast<CreateInterfaceFn>(GetProcAddress(reinterpret_cast<HMODULE>(module), "CreateInterface"));
 			state.materials = create ? create(MaterialSystemVersion, nullptr) : nullptr;
-			if (std::memcmp(module + QueueFunctorInternal, QueueFunctorStart, sizeof(QueueFunctorStart)) == 0)
-				state.queue = reinterpret_cast<QueueFn>(module + QueueFunctorInternal);
+			auto headers = module + *reinterpret_cast<const std::int32_t*>(module + 0x3c);
+			auto size = *reinterpret_cast<const std::uint32_t*>(headers + 0x50);
+			std::span<const std::uint8_t> image(module, size);
+			auto found = std::ranges::search(image, QueueFunctorStart);
+			if (!found.empty() && std::ranges::search(std::span(found.end(), image.end()), QueueFunctorStart).empty())
+				state.queue = reinterpret_cast<QueueFn>(const_cast<std::uint8_t*>(found.data()));
 			state.broken = !state.materials || !state.queue;
 			if (state.broken)
 				Log::Error("render thread: materialsystem.dll isn't the build GMX knows ({} {}), nothing is drawn on its device",
