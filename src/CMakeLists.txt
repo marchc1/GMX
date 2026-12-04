@@ -112,6 +112,7 @@ add_library(gmx STATIC
 	gmx/world/far_cells.cpp
 	gmx/world/flat_ground.cpp
 	gmx/client/render_thread.cpp
+	gmx/client/dxvk_check.cpp
 	gmx/client/bsp_insert_water.cpp
 	gmx/client/game_files.cpp
 	gmx/client/static_props.cpp
@@ -176,7 +177,7 @@ if(MSVC)
 	target_compile_options(gmx_bsp PRIVATE /W3 /utf-8)
 endif()
 
-target_link_libraries(gmx PRIVATE minhook ws2_32 gmx_bsp embree)
+target_link_libraries(gmx PRIVATE minhook ws2_32 gmx_bsp embree vulkan_headers)
 # Embree is loaded the first time an bspInsert is relit: a server never needs it
 target_link_options(gmx INTERFACE /DELAYLOAD:embree4.dll)
 target_link_libraries(gmx INTERFACE delayimp)
@@ -213,6 +214,8 @@ if(WIN32 AND GMX_CLIENT_DIR)
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:ghostinj> ${GMX_CLIENT_DIR}/bin/win64/gmx.dll
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_PDB_FILE:ghostinj> ${GMX_CLIENT_DIR}/bin/win64/gmx.pdb
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GMX_EMBREE_RUNTIME} ${GMX_CLIENT_DIR}/bin/win64
+		COMMAND ${CMAKE_COMMAND} -E make_directory ${GMX_CLIENT_DIR}/bin/win64/dxvk
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GMX_DXVK_RUNTIME} ${GMX_CLIENT_DIR}/bin/win64/dxvk/dxvk_d3d9.dll
 		DEPENDS gmx_launcher ghostinj
 		VERBATIM
 	)

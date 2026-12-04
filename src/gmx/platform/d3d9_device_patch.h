@@ -2,7 +2,10 @@
 
 #include "gmx/patching/patch.h"
 
-// The game's D3D9 device, from when it's made.
+#include <functional>
+
+// The game's D3D9 device, the one shaderapidx9 makes, from when it's made. With DXVK loaded (-gmx_dxvk), shaderapidx9's
+// Direct3DCreate9 calls go to it, and the rest of the game, Chromium's browser among them, keeps the system's D3D9.
 // With capture, for test runs of the game client in the background (-gmx_background): the window is off screen, so
 // nothing outside the game can see what it draws. When gmx_capture.request appears next to gmx.dll, the next frame's back
 // buffer is written as a BMP, to the path the request holds or gmx_capture.bmp beside it, and the request is deleted.
@@ -25,4 +28,8 @@ namespace gmx::platform
 
 	/// The game's IDirect3DDevice9, null until it's made. Any thread
 	void* GameDevice();
+
+	/// work runs with the game's IDirect3DDevice9 on the render thread just before each frame is shown. Only before the
+	/// device is made
+	void BeforePresent(std::function<void(void* device)> work);
 }

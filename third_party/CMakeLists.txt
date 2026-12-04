@@ -43,6 +43,27 @@ set(GMX_EMBREE_NOTICES
 	${embree_prebuilt_SOURCE_DIR}/doc/third-party-programs-TBB.txt
 	CACHE INTERNAL "")
 
+# DXVK runs the game's D3D9 on Vulkan with -gmx_dxvk: its d3d9.dll goes in a folder of its own as dxvk_d3d9.dll, so
+# only what GMX hands it to uses it
+FetchContent_Declare(
+	dxvk_prebuilt
+	URL https://github.com/doitsujin/dxvk/releases/download/v3.1.1/dxvk-3.1.1.tar.gz
+	URL_HASH SHA256=40565b4a724aadc4433fa4e010b4b23916d9b1f1baeee64e17186db94f54e608
+)
+FetchContent_MakeAvailable(dxvk_prebuilt)
+set(GMX_DXVK_RUNTIME ${dxvk_prebuilt_SOURCE_DIR}/x64/d3d9.dll CACHE INTERNAL "")
+
+# Headers only: GMX calls Vulkan through the device DXVK made
+FetchContent_Declare(
+	vulkan_headers
+	URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.3.296.tar.gz
+	URL_HASH SHA256=e204e0b3c19f622d197df945737f5db913d6621830999b8578d34e80a7c90585
+	SOURCE_SUBDIR do-not-use-upstream-cmake
+)
+FetchContent_MakeAvailable(vulkan_headers)
+add_library(vulkan_headers INTERFACE)
+target_include_directories(vulkan_headers INTERFACE ${vulkan_headers_SOURCE_DIR}/include)
+
 if(GMX_BUILD_TESTS)
 	add_subdirectory(sourcesdk)
 endif()

@@ -9,7 +9,9 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -45,13 +47,12 @@ namespace gmx::platform
 			std::vector<Detour> detours;
 			CreateFn create = nullptr;
 			CreateExFn createEx = nullptr;
-			CreateDeviceFn createDevice = nullptr;
-			CreateDeviceExFn createDeviceEx = nullptr;
-			PresentFn present = nullptr;
-			PresentExFn presentEx = nullptr;
+			/// COM methods' originals by where they are: the system's D3D9 and DXVK's are different code
+			std::map<void*, void*> originals;
 			std::atomic<int> frames = 0;
 			std::atomic<IDirect3DDevice9*> device = nullptr;
 			bool capture = false;
+			std::vector<std::function<void(void*)>> beforePresent;
 		};
 
 		State& Current()
@@ -66,27 +67,70 @@ namespace gmx::platform
 		}
 
 		/// Detours a COM method the first time an object with it shows up
-		template <class Fn>
-		void HookOnce(void* object, int slot, void* replacement, Fn& original)
+		void HookOnce(void* object, int slot, void* replacement)
 		{
 			auto& state = Current();
 			std::scoped_lock lock(state.mutex);
-			if (original)
+			auto* target = Slot(object, slot);
+			if (state.originals.contains(target))
 				return;
-			auto detour = Detour::Create(Slot(object, slot), replacement);
+			auto detour = Detour::Create(target, replacement);
 			if (!detour)
 			{
-				Log::Error("frame capture: {}", detour.error());
+				Log::Error("d3d9 device: {}", detour.error());
 				return;
 			}
-			original = detour->Original<Fn>();
+			auto* original = detour->Original<void*>();
 			if (auto enabled = detour->Enable(); !enabled)
 			{
-				original = nullptr;
-				Log::Error("frame capture: {}", enabled.error());
+				Log::Error("d3d9 device: {}", enabled.error());
 				return;
 			}
+			state.originals[target] = original;
 			state.detours.push_back(std::move(*detour));
+		}
+
+		/// The original of object's method at slot, which HookOnce detoured
+		template <class Fn>
+		Fn OriginalOf(void* object, int slot)
+		{
+			auto& state = Current();
+			std::scoped_lock lock(state.mutex);
+			return reinterpret_cast<Fn>(state.originals.at(Slot(object, slot)));
+		}
+
+		/// DXVK's D3D9, which the launcher loads with -gmx_dxvk
+		HMODULE Dxvk()
+		{
+			static HMODULE module = GetModuleHandleW(L"dxvk_d3d9.dll");
+			return module;
+		}
+
+		/// DXVK's Vulkan loader clears the DLL directory the launcher set, which the engine's bare LoadLibrary of
+		/// html_chromium.dll needs: it's set again after
+		void RestoreDllDirectory()
+		{
+			SetDllDirectoryW(ThisModulePath().parent_path().c_str());
+		}
+
+		/// Whether shaderapidx9, the game's renderer, is among the callers. Not just the nearest: the Steam overlay's hooks
+		/// call through
+		bool FromShaderApi()
+		{
+			auto* shaderApi = GetModuleHandleW(L"shaderapidx9.dll");
+			if (!shaderApi)
+				return false;
+			void* frames[16]{};
+			auto count = RtlCaptureStackBackTrace(1, 16, frames, nullptr);
+			for (USHORT i = 0; i < count; ++i)
+			{
+				HMODULE module = nullptr;
+				GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+					static_cast<LPCWSTR>(frames[i]), &module);
+				if (module == shaderApi)
+					return true;
+			}
+			return false;
 		}
 
 		std::filesystem::path RequestPath()
@@ -184,32 +228,38 @@ namespace gmx::platform
 		HRESULT STDMETHODCALLTYPE PresentHook(IDirect3DDevice9* device, const RECT* source, const RECT* destination, HWND window,
 			const RGNDATA* dirty)
 		{
-			MaybeCapture(device);
-			return Current().present(device, source, destination, window, dirty);
+			for (const auto& work : Current().beforePresent)
+				work(device);
+			if (Current().capture)
+				MaybeCapture(device);
+			return OriginalOf<PresentFn>(device, PresentSlot)(device, source, destination, window, dirty);
 		}
 
 		HRESULT STDMETHODCALLTYPE PresentExHook(IDirect3DDevice9Ex* device, const RECT* source, const RECT* destination, HWND window,
 			const RGNDATA* dirty, DWORD flags)
 		{
-			MaybeCapture(device);
-			return Current().presentEx(device, source, destination, window, dirty, flags);
+			for (const auto& work : Current().beforePresent)
+				work(device);
+			if (Current().capture)
+				MaybeCapture(device);
+			return OriginalOf<PresentExFn>(device, PresentExSlot)(device, source, destination, window, dirty, flags);
 		}
 
 		void WatchDevice(IDirect3DDevice9* device, bool ex)
 		{
 			Current().device = device;
-			if (!Current().capture)
+			if (!Current().capture && Current().beforePresent.empty())
 				return;
-			HookOnce(device, PresentSlot, reinterpret_cast<void*>(&PresentHook), Current().present);
+			HookOnce(device, PresentSlot, reinterpret_cast<void*>(&PresentHook));
 			if (ex)
-				HookOnce(device, PresentExSlot, reinterpret_cast<void*>(&PresentExHook), Current().presentEx);
+				HookOnce(device, PresentExSlot, reinterpret_cast<void*>(&PresentExHook));
 		}
 
 		HRESULT STDMETHODCALLTYPE CreateDeviceHook(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type, HWND window, DWORD flags,
 			D3DPRESENT_PARAMETERS* parameters, IDirect3DDevice9** device)
 		{
-			auto result = Current().createDevice(d3d, adapter, type, window, flags, parameters, device);
-			if (SUCCEEDED(result) && device && *device)
+			auto result = OriginalOf<CreateDeviceFn>(d3d, CreateDeviceSlot)(d3d, adapter, type, window, flags, parameters, device);
+			if (SUCCEEDED(result) && device && *device && FromShaderApi())
 				WatchDevice(*device, false);
 			return result;
 		}
@@ -217,27 +267,39 @@ namespace gmx::platform
 		HRESULT STDMETHODCALLTYPE CreateDeviceExHook(IDirect3D9Ex* d3d, UINT adapter, D3DDEVTYPE type, HWND window, DWORD flags,
 			D3DPRESENT_PARAMETERS* parameters, D3DDISPLAYMODEEX* mode, IDirect3DDevice9Ex** device)
 		{
-			auto result = Current().createDeviceEx(d3d, adapter, type, window, flags, parameters, mode, device);
-			if (SUCCEEDED(result) && device && *device)
+			auto result = OriginalOf<CreateDeviceExFn>(d3d, CreateDeviceExSlot)(d3d, adapter, type, window, flags, parameters, mode, device);
+			if (SUCCEEDED(result) && device && *device && FromShaderApi())
 				WatchDevice(*device, true);
 			return result;
 		}
 
 		IDirect3D9* WINAPI CreateHook(UINT version)
 		{
-			auto* d3d = Current().create(version);
+			auto create = Current().create;
+			bool toDxvk = Dxvk() && FromShaderApi();
+			if (toDxvk)
+				create = reinterpret_cast<CreateFn>(GetProcAddress(Dxvk(), "Direct3DCreate9"));
+			auto* d3d = create(version);
+			if (toDxvk)
+				RestoreDllDirectory();
 			if (d3d)
-				HookOnce(d3d, CreateDeviceSlot, reinterpret_cast<void*>(&CreateDeviceHook), Current().createDevice);
+				HookOnce(d3d, CreateDeviceSlot, reinterpret_cast<void*>(&CreateDeviceHook));
 			return d3d;
 		}
 
 		HRESULT WINAPI CreateExHook(UINT version, IDirect3D9Ex** d3d)
 		{
-			auto result = Current().createEx(version, d3d);
+			auto createEx = Current().createEx;
+			bool toDxvk = Dxvk() && FromShaderApi();
+			if (toDxvk)
+				createEx = reinterpret_cast<CreateExFn>(GetProcAddress(Dxvk(), "Direct3DCreate9Ex"));
+			auto result = createEx(version, d3d);
+			if (toDxvk)
+				RestoreDllDirectory();
 			if (SUCCEEDED(result) && d3d && *d3d)
 			{
-				HookOnce(*d3d, CreateDeviceSlot, reinterpret_cast<void*>(&CreateDeviceHook), Current().createDevice);
-				HookOnce(*d3d, CreateDeviceExSlot, reinterpret_cast<void*>(&CreateDeviceExHook), Current().createDeviceEx);
+				HookOnce(*d3d, CreateDeviceSlot, reinterpret_cast<void*>(&CreateDeviceHook));
+				HookOnce(*d3d, CreateDeviceExSlot, reinterpret_cast<void*>(&CreateDeviceExHook));
 			}
 			return result;
 		}
@@ -246,6 +308,11 @@ namespace gmx::platform
 	void* GameDevice()
 	{
 		return Current().device.load();
+	}
+
+	void BeforePresent(std::function<void(void* device)> work)
+	{
+		Current().beforePresent.push_back(std::move(work));
 	}
 
 	std::expected<void, std::string> D3D9DevicePatch::Apply(const ModuleImage& image)
