@@ -190,18 +190,18 @@ namespace gmx::client
 			world::BspInsertMesh distant;
 			/// The static props' light, a state for each of their LightingPoints
 			std::vector<world::ModelLightState> props;
-			/// 1 for the coarse pass, 2 for the fine one
+			/// The passes run: 1 once lit
 			int pass = 0;
 		};
 
-		/// A map lit again with the world's sky by the relight queue, coarse then fine. Each pass waits in ready for the main
+		/// A map lit again with the world's sky by the relight queue, once at the fine quality. It waits in ready for the main
 		/// thread
 		struct RelightJob
 		{
 			std::atomic<bool> stop{false};
 			std::mutex mutex;
 			std::optional<RelitPass> ready;
-			/// Runs a pass, 0 coarse and 1 fine. False when stopped
+			/// Runs a pass. False when stopped
 			std::function<bool(int pass)> run;
 			/// The queue's: the passes it's run, and whether one is running
 			int passes = 0;
@@ -212,10 +212,11 @@ namespace gmx::client
 			~RelightJob() { stop = true; }
 		};
 
-		constexpr int RelightPasses = 2;
+		/// A fine pass is quick enough that a coarse one first only made the light change twice
+		constexpr int RelightPasses = 1;
 
-		/// A few passes at a time, each on a share of the light threads: every map's coarse pass before any fine one, the
-		/// nearest to the viewer first. A map's first pass makes its relighter on one thread, so several run together
+		/// A few passes at a time, each on a share of the light threads, the nearest to the viewer first, any map's first
+		/// pass before another's next. A map's first pass makes its relighter on one thread, so several run together
 		class RelightQueue
 		{
 		public:
@@ -1079,7 +1080,7 @@ namespace gmx::client
 						surroundings ? &*surroundings : nullptr, &propShadows);
 					w.relighter->UseGpu(!platform::HasLaunchOption(CpuLightOption), GpuLightShare);
 				}
-				auto lit = w.relighter->Light(w.sky, pass == 0 ? world::CoarseRelight : world::FineRelight, threads, job->stop, w.probes, below);
+				auto lit = w.relighter->Light(w.sky, world::FineRelight, threads, job->stop, w.probes, below);
 				if (!lit)
 					return false;
 				// far away it's coloured by the same light
