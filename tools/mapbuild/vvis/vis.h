@@ -35,6 +35,8 @@ struct winding_t
 {
 	qboolean	original;			// don't free, it's part of the portal
 	int		numpoints;
+	DVector	center;				// bounding sphere, chopped windings keep their parent's
+	double	radius;
 	DVector	points[MAX_POINTS_ON_FIXED_WINDING];			// variable sized
 };
 
@@ -53,10 +55,9 @@ struct portal_t
 	double		radius;
 
 	winding_t	*winding;
-	vstatus_t	status;
-	byte		*portalfront;	// [portals], preliminary
-	byte		*portalflood;	// [portals], intermediate
-	byte		*portalvis;		// [portals], final
+	volatile vstatus_t	status;
+	byte		*portalflood;	// [clusters], intermediate
+	byte		*portalvis;		// [clusters], final
 
 	int			nummightsee;	// bit count on portalflood for sort
 };
@@ -67,9 +68,11 @@ struct leaf_t
 };
 
 	
+#define MAX_SEPARATORS	64
+
 struct pstack_t
 {
-	byte		mightsee[MAX_PORTALS/8];		// bit string
+	uint64		*mightsee;	// [clusters]
 	pstack_t	*next;
 	leaf_t		*leaf;
 	portal_t	*portal;	// portal exiting
@@ -80,13 +83,27 @@ struct pstack_t
 	int			freewindings[3];
 
 	plane_t		portalplane;
+
+	// separating planes between source and pass, built once per pass
+	int			sepstate;
+	int			numseps[2];
+	plane_t		seps[2][MAX_SEPARATORS];
+
+	int			mightcount;	// clusters tested through since the last refine
+	bool		refined;
 };
+
+struct visthread_t;
 
 struct threaddata_t
 {
 	portal_t	*base;
 	int			c_chains;
 	pstack_t	pstack_head;
+	visthread_t	*t;
+	int			depth;
+	int64		tested;		// portals that got past the bit tests
+	int64		refinework;
 };
 
 extern	int			g_numportals;
@@ -106,15 +123,15 @@ extern	int			testlevel;
 
 extern	byte		*uncompressed;
 
-extern	int		leafbytes, leaflongs;
+extern	int		leafbytes, leaflongs, leafqwords;
 extern	int		portalbytes, portallongs;
+extern	int		g_numdirected;
 
 
 void LeafFlow (int leafnum);
 
 
 void BasePortalVis (int iThread, int portalnum);
-void BetterPortalVis (int portalnum);
 void PortalFlow (int iThread, int portalnum);
 void WritePortalTrace( const char *source );
 
@@ -122,6 +139,9 @@ extern	portal_t	*sorted_portals[MAX_MAP_PORTALS*2];
 extern int g_TraceClusterStart, g_TraceClusterStop;
 
 int CountBits (byte *bits, int numbits);
+int CountBits64 (const uint64 *bits, int numqwords);
+bool PortalCanSee (portal_t *p, portal_t *tp);
+void CalcClusterShapes ();
 
 #define CheckBit( bitstring, bitNumber )	( (bitstring)[ ((bitNumber) >> 3) ] & ( 1 << ( (bitNumber) & 7 ) ) )
 #define SetBit( bitstring, bitNumber )	( (bitstring)[ ((bitNumber) >> 3) ] |= ( 1 << ( (bitNumber) & 7 ) ) )

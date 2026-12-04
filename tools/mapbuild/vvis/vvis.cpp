@@ -38,9 +38,10 @@ byte		*vismap, *vismap_p, *vismap_end;	// past visfile
 int			originalvismapsize;
 
 int			leafbytes;				// (portalclusters+63)>>3
-int			leaflongs;
+int			leaflongs, leafqwords;
 
 int			portalbytes, portallongs;
+int			g_numdirected;
 
 bool		fastvis;
 bool		nosort;
@@ -156,35 +157,6 @@ void SortPortals (void)
 
 
 /*
-==============
-LeafVectorFromPortalVector
-==============
-*/
-int LeafVectorFromPortalVector (byte *portalbits, byte *leafbits)
-{
-	int			i;
-	portal_t	*p;
-	int			c_leafs;
-
-
-	memset (leafbits, 0, leafbytes);
-
-	for (i=0 ; i<g_numportals*2 ; i++)
-	{
-		if ( CheckBit( portalbits, i ) )
-		{
-			p = portals+i;
-			SetBit( leafbits, p->leaf );
-		}
-	}
-
-	c_leafs = CountBits (leafbits, portalclusters);
-
-	return c_leafs;
-}
-
-
-/*
 ===============
 ClusterMerge
 
@@ -194,31 +166,25 @@ Merges the portal visibility for a leaf
 void ClusterMerge (int clusternum)
 {
 	leaf_t		*leaf;
-//	byte		portalvector[MAX_PORTALS/8];
-	byte		portalvector[MAX_PORTALS/4];      // 4 because portal bytes is * 2
 	byte		uncompressed[MAX_MAP_LEAFS/8];
 	int			i, j;
 	int			numvis;
 	portal_t	*p;
-	int			pnum;
 
 	// OR together all the portalvis bits
 
-	memset (portalvector, 0, portalbytes);
+	memset (uncompressed, 0, leafbytes);
 	leaf = &leafs[clusternum];
 	for (i=0 ; i < leaf->portals.Count(); i++)
 	{
 		p = leaf->portals[i];
 		if (p->status != stat_done)
 			Error ("portal not done %d %p %p\n", i, p, portals);
-		for (j=0 ; j<portallongs ; j++)
-			((long *)portalvector)[j] |= ((long *)p->portalvis)[j];
-		pnum = p - portals;
-		SetBit( portalvector, pnum );
+		for (j=0 ; j<leafqwords ; j++)
+			((uint64 *)uncompressed)[j] |= ((uint64 *)p->portalvis)[j];
 	}
 
-	// convert portal bits to leaf bits
-	numvis = LeafVectorFromPortalVector (portalvector, uncompressed);
+	numvis = CountBits64 ((uint64 *)uncompressed, leafqwords);
 
 #if 0
 	// func_viscluster makes this happen all the time because it allows a non-convex set of portals
@@ -288,6 +254,8 @@ void CalcPortalVis (void)
 {
 	int		i;
 
+	CalcClusterShapes ();
+
 	// fastvis just uses mightsee for a very loose bound
 	if( fastvis )
 	{
@@ -309,6 +277,7 @@ void CalcPortalVis (void)
 void CalcVisTrace (void)
 {
     RunThreadsOnIndividual (g_numportals*2, true, BasePortalVis);
+	CalcClusterShapes ();
 	BuildTracePortals( g_TraceClusterStart );
 	// NOTE: We only schedule the one-way portals out of the start cluster here
 	// so don't run g_numportals*2 in this case
@@ -381,6 +350,10 @@ void SetPortalSphere (portal_t *p)
 	}
 	VectorCopy (total, p->origin);
 	p->radius = bestr;
+
+	// half an epsilon of slack for the sphere tests in ChopWinding
+	w->center = total;
+	w->radius = bestr + 0.5 * ON_VIS_EPSILON;
 }
 
 /*
@@ -425,7 +398,9 @@ void LoadPortals (char *name)
 	// these counts should take advantage of 64 bit systems automatically
 	leafbytes = ((portalclusters+63)&~63)>>3;
 	leaflongs = leafbytes/sizeof(long);
+	leafqwords = leafbytes/8;
 	
+	g_numdirected = g_numportals*2;
 	portalbytes = ((g_numportals*2+63)&~63)>>3;
 	portallongs = portalbytes/sizeof(long);
 
@@ -452,9 +427,9 @@ void LoadPortals (char *name)
 			Error ("LoadPortals: reading portal %i", i);
 		if (numpoints > MAX_POINTS_ON_WINDING)
 			Error ("LoadPortals: portal %i has too many points", i);
-		if ( (unsigned)leafnums[0] > portalclusters
-		|| (unsigned)leafnums[1] > portalclusters)
-			Error ("LoadPortals: reading portal %i", i);
+		if ( (unsigned)leafnums[0] >= (unsigned)portalclusters
+		|| (unsigned)leafnums[1] >= (unsigned)portalclusters)
+			Error ("LoadPortals: portal %i is corrupt", i);
 		
 		w = p->winding = NewWinding (numpoints);
 		w->original = true;
@@ -951,16 +926,16 @@ double DetermineVisRadius( )
 {
 	double flRadius = -1;
 
-	// Check the max vis range to determine the vis radius
+	// The largest farz of all the fog controllers
 	for (int i = 0; i < num_entities; ++i)
 	{
 		char* pEntity = ValueForKey(&entities[i], "classname");
 		if (!stricmp(pEntity, "env_fog_controller"))
 		{
-			flRadius = atof( ValueForKey( &entities[i], "farz" ) );
-			if (flRadius == 0.0)
-				flRadius = -1.0;
-			break;
+			// 0 is no limit
+			double farz = atof( ValueForKey( &entities[i], "farz" ) );
+			if (farz > 0.0 && farz > flRadius)
+				flRadius = farz;
 		}
 	}
 
