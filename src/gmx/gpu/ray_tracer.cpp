@@ -26,7 +26,7 @@ namespace gmx::gpu
 struct Node { float3 low; uint first; float3 high; uint count; };
 struct Triangle { float3 a; uint index; float3 ab; uint unused0; float3 ac; uint unused1; };
 struct Ray { float3 origin; float maxDistance; float3 direction; uint props; };
-struct Point { float3 position; uint bumped; float3 normal; uint row; float3 bump0; float3 bump1; float3 bump2; float spin; };
+struct Point { float3 position; uint flags; float3 normal; uint row; float3 bump0; float3 bump1; float3 bump2; float spin; };
 struct Lamp { float3 origin; int type; float3 intensity; float stopdot; float3 normal; float stopdot2; float exponent;
 	float constantAttn; float linearAttn; float quadraticAttn; };
 struct Light { float3 flat; float3 bump0; float3 bump1; float3 bump2; };
@@ -44,6 +44,7 @@ StructuredBuffer<Node> shellNodes : register(t9);
 StructuredBuffer<Triangle> shellTriangles : register(t10);
 RWStructuredBuffer<uint2> hits : register(u0);
 RWStructuredBuffer<Light> lit : register(u1);
+RWStructuredBuffer<Light> apart : register(u6);
 
 cbuffer Batch : register(b0)
 {
@@ -68,7 +69,7 @@ cbuffer Shading : register(b1)
 	uint pointCount;
 	uint firstPoint;
 	uint jitterCount;
-	uint unused;
+	uint split;
 };
 
 static const float Far = 1.0e6;
@@ -224,6 +225,10 @@ float3 BounceDirection(Point p, uint k)
 	return tangent * (r * cos(a)) + bitangent * (r * sin(a)) + n * sqrt(max(0.0, 1.0 - u));
 }
 
+bool Bumped(Point p) { return (p.flags & 1) != 0; }
+// lit by the sun and lamps only
+bool Hard(Point p) { return (p.flags & 2) != 0; }
+
 // a lamp's light at a point before shadows, and where its ray goes. False for none
 bool LampAt(Point p, Lamp lamp, uint l, out float3 strength, out float3 direction, out float3 toSource, out float face)
 {
@@ -241,7 +246,7 @@ bool LampAt(Point p, Lamp lamp, uint l, out float3 strength, out float3 directio
 		return false;
 	direction = delta / distance;
 	face = max(dot(p.normal, direction), 0.0);
-	if (face <= 0.0 && p.bumped == 0)
+	if (face <= 0.0 && !Bumped(p))
 		return false;
 	float evaluated = max(distance, 1.0);
 	float falloff = 0.0;
@@ -309,7 +314,7 @@ float4 TraceOne(uint local, uint k)
 	else if ((k -= SunRays()) < DomeRays())
 	{
 		float3 direction = dome[k];
-		if (dot(p.normal, direction) > Valid && direction.z > 0.0 && any(ambient > 0.0) && !SkyBlocked(origin, direction))
+		if (!Hard(p) && dot(p.normal, direction) > Valid && direction.z > 0.0 && any(ambient > 0.0) && !SkyBlocked(origin, direction))
 			result.x = 1.0;
 	}
 	else if ((k -= DomeRays()) < LampRays())
@@ -323,7 +328,7 @@ float4 TraceOne(uint local, uint k)
 				result.x = 1.0;
 		}
 	}
-	else
+	else if (!Hard(p))
 	{
 		k -= LampRays();
 		float3 direction = BounceDirection(p, k);
@@ -390,7 +395,7 @@ void ShadeDecide(uint3 id : SV_DispatchThreadID)
 		}
 	}
 	base += SunRays();
-	if (DomeRays() >= AdaptiveDome)
+	if (DomeRays() >= AdaptiveDome && !Hard(p))
 	{
 		bool open = false, blocked = false;
 		for (uint k = 0; k < domeCount; k += DomeStride)
@@ -463,8 +468,10 @@ void Shade(uint3 id : SV_DispatchThreadID)
 	Point p = points[at];
 	uint base = id.x * PerPoint();
 	float3 bump[3] = {p.bump0, p.bump1, p.bump2};
-	bool bumped = p.bumped != 0;
+	bool bumped = Bumped(p);
+	// the sun and lamps, then the sky and bounce
 	float3 gathered[4] = {float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0)};
+	float3 soft[4] = {float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0)};
 
 	// the sun, over its spread
 	float facing = max(dot(p.normal, toSun), 0.0);
@@ -484,7 +491,7 @@ void Shade(uint3 id : SV_DispatchThreadID)
 	base += SunRays();
 
 	// the sky: the share of the dome's dot products that reaches it
-	if (DomeRays() > 0 && any(ambient > 0.0))
+	if (DomeRays() > 0 && any(ambient > 0.0) && !Hard(p))
 	{
 		float sumdot = 0.0;
 		float possible[4] = {0, 0, 0, 0};
@@ -515,7 +522,7 @@ void Shade(uint3 id : SV_DispatchThreadID)
 		{
 			if (sumdot <= 0.0 || possible[i] <= 0.0)
 				continue;
-			gathered[i] += ambient * (seen[i] / (sumdot * possible[i] / possible[0]));
+			soft[i] += ambient * (seen[i] / (sumdot * possible[i] / possible[0]));
 		}
 	}
 	base += DomeRays();
@@ -536,25 +543,41 @@ void Shade(uint3 id : SV_DispatchThreadID)
 	}
 	base += LampRays();
 	if (!bumped)
+	{
 		gathered[1] = gathered[2] = gathered[3] = gathered[0];
+		soft[1] = soft[2] = soft[3] = soft[0];
+	}
 
 	// one bounce: what the triangles the rays hit reflect
-	if (bounceRays > 0)
+	if (bounceRays > 0 && !Hard(p))
 	{
 		float3 sum = float3(0, 0, 0);
 		for (uint k = 0; k < bounceRays; ++k)
 			sum += rayResults[base + k].xyz;
 		float3 indirect = sum / bounceRays;
 		for (int i = 0; i < 4; ++i)
-			gathered[i] += indirect;
+			soft[i] += indirect;
 	}
 
+	if (split == 0)
+	{
+		for (int i = 0; i < 4; ++i)
+			gathered[i] += soft[i];
+	}
 	Light light;
 	light.flat = gathered[0];
 	light.bump0 = gathered[1];
 	light.bump1 = gathered[2];
 	light.bump2 = gathered[3];
 	lit[at] = light;
+	if (split != 0)
+	{
+		light.flat = soft[0];
+		light.bump0 = soft[1];
+		light.bump1 = soft[2];
+		light.bump2 = soft[3];
+		apart[at] = light;
+	}
 }
 )";
 
@@ -586,7 +609,7 @@ void Shade(uint3 id : SV_DispatchThreadID)
 			std::uint32_t pointCount = 0;
 			std::uint32_t firstPoint = 0;
 			std::uint32_t jitterCount = 0;
-			std::uint32_t unused = 0;
+			std::uint32_t split = 0;
 		};
 		static_assert(sizeof(ShadingConstants) % 16 == 0);
 
@@ -907,7 +930,7 @@ void Shade(uint3 id : SV_DispatchThreadID)
 
 	bool RayTracer::Shade(std::span<const ShadePoint> points, const ShadeSettings& settings, std::span<const math::Vector3f> dome,
 		std::span<const math::Vector3f> jitter, std::span<const ShadeLamp> lamps, std::span<const std::uint8_t> sees,
-		std::span<const math::Vector3f> bounced, std::span<ShadeLight> out) const
+		std::span<const math::Vector3f> bounced, std::span<ShadeLight> out, std::span<ShadeLight> soft) const
 	{
 		if (points.empty())
 			return true;
@@ -944,10 +967,13 @@ void Shade(uint3 id : SV_DispatchThreadID)
 		std::size_t firstRays = std::min<std::size_t>(sunRays, 4) + (domeRays >= 64 ? (domeRays + 3) / 4 : domeRays) + settings.bounceRays;
 		std::size_t batchPoints = std::max<std::size_t>(1, ShadeRays / std::max<std::size_t>(firstRays, 1));
 		auto resultCount = static_cast<UINT>(std::max<std::size_t>(1, std::min(points.size(), batchPoints) * perPoint));
+		bool split = !soft.empty();
 		auto lit = StructuredBuffer(d, sizeof(ShadeLight), count, D3D11_BIND_UNORDERED_ACCESS, nullptr);
+		auto apart = StructuredBuffer(d, sizeof(ShadeLight), split ? count : 1, D3D11_BIND_UNORDERED_ACCESS, nullptr);
 		auto results = StructuredBuffer(d, 16, resultCount, D3D11_BIND_UNORDERED_ACCESS, nullptr);
 		auto pending = StructuredBuffer(d, 8, resultCount, D3D11_BIND_UNORDERED_ACCESS, nullptr);
 		auto litView = uavOf(lit.Get(), count);
+		auto apartView = uavOf(apart.Get(), split ? count : 1);
 		auto resultsView = uavOf(results.Get(), resultCount);
 		auto pendingView = uavOf(pending.Get(), resultCount);
 		// a count, and the arguments of the dispatch that traces as many rays
@@ -971,8 +997,10 @@ void Shade(uint3 id : SV_DispatchThreadID)
 		auto counterView = typed(1, 0, counter);
 		auto argumentsView = typed(3, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, arguments);
 		auto readback = StructuredBuffer(d, sizeof(ShadeLight), count, 0, nullptr, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ);
-		if (!pointView || !domeView || !jitterView || !lampView || !seesView || !bouncedView || !litView || !resultsView || !pendingView ||
-			!counterView || !argumentsView || !readback)
+		auto apartReadback = split ? StructuredBuffer(d, sizeof(ShadeLight), count, 0, nullptr, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ)
+								   : ComPtr<ID3D11Buffer>();
+		if (!pointView || !domeView || !jitterView || !lampView || !seesView || !bouncedView || !litView || !apartView || !resultsView ||
+			!pendingView || !counterView || !argumentsView || !readback || (split && !apartReadback))
 			return false;
 
 		BatchConstants batch{0, buffers_->propsFrom, 0, buffers_->shellFrom};
@@ -980,16 +1008,17 @@ void Shade(uint3 id : SV_DispatchThreadID)
 		ID3D11ShaderResourceView* views[] = {buffers_->nodesView.Get(), buffers_->trianglesView.Get(), nullptr, pointView.Get(), domeView.Get(),
 			lampView.Get(), seesView.Get(), bouncedView.Get(), jitterView.Get(), buffers_->shellNodesView.Get(),
 			buffers_->shellTrianglesView.Get()};
-		ID3D11UnorderedAccessView* uavs[] = {nullptr, litView.Get(), resultsView.Get(), pendingView.Get(), counterView.Get(), nullptr};
+		ID3D11UnorderedAccessView* uavs[] = {nullptr, litView.Get(), resultsView.Get(), pendingView.Get(), counterView.Get(), nullptr,
+			apartView.Get()};
 		ID3D11UnorderedAccessView* withArguments[] = {argumentsView.Get()};
 		ID3D11UnorderedAccessView* noArguments[] = {nullptr};
 		ID3D11Buffer* constants[] = {device.constants.Get(), device.shading.Get()};
 		c->CSSetShaderResources(0, 11, views);
-		c->CSSetUnorderedAccessViews(0, 6, uavs, nullptr);
+		c->CSSetUnorderedAccessViews(0, 7, uavs, nullptr);
 		c->CSSetConstantBuffers(0, 2, constants);
 		ShadingConstants shading{settings.sun, settings.sunSpread, settings.toSun, settings.sunRays, settings.ambient, settings.terms,
 			settings.bounceRays, settings.lift, static_cast<std::uint32_t>(dome.size()), static_cast<std::uint32_t>(lamps.size()), 0, 0,
-			static_cast<std::uint32_t>(std::max<std::size_t>(jitter.size(), 1)), 0};
+			static_cast<std::uint32_t>(std::max<std::size_t>(jitter.size(), 1)), split ? 1u : 0u};
 		float share = std::clamp(settings.share, 0.05f, 1.0f);
 		for (std::size_t from = 0; from < points.size(); from += batchPoints)
 		{
@@ -1014,30 +1043,32 @@ void Shade(uint3 id : SV_DispatchThreadID)
 			}
 			c->CSSetShader(device.shade.Get(), nullptr, 0);
 			c->Dispatch((shading.pointCount + 63) / 64, 1, 1);
-			c->End(device.done.Get());
 			c->Flush();
-			BOOL finished = FALSE;
-			while (c->GetData(device.done.Get(), &finished, sizeof(finished), 0) == S_FALSE)
-				SwitchToThread();
 			// the rest of the time is the game's
 			if (share < 1.0f)
 			{
+				c->End(device.done.Get());
+				BOOL finished = FALSE;
+				while (c->GetData(device.done.Get(), &finished, sizeof(finished), 0) == S_FALSE)
+					SwitchToThread();
 				auto took = std::chrono::steady_clock::now() - started;
 				std::this_thread::sleep_for(std::chrono::duration_cast<std::chrono::microseconds>(took * ((1.0f - share) / share)));
 			}
 		}
-		c->CopyResource(readback.Get(), lit.Get());
-		D3D11_MAPPED_SUBRESOURCE mapped{};
-		bool read = SUCCEEDED(c->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped));
-		if (read)
-		{
-			std::memcpy(out.data(), mapped.pData, std::min(out.size(), points.size()) * sizeof(ShadeLight));
-			c->Unmap(readback.Get(), 0);
-		}
+		auto take = [&](ID3D11Buffer* staging, ID3D11Buffer* from, std::span<ShadeLight> into) {
+			c->CopyResource(staging, from);
+			D3D11_MAPPED_SUBRESOURCE mapped{};
+			if (FAILED(c->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)))
+				return false;
+			std::memcpy(into.data(), mapped.pData, std::min(into.size(), points.size()) * sizeof(ShadeLight));
+			c->Unmap(staging, 0);
+			return true;
+		};
+		bool read = take(readback.Get(), lit.Get(), out) && (!split || take(apartReadback.Get(), apart.Get(), soft));
 		ID3D11ShaderResourceView* noViews[11] = {};
-		ID3D11UnorderedAccessView* noUavs[6] = {};
+		ID3D11UnorderedAccessView* noUavs[7] = {};
 		c->CSSetShaderResources(0, 11, noViews);
-		c->CSSetUnorderedAccessViews(0, 6, noUavs, nullptr);
+		c->CSSetUnorderedAccessViews(0, 7, noUavs, nullptr);
 		return read;
 	}
 }

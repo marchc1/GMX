@@ -42,11 +42,19 @@ namespace gmx::gpu
 	};
 	static_assert(sizeof(Hit) == 8);
 
+	enum ShadePointFlags : std::uint32_t
+	{
+		ShadeBumped = 1,
+		/// Lit by the sun and lamps alone
+		ShadeHard = 2,
+	};
+
 	/// A point Shade lights, facing normal
 	struct ShadePoint
 	{
 		math::Vector3f position;
-		std::uint32_t bumped = 0;
+		/// ShadePointFlags
+		std::uint32_t flags = 0;
 		math::Vector3f normal;
 		/// Its row of Shade's lamp table
 		std::uint32_t row = 0;
@@ -122,12 +130,13 @@ namespace gmx::gpu
 
 		/// Each point lit as vrad lights a sample: the sun over its spread, the sky's share of dome (directions on the
 		/// sphere) the point sees, the lamps its row of sees (a byte a lamp) lets it see, and one bounce off the triangles,
-		/// each bringing back its bounced. In batches of a few hundred thousand rays, a thread a ray, each waited for, so the
-		/// game's frames go between them. False when the device is lost
-		/// jitter spreads sun rays round its disc, as SkyLight's spread scales it
+		/// each bringing back its bounced. In batches of a few hundred thousand rays, a thread a ray, each sent on its own so
+		/// the game's frames go between them. False when the device is lost
+		/// jitter spreads sun rays round its disc, as SkyLight's spread scales it. With soft, the sky and the bounce go there
+		/// instead of out
 		bool Shade(std::span<const ShadePoint> points, const ShadeSettings& settings, std::span<const math::Vector3f> dome,
 			std::span<const math::Vector3f> jitter, std::span<const ShadeLamp> lamps, std::span<const std::uint8_t> sees,
-			std::span<const math::Vector3f> bounced, std::span<ShadeLight> out) const;
+			std::span<const math::Vector3f> bounced, std::span<ShadeLight> out, std::span<ShadeLight> soft = {}) const;
 
 	private:
 		struct Buffers;

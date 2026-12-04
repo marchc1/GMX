@@ -1317,7 +1317,8 @@ namespace gmx::world
 				light.constantAttn, light.linearAttn, light.quadraticAttn});
 		}
 		auto shaded = [&](std::size_t count, auto&& pointOf, std::uint32_t terms, const Sampling& with, int bounceRays,
-						  std::span<const Vector3f> bouncedOnGpu) -> std::optional<std::vector<gpu::ShadeLight>> {
+						  std::span<const Vector3f> bouncedOnGpu, std::vector<gpu::ShadeLight>* soft = nullptr)
+			-> std::optional<std::vector<gpu::ShadeLight>> {
 			std::vector<gpu::ShadePoint> points(count);
 			std::map<int, std::uint32_t> rows;
 			for (std::size_t i = 0; i < count; ++i)
@@ -1336,7 +1337,9 @@ namespace gmx::world
 				Scale(Narrow(sky.direction), -1.0f), static_cast<std::uint32_t>(std::max(1, with.sunRays)),
 				(terms & SkyTerm) ? Narrow(sky.ambient) : Vector3f{}, terms, static_cast<std::uint32_t>(std::max(0, bounceRays)), Lift, gpuShare_};
 			std::vector<gpu::ShadeLight> out(count);
-			if (stop || !gpu_->Shade(points, settings, with.sky, jitter, lamps, sees, bouncedOnGpu, out))
+			if (soft)
+				soft->resize(count);
+			if (stop || !gpu_->Shade(points, settings, with.sky, jitter, lamps, sees, bouncedOnGpu, out, soft ? *soft : std::span<gpu::ShadeLight>()))
 				return std::nullopt;
 			return out;
 		};
@@ -1438,7 +1441,7 @@ namespace gmx::world
 			const auto& luxel = luxels_[i];
 			point.position = luxel.position;
 			point.normal = luxel.normal;
-			point.bumped = luxel.bumped ? 1 : 0;
+			point.flags = luxel.bumped ? gpu::ShadeBumped : 0u;
 			point.bump = luxel.bump;
 			point.spin = static_cast<float>((i * 2654435761u) % 6283) / 1000.0f;
 			cluster = luxel.cluster;
@@ -1451,34 +1454,28 @@ namespace gmx::world
 			for (std::size_t i = 0; i < bounced.size(); ++i)
 				bouncedOnGpu[i < gpuShellFrom_ ? i : i + (gpuPropsFrom_ - gpuShellFrom_)] = bounced[i];
 		}
+		// on the GPU in one go: each luxel's sun and lamps, and the sky and bounce of those lit for them
 		std::vector<std::array<Vector3f, 4>> smooth(luxels_.size());
-		std::optional<std::vector<gpu::ShadeLight>> smoothOnGpu;
-		std::vector<std::size_t> workedLuxels;
+		std::optional<std::vector<gpu::ShadeLight>> directOnGpu;
 		if (gpu_)
 		{
-			for (std::size_t i = 0; i < luxels_.size(); ++i)
+			std::vector<gpu::ShadeLight> soft;
+			directOnGpu = shaded(luxels_.size(), [&](std::size_t i, gpu::ShadePoint& point, int& cluster) {
+				luxelPoint(i, point, cluster);
+				if (!ownSmooth[i])
+					point.flags |= gpu::ShadeHard;
+			}, AllTerms, sampling, quality.bounceRays, bouncedOnGpu, &soft);
+			if (directOnGpu)
 			{
-				if (ownSmooth[i])
-					workedLuxels.push_back(i);
+				for (std::size_t i = 0; i < luxels_.size(); ++i)
+					smooth[i] = soft[i];
 			}
-			smoothOnGpu = shaded(workedLuxels.size(), [&](std::size_t k, gpu::ShadePoint& point, int& cluster) { luxelPoint(workedLuxels[k], point, cluster); },
-				SkyTerm, sampling, quality.bounceRays, bouncedOnGpu);
 		}
-		if (smoothOnGpu)
-		{
-			for (std::size_t k = 0; k < workedLuxels.size(); ++k)
-				smooth[workedLuxels[k]] = (*smoothOnGpu)[k];
-		}
-		else
+		if (!directOnGpu)
 			traced(luxels_.size(), [&](std::size_t i, Rays* rays) {
 				if (ownSmooth[i])
 					smooth[i] = gentle(i, rays);
 			});
-		if (stop)
-			return std::nullopt;
-		std::optional<std::vector<gpu::ShadeLight>> directOnGpu;
-		if (gpu_)
-			directOnGpu = shaded(luxels_.size(), luxelPoint, SunTerm | LampTerm | SurfaceTerm, sampling, 0, {});
 		if (stop)
 			return std::nullopt;
 
