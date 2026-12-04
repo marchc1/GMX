@@ -17,6 +17,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace gmxbsp
@@ -81,6 +82,9 @@ namespace gmx::world
 
 		/// LightReaches through the BSP-insert's scene, for lighting's lights and the sun going sunDirection
 		bool Reaches(const ModelLighting& lighting, const math::Vector3f& sunDirection, int light, const math::Vector3d& point) const;
+		/// Reaches for each light and point asked about, traced together on the GPU when Light is
+		std::vector<std::uint8_t> Reaches(const ModelLighting& lighting, const math::Vector3f& sunDirection,
+			std::span<const std::pair<int, math::Vector3d>> asks) const;
 
 	private:
 		/// Where a face is lit, vrad's sample: the middle of the face's part of the square from luxel x, y to x + 1, y + 1.
@@ -197,7 +201,7 @@ namespace gmx::world
 
 		/// Whether a luxel's point is inside a brush, as where a face runs under another: most short rays from it hit
 		/// the inside of a triangle
-		bool Buried(const Luxel& luxel) const;
+		bool Buried(const Luxel& luxel, Rays* rays = nullptr) const;
 
 		/// What reaches a point facing normal off the scene's triangles, by cosine-weighted rays
 		math::Vector3f Bounce(const math::Vector3f& position, const math::Vector3f& normal, const std::vector<math::Vector3f>& bounced,
@@ -216,15 +220,20 @@ namespace gmx::world
 		mutable std::once_flag buriedOnce_;
 		std::vector<Grid> grids_;
 		std::vector<Source> lights_;
-		RayScene scene_;
-		RayScene skyScene_;
+		/// Made from gpuCorners_ the first time the CPU traces
+		const RayScene& Scene() const;
+		const RayScene& SkyScene() const;
+		mutable std::optional<RayScene> scene_;
+		mutable std::optional<RayScene> skyScene_;
+		mutable std::once_flag scenesOnce_;
 		/// The scene's solid triangles, then the sky shell's, then the props'. Null when Light traces on the CPU
 		std::unique_ptr<gpu::RayTracer> gpu_;
 		std::vector<math::Vector3f> gpuCorners_;
 		std::uint32_t gpuShellFrom_ = 0;
 		std::uint32_t gpuPropsFrom_ = 0;
 		float gpuShare_ = 1.0f;
-		/// The scene's triangles: their normals, middles and textures' reflectivity
+		/// The scene's triangles: their normals, middles and textures' reflectivity. Props' from propsFrom_
+		std::size_t propsFrom_ = 0;
 		std::vector<math::Vector3f> triangleNormals_;
 		std::vector<math::Vector3f> triangleCentres_;
 		std::vector<math::Vector3f> reflectivity_;

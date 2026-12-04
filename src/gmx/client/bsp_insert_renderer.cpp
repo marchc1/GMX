@@ -1065,10 +1065,30 @@ namespace gmx::client
 				{
 					auto relit = lit->probes.empty() ? *w.lighting : w.lighting->WithSamples(lit->probes);
 					auto sun = SunOf(w.sky);
-					auto reaches = [&](int light, const math::Vector3d& point) { return w.relighter->Reaches(relit, sun.direction, light, point); };
-					props.reserve(w.propPoints.size());
+					// what each point asks about, answered all together, then lit with the answers
+					std::vector<std::pair<int, math::Vector3d>> asks;
+					std::vector<std::size_t> asksFrom{0};
 					for (const auto& point : w.propPoints)
-						props.push_back(world::LightModel(relit, point, sun, reaches));
+					{
+						world::LightModel(relit, point, sun, [&](int light, const math::Vector3d& at) {
+							asks.emplace_back(light, at);
+							return true;
+						});
+						asksFrom.push_back(asks.size());
+					}
+					auto answers = w.relighter->Reaches(relit, sun.direction, asks);
+					props.reserve(w.propPoints.size());
+					for (std::size_t k = 0; k < w.propPoints.size(); ++k)
+					{
+						props.push_back(world::LightModel(relit, w.propPoints[k], sun, [&](int light, const math::Vector3d& at) {
+							for (auto i = asksFrom[k]; i < asksFrom[k + 1]; ++i)
+							{
+								if (asks[i].first == light)
+									return answers[i] != 0;
+							}
+							return w.relighter->Reaches(relit, sun.direction, light, at);
+						}));
+					}
 				}
 				Log::Info("insert {}: relit, pass {}, {} luxels, in {:.2f} s, {:.1f} s after it was asked for", map, pass + 1,
 					w.relighter->Luxels(), std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count(),
