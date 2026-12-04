@@ -59,8 +59,10 @@ namespace gmx::world
 	math::Vector3d TriangleNormal(const TriangleMesh& mesh, const MeshTriangle& triangle);
 
 	/// The normals of the triangles around each vertex, weighted by their areas. around's triangles count at the
-	/// vertices in the same place as theirs, as a neighbouring chunk's do at its edges
-	std::vector<math::Vector3d> VertexNormals(const TriangleMesh& mesh, const TriangleMesh* around = nullptr);
+	/// vertices in the same place as theirs, as a neighbouring chunk's do at its edges: around's positions less
+	/// aroundOrigin, to within a 256th of a unit. Its triangles from skip.first up to skip.second are left out
+	std::vector<math::Vector3d> VertexNormals(const TriangleMesh& mesh, const TriangleMesh* around = nullptr,
+		const math::Vector3d& aroundOrigin = {}, std::pair<std::size_t, std::size_t> skip = {});
 
 	/// Edges only one triangle has, as that triangle and the edge's first corner in it: from vertices[k] to
 	/// vertices[(k + 1) % 3]

@@ -74,49 +74,70 @@ namespace gmx::world
 		return made;
 	}
 
+	namespace
+	{
+		/// The chunks from low to high but skip's own triangles, which are its BSP-insert
+		TriangleMesh Block(const World& world, const ChunkKey& low, const ChunkKey& high, const std::optional<ChunkKey>& skip,
+			const math::Vector3d& origin, const PropShapes& propShapes, TriangleMesh* props, ChunkCache* cache,
+			std::map<ChunkKey, std::pair<std::size_t, std::size_t>>* ranges)
+		{
+			TriangleMesh out;
+			bool withProps = propShapes && props;
+			auto addProps = [&](const ChunkContent& layer) {
+				if (!withProps)
+					return;
+				for (const auto& prop : layer.props)
+				{
+					const auto* shape = propShapes(prop.model);
+					if (shape && !shape->Empty())
+						AddShape(*props, *shape, {prop.angles.x, prop.angles.y, prop.angles.z}, prop.origin - origin, prop.scale);
+				}
+			};
+			for (auto x = low.x; x <= high.x; ++x)
+				for (auto y = low.y; y <= high.y; ++y)
+					for (auto z = low.z; z <= high.z; ++z)
+					{
+						ChunkKey around{x, y, z};
+						if ((around == skip && !withProps) || OccupancyOf(world, ChunkBounds(around, world.chunkSize)) == Occupancy::Empty)
+							continue;
+						std::shared_ptr<const GeneratedChunk> generated =
+							cache ? cache->Of(around) : std::make_shared<const GeneratedChunk>(GenerateChunk(world, around));
+						auto first = out.triangles.size();
+						for (const auto& layer : generated->layers)
+						{
+							addProps(layer);
+							if (around == skip)
+								continue;
+							Append(out, layer.mesh, -origin);
+							for (const auto& face : FacesOf(layer.brushes))
+							{
+								auto material = out.Material(face.side->material);
+								auto start = static_cast<std::uint32_t>(out.vertices.size());
+								for (const auto& point : face.points)
+									out.vertices.push_back({point - origin, {0.0f, 0.0f}});
+								for (std::uint32_t i = 2; i < face.points.size(); ++i)
+									out.triangles.push_back({{start, start + i - 1, start + i}, material});
+							}
+						}
+						if (ranges)
+							(*ranges)[around] = {first, out.triangles.size()};
+					}
+			return out;
+		}
+	}
+
 	TriangleMesh SurroundingsOf(const World& world, const ChunkKey& key, const math::Vector3d& origin, int rings, const PropShapes& propShapes,
 		TriangleMesh* props, ChunkCache* cache)
 	{
-		TriangleMesh out;
-		bool withProps = propShapes && props;
-		auto addProps = [&](const ChunkContent& layer) {
-			if (!withProps)
-				return;
-			for (const auto& prop : layer.props)
-			{
-				const auto* shape = propShapes(prop.model);
-				if (shape && !shape->Empty())
-					AddShape(*props, *shape, {prop.angles.x, prop.angles.y, prop.angles.z}, prop.origin - origin, prop.scale);
-			}
-		};
-		for (auto x = key.x - rings; x <= key.x + rings; ++x)
-			for (auto y = key.y - rings; y <= key.y + rings; ++y)
-				for (auto z = key.z - rings; z <= key.z + rings; ++z)
-				{
-					ChunkKey around{x, y, z};
-					if ((around == key && !withProps) || OccupancyOf(world, ChunkBounds(around, world.chunkSize)) == Occupancy::Empty)
-						continue;
-					std::shared_ptr<const GeneratedChunk> generated =
-						cache ? cache->Of(around) : std::make_shared<const GeneratedChunk>(GenerateChunk(world, around));
-					for (const auto& layer : generated->layers)
-					{
-						addProps(layer);
-						// key's own make up the BSP-insert being lit
-						if (around == key)
-							continue;
-						Append(out, layer.mesh, -origin);
-						for (const auto& face : FacesOf(layer.brushes))
-						{
-							auto material = out.Material(face.side->material);
-							auto first = static_cast<std::uint32_t>(out.vertices.size());
-							for (const auto& point : face.points)
-								out.vertices.push_back({point - origin, {0.0f, 0.0f}});
-							for (std::uint32_t i = 2; i < face.points.size(); ++i)
-								out.triangles.push_back({{first, first + i - 1, first + i}, material});
-						}
-					}
-				}
-		return out;
+		ChunkKey low{key.x - rings, key.y - rings, key.z - rings};
+		ChunkKey high{key.x + rings, key.y + rings, key.z + rings};
+		return Block(world, low, high, key, origin, propShapes, props, cache, nullptr);
+	}
+
+	TriangleMesh BlockOf(const World& world, const ChunkKey& low, const ChunkKey& high, const math::Vector3d& origin,
+		const PropShapes& propShapes, TriangleMesh* props, ChunkCache* cache, std::map<ChunkKey, std::pair<std::size_t, std::size_t>>* ranges)
+	{
+		return Block(world, low, high, std::nullopt, origin, propShapes, props, cache, ranges);
 	}
 
 	ChunkKey ChunkAt(const math::Vector3d& point, double chunkSize)

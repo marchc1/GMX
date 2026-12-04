@@ -67,6 +67,12 @@ namespace gmx::world
 	TriangleMesh SurroundingsOf(const World& world, const ChunkKey& key, const math::Vector3d& origin, int rings = 1,
 		const PropShapes& propShapes = {}, TriangleMesh* props = nullptr, ChunkCache* cache = nullptr);
 
+	/// What the chunks from low to high, both included, make, as SurroundingsOf has it, and all their props. ranges gets
+	/// each chunk's triangles in it, from first up to second
+	TriangleMesh BlockOf(const World& world, const ChunkKey& low, const ChunkKey& high, const math::Vector3d& origin,
+		const PropShapes& propShapes = {}, TriangleMesh* props = nullptr, ChunkCache* cache = nullptr,
+		std::map<ChunkKey, std::pair<std::size_t, std::size_t>>* ranges = nullptr);
+
 	/// A map's static props as their shapes, in its coordinates: those vrad lets cast shadows
 	TriangleMesh StaticPropShadows(const gmxbsp::Map& map, const PropShapes& propShapes);
 }

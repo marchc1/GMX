@@ -57,6 +57,68 @@ namespace gmx::world
 		std::vector<LightCube> probes;
 	};
 
+	/// What blocks and bounces the light BSP-inserts are relit by: solid triangles, a sky shell a ray reaching reaches the
+	/// sky, and props, which only block it. Shared by those lit in the same place. Any thread
+	class RelightScene
+	{
+	public:
+		/// solid and props in the coordinates they're lit in, reflecting as map's texdata has their materials. No sky shell
+		static std::shared_ptr<RelightScene> Of(const gmxbsp::Map& map, const TriangleMesh& solid, const TriangleMesh* props = nullptr);
+
+		std::size_t Triangles() const { return normals.size(); }
+
+	private:
+		friend class BspInsertRelighter;
+
+		struct Occluders
+		{
+			std::vector<math::Vector3f> corners;
+			std::vector<math::Vector3f> reflectivity;
+			/// The sky shell's sky sides, three corners a triangle
+			std::vector<math::Vector3f> sky;
+			/// The first of the props' triangles, all after it
+			std::size_t propsFrom = SIZE_MAX;
+		};
+
+		/// clusterAt gives the PVS cluster a solid triangle bounces from, -1 for all without one
+		RelightScene(Occluders occluders, const std::function<int(const math::Vector3f&)>& clusterAt);
+
+		static Occluders WithProps(Occluders occluders, const gmxbsp::Map& map, const TriangleMesh* props);
+		static Occluders OccludersOf(const gmxbsp::Map& map, std::initializer_list<const TriangleMesh*> meshes);
+		/// Triangles halved until no side is over 1024: a few huge ones (the ground, big nodraw brushes) slow every ray
+		static Occluders Split(Occluders occluders);
+
+		/// Made the first time the CPU traces
+		const RayScene& Embree() const;
+		const RayScene& EmbreeSky() const;
+		/// Made the first time it's asked for. Null without a GPU
+		const gpu::RayTracer* Gpu() const;
+		/// What each triangle bounces under sky, by make the first time it's asked for under that sky. Null when make gives none
+		std::shared_ptr<const std::vector<math::Vector3f>> Bounced(const SkyLight& sky,
+			const std::function<std::optional<std::vector<math::Vector3f>>()>& make) const;
+
+		/// The solid triangles, then the sky shell's, then the props', as the GPU has them
+		std::vector<math::Vector3f> corners;
+		std::uint32_t solid = 0;
+		std::uint32_t propsAt = 0;
+		/// The solid triangles, then the props': their normals, middles, textures' reflectivity and clusters
+		std::vector<math::Vector3f> normals;
+		std::vector<math::Vector3f> centres;
+		std::vector<math::Vector3f> reflectivity;
+		std::vector<int> clusters;
+		/// Whether what it bounces takes in the lamps of the BSP-insert lit in it, there being only that one
+		bool lamps = false;
+
+		mutable std::optional<RayScene> embree_;
+		mutable std::optional<RayScene> embreeSky_;
+		mutable std::once_flag embreeOnce_;
+		mutable std::unique_ptr<gpu::RayTracer> gpu_;
+		mutable std::once_flag gpuOnce_;
+		mutable std::mutex bouncedMutex_;
+		mutable std::optional<SkyLight> bouncedSky_;
+		mutable std::shared_ptr<const std::vector<math::Vector3f>> bounced_;
+	};
+
 	class BspInsertRelighter
 	{
 	public:
@@ -64,6 +126,11 @@ namespace gmx::world
 		/// the lightmaps but not the models Reaches is asked about, as the engine's light cache only sees the world
 		BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles = nullptr,
 			const TriangleMesh* surroundings = nullptr, const TriangleMesh* props = nullptr);
+		/// Lit in scene, shared with others lit in the same place, whose coordinates are the map's plus offset. around is
+		/// what scene's solid triangles were made from, in its coordinates, the map's own from skip.first up to skip.second
+		BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles,
+			std::shared_ptr<const RelightScene> scene, const math::Vector3d& offset, const TriangleMesh* around = nullptr,
+			std::pair<std::size_t, std::size_t> skip = {});
 
 		~BspInsertRelighter();
 
@@ -149,23 +216,9 @@ namespace gmx::world
 			int cluster = -1;
 		};
 
-		struct Occluders
-		{
-			std::vector<math::Vector3f> corners;
-			std::vector<math::Vector3f> reflectivity;
-			/// The sky shell's sky sides, three corners a triangle
-			std::vector<math::Vector3f> sky;
-			/// The first of the props' triangles, all after it
-			std::size_t propsFrom = SIZE_MAX;
-		};
-
+		/// Its luxels, lights and pages. around's triangles count in its vertex normals, less aroundOrigin
 		BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles,
-			const TriangleMesh* surroundings, Occluders&& occluders);
-		static Occluders WithProps(Occluders occluders, const gmxbsp::Map& map, const TriangleMesh* props);
-
-		static Occluders OccludersOf(const gmxbsp::Map& map, std::initializer_list<const TriangleMesh*> meshes);
-		/// Triangles halved until no side is over 1024: a few huge ones (the ground, big nodraw brushes) slow every ray
-		static Occluders Split(Occluders occluders);
+			const TriangleMesh* around, const math::Vector3d& aroundOrigin, std::pair<std::size_t, std::size_t> skip);
 
 		struct Sampling
 		{
@@ -220,24 +273,14 @@ namespace gmx::world
 		mutable std::once_flag buriedOnce_;
 		std::vector<Grid> grids_;
 		std::vector<Source> lights_;
-		/// Made from gpuCorners_ the first time the CPU traces
-		const RayScene& Scene() const;
-		const RayScene& SkyScene() const;
-		mutable std::optional<RayScene> scene_;
-		mutable std::optional<RayScene> skyScene_;
-		mutable std::once_flag scenesOnce_;
-		/// The scene's solid triangles, then the sky shell's, then the props'. Null when Light traces on the CPU
-		std::unique_ptr<gpu::RayTracer> gpu_;
-		std::vector<math::Vector3f> gpuCorners_;
-		std::uint32_t gpuShellFrom_ = 0;
-		std::uint32_t gpuPropsFrom_ = 0;
+		const RayScene& Scene() const { return scene_->Embree(); }
+		const RayScene& SkyScene() const { return scene_->EmbreeSky(); }
+		std::shared_ptr<const RelightScene> scene_;
+		/// The map's coordinates plus it are the scene's
+		math::Vector3f offset_{};
+		/// The scene's. Null when Light traces on the CPU
+		const gpu::RayTracer* gpu_ = nullptr;
 		float gpuShare_ = 1.0f;
-		/// The scene's triangles: their normals, middles and textures' reflectivity. Props' from propsFrom_
-		std::size_t propsFrom_ = 0;
-		std::vector<math::Vector3f> triangleNormals_;
-		std::vector<math::Vector3f> triangleCentres_;
-		std::vector<math::Vector3f> reflectivity_;
-		std::vector<int> triangleClusters_;
 		/// The map's tree and PVS
 		ModelLighting visibility_;
 		/// The mesh's pages without their texels

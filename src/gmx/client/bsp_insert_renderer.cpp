@@ -437,6 +437,54 @@ namespace gmx::client
 		constexpr double FarBuildMilliseconds = 8.0;
 		/// Generated chunks kept for lighting neighbours
 		constexpr std::size_t ChunksKept = 256;
+
+		/// Chunks AreaChunks by AreaChunks on the same level are lit in one scene: theirs, and the chunks around them
+		constexpr std::int64_t AreaChunks = 3;
+		/// Areas' scenes kept for the chunks still to be lit in them
+		constexpr std::size_t AreasKept = 6;
+
+		/// A scene chunks are lit in, made once by the first of them
+		struct RelightArea
+		{
+			std::once_flag made;
+			std::shared_ptr<const world::RelightScene> scene;
+			/// What its solid triangles were made from, from origin, and each chunk's of them
+			world::TriangleMesh solid;
+			std::map<world::ChunkKey, std::pair<std::size_t, std::size_t>> ranges;
+			math::Vector3d origin;
+		};
+
+		/// Any thread
+		class RelightAreas
+		{
+		public:
+			/// The area chunk is in
+			static world::ChunkKey AreaOf(const world::ChunkKey& chunk)
+			{
+				auto down = [](std::int64_t value) { return value >= 0 ? value / AreaChunks : -((-value + AreaChunks - 1) / AreaChunks); };
+				return {down(chunk.x), down(chunk.y), chunk.z};
+			}
+
+			std::shared_ptr<RelightArea> Of(const world::ChunkKey& area)
+			{
+				std::scoped_lock lock(mutex_);
+				auto& [held, used] = areas_[area];
+				if (!held)
+					held = std::make_shared<RelightArea>();
+				used = ++asked_;
+				while (areas_.size() > AreasKept)
+				{
+					auto oldest = std::min_element(areas_.begin(), areas_.end(), [](const auto& a, const auto& b) { return a.second.second < b.second.second; });
+					areas_.erase(oldest);
+				}
+				return areas_[area].first;
+			}
+
+		private:
+			std::mutex mutex_;
+			std::map<world::ChunkKey, std::pair<std::shared_ptr<RelightArea>, std::uint64_t>> areas_;
+			std::uint64_t asked_ = 0;
+		};
 		/// The far pass's near plane is never nearer
 		constexpr double FarPassNearest = 64.0;
 
@@ -587,6 +635,7 @@ namespace gmx::client
 			std::shared_ptr<const world::ChunkSnapshot> snapshot;
 			/// Chunks generated for lighting their neighbours
 			std::shared_ptr<world::ChunkCache> chunkCache;
+			std::shared_ptr<RelightAreas> relightAreas;
 			/// The far cells made, wanted or standing in for wanted ones
 			std::map<world::FarKey, FarCell> farCells;
 			std::vector<world::FarKey> farWanted;
@@ -1025,13 +1074,14 @@ namespace gmx::client
 				std::optional<world::ChunkKey> chunk;
 				std::shared_ptr<const world::World> layers;
 				std::shared_ptr<world::ChunkCache> chunks;
+				std::shared_ptr<RelightAreas> areas;
 				std::shared_ptr<const world::ModelLighting> lighting;
 				std::vector<math::Vector3d> propPoints;
 				std::unique_ptr<world::BspInsertRelighter> relighter;
 				std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 			};
 			auto work = std::make_shared<Work>(Work{std::move(bsp), std::move(mesh), std::move(opaque), *worldSky, hdr, std::move(probes),
-				std::move(triangles), chunk, state.world, state.chunkCache, std::move(lighting), std::move(propPoints)});
+				std::move(triangles), chunk, state.world, state.chunkCache, state.relightAreas, std::move(lighting), std::move(propPoints)});
 			int threads = std::max(1, LightThreads() / RelightQueue::Workers);
 			job->run = [job = job.get(), work, map, threads](int pass) {
 				auto below = [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); };
@@ -1039,16 +1089,29 @@ namespace gmx::client
 				auto began = std::chrono::steady_clock::now();
 				if (!w.relighter)
 				{
-					std::optional<world::TriangleMesh> surroundings;
-					world::TriangleMesh propShadows;
 					auto shapes = [](std::string_view model) { return PropShapes().Of(model); };
-					if (w.chunk)
-						surroundings = world::SurroundingsOf(*w.layers, *w.chunk, world::ChunkBounds(*w.chunk, w.layers->chunkSize).min, 1, shapes,
-							&propShadows, w.chunks.get());
+					if (w.chunk && w.areas)
+					{
+						auto key = RelightAreas::AreaOf(*w.chunk);
+						auto area = w.areas->Of(key);
+						std::call_once(area->made, [&] {
+							world::ChunkKey low{key.x * AreaChunks - 1, key.y * AreaChunks - 1, key.z - 1};
+							world::ChunkKey high{key.x * AreaChunks + AreaChunks, key.y * AreaChunks + AreaChunks, key.z + 1};
+							area->origin = world::ChunkBounds({key.x * AreaChunks, key.y * AreaChunks, key.z}, w.layers->chunkSize).min;
+							world::TriangleMesh props;
+							area->solid = world::BlockOf(*w.layers, low, high, area->origin, shapes, &props, w.chunks.get(), &area->ranges);
+							area->scene = world::RelightScene::Of(*w.bsp, area->solid, &props);
+						});
+						auto own = area->ranges.find(*w.chunk);
+						w.relighter = std::make_unique<world::BspInsertRelighter>(*w.bsp, w.mesh, w.hdr, w.triangles.get(), area->scene,
+							world::ChunkBounds(*w.chunk, w.layers->chunkSize).min - area->origin, &area->solid,
+							own != area->ranges.end() ? own->second : std::pair<std::size_t, std::size_t>{});
+					}
 					else
-						propShadows = world::StaticPropShadows(*w.bsp, shapes);
-					w.relighter = std::make_unique<world::BspInsertRelighter>(*w.bsp, w.mesh, w.hdr, w.triangles.get(),
-						surroundings ? &*surroundings : nullptr, &propShadows);
+					{
+						auto propShadows = world::StaticPropShadows(*w.bsp, shapes);
+						w.relighter = std::make_unique<world::BspInsertRelighter>(*w.bsp, w.mesh, w.hdr, w.triangles.get(), nullptr, &propShadows);
+					}
 					w.relighter->UseGpu(!platform::HasLaunchOption(CpuLightOption), GpuLightShare);
 				}
 				auto lit = w.relighter->Light(w.sky, world::FineRelight, threads, job->stop, w.probes, below);
@@ -1093,6 +1156,9 @@ namespace gmx::client
 				Log::Info("insert {}: relit, pass {}, {} luxels, in {:.2f} s, {:.1f} s after it was asked for", map, pass + 1,
 					w.relighter->Luxels(), std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count(),
 					std::chrono::duration<double>(std::chrono::steady_clock::now() - w.start).count());
+				// its scene and the GPU's copy of it go with it
+				if (pass + 1 >= RelightPasses)
+					w.relighter.reset();
 				std::scoped_lock lock(job->mutex);
 				job->ready = RelitPass{std::move(*lit), std::move(distant), std::move(props), pass + 1};
 				return true;
@@ -1913,6 +1979,7 @@ namespace gmx::client
 				ReleaseChunks(state);
 				state.farMaker.reset();
 				state.chunkCache = world ? std::make_shared<world::ChunkCache>(world, ChunksKept) : nullptr;
+				state.relightAreas = world ? std::make_shared<RelightAreas>() : nullptr;
 				state.loader.reset();
 				state.prepared.clear();
 				state.world = world;

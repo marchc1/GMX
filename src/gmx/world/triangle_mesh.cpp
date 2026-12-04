@@ -92,7 +92,8 @@ namespace gmx::world
 		return length > 0.0 ? normal / length : math::Vector3d{};
 	}
 
-	std::vector<math::Vector3d> VertexNormals(const TriangleMesh& mesh, const TriangleMesh* around)
+	std::vector<math::Vector3d> VertexNormals(const TriangleMesh& mesh, const TriangleMesh* around, const math::Vector3d& aroundOrigin,
+		std::pair<std::size_t, std::size_t> skip)
 	{
 		std::vector<math::Vector3d> normals(mesh.vertices.size());
 		for (const auto& triangle : mesh.triangles)
@@ -103,19 +104,21 @@ namespace gmx::world
 		}
 		if (around)
 		{
-			std::map<std::array<double, 3>, std::uint32_t> at;
+			auto keyOf = [](const math::Vector3d& p) {
+				return std::array{std::llround(p.x * 256.0), std::llround(p.y * 256.0), std::llround(p.z * 256.0)};
+			};
+			std::map<std::array<long long, 3>, std::uint32_t> at;
 			for (std::uint32_t v = 0; v < mesh.vertices.size(); ++v)
+				at.emplace(keyOf(mesh.vertices[v].position), v);
+			for (std::size_t t = 0; t < around->triangles.size(); ++t)
 			{
-				const auto& p = mesh.vertices[v].position;
-				at.emplace(std::array{p.x, p.y, p.z}, v);
-			}
-			for (const auto& triangle : around->triangles)
-			{
+				if (t >= skip.first && t < skip.second)
+					continue;
+				const auto& triangle = around->triangles[t];
 				auto normal = AreaNormal(*around, triangle);
 				for (auto corner : triangle.vertices)
 				{
-					const auto& p = around->vertices[corner].position;
-					if (auto found = at.find(std::array{p.x, p.y, p.z}); found != at.end())
+					if (auto found = at.find(keyOf(around->vertices[corner].position - aroundOrigin)); found != at.end())
 						normals[found->second] += normal;
 				}
 			}

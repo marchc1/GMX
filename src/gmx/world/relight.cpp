@@ -327,7 +327,7 @@ namespace gmx::world
 		}
 	}
 
-	BspInsertRelighter::Occluders BspInsertRelighter::OccludersOf(const gmxbsp::Map& map, std::initializer_list<const TriangleMesh*> meshes)
+	RelightScene::Occluders RelightScene::OccludersOf(const gmxbsp::Map& map, std::initializer_list<const TriangleMesh*> meshes)
 	{
 		// vrad's AddBrushesForRayTrace: the world's opaque brushes but ladders, without their sky sides, and its
 		// displacements. Not the 3D skybox's, nor the sky shell's brushes (any with a sky side), which are gone in the world
@@ -469,7 +469,7 @@ namespace gmx::world
 		return out;
 	}
 
-	BspInsertRelighter::Occluders BspInsertRelighter::Split(Occluders occluders)
+	RelightScene::Occluders RelightScene::Split(Occluders occluders)
 	{
 		constexpr float LongestEdge = 1024.0f;
 		Occluders out;
@@ -514,13 +514,111 @@ namespace gmx::world
 		return out;
 	}
 
-	BspInsertRelighter::BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles,
-		const TriangleMesh* surroundings, const TriangleMesh* props)
-		: BspInsertRelighter(map, mesh, hdr, triangles, surroundings, Split(WithProps(OccludersOf(map, {triangles, surroundings}), map, props)))
+	std::shared_ptr<RelightScene> RelightScene::Of(const gmxbsp::Map& map, const TriangleMesh& solid, const TriangleMesh* props)
 	{
+		Occluders occluders;
+		std::vector<Vector3f> reflectivities;
+		for (const auto& material : solid.materials)
+			reflectivities.push_back(ReflectivityNamed(map, material));
+		for (const auto& triangle : solid.triangles)
+		{
+			for (auto corner : triangle.vertices)
+				occluders.corners.push_back(Narrow(solid.vertices[corner].position));
+			occluders.reflectivity.push_back(reflectivities[triangle.material]);
+		}
+		return std::shared_ptr<RelightScene>(new RelightScene(Split(WithProps(std::move(occluders), map, props)), {}));
 	}
 
-	BspInsertRelighter::Occluders BspInsertRelighter::WithProps(Occluders occluders, const gmxbsp::Map& map, const TriangleMesh* props)
+	RelightScene::RelightScene(Occluders occluders, const std::function<int(const Vector3f&)>& clusterAt)
+		: reflectivity(std::move(occluders.reflectivity)), lamps(static_cast<bool>(clusterAt))
+	{
+		auto solidCount = std::min(occluders.propsFrom, occluders.corners.size() / 3);
+		corners.assign(occluders.corners.begin(), occluders.corners.begin() + static_cast<std::ptrdiff_t>(solidCount * 3));
+		corners.insert(corners.end(), occluders.sky.begin(), occluders.sky.end());
+		corners.insert(corners.end(), occluders.corners.begin() + static_cast<std::ptrdiff_t>(solidCount * 3), occluders.corners.end());
+		solid = static_cast<std::uint32_t>(solidCount);
+		propsAt = static_cast<std::uint32_t>(solidCount + occluders.sky.size() / 3);
+		for (std::size_t i = 0; i + 2 < occluders.corners.size(); i += 3)
+		{
+			const auto& a = occluders.corners[i];
+			const auto& b = occluders.corners[i + 1];
+			const auto& c = occluders.corners[i + 2];
+			// clockwise from their front
+			normals.push_back(Normalized(Cross(Sub(c, a), Sub(b, a))));
+			centres.push_back(Scale(Add(Add(a, b), c), 1.0f / 3.0f));
+			// props' light is found without rays
+			clusters.push_back(clusterAt && i / 3 < solidCount ? clusterAt(Add(centres.back(), Scale(normals.back(), Lift))) : -1);
+		}
+	}
+
+	const RayScene& RelightScene::Embree() const
+	{
+		std::call_once(embreeOnce_, [&] {
+			std::span<const Vector3f> all(corners);
+			std::vector<Vector3f> blocking(all.begin(), all.begin() + solid * 3);
+			blocking.insert(blocking.end(), all.begin() + propsAt * 3, all.end());
+			embree_.emplace(blocking, solid);
+			embreeSky_.emplace(all.subspan(solid * 3, (propsAt - solid) * 3));
+		});
+		return *embree_;
+	}
+
+	const RayScene& RelightScene::EmbreeSky() const
+	{
+		Embree();
+		return *embreeSky_;
+	}
+
+	const gpu::RayTracer* RelightScene::Gpu() const
+	{
+		std::call_once(gpuOnce_, [&] {
+			if (gpu::RayTracingAvailable())
+				gpu_ = gpu::RayTracer::Make(corners, propsAt, solid);
+		});
+		return gpu_.get();
+	}
+
+	std::shared_ptr<const std::vector<Vector3f>> RelightScene::Bounced(const SkyLight& sky,
+		const std::function<std::optional<std::vector<Vector3f>>()>& make) const
+	{
+		std::scoped_lock lock(bouncedMutex_);
+		auto same = [&](const SkyLight& other) {
+			return other.direction == sky.direction && other.sun == sky.sun && other.ambient == sky.ambient && other.sunSpread == sky.sunSpread;
+		};
+		if (!bounced_ || !bouncedSky_ || !same(*bouncedSky_))
+		{
+			auto made = make();
+			if (!made)
+				return nullptr;
+			bounced_ = std::make_shared<const std::vector<Vector3f>>(std::move(*made));
+			bouncedSky_ = sky;
+		}
+		return bounced_;
+	}
+
+	BspInsertRelighter::BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles,
+		const TriangleMesh* surroundings, const TriangleMesh* props)
+		: BspInsertRelighter(map, mesh, hdr, triangles, surroundings, {}, {})
+	{
+		scene_ = std::shared_ptr<const RelightScene>(new RelightScene(
+			RelightScene::Split(RelightScene::WithProps(RelightScene::OccludersOf(map, {triangles, surroundings}), map, props)),
+			[&](const Vector3f& point) { return ClusterAt(point); }));
+	}
+
+	BspInsertRelighter::BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles,
+		std::shared_ptr<const RelightScene> scene, const math::Vector3d& offset, const TriangleMesh* around,
+		std::pair<std::size_t, std::size_t> skip)
+		: BspInsertRelighter(map, mesh, hdr, triangles, around, offset, skip)
+	{
+		scene_ = std::move(scene);
+		offset_ = Narrow(offset);
+		for (auto& luxel : luxels_)
+			luxel.position = Add(luxel.position, offset_);
+		for (auto& light : lights_)
+			light.origin = Add(light.origin, offset_);
+	}
+
+	RelightScene::Occluders RelightScene::WithProps(Occluders occluders, const gmxbsp::Map& map, const TriangleMesh* props)
 	{
 		if (!props || props->Empty())
 			return occluders;
@@ -538,28 +636,9 @@ namespace gmx::world
 	}
 
 	BspInsertRelighter::BspInsertRelighter(const gmxbsp::Map& map, const BspInsertMesh& mesh, bool hdr, const TriangleMesh* triangles,
-		const TriangleMesh* surroundings, Occluders&& occluders)
-		: reflectivity_(std::move(occluders.reflectivity)),
-		  visibility_(ModelLighting::FromMap(map, hdr))
+		const TriangleMesh* around, const math::Vector3d& aroundOrigin, std::pair<std::size_t, std::size_t> skip)
+		: visibility_(ModelLighting::FromMap(map, hdr))
 	{
-		auto solid = std::min(occluders.propsFrom, occluders.corners.size() / 3);
-		gpuCorners_.assign(occluders.corners.begin(), occluders.corners.begin() + static_cast<std::ptrdiff_t>(solid * 3));
-		gpuCorners_.insert(gpuCorners_.end(), occluders.sky.begin(), occluders.sky.end());
-		gpuCorners_.insert(gpuCorners_.end(), occluders.corners.begin() + static_cast<std::ptrdiff_t>(solid * 3), occluders.corners.end());
-		propsFrom_ = solid;
-		gpuShellFrom_ = static_cast<std::uint32_t>(solid);
-		gpuPropsFrom_ = static_cast<std::uint32_t>(solid + occluders.sky.size() / 3);
-		for (std::size_t i = 0; i + 2 < occluders.corners.size(); i += 3)
-		{
-			const auto& a = occluders.corners[i];
-			const auto& b = occluders.corners[i + 1];
-			const auto& c = occluders.corners[i + 2];
-			// clockwise from their front
-			triangleNormals_.push_back(Normalized(Cross(Sub(c, a), Sub(b, a))));
-			triangleCentres_.push_back(Scale(Add(Add(a, b), c), 1.0f / 3.0f));
-			// props' light is found without rays
-			triangleClusters_.push_back(i / 3 < solid ? ClusterAt(Add(triangleCentres_.back(), Scale(triangleNormals_.back(), Lift))) : -1);
-		}
 		for (const auto& page : mesh.pages)
 			pages_.push_back({page.width, page.height, {}, page.bumped});
 
@@ -740,7 +819,7 @@ namespace gmx::world
 		// the mesh's charts: each luxel at the nearest point of the chart's triangles, if one's within a luxel of its middle
 		if (triangles)
 		{
-			auto normals = VertexNormals(*triangles, surroundings);
+			auto normals = VertexNormals(*triangles, around, aroundOrigin, skip);
 			for (const auto& chart : mesh.charts)
 			{
 				auto pageWidth = static_cast<std::size_t>(mesh.pages[static_cast<std::size_t>(chart.page)].width);
@@ -876,10 +955,7 @@ namespace gmx::world
 	void BspInsertRelighter::UseGpu(bool use, float share)
 	{
 		gpuShare_ = share;
-		if (!use)
-			gpu_.reset();
-		else if (!gpu_ && gpu::RayTracingAvailable())
-			gpu_ = gpu::RayTracer::Make(gpuCorners_, gpuPropsFrom_, gpuShellFrom_);
+		gpu_ = use ? scene_->Gpu() : nullptr;
 	}
 
 	class BspInsertRelighter::Rays
@@ -909,7 +985,7 @@ namespace gmx::world
 		if (!rays)
 			return BlocksSky(origin, direction, maxDistance, props);
 		auto hit = rays->Ask(origin, direction, maxDistance, props);
-		return hit.triangle != gpu::NoHit && (hit.triangle < gpuShellFrom_ || hit.triangle >= gpuPropsFrom_);
+		return hit.triangle != gpu::NoHit && (hit.triangle < scene_->solid || hit.triangle >= scene_->propsAt);
 	}
 
 	bool BspInsertRelighter::Blocked(Rays* rays, const Vector3f& origin, const Vector3f& direction, float maxDistance) const
@@ -917,7 +993,7 @@ namespace gmx::world
 		if (!rays)
 			return Scene().Occluded(origin, direction, maxDistance);
 		auto hit = rays->Ask(origin, direction, maxDistance, true);
-		return hit.triangle != gpu::NoHit && (hit.triangle < gpuShellFrom_ || hit.triangle >= gpuPropsFrom_);
+		return hit.triangle != gpu::NoHit && (hit.triangle < scene_->solid || hit.triangle >= scene_->propsAt);
 	}
 
 	std::optional<std::uint32_t> BspInsertRelighter::FirstHit(Rays* rays, const Vector3f& origin, const Vector3f& direction, float maxDistance) const
@@ -931,27 +1007,9 @@ namespace gmx::world
 			return hit ? std::optional(hit->triangle) : std::nullopt;
 		}
 		auto hit = rays->Ask(origin, direction, maxDistance, true);
-		if (hit.triangle == gpu::NoHit || (hit.triangle >= gpuShellFrom_ && hit.triangle < gpuPropsFrom_))
+		if (hit.triangle == gpu::NoHit || (hit.triangle >= scene_->solid && hit.triangle < scene_->propsAt))
 			return std::nullopt;
-		return hit.triangle < gpuShellFrom_ ? hit.triangle : hit.triangle - (gpuPropsFrom_ - gpuShellFrom_);
-	}
-
-	const RayScene& BspInsertRelighter::Scene() const
-	{
-		std::call_once(scenesOnce_, [&] {
-			std::span<const Vector3f> corners(gpuCorners_);
-			std::vector<Vector3f> solid(corners.begin(), corners.begin() + gpuShellFrom_ * 3);
-			solid.insert(solid.end(), corners.begin() + gpuPropsFrom_ * 3, corners.end());
-			scene_.emplace(solid, gpuShellFrom_);
-			skyScene_.emplace(corners.subspan(gpuShellFrom_ * 3, (gpuPropsFrom_ - gpuShellFrom_) * 3));
-		});
-		return *scene_;
-	}
-
-	const RayScene& BspInsertRelighter::SkyScene() const
-	{
-		Scene();
-		return *skyScene_;
+		return hit.triangle < scene_->solid ? hit.triangle : hit.triangle - (scene_->propsAt - scene_->solid);
 	}
 
 	int BspInsertRelighter::ClusterAt(const Vector3f& point) const
@@ -970,7 +1028,7 @@ namespace gmx::world
 		for (const auto& direction : directions)
 		{
 			auto hit = FirstHit(rays, origin, direction, BuriedReach);
-			if (hit && Dot(triangleNormals_[*hit], direction) > 0.0f)
+			if (hit && Dot(scene_->normals[*hit], direction) > 0.0f)
 				++inside;
 		}
 		return inside * 2 > static_cast<int>(std::size(directions));
@@ -987,13 +1045,14 @@ namespace gmx::world
 	{
 		// the engine's light cache: the sky from the point, a light from the point to 8 units short of it
 		constexpr float Slack = 8.0f;
-		auto origin = Narrow(point);
+		auto here = Narrow(point);
+		auto origin = Add(here, offset_);
 		if (light == SunLight)
 			return !BlocksSky(origin, Scale(sunDirection, -1.0f), Far, false);
 		const auto& lights = lighting.Lights();
 		if (light < 0 || static_cast<std::size_t>(light) >= lights.size())
 			return false;
-		auto toLight = Sub(Narrow(lights[static_cast<std::size_t>(light)].origin), origin);
+		auto toLight = Sub(Narrow(lights[static_cast<std::size_t>(light)].origin), here);
 		float distance = std::sqrt(Dot(toLight, toLight));
 		if (distance <= Slack)
 			return true;
@@ -1017,7 +1076,8 @@ namespace gmx::world
 		for (std::size_t i = 0; i < asks.size(); ++i)
 		{
 			auto [light, point] = asks[i];
-			auto origin = Narrow(point);
+			auto here = Narrow(point);
+			auto origin = Add(here, offset_);
 			if (light == SunLight)
 			{
 				rays.push_back({origin, Far, Scale(sunDirection, -1.0f), 0});
@@ -1026,7 +1086,7 @@ namespace gmx::world
 			}
 			if (light < 0 || static_cast<std::size_t>(light) >= lights.size())
 				continue;
-			auto toLight = Sub(Narrow(lights[static_cast<std::size_t>(light)].origin), origin);
+			auto toLight = Sub(Narrow(lights[static_cast<std::size_t>(light)].origin), here);
 			float distance = std::sqrt(Dot(toLight, toLight));
 			if (distance <= Slack)
 			{
@@ -1045,7 +1105,7 @@ namespace gmx::world
 		}
 		// the sky shell lets the light through
 		for (std::size_t k = 0; k < traced.size(); ++k)
-			out[traced[k]] = hits[k].triangle == gpu::NoHit || hits[k].triangle >= gpuShellFrom_ ? 1 : 0;
+			out[traced[k]] = hits[k].triangle == gpu::NoHit || hits[k].triangle >= scene_->solid ? 1 : 0;
 		return out;
 	}
 
@@ -1233,7 +1293,7 @@ namespace gmx::world
 			auto direction = Add(Add(Scale(tangent, r * std::cos(a)), Scale(bitangent, r * std::sin(a))),
 				Scale(normal, std::sqrt(std::max(0.0f, 1.0f - u))));
 			auto hit = FirstHit(rays, origin, direction, Far);
-			if (!hit || Dot(triangleNormals_[*hit], direction) >= 0.0f)
+			if (!hit || Dot(scene_->normals[*hit], direction) >= 0.0f)
 				continue;
 			sum = Add(sum, bounced[*hit]);
 		}
@@ -1344,42 +1404,50 @@ namespace gmx::world
 			return out;
 		};
 
-		// light reaching each triangle, for what it bounces
-		std::vector<Vector3f> bounced;
+		// light reaching each triangle, for what it bounces: the same for every BSP-insert lit in the scene
+		static const std::vector<Vector3f> none;
+		std::shared_ptr<const std::vector<Vector3f>> bouncedHeld;
 		if (quality.bounceRays > 0 || !probes.empty())
 		{
-			bounced.resize(triangleNormals_.size());
-			// props as if open to the sun and the sky they face, with no rays. There are a lot of them, and vrad has them
-			// reflect nothing
-			auto toSun = Scale(Narrow(sky.direction), -1.0f);
-			for (auto i = propsFrom_; i < bounced.size(); ++i)
-			{
-				const auto& normal = triangleNormals_[i];
-				auto open = Add(Scale(Narrow(sky.sun), std::max(0.0f, Dot(normal, toSun))), Scale(Narrow(sky.ambient), 0.5f + 0.5f * normal.z));
-				bounced[i] = Mul(open, reflectivity_[i]);
-			}
-			std::optional<std::vector<gpu::ShadeLight>> onGpu;
-			if (gpu_)
-			{
-				onGpu = shaded(propsFrom_, [&](std::size_t i, gpu::ShadePoint& point, int& cluster) {
-					point.position = triangleCentres_[i];
-					point.normal = triangleNormals_[i];
-					cluster = triangleClusters_[i];
-				}, AllTerms, coarse, 0, {});
-			}
-			if (onGpu)
-			{
-				for (std::size_t i = 0; i < propsFrom_; ++i)
-					bounced[i] = Mul((*onGpu)[i][0], reflectivity_[i]);
-			}
-			else
-				traced(propsFrom_, [&](std::size_t i, Rays* rays) {
-					auto direct = Direct(triangleCentres_[i], triangleNormals_[i], nullptr, sky, coarse, triangleClusters_[i], AllTerms, rays)[0];
-					bounced[i] = Mul(direct, reflectivity_[i]);
-				});
-			if (stop)
+			bouncedHeld = scene_->Bounced(sky, [&]() -> std::optional<std::vector<Vector3f>> {
+				std::vector<Vector3f> bounced(scene_->normals.size());
+				// props as if open to the sun and the sky they face, with no rays. There are a lot of them, and vrad has them
+				// reflect nothing
+				auto toSun = Scale(Narrow(sky.direction), -1.0f);
+				for (auto i = scene_->solid; i < bounced.size(); ++i)
+				{
+					const auto& normal = scene_->normals[i];
+					auto open = Add(Scale(Narrow(sky.sun), std::max(0.0f, Dot(normal, toSun))), Scale(Narrow(sky.ambient), 0.5f + 0.5f * normal.z));
+					bounced[i] = Mul(open, scene_->reflectivity[i]);
+				}
+				std::optional<std::vector<gpu::ShadeLight>> onGpu;
+				if (gpu_)
+				{
+					onGpu = shaded(scene_->solid, [&](std::size_t i, gpu::ShadePoint& point, int& cluster) {
+						point.position = scene_->centres[i];
+						point.normal = scene_->normals[i];
+						cluster = scene_->clusters[i];
+					}, scene_->lamps ? AllTerms : SunTerm | SkyTerm, coarse, 0, {});
+				}
+				if (onGpu)
+				{
+					for (std::size_t i = 0; i < scene_->solid; ++i)
+						bounced[i] = Mul((*onGpu)[i][0], scene_->reflectivity[i]);
+				}
+				else
+					traced(scene_->solid, [&](std::size_t i, Rays* rays) {
+						auto direct = Direct(scene_->centres[i], scene_->normals[i], nullptr, sky, coarse, scene_->clusters[i],
+							scene_->lamps ? AllTerms : SunTerm | SkyTerm, rays)[0];
+						bounced[i] = Mul(direct, scene_->reflectivity[i]);
+					});
+				if (stop)
+					return std::nullopt;
+				return bounced;
+			});
+			if (!bouncedHeld)
 				return std::nullopt;
 		}
+		const auto& bounced = bouncedHeld ? *bouncedHeld : none;
 
 		RelitBspInsert relit{pages_, std::vector<LightCube>(probes.size())};
 		auto& pages = relit.pages;
@@ -1450,9 +1518,9 @@ namespace gmx::world
 		std::vector<Vector3f> bouncedOnGpu;
 		if (gpu_ && !bounced.empty())
 		{
-			bouncedOnGpu.assign(gpuCorners_.size() / 3, Vector3f{});
+			bouncedOnGpu.assign(scene_->corners.size() / 3, Vector3f{});
 			for (std::size_t i = 0; i < bounced.size(); ++i)
-				bouncedOnGpu[i < gpuShellFrom_ ? i : i + (gpuPropsFrom_ - gpuShellFrom_)] = bounced[i];
+				bouncedOnGpu[i < scene_->solid ? i : i + (scene_->propsAt - scene_->solid)] = bounced[i];
 		}
 		// on the GPU in one go: each luxel's sun and lamps, and the sky and bounce of those lit for them
 		std::vector<std::array<Vector3f, 4>> smooth(luxels_.size());
@@ -1686,8 +1754,8 @@ namespace gmx::world
 		constexpr Vector3f Axes[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
 		int probeRays = std::max(quality.bounceRays, 32);
 		traced(probes.size(), [&](std::size_t i, Rays* rays) {
-			auto at = Narrow(probes[i]);
-			int cluster = ClusterAt(at);
+			int cluster = ClusterAt(Narrow(probes[i]));
+			auto at = Add(Narrow(probes[i]), offset_);
 			for (int face = 0; face < 6; ++face)
 			{
 				auto light = Direct(at, Axes[face], nullptr, sky, sampling, cluster, SkyTerm | SurfaceTerm, rays)[0];
