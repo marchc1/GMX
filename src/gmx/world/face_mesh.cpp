@@ -20,7 +20,7 @@ namespace gmx::world
 		}
 	}
 
-	BspInsertMesh FaceMesh(std::span<const BrushFace> faces, const math::Vector3d& origin, const math::Vector3d& anchor,
+	BspInsertMesh FaceMesh(std::span<const BrushFace> faces, const math::Vector3d& origin,
 		const SkyLight* sky, const TriangleMesh* triangles, TextureOrigins* textureOrigins)
 	{
 		BspInsertMesh mesh;
@@ -68,8 +68,9 @@ namespace gmx::world
 
 			const auto& u = face.side->u;
 			const auto& v = face.side->v;
-			double uShift = std::floor(u.At(anchor));
-			double vShift = std::floor(v.At(anchor));
+			const auto& first = face.points.front();
+			double uShift = std::floor(u.At(first) / TextureOrigins::Period) * TextureOrigins::Period;
+			double vShift = std::floor(v.At(first) / TextureOrigins::Period) * TextureOrigins::Period;
 			auto normal = Narrow(face.normal);
 			auto tangentS = Narrow(math::Normalized(u.axis - face.normal * math::Dot(u.axis, face.normal)));
 			auto tangentT = Narrow(math::Normalized(math::Cross(face.normal, math::Vector3d(tangentS))));

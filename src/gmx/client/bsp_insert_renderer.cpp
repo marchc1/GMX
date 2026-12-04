@@ -345,10 +345,6 @@ namespace gmx::client
 			std::shared_ptr<Graphics> distant;
 			std::shared_ptr<const world::ModelLighting> lighting;
 			std::shared_ptr<RelightJob> relight;
-			/// The latest pass taken in, kept to take in again when it's made again
-			std::shared_ptr<const RelitPass> relit;
-			/// Drawn with the texture origins, made again when they change
-			bool meshed = false;
 			/// Null without any
 			std::shared_ptr<const StaticProps> props;
 			std::vector<world::BspInsertWater> water;
@@ -374,11 +370,6 @@ namespace gmx::client
 			return std::ldexp(world.chunkSize, detail) / 8.0;
 		}
 
-		/// Chunk faces take their texture coordinates from the corner of the cell this big the viewer is in. Moving it makes
-		/// every BSP-insert drawn again at once, so it's as big as float texture coordinates allow: a texture of 4 texels a
-		/// unit is within half a texel at the far corner
-		constexpr double AnchorSize = 1048576.0;
-
 		/// A coarse chunk out past the loaded ones, with the loaded chunks' columns cut out of its faces and mesh
 		struct FarCell
 		{
@@ -395,8 +386,6 @@ namespace gmx::client
 			bool built = false;
 			/// The loaded chunks changed since its graphics were made
 			bool stale = false;
-			/// Its texture coordinates are from an old anchor
-			bool anchorMoved = false;
 			/// Where the viewer was when its mesh was last morphed
 			math::Vector3d morphedFrom;
 			/// Its mesh has morphs
@@ -507,8 +496,6 @@ namespace gmx::client
 			bool hdr = false;
 			/// Why it can't be drawn. Empty when it can
 			std::string error;
-			/// The anchor moves it was asked for after
-			std::uint64_t epoch = 0;
 		};
 
 		struct InsertRequest
@@ -519,16 +506,15 @@ namespace gmx::client
 			bool hdr = false;
 			double skirt = 0.0;
 			double grid = 0.0;
-			std::uint64_t epoch = 0;
 		};
 
-		PreparedInsert PrepareInsert(const InsertRequest& request, world::TextureOrigins& origins);
+		PreparedInsert PrepareInsert(const InsertRequest& request);
 
 		/// Reads and meshes BSP-inserts on a worker thread, in the order asked
 		class InsertLoader
 		{
 		public:
-			explicit InsertLoader(world::TextureOrigins& origins) : origins_(origins), worker_([this](std::stop_token stop) { Work(stop); }) {}
+			InsertLoader() : worker_([this](std::stop_token stop) { Work(stop); }) {}
 
 			~InsertLoader()
 			{
@@ -576,13 +562,12 @@ namespace gmx::client
 						request = std::move(waiting_.front());
 						waiting_.pop_front();
 					}
-					auto prepared = PrepareInsert(request, origins_);
+					auto prepared = PrepareInsert(request);
 					std::scoped_lock lock(mutex_);
 					ready_.push_back(std::move(prepared));
 				}
 			}
 
-			world::TextureOrigins& origins_;
 			std::mutex mutex_;
 			std::condition_variable wake_;
 			std::deque<InsertRequest> waiting_;
@@ -602,26 +587,18 @@ namespace gmx::client
 			std::shared_ptr<const world::ChunkSnapshot> snapshot;
 			/// Chunks generated for lighting their neighbours
 			std::shared_ptr<world::ChunkCache> chunkCache;
-			/// Maps' latest relight passes from when the anchor moved and they were made again, until they're loaded again
-			std::map<std::string, std::shared_ptr<const RelitPass>, std::less<>> keptRelit;
 			/// The far cells made, wanted or standing in for wanted ones
 			std::map<world::FarKey, FarCell> farCells;
 			std::vector<world::FarKey> farWanted;
 			std::vector<world::FarKey> farDrawn;
 			std::unique_ptr<world::FarCellMaker> farMaker;
-			std::optional<math::Vector3d> anchor;
 			/// The loaded chunks' BSP-inserts, made again when the chunks or their graphics change
 			NearInserts closeBy;
 			/// Counts changes to the maps' model lighting
 			std::uint64_t lightingVersion = 0;
-			/// Of meshes drawn since the anchor last moved
-			world::TextureOrigins textureOrigins;
-			/// After textureOrigins, which it reads
 			std::unique_ptr<InsertLoader> loader;
 			/// Read and meshed, their graphics not made yet
 			std::deque<PreparedInsert> prepared;
-			/// Counts anchor moves
-			std::uint64_t epoch = 0;
 			/// A BSP-insert's graphics were made since far cells were last cut
 			bool insertsChanged = false;
 			/// The far cell the viewer was in when they were last updated
@@ -1012,11 +989,10 @@ namespace gmx::client
 		/// the relighter adds, and its edges looked out at walls the world doesn't have
 		/// A generated chunk's is lit among what the chunks around it make
 		/// The props at propPoints are lit from lighting with its samples relit, their lights traced through the map
-		/// kept is a pass of the same map from before it was made again: taken in at once, and only the passes after it run
 		std::shared_ptr<RelightJob> StartRelight(const State& state, const std::string& map, std::shared_ptr<gmxbsp::Map> bsp,
 			world::BspInsertMesh mesh, std::vector<bool> opaque, bool hdr, std::vector<math::Vector3d> probes,
 			std::shared_ptr<const world::TriangleMesh> triangles, std::optional<world::ChunkKey> chunk,
-			std::shared_ptr<const world::ModelLighting> lighting, std::vector<math::Vector3d> propPoints, std::shared_ptr<const RelitPass> kept)
+			std::shared_ptr<const world::ModelLighting> lighting, std::vector<math::Vector3d> propPoints)
 		{
 			if (!state.world)
 				return nullptr;
@@ -1032,11 +1008,6 @@ namespace gmx::client
 			for (auto& page : mesh.pages)
 				page.texels.clear();
 			auto job = std::make_shared<RelightJob>();
-			if (kept)
-			{
-				job->ready = *kept;
-				job->passes = kept->pass;
-			}
 			if (chunk)
 			{
 				auto bounds = world::ChunkBounds(*chunk, state.world->chunkSize);
@@ -1151,7 +1122,6 @@ namespace gmx::client
 					Release(state, *graphics.distant);
 				graphics.distant = std::move(*distant);
 			}
-			graphics.relit = std::make_shared<const RelitPass>(std::move(*relit));
 		}
 
 		/// A mesh's pages and batches made through the material system
@@ -1222,11 +1192,11 @@ namespace gmx::client
 			}
 		}
 
-		PreparedInsert PrepareInsert(const InsertRequest& request, world::TextureOrigins& origins)
+		PreparedInsert PrepareInsert(const InsertRequest& request)
 		{
 			PreparedInsert out{request.map, request.path, request.chunk};
 			out.hdr = request.hdr;
-			out.epoch = request.epoch;
+			world::TextureOrigins origins;
 			out.bsp = std::make_shared<gmxbsp::Map>();
 			auto file = request.path.string();
 			if (!gmxbsp::Load(file.c_str(), *out.bsp, &out.error, {.skipUnwidened = true}))
@@ -1282,7 +1252,6 @@ namespace gmx::client
 				mesh.faces, (*full)->batches.size(), translucent, (*full)->pages.size(), mesh.pages.empty() ? 0 : mesh.pages[0].width,
 				mesh.pages.empty() ? 0 : mesh.pages[0].height, (*distant)->batches.size());
 			const auto& bsp = *prepared.bsp;
-			bool meshed = prepared.triangles != nullptr;
 			std::optional<world::Sun> sun;
 			if (auto sky = state.world ? SkyOf(state, *state.world, prepared.hdr) : std::nullopt)
 				sun = SunOf(*sky);
@@ -1291,16 +1260,10 @@ namespace gmx::client
 			if (!bsp.staticProps.props.empty())
 				Log::Info("insert {}: {} static props of {} models, {} drawn", map, bsp.staticProps.props.size(), bsp.staticProps.names.size(),
 					props ? PropCount(*props) : 0);
-			std::shared_ptr<const RelitPass> kept;
-			if (auto found = state.keptRelit.find(map); found != state.keptRelit.end())
-			{
-				kept = std::move(found->second);
-				state.keptRelit.erase(found);
-			}
 			auto relight = StartRelight(state, map, prepared.bsp, std::move(mesh), std::move(opaque), prepared.hdr,
 				prepared.lighting->SamplePositions(), prepared.triangles, prepared.chunk, prepared.lighting,
-				props ? LightingPoints(*props) : std::vector<math::Vector3d>{}, std::move(kept));
-			return BspInsertGraphics{std::move(*full), std::move(*distant), prepared.lighting, std::move(relight), nullptr, meshed,
+				props ? LightingPoints(*props) : std::vector<math::Vector3d>{});
+			return BspInsertGraphics{std::move(*full), std::move(*distant), prepared.lighting, std::move(relight),
 				std::move(props), std::move(prepared.water)};
 		}
 
@@ -1315,7 +1278,7 @@ namespace gmx::client
 			if (auto known = state.maps.find(map); known != state.maps.end())
 				return &known->second;
 			if (!state.loader)
-				state.loader = std::make_unique<InsertLoader>(state.textureOrigins);
+				state.loader = std::make_unique<InsertLoader>();
 			if (state.loader->Asked(map) || std::ranges::any_of(state.prepared, [&](const PreparedInsert& ready) { return ready.map == map; }))
 				return nullptr;
 			auto file = path();
@@ -1326,7 +1289,7 @@ namespace gmx::client
 				return nullptr;
 			}
 			double skirt = chunk && state.world ? SkirtDepth(*state.world, world::FarFinest) : 0.0;
-			state.loader->Ask({map, *file, chunk, HdrType(state) != 0, skirt, state.world ? state.world->chunkSize : 0.0, state.epoch});
+			state.loader->Ask({map, *file, chunk, HdrType(state) != 0, skirt, state.world ? state.world->chunkSize : 0.0});
 			return nullptr;
 		}
 
@@ -1344,12 +1307,8 @@ namespace gmx::client
 			{
 				auto prepared = std::move(state.prepared.front());
 				state.prepared.pop_front();
-				// meshed before the anchor moved: asked for again
-				if (prepared.epoch != state.epoch || state.maps.contains(prepared.map))
-				{
-					state.closeBy = {};
+				if (state.maps.contains(prepared.map))
 					continue;
-				}
 				auto finished = FinishInsert(state, prepared);
 				if (!finished)
 				{
@@ -1373,8 +1332,9 @@ namespace gmx::client
 			if (faces.empty() && triangles.Empty())
 				return nullptr;
 			auto sky = SkyOf(state, *state.world, HdrType(state) != 0);
-			auto mesh = world::FaceMesh(faces, origin, state.anchor.value_or(math::Vector3d{}), sky ? &*sky : nullptr, &triangles,
-				&state.textureOrigins);
+			world::TextureOrigins origins;
+			auto mesh = world::FaceMesh(faces, origin, sky ? &*sky : nullptr, &triangles,
+				&origins);
 			for (auto& batch : mesh.batches)
 				batch.water = water.contains(batch.material);
 			int translucent = 0;
@@ -1662,7 +1622,6 @@ namespace gmx::client
 			state.farWanted.clear();
 			state.farDrawn.clear();
 			state.snapshot = nullptr;
-			state.anchor.reset();
 			state.farCentre.reset();
 		}
 
@@ -1690,7 +1649,7 @@ namespace gmx::client
 		void BuildFarCell(State& state, const world::FarKey& key, FarCell& cell, std::vector<world::ChunkKey> cutBy, const math::Vector3d& viewer)
 		{
 			const auto& world = *state.world;
-			// moved or re-anchored, not cut differently: its faces are the same, so its lightmap page is kept
+			// moved, not cut differently: its faces are the same, so its lightmap page is kept
 			auto old = std::move(cell.graphics);
 			bool sameFaces = old && cell.built && cutBy == cell.cutBy;
 			cell.cutBy = std::move(cutBy);
@@ -1763,7 +1722,6 @@ namespace gmx::client
 				cell.staticProps = FarProps(state, cell);
 			cell.built = true;
 			cell.stale = false;
-			cell.anchorMoved = false;
 		}
 
 		/// The loaded chunks that cut each far cell: those with their graphics made, so none leaves a hole while it loads
@@ -1877,7 +1835,7 @@ namespace gmx::client
 				if (auto cut = cuts->find(key); cut != cuts->end())
 					cutBy = cut->second;
 				auto& cell = found->second;
-				if (cell.built && cutBy == cell.cutBy && !cell.anchorMoved && !Remorph(*state.world, key, cell, viewer))
+				if (cell.built && cutBy == cell.cutBy && !Remorph(*state.world, key, cell, viewer))
 				{
 					cell.stale = false;
 					continue;
@@ -1929,7 +1887,6 @@ namespace gmx::client
 				for (auto& [map, graphics] : state.maps)
 					Release(state, graphics);
 				state.maps.clear();
-				state.keptRelit.clear();
 				ForgetStaticPropFiles();
 				++state.lightingVersion;
 				state.failed.clear();
@@ -1940,37 +1897,6 @@ namespace gmx::client
 				state.prepared.clear();
 				state.world = world;
 				state.skyChangesSeen = state.skyChanges;
-			}
-
-			if (state.world)
-			{
-				auto anchor = world::ChunkBounds(world::ChunkAt(viewer, AnchorSize), AnchorSize).min;
-				if (state.anchor != anchor)
-				{
-					// meshes' texture coordinates are taken from near the new anchor. Far cells are drawn as they were until
-					// they're made again
-					for (auto& [key, cell] : state.farCells)
-						cell.stale = cell.anchorMoved = true;
-					state.closeBy = {};
-					state.textureOrigins.Clear();
-					state.keptRelit.clear();
-					++state.epoch;
-					for (auto it = state.maps.begin(); it != state.maps.end();)
-					{
-						if (!it->second.meshed)
-						{
-							++it;
-							continue;
-						}
-						// its light doesn't change, only its texture coordinates
-						if (it->second.relit)
-							state.keptRelit[it->first] = it->second.relit;
-						Release(state, it->second);
-						it = state.maps.erase(it);
-						++state.lightingVersion;
-					}
-					state.anchor = anchor;
-				}
 			}
 
 			for (auto& [map, graphics] : state.maps)

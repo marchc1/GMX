@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <expected>
 #include <map>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -117,21 +116,17 @@ namespace gmx::world
 		std::size_t faces = 0;
 	};
 
-	/// What's taken off meshes' texture coordinates where they're drawn, by material: the same for every mesh drawn with
-	/// it, so meshes meet without a seam whatever its layers repeat at. The first coordinates drawn set it
-	/// Any thread
+	/// What's taken off a mesh's texture coordinates, by material: the first ones drawn, down to a whole number of Period
+	/// texels. Keeps them small however far out the mesh is. Meshes meet without a seam for power of two textures up to
+	/// Period texels across. One for each mesh
 	class TextureOrigins
 	{
 	public:
+		static constexpr double Period = 65536.0;
+
 		std::array<double, 2> Of(const std::string& material, const double (&first)[2]);
-		void Clear()
-		{
-			std::scoped_lock lock(mutex_);
-			origins_.clear();
-		}
 
 	private:
-		std::mutex mutex_;
 		std::map<std::string, std::array<double, 2>, std::less<>> origins_;
 	};
 

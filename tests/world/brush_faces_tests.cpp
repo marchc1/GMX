@@ -85,7 +85,7 @@ TEST(FaceMesh, BatchPerMaterialRelativeToTheOrigin)
 		BoxBrush({{1e7 + 512.0, 1e7, -64.0}, {1e7 + 1024.0, 1e7 + 512.0, 0.0}}, Grass(), "tools/toolsnodraw"),
 	};
 	auto faces = FacesOf(brushes);
-	auto mesh = FaceMesh(faces, {1e7, 1e7, -64.0}, {1e7, 1e7, 0.0}, nullptr);
+	auto mesh = FaceMesh(faces, {1e7, 1e7, -64.0}, nullptr);
 	ASSERT_EQ(mesh.batches.size(), 1u);
 	ASSERT_EQ(mesh.pages.size(), 1u);
 	EXPECT_EQ(mesh.batches[0].vertices.size(), 8u);
@@ -94,7 +94,7 @@ TEST(FaceMesh, BatchPerMaterialRelativeToTheOrigin)
 	{
 		EXPECT_LE(std::abs(vertex.position.x), 1024.0f);
 		EXPECT_FLOAT_EQ(vertex.position.z, 64.0f);
-		EXPECT_LT(std::abs(vertex.base[0]), 5000.0f);
+		EXPECT_LT(std::abs(vertex.base[0]), TextureOrigins::Period + 5000.0f);
 	}
 	EXPECT_FLOAT_EQ(mesh.pages[0].texels[0].x, 1.0f);
 }

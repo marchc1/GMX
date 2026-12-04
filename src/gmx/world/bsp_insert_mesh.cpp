@@ -272,8 +272,8 @@ namespace gmx::world
 
 	std::array<double, 2> TextureOrigins::Of(const std::string& material, const double (&first)[2])
 	{
-		std::scoped_lock lock(mutex_);
-		return origins_.try_emplace(material, std::array{std::floor(first[0]), std::floor(first[1])}).first->second;
+		return origins_.try_emplace(material, std::array{std::floor(first[0] / Period) * Period, std::floor(first[1] / Period) * Period})
+			.first->second;
 	}
 
 	int LeafAt(const gmxbsp::Map& map, const math::Vector3d& point)
