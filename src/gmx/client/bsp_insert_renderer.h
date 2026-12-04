@@ -19,7 +19,8 @@ namespace gmx::world
 // Loaded BSP-inserts drawn by GMX, after the map's own world lists. Each BSP-insert map's faces become static meshes, one per
 // material and lightmap page, with lightmap pages GMX makes from the map's baked lighting through the material system
 // (bound as the user lightmap). Every placement draws them at its origin. A map's meshes are made the first time one of
-// its BSP-inserts is drawn, near or far, and kept while any of them is. Its pakfile is mounted for its materials.
+// its BSP-inserts is drawn, near or far, and kept while any of them is: read and meshed on a worker thread, then made a
+// few maps a frame. Until then far cells aren't cut for it. Its pakfile is mounted for its materials.
 // A loaded chunk's generated content is a BSP-insert of its own, drawn the same way. Past the loaded chunks, far cells
 // out to the world's far range are generated at lower details, coarser further out, with the loaded chunks cut out
 // (world/far_cells.h). Their graphics are made a few milliseconds' worth a frame, with their meshes moved onto the next

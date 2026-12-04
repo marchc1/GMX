@@ -40,6 +40,7 @@
 #include <memory>
 #include <mutex>
 #include <condition_variable>
+#include <deque>
 #include <thread>
 #include <optional>
 #include <set>
@@ -439,6 +440,8 @@ namespace gmx::client
 		/// BSP-inserts load as usual but aren't drawn
 		constexpr std::string_view HiddenOption = "-gmx_no_island_draw";
 		constexpr double StatsSeconds = 5.0;
+		/// How long a frame spends making BSP-inserts' graphics from what the loader read
+		constexpr double InsertMilliseconds = 8.0;
 		/// How long a frame spends making far cells' graphics. The first lightmap page made in a frame waits for the render
 		/// thread, about 5 ms, and the rest take half a millisecond, so a frame makes several
 		constexpr double FarBuildMilliseconds = 8.0;
@@ -488,6 +491,105 @@ namespace gmx::client
 			std::set<std::pair<std::string, std::tuple<double, double, double>>> placed;
 		};
 
+		/// A BSP-insert map read and meshed off the main thread, for the main thread to make its graphics from
+		struct PreparedInsert
+		{
+			std::string map;
+			std::filesystem::path path;
+			std::optional<world::ChunkKey> chunk;
+			std::shared_ptr<gmxbsp::Map> bsp;
+			std::shared_ptr<const world::MapAdditions> additions;
+			std::shared_ptr<const world::TriangleMesh> triangles;
+			std::optional<world::BspInsertMesh> mesh;
+			std::shared_ptr<const world::ModelLighting> lighting;
+			std::vector<world::BspInsertWater> water;
+			bool hdr = false;
+			/// Why it can't be drawn. Empty when it can
+			std::string error;
+			/// The anchor moves it was asked for after
+			std::uint64_t epoch = 0;
+		};
+
+		struct InsertRequest
+		{
+			std::string map;
+			std::filesystem::path path;
+			std::optional<world::ChunkKey> chunk;
+			bool hdr = false;
+			double skirt = 0.0;
+			double grid = 0.0;
+			std::uint64_t epoch = 0;
+		};
+
+		PreparedInsert PrepareInsert(const InsertRequest& request, world::TextureOrigins& origins);
+
+		/// Reads and meshes BSP-inserts on a worker thread, in the order asked
+		class InsertLoader
+		{
+		public:
+			explicit InsertLoader(world::TextureOrigins& origins) : origins_(origins), worker_([this](std::stop_token stop) { Work(stop); }) {}
+
+			~InsertLoader()
+			{
+				worker_.request_stop();
+				wake_.notify_all();
+			}
+
+			void Ask(InsertRequest request)
+			{
+				{
+					std::scoped_lock lock(mutex_);
+					asked_.insert(request.map);
+					waiting_.push_back(std::move(request));
+				}
+				wake_.notify_all();
+			}
+
+			/// Asked for and not taken yet
+			bool Asked(std::string_view map)
+			{
+				std::scoped_lock lock(mutex_);
+				return asked_.contains(map);
+			}
+
+			std::vector<PreparedInsert> Take()
+			{
+				std::scoped_lock lock(mutex_);
+				for (const auto& ready : ready_)
+					asked_.erase(ready.map);
+				return std::exchange(ready_, {});
+			}
+
+		private:
+			void Work(std::stop_token stop)
+			{
+				SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+				for (;;)
+				{
+					InsertRequest request;
+					{
+						std::unique_lock lock(mutex_);
+						wake_.wait(lock, [&] { return stop.stop_requested() || !waiting_.empty(); });
+						if (stop.stop_requested())
+							return;
+						request = std::move(waiting_.front());
+						waiting_.pop_front();
+					}
+					auto prepared = PrepareInsert(request, origins_);
+					std::scoped_lock lock(mutex_);
+					ready_.push_back(std::move(prepared));
+				}
+			}
+
+			world::TextureOrigins& origins_;
+			std::mutex mutex_;
+			std::condition_variable wake_;
+			std::deque<InsertRequest> waiting_;
+			std::vector<PreparedInsert> ready_;
+			std::set<std::string, std::less<>> asked_;
+			std::jthread worker_;
+		};
+
 		struct State
 		{
 			Stats stats;
@@ -513,6 +615,14 @@ namespace gmx::client
 			std::uint64_t lightingVersion = 0;
 			/// Of meshes drawn since the anchor last moved
 			world::TextureOrigins textureOrigins;
+			/// After textureOrigins, which it reads
+			std::unique_ptr<InsertLoader> loader;
+			/// Read and meshed, their graphics not made yet
+			std::deque<PreparedInsert> prepared;
+			/// Counts anchor moves
+			std::uint64_t epoch = 0;
+			/// A BSP-insert's graphics were made since far cells were last cut
+			bool insertsChanged = false;
 			/// The far cell the viewer was in when they were last updated
 			std::optional<world::ChunkKey> farCentre;
 			int uploads = 0;
@@ -1111,40 +1221,55 @@ namespace gmx::client
 			}
 		}
 
-		std::expected<BspInsertGraphics, std::string> LoadBspInsert(State& state, const std::string& map, const std::filesystem::path& path,
-			std::optional<world::ChunkKey> chunk)
+		PreparedInsert PrepareInsert(const InsertRequest& request, world::TextureOrigins& origins)
 		{
-			double skirt = chunk && state.world ? SkirtDepth(*state.world, world::FarFinest) : 0.0;
-			auto file = path.string();
-			auto loaded = std::make_shared<gmxbsp::Map>();
-			auto& bsp = *loaded;
-			std::string error;
-			if (!gmxbsp::Load(file.c_str(), bsp, &error, {.skipUnwidened = true}))
-				return std::unexpected(error);
-			// its materials and the cubemaps they use
-			engine::MountBspInsertPakfile(map, path);
-			auto additions = world::RegisteredMapAdditions(map);
-			std::shared_ptr<const world::TriangleMesh> triangles;
-			if (additions && !additions->mesh.Empty())
-				triangles = std::shared_ptr<const world::TriangleMesh>(additions, &additions->mesh);
-			auto mesh = world::BuildBspInsertMesh(bsp, {.hdr = HdrType(state) != 0, .splitClusters = false, .mesh = triangles.get(),
-				.textureOrigins = &state.textureOrigins, .meshSkirt = skirt, .meshSkirtGrid = state.world ? state.world->chunkSize : 0.0});
+			PreparedInsert out{request.map, request.path, request.chunk};
+			out.hdr = request.hdr;
+			out.epoch = request.epoch;
+			out.bsp = std::make_shared<gmxbsp::Map>();
+			auto file = request.path.string();
+			if (!gmxbsp::Load(file.c_str(), *out.bsp, &out.error, {.skipUnwidened = true}))
+				return out;
+			out.additions = world::RegisteredMapAdditions(request.map);
+			if (out.additions && !out.additions->mesh.Empty())
+				out.triangles = std::shared_ptr<const world::TriangleMesh>(out.additions, &out.additions->mesh);
+			auto mesh = world::BuildBspInsertMesh(*out.bsp, {.hdr = request.hdr, .splitClusters = false, .mesh = out.triangles.get(),
+				.textureOrigins = &origins, .meshSkirt = request.skirt, .meshSkirtGrid = request.grid});
 			if (!mesh)
-				return std::unexpected(mesh.error());
+			{
+				out.error = mesh.error();
+				return out;
+			}
+			out.mesh = std::move(*mesh);
+			out.lighting = std::make_shared<const world::ModelLighting>(
+				world::ModelLighting::FromMap(*out.bsp, request.hdr, world::OldAmbientLighting(request.path, request.hdr)));
+			out.water = world::WaterOf(*out.bsp);
+			return out;
+		}
+
+		/// A prepared map's graphics: what has to be made on the main thread
+		std::expected<BspInsertGraphics, std::string> FinishInsert(State& state, PreparedInsert& prepared)
+		{
+			const auto& map = prepared.map;
+			if (!prepared.error.empty())
+				return std::unexpected(prepared.error);
+			// its materials and the cubemaps they use
+			engine::MountBspInsertPakfile(map, prepared.path);
+			auto& mesh = *prepared.mesh;
 			int translucent = 0;
-			auto full = Upload(state, *mesh, translucent);
+			auto full = Upload(state, mesh, translucent);
 			if (!full)
 				return std::unexpected(full.error());
 
 			// from far away, the batches drawn opaque up close
 			std::vector<bool> opaque;
-			for (const auto& batch : mesh->batches)
+			for (const auto& batch : mesh.batches)
 			{
 				auto* material = Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(state.materials, FindMaterialSlot)(
 					state.materials, batch.material.c_str(), "World textures", true, nullptr);
 				opaque.push_back(material && !Virtual<bool (*)(void*)>(material, IsTranslucentSlot)(material));
 			}
-			auto farMesh = world::FarMeshOf(*mesh, opaque, DistantMaterial);
+			auto farMesh = world::FarMeshOf(mesh, opaque, DistantMaterial);
 			int unused = 0;
 			auto distant = Upload(state, farMesh, unused);
 			if (!distant)
@@ -1153,34 +1278,33 @@ namespace gmx::client
 				return std::unexpected(distant.error());
 			}
 			Log::Info("insert {}: {} faces in {} meshes ({} translucent), {} lightmap pages of {}x{}, {} meshes from far away", map,
-				mesh->faces, (*full)->batches.size(), translucent, (*full)->pages.size(), mesh->pages.empty() ? 0 : mesh->pages[0].width,
-				mesh->pages.empty() ? 0 : mesh->pages[0].height, (*distant)->batches.size());
-			bool hdr = HdrType(state) != 0;
-			auto lighting = std::make_shared<const world::ModelLighting>(
-				world::ModelLighting::FromMap(bsp, hdr, world::OldAmbientLighting(path, hdr)));
-			bool meshed = triangles != nullptr;
+				mesh.faces, (*full)->batches.size(), translucent, (*full)->pages.size(), mesh.pages.empty() ? 0 : mesh.pages[0].width,
+				mesh.pages.empty() ? 0 : mesh.pages[0].height, (*distant)->batches.size());
+			const auto& bsp = *prepared.bsp;
+			bool meshed = prepared.triangles != nullptr;
 			std::optional<world::Sun> sun;
-			if (auto sky = state.world ? SkyOf(state, *state.world, hdr) : std::nullopt)
+			if (auto sky = state.world ? SkyOf(state, *state.world, prepared.hdr) : std::nullopt)
 				sun = SunOf(*sky);
-			auto props = StaticPropsOf(bsp, additions ? std::span<const world::Prop>(additions->props) : std::span<const world::Prop>(),
-				*lighting, sun);
+			auto props = StaticPropsOf(bsp,
+				prepared.additions ? std::span<const world::Prop>(prepared.additions->props) : std::span<const world::Prop>(), *prepared.lighting, sun);
 			if (!bsp.staticProps.props.empty())
 				Log::Info("insert {}: {} static props of {} models, {} drawn", map, bsp.staticProps.props.size(), bsp.staticProps.names.size(),
 					props ? PropCount(*props) : 0);
-			auto water = world::WaterOf(bsp);
 			std::shared_ptr<const RelitPass> kept;
 			if (auto found = state.keptRelit.find(map); found != state.keptRelit.end())
 			{
 				kept = std::move(found->second);
 				state.keptRelit.erase(found);
 			}
-			auto relight = StartRelight(state, map, std::move(loaded), std::move(*mesh), std::move(opaque), hdr, lighting->SamplePositions(),
-				std::move(triangles), chunk, lighting, props ? LightingPoints(*props) : std::vector<math::Vector3d>{}, std::move(kept));
-			return BspInsertGraphics{std::move(*full), std::move(*distant), std::move(lighting), std::move(relight), nullptr, meshed,
-				std::move(props), std::move(water)};
+			auto relight = StartRelight(state, map, prepared.bsp, std::move(mesh), std::move(opaque), prepared.hdr,
+				prepared.lighting->SamplePositions(), prepared.triangles, prepared.chunk, prepared.lighting,
+				props ? LightingPoints(*props) : std::vector<math::Vector3d>{}, std::move(kept));
+			return BspInsertGraphics{std::move(*full), std::move(*distant), prepared.lighting, std::move(relight), nullptr, meshed,
+				std::move(props), std::move(prepared.water)};
 		}
 
-		/// The map's graphics, loaded the first time: null if it can't be
+		/// The map's graphics, null until they're made: it's read on a worker thread first, then made a few maps a frame
+		/// (FinishInserts). Null too if it can't be
 		/// chunk is the generated chunk it is: lit among its neighbours, and skirted where it meets coarser cells
 		const BspInsertGraphics* BspInsertOf(State& state, const std::string& map, const std::function<std::expected<std::filesystem::path, std::string>()>& path,
 			std::optional<world::ChunkKey> chunk = {})
@@ -1189,16 +1313,54 @@ namespace gmx::client
 				return nullptr;
 			if (auto known = state.maps.find(map); known != state.maps.end())
 				return &known->second;
+			if (!state.loader)
+				state.loader = std::make_unique<InsertLoader>(state.textureOrigins);
+			if (state.loader->Asked(map) || std::ranges::any_of(state.prepared, [&](const PreparedInsert& ready) { return ready.map == map; }))
+				return nullptr;
 			auto file = path();
-			auto loaded = file ? LoadBspInsert(state, map, *file, chunk) : std::unexpected(file.error());
-			if (!loaded)
+			if (!file)
 			{
-				Log::Warning("insert {}: not drawn: {}", map, loaded.error());
+				Log::Warning("insert {}: not drawn: {}", map, file.error());
 				state.failed.insert(map);
 				return nullptr;
 			}
-			++state.lightingVersion;
-			return &state.maps.emplace(map, std::move(*loaded)).first->second;
+			double skirt = chunk && state.world ? SkirtDepth(*state.world, world::FarFinest) : 0.0;
+			state.loader->Ask({map, *file, chunk, HdrType(state) != 0, skirt, state.world ? state.world->chunkSize : 0.0, state.epoch});
+			return nullptr;
+		}
+
+		/// Makes the graphics of maps the loader has read, for up to a few milliseconds: the first lightmap page waits for
+		/// the render thread, the rest are quick
+		void FinishInserts(State& state)
+		{
+			if (state.loader)
+			{
+				for (auto& ready : state.loader->Take())
+					state.prepared.push_back(std::move(ready));
+			}
+			auto start = std::chrono::steady_clock::now();
+			while (!state.prepared.empty() && MillisecondsSince(start) < InsertMilliseconds)
+			{
+				auto prepared = std::move(state.prepared.front());
+				state.prepared.pop_front();
+				// meshed before the anchor moved: asked for again
+				if (prepared.epoch != state.epoch || state.maps.contains(prepared.map))
+				{
+					state.closeBy = {};
+					continue;
+				}
+				auto finished = FinishInsert(state, prepared);
+				if (!finished)
+				{
+					Log::Warning("insert {}: not drawn: {}", prepared.map, finished.error());
+					state.failed.insert(prepared.map);
+					continue;
+				}
+				++state.lightingVersion;
+				state.maps.emplace(prepared.map, std::move(*finished));
+				state.closeBy = {};
+				state.insertsChanged = true;
+			}
 		}
 
 		/// Faces and triangles drawn from origin, lit by the world's sky
@@ -1603,13 +1765,14 @@ namespace gmx::client
 			cell.anchorMoved = false;
 		}
 
-		/// The loaded chunks that cut each far cell
-		std::map<world::FarKey, std::vector<world::ChunkKey>> FarCuts(const world::ChunkSnapshot& snapshot, int coarsest)
+		/// The loaded chunks that cut each far cell: those with their graphics made, so none leaves a hole while it loads
+		std::map<world::FarKey, std::vector<world::ChunkKey>> FarCuts(const State& state, const world::ChunkSnapshot& snapshot, int coarsest)
 		{
 			std::map<world::FarKey, std::vector<world::ChunkKey>> cuts;
 			for (const auto& [chunkKey, chunk] : snapshot.chunks)
 			{
-				if (!chunk->generated)
+				const auto* piece = chunk->generated ? dynamic_cast<const engine::BspInsertPiece*>(chunk->generated.get()) : nullptr;
+				if (!piece || !state.maps.contains(piece->Collision().Map()))
 					continue;
 				for (int detail = world::FarFinest; detail <= coarsest; ++detail)
 					cuts[{detail, CellOf(chunkKey, detail)}].push_back(chunkKey);
@@ -1708,7 +1871,7 @@ namespace gmx::client
 				if (MillisecondsSince(start) > FarBuildMilliseconds)
 					break;
 				if (!cuts)
-					cuts = FarCuts(snapshot, coarsest);
+					cuts = FarCuts(state, snapshot, coarsest);
 				std::vector<world::ChunkKey> cutBy;
 				if (auto cut = cuts->find(key); cut != cuts->end())
 					cutBy = cut->second;
@@ -1772,6 +1935,8 @@ namespace gmx::client
 				ReleaseChunks(state);
 				state.farMaker.reset();
 				state.chunkCache = world ? std::make_shared<world::ChunkCache>(world, ChunksKept) : nullptr;
+				state.loader.reset();
+				state.prepared.clear();
 				state.world = world;
 				state.skyChangesSeen = state.skyChanges;
 			}
@@ -1788,6 +1953,7 @@ namespace gmx::client
 					state.closeBy = {};
 					state.textureOrigins.Clear();
 					state.keptRelit.clear();
+					++state.epoch;
 					for (auto it = state.maps.begin(); it != state.maps.end();)
 					{
 						if (!it->second.meshed)
@@ -1808,6 +1974,7 @@ namespace gmx::client
 
 			for (auto& [map, graphics] : state.maps)
 				TakeRelit(state, graphics);
+			FinishInserts(state);
 
 			// BSP-inserts up close: the loaded chunks'
 			auto chunks = engine::LoadedChunks();
@@ -1860,7 +2027,8 @@ namespace gmx::client
 					state.farCentre = farCentre;
 				}
 				WantFar(state);
-				UpdateFar(state, *chunks, chunks != state.snapshot, viewer);
+				UpdateFar(state, *chunks, chunks != state.snapshot || state.insertsChanged, viewer);
+				state.insertsChanged = false;
 				state.snapshot = chunks;
 				for (const auto& key : state.farDrawn)
 				{

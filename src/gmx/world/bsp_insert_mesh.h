@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <expected>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -118,13 +119,19 @@ namespace gmx::world
 
 	/// What's taken off meshes' texture coordinates where they're drawn, by material: the same for every mesh drawn with
 	/// it, so meshes meet without a seam whatever its layers repeat at. The first coordinates drawn set it
+	/// Any thread
 	class TextureOrigins
 	{
 	public:
 		std::array<double, 2> Of(const std::string& material, const double (&first)[2]);
-		void Clear() { origins_.clear(); }
+		void Clear()
+		{
+			std::scoped_lock lock(mutex_);
+			origins_.clear();
+		}
 
 	private:
+		std::mutex mutex_;
 		std::map<std::string, std::array<double, 2>, std::less<>> origins_;
 	};
 
