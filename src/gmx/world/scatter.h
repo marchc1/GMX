@@ -12,8 +12,8 @@ namespace gmx::world
 	/// somewhere in each square of a grid set by the density. Only on triangles no steeper than its slope and drawn with its
 	/// materials, where a four-way blend's texture has at least its share when it asks for one, none under other layers'
 	/// clear stamps and none within clearance of the meshes of the layers it avoids. The same props in a chunk on every
-	/// machine. Up to its far detail, a coarser detail keeps a quarter of the next finer one's places, on its own ground,
-	/// never fading
+	/// machine. Up to its far detail, every other coarser detail keeps a quarter of the finer one's places (detail 1 a
+	/// quarter of 0's, 2 the same as 1, 3 a quarter of 2's), on its own ground, never fading
 	class ScatterGenerator final : public Generator
 	{
 	public:

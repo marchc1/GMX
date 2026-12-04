@@ -235,11 +235,12 @@ namespace gmx::world
 		}
 		const auto& box = request.bounds;
 		// a place a square this big, somewhere in it, with its own turn, size and model. A coarser detail keeps one place a
-		// block of 2^detail squares, one the next finer detail keeps too
+		// block of 2^levels squares each way, one the next finer detail keeps too: half as many places every detail
 		double spacing = 1000.0 / std::sqrt(settings_.density);
-		double blockSize = std::ldexp(spacing, detail);
+		int levels = (detail + 1) / 2;
+		double blockSize = std::ldexp(spacing, levels);
 		auto chosen = [&](std::int64_t i, std::int64_t j) {
-			for (int level = detail; level > 0; --level)
+			for (int level = levels; level > 0; --level)
 			{
 				auto pick = Mix(Mix(settings_.seed, std::bit_cast<std::uint64_t>(i)), Mix(std::bit_cast<std::uint64_t>(j), static_cast<std::uint64_t>(level))) & 3;
 				i = i * 2 + static_cast<std::int64_t>(pick & 1);

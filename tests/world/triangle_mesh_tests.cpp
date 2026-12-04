@@ -981,7 +981,9 @@ TEST(Scatter, FarDetailsKeepSomeOfTheNearPlaces)
 	{
 		const auto& finer = byDetail[static_cast<std::size_t>(detail - 1)];
 		const auto& coarser = byDetail[static_cast<std::size_t>(detail)];
-		EXPECT_NEAR(static_cast<double>(coarser.size()), finer.size() / 4.0, finer.size() / 16.0) << detail;
+		// a quarter at odd details, the same at even ones
+		double kept = detail % 2 == 1 ? 0.25 : 1.0;
+		EXPECT_NEAR(static_cast<double>(coarser.size()), finer.size() * kept, finer.size() / 16.0) << detail;
 		for (const auto& prop : coarser)
 		{
 			EXPECT_TRUE(std::ranges::any_of(finer, [&](const Prop& near) { return same(prop, near); })) << detail;

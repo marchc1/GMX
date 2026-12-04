@@ -177,6 +177,8 @@ namespace gmx::client
 		struct Graphics
 		{
 			std::vector<void*> pages;
+			/// Width and height of each page
+			std::vector<std::pair<int, int>> pageSizes;
 			std::vector<Batch> batches;
 		};
 
@@ -370,8 +372,10 @@ namespace gmx::client
 			return std::ldexp(world.chunkSize, detail) / 8.0;
 		}
 
-		/// Chunk faces take their texture coordinates from the corner of the cell this big the viewer is in
-		constexpr double AnchorSize = 262144.0;
+		/// Chunk faces take their texture coordinates from the corner of the cell this big the viewer is in. Moving it makes
+		/// every BSP-insert drawn again at once, so it's as big as float texture coordinates stay sharp in: a 4 texel a unit
+		/// texture is within a tenth of a texel across it
+		constexpr double AnchorSize = 2097152.0;
 
 		/// A coarse chunk out past the loaded ones, with the loaded chunks' columns cut out of its faces and mesh
 		struct FarCell
@@ -423,6 +427,10 @@ namespace gmx::client
 			long long placements = 0;
 			double drawMs = 0.0;
 			double updateMs = 0.0;
+			/// The longest frame, and update, since the last log
+			double worstFrameMs = 0.0;
+			double worstUpdateMs = 0.0;
+			std::optional<std::chrono::steady_clock::time_point> lastFrame;
 			int wants = 0;
 			double wantMs = 0.0;
 		};
@@ -431,8 +439,9 @@ namespace gmx::client
 		/// BSP-inserts load as usual but aren't drawn
 		constexpr std::string_view HiddenOption = "-gmx_no_island_draw";
 		constexpr double StatsSeconds = 5.0;
-		/// How long a frame spends making far cells' graphics
-		constexpr double FarBuildMilliseconds = 4.0;
+		/// How long a frame spends making far cells' graphics. The first lightmap page made in a frame waits for the render
+		/// thread, about 5 ms, and the rest take half a millisecond, so a frame makes several
+		constexpr double FarBuildMilliseconds = 8.0;
 		/// Generated chunks kept for lighting neighbours
 		constexpr std::size_t ChunksKept = 256;
 		/// The far pass's near plane is never nearer
@@ -991,7 +1000,9 @@ namespace gmx::client
 			return job;
 		}
 
-		std::expected<std::shared_ptr<Graphics>, std::string> Upload(State& state, const world::BspInsertMesh& mesh, int& translucent);
+		/// reuse's pages are taken instead of new ones when they're the same sizes: making a page stalls the frame
+		std::expected<std::shared_ptr<Graphics>, std::string> Upload(State& state, const world::BspInsertMesh& mesh, int& translucent,
+			const Graphics* reuse = nullptr);
 
 		/// Swaps in a map's pages, model lighting and far mesh from its latest finished relight pass
 		void TakeRelit(State& state, BspInsertGraphics& graphics)
@@ -1033,15 +1044,26 @@ namespace gmx::client
 		}
 
 		/// A mesh's pages and batches made through the material system
-		std::expected<std::shared_ptr<Graphics>, std::string> Upload(State& state, const world::BspInsertMesh& mesh, int& translucent)
+		std::expected<std::shared_ptr<Graphics>, std::string> Upload(State& state, const world::BspInsertMesh& mesh, int& translucent,
+			const Graphics* reuse)
 		{
 			int hdrType = HdrType(state);
 			auto graphics = std::make_shared<Graphics>();
 			RenderContext context(state.materials);
 			if (!context)
 				return std::unexpected("no render context");
+			bool reusable = reuse && reuse->pages.size() == mesh.pages.size();
+			for (std::size_t i = 0; reusable && i < mesh.pages.size(); ++i)
+				reusable = reuse->pageSizes[i] == std::pair{mesh.pages[i].width, mesh.pages[i].height};
 			for (std::size_t i = 0; i < mesh.pages.size(); ++i)
 			{
+				graphics->pageSizes.emplace_back(mesh.pages[i].width, mesh.pages[i].height);
+				if (reusable)
+				{
+					Virtual<void (*)(void*)>(reuse->pages[i], TextureAddRefSlot)(reuse->pages[i]);
+					graphics->pages.push_back(reuse->pages[i]);
+					continue;
+				}
 				auto* texture = MakePage(state, mesh.pages[i], hdrType);
 				if (!texture)
 				{
@@ -1181,8 +1203,9 @@ namespace gmx::client
 
 		/// Faces and triangles drawn from origin, lit by the world's sky
 		/// water names the materials of water's surfaces among them
+		/// reuse as Upload takes it
 		std::shared_ptr<Graphics> UploadFaces(State& state, std::span<const world::BrushFace> faces, const world::TriangleMesh& triangles,
-			const math::Vector3d& origin, const std::set<std::string, std::less<>>& water = {})
+			const math::Vector3d& origin, const std::set<std::string, std::less<>>& water = {}, const Graphics* reuse = nullptr)
 		{
 			if (faces.empty() && triangles.Empty())
 				return nullptr;
@@ -1192,7 +1215,7 @@ namespace gmx::client
 			for (auto& batch : mesh.batches)
 				batch.water = water.contains(batch.material);
 			int translucent = 0;
-			auto graphics = Upload(state, mesh, translucent);
+			auto graphics = Upload(state, mesh, translucent, reuse);
 			if (!graphics)
 			{
 				Log::Warning("chunk faces not drawn: {}", graphics.error());
@@ -1504,8 +1527,9 @@ namespace gmx::client
 		void BuildFarCell(State& state, const world::FarKey& key, FarCell& cell, std::vector<world::ChunkKey> cutBy, const math::Vector3d& viewer)
 		{
 			const auto& world = *state.world;
-			if (cell.graphics)
-				Release(state, *cell.graphics);
+			// moved or re-anchored, not cut differently: its faces are the same, so its lightmap page is kept
+			auto old = std::move(cell.graphics);
+			bool sameFaces = old && cell.built && cutBy == cell.cutBy;
 			cell.cutBy = std::move(cutBy);
 			std::vector<world::BrushFace> faces;
 			for (const auto& face : world::FacesOf(cell.brushes))
@@ -1568,7 +1592,10 @@ namespace gmx::client
 						water.insert(side.material);
 				}
 			}
-			cell.graphics = UploadFaces(state, faces, world::WithSkirts(kept, SkirtDepth(world, key.detail), world.chunkSize), cell.bounds.min, water);
+			cell.graphics = UploadFaces(state, faces, world::WithSkirts(kept, SkirtDepth(world, key.detail), world.chunkSize), cell.bounds.min, water,
+				sameFaces ? old.get() : nullptr);
+			if (old)
+				Release(state, *old);
 			if (!cell.staticProps && !cell.props.empty())
 				cell.staticProps = FarProps(state, cell);
 			cell.built = true;
@@ -1917,13 +1944,14 @@ namespace gmx::client
 			if (elapsed < StatsSeconds * 1000.0)
 				return;
 			double frames = stats.frames;
-			Log::Info("insert stats: {:.2f} ms a frame ({:.0f} FPS), {:.1f} passes, {:.0f} draws, {:.0f} binds, {:.1f} cities in view a "
-				"pass, draw {:.2f} ms, update {:.2f} ms; far cells {} wanted, {} made, {} drawn, picked {} times taking {:.1f} ms", elapsed / frames,
-				frames * 1000.0 / elapsed, stats.passes / frames, static_cast<double>(stats.draws) / frames,
-				static_cast<double>(stats.binds) / frames, stats.passes > 0 ? static_cast<double>(stats.placements) / stats.passes : 0.0,
-				stats.drawMs / frames, stats.updateMs / frames, state.farWanted.size(), state.farCells.size(), state.farDrawn.size(), stats.wants,
+			Log::Info("insert stats: {:.2f} ms a frame ({:.0f} FPS), worst {:.1f} ms, {:.1f} passes, {:.0f} draws, {:.0f} binds, {:.1f} cities "
+				"in view a pass, draw {:.2f} ms, update {:.2f} ms, worst {:.1f} ms; far cells {} wanted, {} made, {} drawn, picked {} times "
+				"taking {:.1f} ms", elapsed / frames, frames * 1000.0 / elapsed, stats.worstFrameMs, stats.passes / frames,
+				static_cast<double>(stats.draws) / frames, static_cast<double>(stats.binds) / frames,
+				stats.passes > 0 ? static_cast<double>(stats.placements) / stats.passes : 0.0, stats.drawMs / frames, stats.updateMs / frames,
+				stats.worstUpdateMs, state.farWanted.size(), state.farCells.size(), state.farDrawn.size(), stats.wants,
 				stats.wants > 0 ? stats.wantMs / stats.wants : 0.0);
-			stats = Stats{.on = true};
+			stats = Stats{.on = true, .lastFrame = stats.lastFrame};
 		}
 	}
 
@@ -2032,7 +2060,14 @@ namespace gmx::client
 		UpdateBspInserts(state, viewer);
 		if (!state.stats.on)
 			return;
-		state.stats.updateMs += MillisecondsSince(start);
-		LogStats(state, state.stats);
+		double update = MillisecondsSince(start);
+		auto& stats = state.stats;
+		stats.updateMs += update;
+		stats.worstUpdateMs = std::max(stats.worstUpdateMs, update);
+		auto now = std::chrono::steady_clock::now();
+		if (stats.lastFrame)
+			stats.worstFrameMs = std::max(stats.worstFrameMs, std::chrono::duration<double, std::milli>(now - *stats.lastFrame).count());
+		stats.lastFrame = now;
+		LogStats(state, stats);
 	}
 }
