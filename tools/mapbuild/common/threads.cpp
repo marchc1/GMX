@@ -19,9 +19,6 @@
 #include "threads.h"
 #include "pacifier.h"
 
-#define	MAX_THREADS	16
-
-
 class CRunThreadsData
 {
 public:
@@ -30,17 +27,18 @@ public:
 	RunThreadsFn m_Fn;
 };
 
-CRunThreadsData g_RunThreadsData[MAX_THREADS];
+CRunThreadsData g_RunThreadsData[MAX_TOOL_THREADS];
 
 
-int		dispatch;
+volatile LONG	dispatch;
 int		workcount;
 qboolean		pacifier;
 
 qboolean	threaded;
 bool g_bLowPriorityThreads = false;
 
-HANDLE g_ThreadHandles[MAX_THREADS];
+HANDLE g_ThreadHandles[MAX_TOOL_THREADS];
+static volatile LONG g_PacifierBusy;
 
 
 
@@ -52,21 +50,16 @@ GetThreadWork
 */
 int	GetThreadWork (void)
 {
-	int	r;
-
-	ThreadLock ();
-
-	if (dispatch == workcount)
-	{
-		ThreadUnlock ();
+	int	r = InterlockedIncrement( &dispatch ) - 1;
+	if (r >= workcount)
 		return -1;
+
+	// whoever gets the flag draws, the rest carry on
+	if ( InterlockedCompareExchange( &g_PacifierBusy, 1, 0 ) == 0 )
+	{
+		UpdatePacifier( (float)r / workcount );
+		InterlockedExchange( &g_PacifierBusy, 0 );
 	}
-
-	UpdatePacifier( (float)dispatch / workcount );
-
-	r = dispatch;
-	dispatch++;
-	ThreadUnlock ();
 
 	return r;
 }
@@ -136,8 +129,10 @@ void ThreadSetDefault (void)
 	{
 		GetSystemInfo (&info);
 		numthreads = info.dwNumberOfProcessors;
-		if (numthreads < 1 || numthreads > 32)
+		if (numthreads < 1)
 			numthreads = 1;
+		if (numthreads > MAX_TOOL_THREADS)
+			numthreads = MAX_TOOL_THREADS;
 	}
 
 	Msg ("%i threads\n", numthreads);
