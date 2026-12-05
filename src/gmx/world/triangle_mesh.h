@@ -28,6 +28,8 @@ namespace gmx::world
 		std::array<std::uint8_t, 4> blend{255, 0, 0, 0};
 		/// How far its height moves to be on the next coarser detail's ground, in far cells. Not in the mesh lump
 		double morph = 0.0;
+		/// How much of the sun gets past the ground around it, in far cells. Not in the mesh lump
+		float sun = 1.0f;
 	};
 
 	struct MeshTriangle

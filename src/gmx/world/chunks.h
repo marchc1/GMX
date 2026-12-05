@@ -38,6 +38,10 @@ namespace gmx::world
 	/// Sets each mesh vertex's morph in a chunk generated at detail: to the next coarser detail's ground
 	void SetMorphs(const World& world, GeneratedChunk& chunk);
 
+	/// Sets each mesh vertex's sun: how much of it gets past the ground toward it, the light going travel, softened over a
+	/// few degrees. Ground further than the far range doesn't count
+	void SetSunReach(const World& world, GeneratedChunk& chunk, const math::Vector3d& travel);
+
 	/// Empty only if no layer could have anything there, Full if any layer is solid all through
 	Occupancy OccupancyOf(const World& world, const partition::Bounds& region);
 

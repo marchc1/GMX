@@ -1962,8 +1962,10 @@ namespace gmx::client
 			if (!state.farMaker)
 			{
 				auto threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency() / 4));
+				auto sky = SkyOf(state, *state.world, HdrType(state) != 0);
 				state.farMaker = std::make_unique<world::FarCellMaker>(state.world, threads,
-					[] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); });
+					[] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); },
+					sky ? std::optional(sky->direction) : std::nullopt);
 			}
 			state.farMaker->Pick(viewer, state.world->farRange);
 		}

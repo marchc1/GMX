@@ -104,7 +104,16 @@ namespace gmx::world
 		{
 			const auto& triangle = triangles->triangles[t];
 			auto normal = TriangleNormal(*triangles, triangle);
-			auto light = sky ? OpenGroundLight(*sky, normal) : math::Vector3d{1.0, 1.0, 1.0};
+			auto light = math::Vector3d{1.0, 1.0, 1.0};
+			if (sky)
+			{
+				// the sun as far as the ground around lets it through
+				double reach = 0.0;
+				for (auto corner : triangle.vertices)
+					reach += triangles->vertices[corner].sun / 3.0;
+				double facing = std::max(0.0, -math::Dot(normal, sky->direction));
+				light = (sky->sun * (facing * reach) + sky->ambient) * (1.0 / 255.0);
+			}
 			auto texel = faces.size() + t;
 			auto column = static_cast<int>(texel % static_cast<std::size_t>(page.width));
 			auto row = static_cast<int>(texel / static_cast<std::size_t>(page.width));

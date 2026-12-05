@@ -1,3 +1,4 @@
+#include "gmx/world/chunks.h"
 #include "gmx/world/flat_ground.h"
 #include "gmx/world/keyvalue_text.h"
 #include "gmx/world/sky_light.h"
@@ -185,4 +186,55 @@ TEST(SkyLight, SunSpreadIsItsSine)
 	auto sky = SkyLightOf(entities, false);
 	ASSERT_TRUE(sky);
 	EXPECT_NEAR(sky->sunSpread, 0.5, 1e-9);
+}
+
+namespace
+{
+	/// Flat at 0 with a wall 2000 high from x 1000 to 1200
+	class RidgeGenerator final : public Generator
+	{
+	public:
+		Occupancy OccupancyIn(const partition::Bounds&) const override { return Occupancy::Maybe; }
+		std::optional<double> GroundAt(double x, double) const override { return x >= 1000.0 && x <= 1200.0 ? 2000.0 : 0.0; }
+		void Generate(const ChunkRequest&, std::span<const Stamp>, const LayerReads&, ChunkContent&) const override {}
+	};
+
+	GeneratedChunk ChunkWithVertices(std::initializer_list<math::Vector3d> points)
+	{
+		GeneratedChunk chunk;
+		auto& layer = chunk.layers.emplace_back();
+		for (const auto& point : points)
+		{
+			MeshVertex vertex;
+			vertex.position = point;
+			layer.mesh.vertices.push_back(vertex);
+		}
+		return chunk;
+	}
+}
+
+TEST(World, SunReachStopsBehindARidge)
+{
+	World world;
+	world.chunkSize = 1024.0;
+	world.farRange = 65536.0;
+	world.layers.push_back({"ridge", {}, std::make_unique<RidgeGenerator>()});
+	// the sun low in +x: the ridge is in its way from 0, not from 2000
+	auto chunk = ChunkWithVertices({{0.0, 0.0, 0.0}, {2000.0, 0.0, 0.0}, {-50000.0, 0.0, 0.0}});
+	math::Vector3d travel = math::Normalized(math::Vector3d{-1.0, 0.0, -0.3});
+	SetSunReach(world, chunk, travel);
+	const auto& vertices = chunk.layers[0].mesh.vertices;
+	EXPECT_FLOAT_EQ(vertices[0].sun, 0.0f);
+	EXPECT_FLOAT_EQ(vertices[1].sun, 1.0f);
+	// far enough away the ridge is under the sun again
+	EXPECT_FLOAT_EQ(vertices[2].sun, 1.0f);
+}
+
+TEST(World, SunReachOverheadIsWhole)
+{
+	World world;
+	world.layers.push_back({"ridge", {}, std::make_unique<RidgeGenerator>()});
+	auto chunk = ChunkWithVertices({{0.0, 0.0, 0.0}});
+	SetSunReach(world, chunk, {0.0, 0.0, -1.0});
+	EXPECT_FLOAT_EQ(chunk.layers[0].mesh.vertices[0].sun, 1.0f);
 }

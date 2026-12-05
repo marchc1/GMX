@@ -63,8 +63,10 @@ namespace gmx::world
 	class FarCellMaker
 	{
 	public:
-		/// onWorker runs first on each thread
-		FarCellMaker(std::shared_ptr<const World> world, int threads, std::function<void()> onWorker = {});
+		/// onWorker runs first on each thread. With a sun, the way its light goes, its reach is set on the cells' ground
+		/// (SetSunReach)
+		FarCellMaker(std::shared_ptr<const World> world, int threads, std::function<void()> onWorker = {},
+			std::optional<math::Vector3d> sun = std::nullopt);
 		~FarCellMaker();
 
 		FarCellMaker(const FarCellMaker&) = delete;
@@ -86,6 +88,7 @@ namespace gmx::world
 		void Work();
 
 		std::shared_ptr<const World> world_;
+		std::optional<math::Vector3d> sun_;
 		std::mutex mutex_;
 		std::condition_variable wake_;
 		bool stop_ = false;

@@ -127,8 +127,9 @@ namespace gmx::world
 		return drawn;
 	}
 
-	FarCellMaker::FarCellMaker(std::shared_ptr<const World> world, int threads, std::function<void()> onWorker)
-		: world_(std::move(world)), onWorker_(std::move(onWorker))
+	FarCellMaker::FarCellMaker(std::shared_ptr<const World> world, int threads, std::function<void()> onWorker,
+		std::optional<math::Vector3d> sun)
+		: world_(std::move(world)), sun_(sun), onWorker_(std::move(onWorker))
 	{
 		for (int i = 0; i < std::max(threads, 1); ++i)
 			threads_.emplace_back([this] { Work(); });
@@ -204,6 +205,8 @@ namespace gmx::world
 			}
 			auto chunk = GenerateChunk(*world_, key.key, key.detail);
 			SetMorphs(*world_, chunk);
+			if (sun_)
+				SetSunReach(*world_, chunk, *sun_);
 			std::lock_guard lock(mutex_);
 			made_.emplace_back(key, std::move(chunk));
 		}

@@ -218,6 +218,38 @@ namespace gmx::world
 		}
 	}
 
+	void SetSunReach(const World& world, GeneratedChunk& chunk, const math::Vector3d& travel)
+	{
+		auto toSun = math::Normalized(travel) * -1.0;
+		double across = std::sqrt(toSun.x * toSun.x + toSun.y * toSun.y);
+		// overhead nothing's in the way
+		if (across < 1e-3)
+			return;
+		double sunSlope = toSun.z / across;
+		double dx = toSun.x / across;
+		double dy = toSun.y / across;
+		// the ground's samples, further apart the further out: from a sixteenth of a chunk at this detail
+		int detail = chunk.request.detail;
+		double first = world.chunkSize / 16.0 * static_cast<double>(1 << detail);
+		constexpr double Growth = 1.6;
+		// the sun's edge, as a slope either side of where the ground meets it
+		constexpr double Softness = 0.05;
+		for (auto& layer : chunk.layers)
+		{
+			for (auto& vertex : layer.mesh.vertices)
+			{
+				const auto& p = vertex.position;
+				double highest = -1e300;
+				for (double reach = first; reach <= world.farRange; reach *= Growth)
+				{
+					if (auto height = SurfaceAt(world, p.x + dx * reach, p.y + dy * reach, detail))
+						highest = std::max(highest, (*height - p.z) / reach);
+				}
+				vertex.sun = static_cast<float>(std::clamp((sunSlope - highest) / Softness + 0.5, 0.0, 1.0));
+			}
+		}
+	}
+
 	Occupancy OccupancyOf(const World& world, const partition::Bounds& region)
 	{
 		auto occupancy = Occupancy::Empty;

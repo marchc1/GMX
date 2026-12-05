@@ -10,7 +10,8 @@
 // Generated faces as a mesh the BSP-insert renderer draws: a batch per material, positions relative to an origin, and a
 // small lightmap page with a texel per face, each lit the way vrad lights a surface that sees all of the sun and sky.
 // Texture coordinates are taken down by whole TextureOrigins::Period texels so they stay small. Generated triangles are
-// drawn the same way, a texel each, with the texture coordinates they come with less their material's texture origin
+// drawn the same way, a texel each, with the texture coordinates they come with less their material's texture origin,
+// their sun cut by their vertices' sun reach
 
 namespace gmx::world
 {
