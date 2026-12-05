@@ -2,6 +2,7 @@
 
 #include "gmx/client/game_files.h"
 #include "gmx/client/render_space.h"
+#include "gmx/client/shadow_direction.h"
 #include "gmx/client/static_props.h"
 #include "gmx/client/sun_shadow_pass.h"
 #include "gmx/client/sun_shadows.h"
@@ -685,6 +686,8 @@ namespace gmx::client
 			bool sunDue = false;
 			/// SunApartParameter as last set while drawing, -1 for not yet
 			int sunParameter = -1;
+			/// The way models' shadows were last set to fall: the world's sun's, the engine's default off a world
+			std::optional<math::Vector3d> shadowDirection;
 		};
 
 		State& Current()
@@ -2117,6 +2120,11 @@ namespace gmx::client
 			if (state.sunApart && state.world)
 				state.sun.Prepare(state.materials);
 			state.sunDue = true;
+			// models' shadows fall with the sun
+			auto sky = state.world ? WorldSky() : std::nullopt;
+			math::Vector3d shadows = sky ? sky->direction : math::Vector3d{0.0, 0.0, -1.0};
+			if (shadows != state.shadowDirection && SetShadowDirection(shadows))
+				state.shadowDirection = shadows;
 
 			for (auto& [map, graphics] : state.maps)
 				TakeRelit(state, graphics);

@@ -2,8 +2,10 @@
 #include "gmx_sun.h"
 #include "gmx/client/sun_shadows.h"
 
+// Two binds: the shader API skips one it thinks is bound already, which the device may not have
 static void ReleaseSunAtlas( void *pApi )
 {
+	static_cast<IShaderDynamicAPI *>( pApi )->BindStandardTexture( SHADER_SAMPLER15, TEXTURE_BLACK );
 	static_cast<IShaderDynamicAPI *>( pApi )->BindStandardTexture( SHADER_SAMPLER15, TEXTURE_WHITE );
 }
 

@@ -7,6 +7,7 @@
 #include "gmx/client/far_plane_patch.h"
 #include "gmx/client/frame_step_shift.h"
 #include "gmx/client/model_lighting_patch.h"
+#include "gmx/client/shadow_direction.h"
 #include "gmx/client/showpos_patch.h"
 #include "gmx/engine/client_view_patch.h"
 #include "gmx/engine/handshake_patch.h"
@@ -75,6 +76,7 @@ namespace gmx
 			registry.Add(std::make_unique<client::BoneSetupPatch>());
 			registry.Add(std::make_unique<client::ShowPosPatch>());
 			registry.Add(std::make_unique<client::FarPlanePatch>());
+			registry.Add(std::make_unique<client::ShadowDirectionPatch>());
 			registry.Add(std::make_unique<client::ClientLuaPatch>());
 			registry.Add(std::make_unique<lua::UserdataPatch>());
 			registry.Add(std::make_unique<lua::LuaCallsPatch>());
