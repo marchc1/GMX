@@ -174,6 +174,31 @@ TEST(Relight, OpenFaceSeesAllOfTheSunAndSky)
 	EXPECT_NEAR(Texel(lit->pages, *mesh, 0, 0).x, 1.0f, 1e-3);
 }
 
+TEST(Relight, KeptSunStaysInThePages)
+{
+	auto map = OneFace();
+	auto mesh = BuildBspInsertMesh(map);
+	ASSERT_TRUE(mesh) << mesh.error();
+	BspInsertRelighter relighter(map, *mesh, false);
+	std::atomic<bool> stop{false};
+	SkyLight sun;
+	sun.direction = {0.0, 0.0, -1.0};
+	sun.sun = {255.0, 127.5, 0.0};
+	auto apart = FineRelight;
+	apart.sun = false;
+
+	auto lit = relighter.Light(sun, apart, 2, stop);
+	ASSERT_TRUE(lit);
+	EXPECT_NEAR(Texel(lit->pages, *mesh, 4, 4).x, 0.0f, 1e-4);
+	EXPECT_NEAR(Texel(lit->sun, *mesh, 4, 4).x, 1.0f, 1e-4);
+
+	relighter.KeepSun([](std::string_view material) { return material == "dev/blend"; });
+	lit = relighter.Light(sun, apart, 2, stop);
+	ASSERT_TRUE(lit);
+	EXPECT_NEAR(Texel(lit->pages, *mesh, 4, 4).x, 1.0f, 1e-4);
+	EXPECT_NEAR(Texel(lit->sun, *mesh, 4, 4).x, 0.0f, 1e-4);
+}
+
 TEST(Relight, LuxelsAreWhereTheLightmapVectorsPutThem)
 {
 	auto map = OneFace();

@@ -2,6 +2,7 @@
 
 #include "gmx/client/game_files.h"
 #include "gmx/client/render_space.h"
+#include "gmx/client/shader_dll_patch.h"
 #include "gmx/client/shadow_direction.h"
 #include "gmx/client/static_props.h"
 #include "gmx/client/sun_shadow_pass.h"
@@ -32,6 +33,7 @@
 #include <array>
 #include <iterator>
 #include <bit>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -100,6 +102,7 @@ namespace gmx::client
 		constexpr int AlphaModulateSlot = 27;
 		constexpr int ColorModulateSlot = 28;
 		constexpr int VertexFormatSlot = 20;
+		constexpr int ShaderNameSlot = 49;
 		// ITexture
 		constexpr int TextureAddRefSlot = 10;
 		constexpr int TextureReleaseSlot = 11;
@@ -1058,14 +1061,33 @@ namespace gmx::client
 			return cache;
 		}
 
+		/// Materials by lower case name
+		using SunKeptMaterials = std::set<std::string, std::less<>>;
+
+		/// Whether the material's shader draws the sun over its lightmap: GMX's LightmappedGeneric and the shaders made on it
+		bool DrawsSun(void* material)
+		{
+			const char* shader = Virtual<const char* (*)(void*)>(material, ShaderNameSlot)(material);
+			if (!shader)
+				return false;
+			std::string_view name(shader);
+			auto is = [&](std::string_view other) {
+				return std::ranges::equal(name, other, [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) ==
+					std::tolower(static_cast<unsigned char>(b)); });
+			};
+			return is("LightmappedGeneric") || is("WorldVertexTransition");
+		}
+
 		/// Starts lighting the map again under the world's sky. Even under its own sky: its bake may lack the bounced light
 		/// the relighter adds, and its edges looked out at walls the world doesn't have
 		/// A generated chunk's is lit among what the chunks around it make
 		/// The props at propPoints are lit from lighting with its samples relit, their lights traced through the map
+		/// sunKept's materials keep the sun in their lightmaps
 		std::shared_ptr<RelightJob> StartRelight(const State& state, const std::string& map, std::shared_ptr<gmxbsp::Map> bsp,
 			world::BspInsertMesh mesh, std::vector<bool> opaque, bool hdr, std::vector<math::Vector3d> probes,
 			std::shared_ptr<const world::TriangleMesh> triangles, std::optional<world::ChunkKey> chunk,
-			std::shared_ptr<const world::ModelLighting> lighting, std::vector<math::Vector3d> propPoints)
+			std::shared_ptr<const world::ModelLighting> lighting, std::vector<math::Vector3d> propPoints,
+			std::shared_ptr<const SunKeptMaterials> sunKept)
 		{
 			if (!state.world)
 				return nullptr;
@@ -1103,11 +1125,12 @@ namespace gmx::client
 				std::vector<math::Vector3d> propPoints;
 				std::unique_ptr<world::BspInsertRelighter> relighter;
 				bool sunApart = false;
+				std::shared_ptr<const SunKeptMaterials> sunKept;
 				std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 			};
 			auto work = std::make_shared<Work>(Work{std::move(bsp), std::move(mesh), std::move(opaque), *worldSky, hdr, std::move(probes),
 				std::move(triangles), chunk, state.world, state.chunkCache, state.relightAreas, std::move(lighting), std::move(propPoints), nullptr,
-				state.sunApart});
+				state.sunApart, std::move(sunKept)});
 			int threads = std::max(1, LightThreads() / RelightQueue::Workers);
 			job->run = [job = job.get(), work, map, threads](int pass) {
 				auto below = [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); };
@@ -1139,6 +1162,8 @@ namespace gmx::client
 						w.relighter = std::make_unique<world::BspInsertRelighter>(*w.bsp, w.mesh, w.hdr, w.triangles.get(), nullptr, &propShadows);
 					}
 					w.relighter->UseGpu(!platform::HasLaunchOption(CpuLightOption), GpuLightShare);
+					if (w.sunKept && !w.sunKept->empty())
+						w.relighter->KeepSun([&](std::string_view material) { return w.sunKept->contains(material); });
 				}
 				auto quality = world::FineRelight;
 				quality.sun = !w.sunApart;
@@ -1363,12 +1388,21 @@ namespace gmx::client
 
 			// from far away, the batches drawn opaque up close
 			std::vector<bool> opaque;
+			auto sunKept = std::make_shared<SunKeptMaterials>();
 			for (const auto& batch : mesh.batches)
 			{
 				auto* material = Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(state.materials, FindMaterialSlot)(
 					state.materials, batch.material.c_str(), "World textures", true, nullptr);
 				opaque.push_back(material && !Virtual<bool (*)(void*)>(material, IsTranslucentSlot)(material));
+				if (material && !DrawsSun(material))
+				{
+					auto name = batch.material;
+					std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+					sunKept->insert(std::move(name));
+				}
 			}
+			if (state.sunApart && !sunKept->empty())
+				Log::Info("insert {}: {} materials keep the sun in their lightmaps, as {}", map, sunKept->size(), *sunKept->begin());
 			auto farMesh = world::FarMeshOf(mesh, opaque, DistantMaterial);
 			int unused = 0;
 			auto distant = Upload(state, farMesh, unused);
@@ -1391,7 +1425,7 @@ namespace gmx::client
 					props ? PropCount(*props) : 0);
 			auto relight = StartRelight(state, map, prepared.bsp, std::move(mesh), std::move(opaque), prepared.hdr,
 				prepared.lighting->SamplePositions(), prepared.triangles, prepared.chunk, prepared.lighting,
-				props ? LightingPoints(*props) : std::vector<math::Vector3d>{});
+				props ? LightingPoints(*props) : std::vector<math::Vector3d>{}, std::move(sunKept));
 			return BspInsertGraphics{std::move(*full), std::move(*distant), prepared.lighting, std::move(relight),
 				std::move(props), std::move(prepared.water)};
 		}
@@ -1818,10 +1852,12 @@ namespace gmx::client
 		state.hidden = platform::HasLaunchOption(HiddenOption);
 		if (state.hidden)
 			Log::Info("{}: inserts aren't drawn", HiddenOption);
-		state.sunApart = !platform::HasLaunchOption(BakedSunOption);
+		// the stock shaders don't draw the sun over the lightmaps
+		bool stockShaders = platform::HasLaunchOption(StockShadersOption);
+		state.sunApart = !platform::HasLaunchOption(BakedSunOption) && !stockShaders;
 		state.sun.debug = platform::HasLaunchOption(SunDebugOption);
 		if (!state.sunApart)
-			Log::Info("{}: the sun stays in the lightmaps, without shadow maps", BakedSunOption);
+			Log::Info("{}: the sun stays in the lightmaps, without shadow maps", stockShaders ? StockShadersOption : BakedSunOption);
 		engine::OnWorldListsDrawn(&Draw);
 		return {};
 	}

@@ -17,6 +17,8 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -44,7 +46,8 @@ namespace gmx::world
 		int bounceRays = 0;
 		/// Sky and bounce worked out at every other luxel each way and blended between
 		bool halfResolution = false;
-		/// The sun's own light in the pages. Without it, RelitBspInsert::sun has it, traced with one ray a luxel
+		/// The sun's own light in the pages. Without it, RelitBspInsert::sun has it, traced with one ray a luxel, but for
+		/// the luxels BspInsertRelighter::KeepSun keeps it in
 		bool sun = true;
 	};
 
@@ -146,6 +149,10 @@ namespace gmx::world
 		/// share is the share of the GPU's time it may take
 		void UseGpu(bool use, float share = 1.0f);
 
+		/// Luxels of the materials keeps is true for have the sun in the pages even when the quality leaves it out: their
+		/// shaders don't draw it. Names in lower case
+		void KeepSun(const std::function<bool(std::string_view material)>& keeps);
+
 		/// The mesh's pages lit again, and ambient cubes at probes, or nullopt when stopped. onWorker runs first on each of
 		/// its threads
 		std::optional<RelitBspInsert> Light(const SkyLight& sky, const RelightQuality& quality, int threads, const std::atomic<bool>& stop,
@@ -173,6 +180,8 @@ namespace gmx::world
 			std::uint32_t grid = 0;
 			std::uint16_t x = 0;
 			std::uint16_t y = 0;
+			/// In materials_
+			std::uint32_t material = 0;
 			/// Its middle and its part's bounds, in its face's luxel space
 			float s = 0.0f;
 			float t = 0.0f;
@@ -195,6 +204,8 @@ namespace gmx::world
 			bool displacement = false;
 			/// A mesh chart's. Its buried luxels take their open neighbours' light
 			bool mesh = false;
+			/// A face's whose material KeepSun keeps the sun in
+			bool sunKept = false;
 			/// Luxel space: s = Dot(axes[0], p) + offsets[0], and the point at s, t is origin + s u + t v
 			std::array<math::Vector3d, 2> axes{};
 			std::array<double, 2> offsets{};
@@ -272,6 +283,10 @@ namespace gmx::world
 
 		std::vector<Luxel> luxels_;
 		std::size_t luxelCount_ = 0;
+		/// Its luxels' materials, lower case
+		std::vector<std::string> materials_;
+		/// The luxels KeepSun keeps the sun in. Empty for none
+		std::vector<std::uint8_t> sunKept_;
 		/// Which luxels are Buried, found the first time the map is lit
 		mutable std::vector<std::uint8_t> buried_;
 		mutable std::once_flag buriedOnce_;

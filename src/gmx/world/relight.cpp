@@ -136,6 +136,29 @@ namespace gmx::world
 			return r;
 		}
 
+		/// texdata's material, lower case
+		std::string MaterialNameOf(const gmxbsp::Map& map, int texdata)
+		{
+			const auto& texdatas = map.stock[TexdataLump].data;
+			const auto& table = map.stock[TexdataStringTableLump].data;
+			const auto& names = map.stock[TexdataStringDataLump].data;
+			auto at = static_cast<std::size_t>(texdata) * TexdataSize;
+			if (texdata < 0 || at + TexdataSize > texdatas.size())
+				return {};
+			std::int32_t nameIndex = 0;
+			std::memcpy(&nameIndex, texdatas.data() + at + TexdataName, sizeof(nameIndex));
+			if (nameIndex < 0 || (static_cast<std::size_t>(nameIndex) + 1) * 4 > table.size())
+				return {};
+			std::int32_t offset = 0;
+			std::memcpy(&offset, table.data() + static_cast<std::size_t>(nameIndex) * 4, sizeof(offset));
+			if (offset < 0 || static_cast<std::size_t>(offset) >= names.size())
+				return {};
+			const auto* name = reinterpret_cast<const char*>(names.data()) + offset;
+			std::string out(name, strnlen(name, names.size() - static_cast<std::size_t>(offset)));
+			std::ranges::transform(out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			return out;
+		}
+
 		/// The texdata named material's, or 0.25 without one
 		Vector3f ReflectivityNamed(const gmxbsp::Map& map, std::string_view material)
 		{
@@ -673,11 +696,20 @@ namespace gmx::world
 			next += static_cast<std::size_t>(std::max(map.faces[i].numedges, 0));
 		}
 
+		std::unordered_map<std::string, std::uint32_t> materialIndex;
+		auto materialOf = [&](std::string name) {
+			auto [at, added] = materialIndex.try_emplace(name, static_cast<std::uint32_t>(materials_.size()));
+			if (added)
+				materials_.push_back(std::move(name));
+			return at->second;
+		};
+
 		std::vector<std::int32_t> gridOfFace(map.faces.size(), -1);
 		for (const auto& lightmap : mesh.lightmaps)
 		{
 			const auto& face = map.faces[lightmap.face];
 			const auto& texinfo = map.texinfo[face.texinfo];
+			auto material = materialOf(MaterialNameOf(map, texinfo.texdata));
 			const auto& plane = map.planes[face.planenum];
 			// a face's plane faces its way, side or not, as vrad takes it
 			math::Vector3d flat{plane.normal[0], plane.normal[1], plane.normal[2]};
@@ -742,6 +774,7 @@ namespace gmx::world
 				luxel.grid = gridIndex;
 				luxel.x = static_cast<std::uint16_t>(x);
 				luxel.y = static_cast<std::uint16_t>(y);
+				luxel.material = material;
 				luxel.bumped = lightmap.bumped;
 				if (luxel.bumped)
 					luxel.bump = BumpNormals(s, t, Narrow(flat), luxel.normal);
@@ -840,6 +873,7 @@ namespace gmx::world
 
 				std::vector<double> nearest(static_cast<std::size_t>(chart.width) * static_cast<std::size_t>(chart.height), 1.0);
 				std::vector<std::pair<math::Vector3d, math::Vector3d>> at(nearest.size());
+				std::vector<std::uint32_t> nearestTriangle(nearest.size(), 0);
 				for (auto t : chart.triangles)
 				{
 					const auto& corners = triangles->triangles[t].vertices;
@@ -866,7 +900,8 @@ namespace gmx::world
 							if (distance >= nearest[square])
 								continue;
 							nearest[square] = distance;
-							auto normal = normals[corners[0]] * weights[0] + normals[corners[1]] * weights[1] + normals[corners[2]] * weights[2];
+							nearestTriangle[square] = t;
+							auto normal =normals[corners[0]] * weights[0] + normals[corners[1]] * weights[1] + normals[corners[2]] * weights[2];
 							at[square] = {points[0] * weights[0] + points[1] * weights[1] + points[2] * weights[2], normal};
 						}
 					}
@@ -885,6 +920,10 @@ namespace gmx::world
 						luxel.grid = gridIndex;
 						luxel.x = static_cast<std::uint16_t>(x);
 						luxel.y = static_cast<std::uint16_t>(y);
+						auto triangleMaterial = triangles->triangles[nearestTriangle[square]].material;
+						auto name = triangleMaterial < triangles->materials.size() ? triangles->materials[triangleMaterial] : std::string();
+						std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+						luxel.material = materialOf(std::move(name));
 						luxel.cluster = ClusterAt(Add(luxel.position, Scale(luxel.normal, Lift)));
 						placed.luxels[square] = static_cast<std::int32_t>(luxels_.size());
 						luxels_.push_back(luxel);
@@ -956,6 +995,30 @@ namespace gmx::world
 	{
 		gpuShare_ = share;
 		gpu_ = use ? scene_->Gpu() : nullptr;
+	}
+
+	void BspInsertRelighter::KeepSun(const std::function<bool(std::string_view material)>& keeps)
+	{
+		std::vector<std::uint8_t> kept(materials_.size());
+		bool any = false;
+		for (std::size_t m = 0; m < materials_.size(); ++m)
+		{
+			kept[m] = keeps(materials_[m]) ? 1 : 0;
+			any = any || kept[m];
+		}
+		sunKept_.clear();
+		for (auto& grid : grids_)
+			grid.sunKept = false;
+		if (!any)
+			return;
+		sunKept_.resize(luxels_.size());
+		for (std::size_t i = 0; i < luxels_.size(); ++i)
+		{
+			sunKept_[i] = kept[luxels_[i].material];
+			auto& grid = grids_[luxels_[i].grid];
+			if (!grid.mesh && sunKept_[i])
+				grid.sunKept = true;
+		}
 	}
 
 	class BspInsertRelighter::Rays
@@ -1595,6 +1658,40 @@ namespace gmx::world
 				});
 			if (stop)
 				return std::nullopt;
+
+			// the luxels that keep it, lit as soft as the rest of their light
+			std::vector<std::size_t> kept;
+			for (std::size_t i = 0; i < sunKept_.size(); ++i)
+			{
+				if (sunKept_[i])
+					kept.push_back(i);
+			}
+			if (!kept.empty())
+			{
+				std::vector<std::array<Vector3f, 4>> keptSun(kept.size());
+				std::optional<std::vector<gpu::ShadeLight>> keptOnGpu;
+				if (gpu_)
+					keptOnGpu = shaded(kept.size(), [&](std::size_t k, gpu::ShadePoint& point, int& cluster) { luxelPoint(kept[k], point, cluster); },
+						SunTerm, sampling, 0, {});
+				if (keptOnGpu)
+				{
+					for (std::size_t k = 0; k < kept.size(); ++k)
+						keptSun[k] = (*keptOnGpu)[k];
+				}
+				else
+					traced(kept.size(), [&](std::size_t k, Rays* rays) {
+						const auto& luxel = luxels_[kept[k]];
+						keptSun[k] = Direct(luxel.position, luxel.normal, luxel.bumped ? &luxel.bump : nullptr, sky, sampling, luxel.cluster, SunTerm, rays);
+					});
+				if (stop)
+					return std::nullopt;
+				for (std::size_t k = 0; k < kept.size(); ++k)
+				{
+					for (std::size_t m = 0; m < 4; ++m)
+						lit[kept[k]][m] = Add(lit[kept[k]][m], keptSun[k][m]);
+					sunLit[kept[k]] = {};
+				}
+			}
 		}
 
 		// FinalLightFace: each luxel the weighted samples around it, its face's and its neighbours'
@@ -1724,6 +1821,9 @@ namespace gmx::world
 				for (auto n : grid.neighbours)
 				{
 					const auto& other = grids_[n];
+					// one with the sun in its pages and one without would bleed it over their edge
+					if (!quality.sun && other.sunKept != grid.sunKept)
+						continue;
 					auto world = [&](double s, double t) { return other.origin + other.u * s + other.v * t; };
 					for (auto at : other.luxels)
 					{
