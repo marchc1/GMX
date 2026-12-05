@@ -38,6 +38,8 @@ add_executable(gmx_tests
 	world/ray_scene_tests.cpp
 	world/prop_files_tests.cpp
 	world/relight_tests.cpp
+	shaders/combo_spec_tests.cpp
+	shaders/shader_compiler_tests.cpp
 	world/triangle_mesh_tests.cpp
 	world/world_tests.cpp
 )
@@ -68,6 +70,7 @@ target_compile_definitions(gmx_tests PRIVATE GMX_CLIENT_GAME_BIN_DIR="${GMX_CLIE
 
 target_include_directories(gmx_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(gmx_tests PRIVATE gmx gmx_bsp sdk_reference GTest::gtest_main)
+target_compile_definitions(gmx_tests PRIVATE GMX_SDK_STDSHADERS_DIR="${GMX_SDK_STDSHADERS_DIR}")
 gmx_configure_target(gmx_tests)
 
 # Something for the module watcher to see get loaded

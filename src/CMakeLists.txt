@@ -16,6 +16,7 @@ add_library(gmx STATIC
 	gmx/client/render_space.cpp
 	gmx/client/world_objects.cpp
 	gmx/client/shader_dll_patch.cpp
+	gmx/shaders/combo_spec.cpp
 	gmx/client/showpos_patch.cpp
 	gmx/engine/partition_binary.cpp
 	gmx/engine/chunk_streaming.cpp
@@ -156,6 +157,7 @@ if(WIN32)
 		gmx/platform/windows/d3d9_device_patch.cpp
 		gmx/platform/windows/rtti.cpp
 		gmx/platform/windows/watchpoints.cpp
+		gmx/shaders/shader_compiler.cpp
 	)
 endif()
 

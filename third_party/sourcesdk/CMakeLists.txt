@@ -7,6 +7,7 @@ FetchContent_Declare(
 	SOURCE_SUBDIR do-not-use-upstream-build
 )
 FetchContent_MakeAvailable(sourcesdk)
+set(GMX_SDK_STDSHADERS_DIR ${sourcesdk_SOURCE_DIR}/materialsystem/stdshaders CACHE INTERNAL "")
 
 add_library(sdk_mathlib STATIC
 	${sourcesdk_SOURCE_DIR}/mathlib/mathlib_base.cpp
