@@ -695,7 +695,11 @@ namespace gmx::client
 
 			// the instances, a set of static props per tile at its corner
 			auto sun = SunOf(sky);
-			world::ModelLighting lighting;
+			world::LightCube cube;
+			auto ambient = world::OpenGroundAmbient(sky, 0.25);
+			for (std::size_t face = 0; face < 6; ++face)
+				cube.faces[face] = ambient[face].ToFloat();
+			auto lighting = world::ModelLighting::OpenSky(cube);
 			gmxbsp::Map none;
 			std::vector<world::Prop> props;
 			for (const auto& tile : level.tiles)

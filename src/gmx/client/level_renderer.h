@@ -8,7 +8,7 @@
 // and the instances as static props (client/static_props.h). Tiles and columns outside the view's frustum are skipped.
 // Light is the map's light_environment: its sun and sky on each surface as if nothing were in the way, in a lightmap
 // page of a luxel per surface direction for the tiles' meshes and a luxel per sample for the columns. Instances are lit
-// by the sun alone
+// by the sun and by the sky's ambient light over open ground
 
 namespace gmx::client
 {

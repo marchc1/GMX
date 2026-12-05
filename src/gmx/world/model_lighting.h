@@ -75,6 +75,9 @@ namespace gmx::world
 		/// lighting, a cube per leaf (OldAmbientLighting), is one sample in the middle of each leaf
 		static ModelLighting FromMap(const gmxbsp::Map& map, bool hdr, std::span<const std::uint8_t> oldAmbient = {});
 
+		/// One leaf everywhere with one ambient sample, and no lights: a model in the open
+		static ModelLighting OpenSky(const LightCube& cube);
+
 		/// The leaf a point is in, down the world model's tree
 		int LeafAt(const math::Vector3d& point) const;
 		int ClusterOf(int leaf) const;

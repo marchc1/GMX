@@ -270,6 +270,15 @@ namespace gmx::world
 		return lighting;
 	}
 
+	ModelLighting ModelLighting::OpenSky(const LightCube& cube)
+	{
+		ModelLighting lighting;
+		lighting.headNode_ = -1;
+		lighting.leafs_.push_back({0, 0, 1, -1});
+		lighting.samples_.push_back({cube, {}});
+		return lighting;
+	}
+
 	int ModelLighting::LeafAt(const math::Vector3d& point) const
 	{
 		int node = headNode_;
