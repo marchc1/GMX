@@ -1644,16 +1644,18 @@ namespace gmx::client
 		void DrawBspInserts(unsigned long flags, const math::Vector3d& view);
 		void DrawGhost(void* c, const math::Vector3d& frame);
 
-		/// What the placements touching a cascade are, in no order
+		/// What the placements touching a cascade and their props are, in no order
 		std::uint64_t SunCasterSignature(const State& state, const SunBasis& basis, const SunCascade& cascade)
 		{
 			std::uint64_t signature = 0;
 			for (const auto& placement : state.placements)
 			{
-				if (!placement.graphics || !CascadeTouches(basis, cascade, placement.bounds.min, placement.bounds.max))
+				if (!CascadeTouches(basis, cascade, placement.bounds.min, placement.bounds.max))
 					continue;
+				const auto* props = placement.source && placement.source->props ? placement.source->props.get() : placement.props.get();
 				std::uint64_t hash = 1469598103934665603ull;
 				for (std::uint64_t part : {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(placement.graphics.get())),
+						 static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(props)),
 						 std::bit_cast<std::uint64_t>(placement.origin.x), std::bit_cast<std::uint64_t>(placement.origin.y),
 						 std::bit_cast<std::uint64_t>(placement.origin.z), static_cast<std::uint64_t>(placement.turns)})
 					hash = (hash ^ part) * 1099511628211ull;
@@ -1662,13 +1664,20 @@ namespace gmx::client
 			return signature;
 		}
 
-		/// The opaque batches touching a cascade, with the bound material
+		/// The opaque batches touching a cascade, with the bound material, and their props
 		void DrawSunCasters(const State& state, void* c, const SunBasis& basis, const SunCascade& cascade, const math::Vector3d& frame)
 		{
 			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
+			std::vector<PropPlacement> props;
 			for (const auto& placement : state.placements)
 			{
-				if (!placement.graphics || !CascadeTouches(basis, cascade, placement.bounds.min, placement.bounds.max))
+				if (!CascadeTouches(basis, cascade, placement.bounds.min, placement.bounds.max))
+					continue;
+				if (placement.source && placement.source->props)
+					props.push_back({placement.source->props, placement.origin, placement.turns});
+				else if (placement.props)
+					props.push_back({placement.props, placement.origin, placement.turns});
+				if (!placement.graphics)
 					continue;
 				for (const auto& batch : placement.graphics->batches)
 				{
@@ -1679,6 +1688,7 @@ namespace gmx::client
 						DrawPlaced(c, placement, frame, batch.mesh);
 				}
 			}
+			DrawStaticPropDepth(props, CascadeClip(basis, cascade, frame));
 		}
 
 		/// The sun's cascades due this frame, and its constants for the frame

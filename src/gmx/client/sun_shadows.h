@@ -37,4 +37,10 @@ namespace gmx::client
 	void ReleaseSunAtlas();
 	/// What ReleaseSunAtlas calls, with api. The shaders set it the first time they draw. Render thread
 	void SetSunAtlasRelease(void (*release)(void* api), void* api);
+
+	/// The shaders have just bound the atlas to sampler 14: its IDirect3DBaseTexture9 is kept for the frame, for what draws
+	/// on the device itself. Render thread
+	void NoteSunAtlasBound();
+	/// The atlas's IDirect3DBaseTexture9, null until the shaders bind it in the frame. Render thread
+	void* SunAtlasTexture();
 }

@@ -13,6 +13,9 @@ namespace gmx::shaders
 {
 	namespace
 	{
+		const EmbeddedSource* table_ = nullptr;
+		int count_ = 0;
+
 		std::string Lower(std::string_view text)
 		{
 			std::string out(text);
@@ -25,8 +28,8 @@ namespace gmx::shaders
 		{
 			static const std::map<std::string, int, std::less<>> index = [] {
 				std::map<std::string, int, std::less<>> files;
-				for (int i = 0; i < EmbeddedSourceCount; i++)
-					files[Lower(EmbeddedSourceTable[i].fileName)] = EmbeddedSourceTable[i].resourceId;
+				for (int i = 0; i < count_; i++)
+					files[Lower(table_[i].fileName)] = table_[i].resourceId;
 				return files;
 			}();
 			return index;
@@ -36,9 +39,15 @@ namespace gmx::shaders
 		{
 			HMODULE module = nullptr;
 			GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-				reinterpret_cast<LPCWSTR>(&EmbeddedSourceTable), &module);
+				reinterpret_cast<LPCWSTR>(table_), &module);
 			return module;
 		}
+	}
+
+	void SetEmbeddedSourceTable(const EmbeddedSource* table, int count)
+	{
+		table_ = table;
+		count_ = count;
 	}
 
 	SourceReader EmbeddedSources()

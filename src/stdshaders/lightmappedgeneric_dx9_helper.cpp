@@ -1180,7 +1180,11 @@ void DrawLightmappedGeneric_DX9_Internal(CBaseVSShader *pShader, IMaterialVar** 
 			sunColour[2] *= flSunScale;
 			sunColour[3] = bSunApart ? 1.0f : 0.0f;
 			if ( bSunApart && sun.atlas )
+			{
 				pShader->BindTexture( SHADER_SAMPLER14, (ITexture *)sun.atlas );
+				if ( !gmx::client::SunAtlasTexture() )
+					gmx::client::NoteSunAtlasBound();
+			}
 			else
 				pShaderAPI->BindStandardTexture( SHADER_SAMPLER14, TEXTURE_WHITE );
 			DynamicCmdsOut.SetPixelShaderConstant( gmx::client::SunFirstRegister, sunConstants[0], gmx::client::SunRegisters );

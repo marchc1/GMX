@@ -15,9 +15,9 @@ namespace gmx::shaders
 		int resourceId;
 	};
 
-	/// The table the build generates for gmx.dll
-	extern const EmbeddedSource EmbeddedSourceTable[];
-	extern const int EmbeddedSourceCount;
+	/// The table the build generates for gmx.dll sets itself as it loads. Without one there are none, as on the dedicated
+	/// server
+	void SetEmbeddedSourceTable(const EmbeddedSource* table, int count);
 
 	/// Reads the built in sources by file name, ignoring case
 	SourceReader EmbeddedSources();

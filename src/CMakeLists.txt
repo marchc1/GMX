@@ -237,11 +237,11 @@ if(WIN32)
 	file(CONFIGURE OUTPUT ${generatedShaders}.rc CONTENT "${shaderResources}" @ONLY)
 	file(CONFIGURE OUTPUT ${generatedShaders}.cpp CONTENT "#include \"gmx/shaders/embedded_sources.h\"
 
-namespace gmx::shaders
+namespace
 {
-	const EmbeddedSource EmbeddedSourceTable[] = {
+	const gmx::shaders::EmbeddedSource Table[] = {
 ${shaderTable}	};
-	const int EmbeddedSourceCount = sizeof(EmbeddedSourceTable) / sizeof(EmbeddedSourceTable[0]);
+	const bool Registered = (gmx::shaders::SetEmbeddedSourceTable(Table, sizeof(Table) / sizeof(Table[0])), true);
 }
 " @ONLY)
 	set_source_files_properties(${generatedShaders}.rc PROPERTIES OBJECT_DEPENDS "${sdkShaderSources};${gmxShaderSources}")

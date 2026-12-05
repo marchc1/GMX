@@ -4,6 +4,7 @@
 #include "gmx/world/model_lighting.h"
 #include "gmx/world/sky_light.h"
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <span>
@@ -25,6 +26,8 @@ namespace gmx::world
 // Lit as the engine lights a prop (world::LightModel): the insert's ambient light at it, with up to 4 of the insert's
 // lights and the world's sun that reach it lighting each vertex. Bumped ones are lit a pixel at a time by the cube and the
 // sun, as a bumped VertexLitGeneric is; their other lights come from one direction per vertex, the sum of theirs.
+// The sun's light on them is shadowed a pixel at a time from the sun's cascades (client/sun_shadows.h) once the world's
+// shaders have bound them in the frame, and they're drawn into the cascades, alpha tested ones cut out.
 // Materials take $basetexture, $detail (its scale, blend factor and mod2x blend), $color2, $alphatest, $nocull, $bumpmap,
 // $halflambert, $selfillum, $selfillumtint and $selfillummask. Fog and HDR tone mapping are the view's, as the engine's
 // shaders take them. A prop with fade distances fades out by the engine's alpha, dithered rather than blended. Models,
@@ -63,6 +66,10 @@ namespace gmx::client
 	/// The placements' props, in the view being drawn. mirrored for a view seen in a mirror, as water's reflection is, which
 	/// turns their faces inside out. Main thread
 	void DrawStaticProps(std::span<const PropPlacement> placements, bool mirrored = false);
+
+	/// The placements' props into the depth being drawn as clip sees them, both sides, alpha tested ones cut out: the sun's
+	/// shadow cascades. clip takes points in the view's frame to D3D clip space, row major. Main thread
+	void DrawStaticPropDepth(std::span<const PropPlacement> placements, const std::array<float, 16>& clip);
 
 	/// Lets every model, material and texture go, as when the world changes. Main thread
 	void ForgetStaticPropFiles();
