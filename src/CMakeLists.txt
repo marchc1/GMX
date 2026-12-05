@@ -162,6 +162,8 @@ target_include_directories(gmx PUBLIC
 	${CMAKE_CURRENT_SOURCE_DIR}
 	${CMAKE_CURRENT_BINARY_DIR}/generated
 )
+# gmx.pdb is the client gmx.dll's
+set_target_properties(gmx PROPERTIES COMPILE_PDB_NAME gmx_static)
 
 # The GMX BSP library the map tools use, so the game reads maps the way the tools write them
 set(GMX_MAPBUILD_COMMON ${PROJECT_SOURCE_DIR}/tools/mapbuild/common)
@@ -187,13 +189,24 @@ if(GMX_AVX2)
 	target_compile_definitions(gmx PUBLIC GMX_REQUIRES_AVX2)
 endif()
 
-add_library(ghostinj SHARED)
+# One entry built twice: ghostinj.dll for the dedicated server (SWDS) and gmx.dll for the game client
+function(gmx_add_host_dll target outputName)
+	add_library(${target} SHARED)
+	if(WIN32)
+		target_sources(${target} PRIVATE ghostinj/windows/entry.cpp)
+	endif()
+	target_link_libraries(${target} PRIVATE gmx)
+	# the import library gets the target's name, gmx.lib is the static library's
+	set_target_properties(${target} PROPERTIES PREFIX "" OUTPUT_NAME ${outputName} ARCHIVE_OUTPUT_NAME ${target})
+	gmx_configure_target(${target})
+endfunction()
+
+gmx_add_host_dll(ghostinj ghostinj)
+target_compile_definitions(ghostinj PRIVATE SWDS)
+
 if(WIN32)
-	target_sources(ghostinj PRIVATE ghostinj/windows/entry.cpp)
+	gmx_add_host_dll(gmx_client gmx)
 endif()
-target_link_libraries(ghostinj PRIVATE gmx)
-set_target_properties(ghostinj PROPERTIES PREFIX "" OUTPUT_NAME ghostinj)
-gmx_configure_target(ghostinj)
 
 # The game client's launcher.dll: hands over to the stock one, loading gmx.dll first with -gmx
 if(WIN32)
@@ -211,12 +224,12 @@ gmx_configure_target(gmx_harness)
 if(WIN32 AND GMX_CLIENT_DIR)
 	add_custom_target(deploy-client
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:gmx_launcher> ${GMX_CLIENT_DIR}/bin/win64/launcher.dll
-		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:ghostinj> ${GMX_CLIENT_DIR}/bin/win64/gmx.dll
-		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_PDB_FILE:ghostinj> ${GMX_CLIENT_DIR}/bin/win64/gmx.pdb
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:gmx_client> ${GMX_CLIENT_DIR}/bin/win64/gmx.dll
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_PDB_FILE:gmx_client> ${GMX_CLIENT_DIR}/bin/win64/gmx.pdb
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GMX_EMBREE_RUNTIME} ${GMX_CLIENT_DIR}/bin/win64
 		COMMAND ${CMAKE_COMMAND} -E make_directory ${GMX_CLIENT_DIR}/bin/win64/dxvk
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GMX_DXVK_RUNTIME} ${GMX_CLIENT_DIR}/bin/win64/dxvk/dxvk_d3d9.dll
-		DEPENDS gmx_launcher ghostinj
+		DEPENDS gmx_launcher gmx_client
 		VERBATIM
 	)
 endif()
@@ -238,11 +251,11 @@ if(WIN32)
 		COMMAND ${CMAKE_COMMAND} -E rm -rf ${launcherPackage} ${dedicatedPackage}
 		COMMAND ${CMAKE_COMMAND} -E make_directory ${launcherPackage}/bin/win64/licenses/embree ${dedicatedPackage}
 		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_launcher> ${launcherPackage}/bin/win64/launcher.dll
-		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:ghostinj> ${launcherPackage}/bin/win64/gmx.dll
+		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_client> ${launcherPackage}/bin/win64/gmx.dll
 		COMMAND ${CMAKE_COMMAND} -E copy ${GMX_EMBREE_RUNTIME} ${launcherPackage}/bin/win64
 		COMMAND ${CMAKE_COMMAND} -E copy ${GMX_EMBREE_NOTICES} ${launcherPackage}/bin/win64/licenses/embree
 		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:ghostinj> ${dedicatedPackage}/ghostinj.dll
-		DEPENDS gmx_launcher ghostinj
+		DEPENDS gmx_launcher gmx_client ghostinj
 		VERBATIM
 	)
 endif()
