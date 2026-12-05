@@ -181,13 +181,12 @@ namespace gmxmap
 		std::uint32_t normal;
 		/// In texels: divided by the material's size when drawn
 		float uv[2];
-		/// Its place in its mesh's lightmap chart, in luxels
-		std::uint16_t luxel[2];
+		/// Its place in its mesh's lightmap chart, in luxels: luxel k's centre is at k + 0.5
+		float luxel[2];
 		/// 0xAARRGGBB
 		std::uint32_t colour;
 		/// 0xAARRGGBB: a four-way blend material's weights, as the engine's vertex specular
 		std::uint32_t blend;
-		std::uint32_t reserved;
 	};
 	static_assert(sizeof(Vertex) == 40);
 
@@ -199,9 +198,9 @@ namespace gmxmap
 		std::uint32_t vertexFirst, vertexCount;
 		/// Triangle lists, relative to vertexFirst
 		std::uint32_t indexFirst, indexCount;
-		/// Its lightmap chart's size in luxels, 0 for none
+		/// Its lightmap chart's size in luxels, 0 for none. Its faces' lightmaps sit apart in it, a luxel between them
 		std::uint16_t chartWidth, chartHeight;
-		/// World units per luxel
+		/// World units per luxel, its finest face's
 		float luxelSize;
 		std::uint32_t flags;
 	};

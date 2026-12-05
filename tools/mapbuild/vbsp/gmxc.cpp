@@ -49,10 +49,38 @@ namespace
 		}
 	};
 
+	/// A face's lightmap is at most this many luxels on a side: larger faces get larger luxels
+	const int MaxFaceLuxels = 256;
+	/// Faces' lightmaps are laid out in rows this wide in a mesh's chart
+	const int ChartWidth = 512;
+
 	struct MeshBuild
 	{
 		std::vector<gmxmap::Vertex> vertices;
 		std::vector<std::uint32_t> indices;
+		// the chart: rows of faces' lightmaps, a luxel between them
+		int rowX = 0;
+		int rowY = 0;
+		int rowHeight = 0;
+		int chartWidth = 0;
+		float luxelSize = 0.0f;
+
+		/// Where a face's lightmap of w by h luxels goes
+		void Place( int w, int h, int &x, int &y )
+		{
+			if ( rowX > 0 && rowX + w > ChartWidth )
+			{
+				rowY += rowHeight + 1;
+				rowX = 0;
+				rowHeight = 0;
+			}
+			x = rowX;
+			y = rowY;
+			rowX += w + 1;
+			rowHeight = std::max( rowHeight, h );
+			chartWidth = std::max( chartWidth, x + w );
+		}
+		int ChartHeight() const { return rowHeight ? rowY + rowHeight : rowY; }
 	};
 
 	struct TileBuild
@@ -254,6 +282,39 @@ namespace
 		double originU = TextureOrigin( DotProduct( tile.corner, texture.UAxis ) / scaleU + texture.shift[0], material.width );
 		double originV = TextureOrigin( DotProduct( tile.corner, texture.VAxis ) / scaleV + texture.shift[1], material.height );
 		auto normal = gmxmap::PackNormal( (float)plane.normal.x, (float)plane.normal.y, (float)plane.normal.z );
+
+		// its lightmap as vbsp sizes one: the texture's axes in luxels, from the luxel below its lowest point
+		DVector axisU = texture.UAxis, axisV = texture.VAxis;
+		VectorNormalize( axisU );
+		VectorNormalize( axisV );
+		double luxelSize = texture.lightmapWorldUnitsPerLuxel > 0.0f ? texture.lightmapWorldUnitsPerLuxel : 16.0;
+		double low[2], high[2];
+		auto extents = [&]() {
+			low[0] = low[1] = 1e300;
+			high[0] = high[1] = -1e300;
+			for ( int i = 0; i < w->numpoints; ++i )
+			{
+				double at[2] = { DotProduct( w->p[i], axisU ) / luxelSize, DotProduct( w->p[i], axisV ) / luxelSize };
+				for ( int k = 0; k < 2; ++k )
+				{
+					low[k] = std::min( low[k], at[k] );
+					high[k] = std::max( high[k], at[k] );
+				}
+			}
+		};
+		extents();
+		double widest = std::max( ceil( high[0] ) - floor( low[0] ), ceil( high[1] ) - floor( low[1] ) ) + 1.0;
+		if ( widest > MaxFaceLuxels )
+		{
+			luxelSize *= widest / ( MaxFaceLuxels - 1 );
+			extents();
+		}
+		int luxelsU = (int)( ceil( high[0] ) - floor( low[0] ) ) + 1;
+		int luxelsV = (int)( ceil( high[1] ) - floor( low[1] ) ) + 1;
+		int chartX = 0, chartY = 0;
+		mesh.Place( luxelsU, luxelsV, chartX, chartY );
+		mesh.luxelSize = mesh.luxelSize > 0.0f ? std::min( mesh.luxelSize, (float)luxelSize ) : (float)luxelSize;
+
 		for ( int i = 0; i < w->numpoints; ++i )
 		{
 			const DVector &p = w->p[i];
@@ -263,6 +324,8 @@ namespace
 			vertex.normal = normal;
 			vertex.uv[0] = (float)( DotProduct( p, texture.UAxis ) / scaleU + texture.shift[0] - originU );
 			vertex.uv[1] = (float)( DotProduct( p, texture.VAxis ) / scaleV + texture.shift[1] - originV );
+			vertex.luxel[0] = (float)( DotProduct( p, axisU ) / luxelSize - floor( low[0] ) + 0.5 + chartX );
+			vertex.luxel[1] = (float)( DotProduct( p, axisV ) / luxelSize - floor( low[1] ) + 0.5 + chartY );
 			vertex.colour = 0xFFFFFFFFu;
 			mesh.vertices.push_back( vertex );
 			tile.Add( p );
@@ -902,6 +965,9 @@ void GmxcWrite()
 				record.indexFirst = (std::uint32_t)indices.size();
 				const auto &info = builder.materials[meshEntry.first];
 				record.flags = gmxmap::MeshLightmapped;
+				record.chartWidth = (std::uint16_t)std::min( mesh.chartWidth, 65535 );
+				record.chartHeight = (std::uint16_t)std::min( mesh.ChartHeight(), 65535 );
+				record.luxelSize = mesh.luxelSize;
 				if ( info.flags & gmxmap::MaterialTranslucent )
 					record.flags |= gmxmap::MeshTranslucent;
 				std::map<std::uint32_t, std::uint32_t> remap;

@@ -1,11 +1,13 @@
 #include "gmx/client/level_renderer.h"
 
+#include "gmx/client/game_files.h"
 #include "gmx/client/static_props.h"
 #include "gmx/client/sun_shadows.h"
 #include "gmx/client/world_shader.h"
 #include "gmx/engine/client_view_patch.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/level/level.h"
+#include "gmx/level/level_light.h"
 #include "gmx/log.h"
 #include "gmx/memory/code.h"
 #include "gmx/platform/module.h"
@@ -14,6 +16,7 @@
 #include "gmx/world/keyvalue_text.h"
 #include "gmx/world/model_lighting.h"
 #include "gmx/world/sky_light.h"
+#include "gmx/world/studio_model.h"
 
 #include "gmxbsplib.h"
 
@@ -27,6 +30,8 @@
 #include <map>
 #include <memory>
 #include <numbers>
+#include <optional>
+#include <thread>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -548,6 +553,101 @@ namespace gmx::client
 			graphics.drawn.push_back(drawn);
 		}
 
+		/// Light textures laid out in rows on pages, each copied where it's placed
+		class Pages
+		{
+		public:
+			std::vector<Page> pages;
+
+			struct Place
+			{
+				std::size_t page = 0;
+				int x = 0;
+				int y = 0;
+			};
+
+			Place Add(const level::LightTexture& texture)
+			{
+				if (pages.empty() || x_ + texture.width > pages.back().width)
+				{
+					x_ = 0;
+					y_ += rowHeight_;
+					rowHeight_ = 0;
+				}
+				if (pages.empty() || fresh_ || y_ + texture.height > pages.back().height)
+				{
+					fresh_ = false;
+					auto& page = pages.emplace_back();
+					page.width = std::max(GroundPageSize, texture.width);
+					page.height = std::max(GroundPageSize, texture.height);
+					page.texels.assign(static_cast<std::size_t>(page.width) * page.height, math::Vector3d{});
+					x_ = y_ = rowHeight_ = 0;
+				}
+				auto& page = pages.back();
+				for (int row = 0; row < texture.height; ++row)
+				{
+					for (int column = 0; column < texture.width; ++column)
+						page.texels[static_cast<std::size_t>(y_ + row) * page.width + static_cast<std::size_t>(x_ + column)] =
+							math::Vector3d(texture.texels[static_cast<std::size_t>(row) * texture.width + column]);
+				}
+				Place place{pages.size() - 1, x_, y_};
+				x_ += texture.width;
+				rowHeight_ = std::max(rowHeight_, texture.height);
+				return place;
+			}
+
+			/// A page that isn't packed, as the last one: the next Add starts a page of its own
+			std::size_t AddWhole(int width, int height)
+			{
+				auto& page = pages.emplace_back();
+				page.width = width;
+				page.height = height;
+				page.texels.assign(static_cast<std::size_t>(width) * height, math::Vector3d{});
+				fresh_ = true;
+				return pages.size() - 1;
+			}
+
+		private:
+			int x_ = 0;
+			int y_ = 0;
+			int rowHeight_ = 0;
+			bool fresh_ = false;
+		};
+
+		/// An instance model's shape for its shadow: its least detailed level as triangles, three points each
+		std::optional<std::vector<math::Vector3f>> ShadowShape(const std::string& model)
+		{
+			auto base = Normalized(model);
+			if (base.ends_with(".mdl"))
+				base.resize(base.size() - 4);
+			auto mdl = ReadGameFile(base + ".mdl");
+			auto vvd = ReadGameFile(base + ".vvd");
+			auto vtx = ReadGameFile(base + ".dx90.vtx");
+			if (!mdl || !vvd || !vtx)
+				return std::nullopt;
+			auto studio = world::ParseStudioModel(*mdl, *vvd, *vtx);
+			if (!studio)
+				return std::nullopt;
+			int coarsest = 0;
+			for (std::size_t lod = 0; lod < studio->switchPoints.size(); ++lod)
+			{
+				if (studio->switchPoints[lod] >= 0.0f)
+					coarsest = static_cast<int>(lod);
+			}
+			if (coarsest > 0)
+			{
+				if (auto coarse = world::ParseStudioModel(*mdl, *vvd, *vtx, coarsest))
+					studio = std::move(coarse);
+			}
+			std::vector<math::Vector3f> triangles;
+			for (const auto& mesh : studio->meshes)
+			{
+				for (auto index : mesh.indices)
+					triangles.push_back(mesh.vertices[index].position);
+			}
+			return triangles;
+		}
+
 		void Build(State& state, const level::Level& level)
 		{
 			auto started = std::chrono::steady_clock::now();
@@ -557,23 +657,41 @@ namespace gmx::client
 			int hdrType = HdrType(state);
 			auto entities = world::ParseKeyValueBlocks(level.entities);
 			auto sky = world::SkyLightOf(entities, hdrType != 0).value_or(world::SkyLight{});
-			auto light = [&](const math::Vector3d& normal) { return world::OpenGroundLight(sky, normal); };
 			auto graphics = std::make_unique<Graphics>();
-			std::vector<Page> pages;
 
-			// the tiles' meshes: each vertex looks up the luxel of its direction
-			auto& directions = pages.emplace_back();
-			directions.width = directions.height = DirectionPageSize;
-			directions.texels.assign(static_cast<std::size_t>(DirectionPageSize) * DirectionPageSize, light({0.0, 0.0, 1.0}));
+			// the light, worked out on every core
+			std::vector<std::optional<std::vector<math::Vector3f>>> shapes(level.models.size());
+			for (const auto& instance : level.instances)
+			{
+				auto& shape = shapes[instance.model];
+				const auto& model = level.models[instance.model];
+				if (!shape && (instance.flags & gmxmap::InstanceCastsShadows) && model.kind == gmxmap::StudioModel)
+					shape = ShadowShape(level.String(model.name)).value_or(std::vector<math::Vector3f>{});
+			}
+			auto lightStarted = std::chrono::steady_clock::now();
+			auto threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+			auto light = level::LightLevel(level, sky, [&](std::uint32_t model) -> const std::vector<math::Vector3f>* {
+				return shapes[model] && !shapes[model]->empty() ? &*shapes[model] : nullptr;
+			}, threads);
+			Log::Info("map {}: lit in {:.0f} ms on {} threads", level.name,
+				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lightStarted).count(), threads);
+
+			Pages packed;
+			// meshes without charts look up the luxel of their direction on a page of their own
+			std::optional<std::size_t> directionPage;
 			std::unordered_map<std::uint32_t, int> luxelOf;
-			auto luxel = [&](std::uint32_t packed, const math::Vector3d& normal) {
-				auto [found, added] = luxelOf.try_emplace(packed, static_cast<int>(luxelOf.size()));
+			auto directionLuxel = [&](std::uint32_t packedNormal, const math::Vector3d& normal) {
+				if (!directionPage)
+					directionPage = packed.AddWhole(DirectionPageSize, DirectionPageSize);
+				auto [found, added] = luxelOf.try_emplace(packedNormal, static_cast<int>(luxelOf.size()));
 				if (found->second >= DirectionPageSize * DirectionPageSize)
 					found->second = 0;
 				else if (added)
-					directions.texels[static_cast<std::size_t>(found->second)] = light(normal);
+					packed.pages[*directionPage].texels[static_cast<std::size_t>(found->second)] =
+						math::Vector3d(level::SurfaceLight(sky, normal, 1.0));
 				return found->second;
 			};
+
 			std::vector<Vertex> vertices;
 			std::vector<std::uint16_t> indices;
 			for (const auto& tile : level.tiles)
@@ -581,9 +699,15 @@ namespace gmx::client
 				auto corner = level.Corner(tile);
 				for (std::uint32_t m = 0; m < tile.meshCount; ++m)
 				{
-					const auto& mesh = level.meshes[tile.meshFirst + m];
+					auto meshIndex = tile.meshFirst + m;
+					const auto& mesh = level.meshes[meshIndex];
+					const auto& chart = light.meshes[meshIndex];
+					std::optional<Pages::Place> place;
+					if (chart.width > 0 && chart.height > 0)
+						place = packed.Add(chart);
 					vertices.clear();
 					indices.clear();
+					std::size_t page = 0;
 					for (std::uint32_t v = 0; v < mesh.vertexCount; ++v)
 					{
 						const auto& in = level.vertices[mesh.vertexFirst + v];
@@ -595,38 +719,39 @@ namespace gmx::client
 						out.normal = normal.ToFloat();
 						out.base[0] = in.uv[0];
 						out.base[1] = in.uv[1];
-						auto at = luxel(in.normal, normal);
-						out.lightmap[0] = (static_cast<float>(at % DirectionPageSize) + 0.5f) / DirectionPageSize;
-						out.lightmap[1] = (static_cast<float>(at / DirectionPageSize) + 0.5f) / DirectionPageSize;
+						if (place)
+						{
+							page = place->page;
+							const auto& target = packed.pages[page];
+							out.lightmap[0] = (static_cast<float>(place->x) + in.luxel[0]) / static_cast<float>(target.width);
+							out.lightmap[1] = (static_cast<float>(place->y) + in.luxel[1]) / static_cast<float>(target.height);
+						}
+						else
+						{
+							auto at = directionLuxel(in.normal, normal);
+							page = *directionPage;
+							out.lightmap[0] = (static_cast<float>(at % DirectionPageSize) + 0.5f) / DirectionPageSize;
+							out.lightmap[1] = (static_cast<float>(at / DirectionPageSize) + 0.5f) / DirectionPageSize;
+						}
 						out.color = in.colour;
 						out.specular = in.blend;
 						vertices.push_back(out);
 					}
 					for (std::uint32_t i = 0; i < mesh.indexCount; ++i)
 						indices.push_back(static_cast<std::uint16_t>(level.indices[mesh.indexFirst + i]));
-					Add(state, *graphics, *context, level.MaterialName(mesh.material), vertices, indices, 0, corner);
+					Add(state, *graphics, *context, level.MaterialName(mesh.material), vertices, indices, page, corner);
 				}
 			}
 
-			// the columns: a block of luxels each, one per sample
+			// the columns: their light textures, a texel every GroundTexel units with one on each edge
 			const auto& world = level.world;
 			auto n = static_cast<int>(world.samplesPerColumn);
-			int perRow = std::max(1, GroundPageSize / std::max(n, 1));
-			int perPage = perRow * perRow;
 			double texelSize = world.groundTexelSize > 0.0f ? world.groundTexelSize : 1.0;
 			for (std::size_t c = 0; c < level.columns.size(); ++c)
 			{
 				const auto& column = level.columns[c];
-				auto slot = static_cast<int>(c % static_cast<std::size_t>(perPage));
-				if (slot == 0)
-				{
-					auto& page = pages.emplace_back();
-					page.width = page.height = GroundPageSize;
-					page.texels.assign(static_cast<std::size_t>(GroundPageSize) * GroundPageSize, light({0.0, 0.0, 1.0}));
-				}
-				auto& page = pages.back();
-				int blockX = (slot % perRow) * n;
-				int blockY = (slot / perRow) * n;
+				auto place = packed.Add(light.columns[c]);
+				const auto& page = packed.pages[place.page];
 				math::Vector3d corner{column.record.index[0] * world.tileSize, column.record.index[1] * world.tileSize, 0.0};
 				auto heightAt = [&](std::int64_t i, std::int64_t j) {
 					auto x = corner.x + static_cast<double>(i) * world.heightSpacing;
@@ -653,17 +778,16 @@ namespace gmx::client
 						out.position = p.ToFloat();
 						double dx = (heightAt(i + 1, j) - heightAt(i - 1, j)) / (2.0 * world.heightSpacing);
 						double dy = (heightAt(i, j + 1) - heightAt(i, j - 1)) / (2.0 * world.heightSpacing);
-						auto normal = math::Normalized(math::Vector3d{-dx, -dy, 1.0});
-						out.normal = normal.ToFloat();
+						out.normal = math::Normalized(math::Vector3d{-dx, -dy, 1.0}).ToFloat();
 						out.base[0] = static_cast<float>((corner.x + p.x) / texelSize - originU);
 						out.base[1] = static_cast<float>(-(corner.y + p.y) / texelSize - originV);
-						out.lightmap[0] = (static_cast<float>(blockX + i) + 0.5f) / GroundPageSize;
-						out.lightmap[1] = (static_cast<float>(blockY + j) + 0.5f) / GroundPageSize;
+						// texel k's centre is k GroundTexel units in
+						out.lightmap[0] = static_cast<float>((place.x + p.x / level::GroundTexel + 0.5) / page.width);
+						out.lightmap[1] = static_cast<float>((place.y + p.y / level::GroundTexel + 0.5) / page.height);
 						auto at = static_cast<std::size_t>(j * n + i) * 3;
 						out.specular = (static_cast<std::uint32_t>(column.blend[at + 2]) << 24) |
 							(static_cast<std::uint32_t>(column.blend[at]) << 8) | column.blend[at + 1];
 						vertices.push_back(out);
-						page.texels[static_cast<std::size_t>(blockY + j) * GroundPageSize + static_cast<std::size_t>(blockX + i)] = light(normal);
 					}
 				}
 				for (int j = 0; j + 1 < n; ++j)
@@ -677,8 +801,9 @@ namespace gmx::client
 						indices.insert(indices.end(), {at(i, j), at(i + 1, j + 1), at(i + 1, j), at(i, j), at(i, j + 1), at(i + 1, j + 1)});
 					}
 				}
-				Add(state, *graphics, *context, level.MaterialName(column.record.material), vertices, indices, pages.size() - 1, corner);
+				Add(state, *graphics, *context, level.MaterialName(column.record.material), vertices, indices, place.page, corner);
 			}
+			auto& pages = packed.pages;
 
 			for (const auto& page : pages)
 			{

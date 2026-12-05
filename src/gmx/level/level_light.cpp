@@ -1,0 +1,553 @@
+#include "gmx/level/level_light.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <limits>
+#include <optional>
+#include <thread>
+#include <unordered_map>
+
+namespace gmx::level
+{
+	namespace
+	{
+		/// Texels around a point that soften its shadow's edge: (2 * Soften + 1) squared
+		constexpr int Soften = 1;
+		/// A depth map is at most this many texels on a side, coarser texels past it
+		constexpr int MaxDepthTexels = 2048;
+
+		struct SunBasis
+		{
+			/// The way the light travels
+			math::Vector3d along;
+			math::Vector3d u;
+			math::Vector3d v;
+		};
+
+		SunBasis BasisOf(const math::Vector3d& direction)
+		{
+			SunBasis basis;
+			basis.along = math::Normalized(direction);
+			math::Vector3d helper = std::abs(basis.along.z) < 0.9 ? math::Vector3d{0.0, 0.0, 1.0} : math::Vector3d{1.0, 0.0, 0.0};
+			basis.u = math::Normalized(math::Cross(helper, basis.along));
+			basis.v = math::Cross(basis.along, basis.u);
+			return basis;
+		}
+
+		/// A box's corners seen from the sun: across and along
+		struct Footprint
+		{
+			double u0 = 1e300, v0 = 1e300, u1 = -1e300, v1 = -1e300;
+			double near = 1e300, far = -1e300;
+
+			void Add(const SunBasis& basis, const math::Vector3d& p)
+			{
+				double u = math::Dot(p, basis.u), v = math::Dot(p, basis.v), d = math::Dot(p, basis.along);
+				u0 = std::min(u0, u);
+				v0 = std::min(v0, v);
+				u1 = std::max(u1, u);
+				v1 = std::max(v1, v);
+				near = std::min(near, d);
+				far = std::max(far, d);
+			}
+
+			static Footprint Of(const SunBasis& basis, const partition::Bounds& bounds)
+			{
+				Footprint footprint;
+				for (int corner = 0; corner < 8; ++corner)
+					footprint.Add(basis, {corner & 1 ? bounds.max.x : bounds.min.x, corner & 2 ? bounds.max.y : bounds.min.y,
+						corner & 4 ? bounds.max.z : bounds.min.z});
+				return footprint;
+			}
+
+			bool Overlaps(const Footprint& other) const
+			{
+				return u0 <= other.u1 && u1 >= other.u0 && v0 <= other.v1 && v1 >= other.v0;
+			}
+		};
+
+		/// The world from the sun over a footprint: per texel the nearest depth of anything drawn
+		class DepthMap
+		{
+		public:
+			DepthMap(const SunBasis& basis, const Footprint& area, double texel)
+				: basis_(basis), u0_(area.u0), v0_(area.v0), reference_(area.near), texel_(texel)
+			{
+				width_ = std::max(1, static_cast<int>(std::ceil((area.u1 - area.u0) / texel)));
+				height_ = std::max(1, static_cast<int>(std::ceil((area.v1 - area.v0) / texel)));
+				depth_.assign(static_cast<std::size_t>(width_) * height_, std::numeric_limits<float>::infinity());
+			}
+
+			void Triangle(const math::Vector3d& a, const math::Vector3d& b, const math::Vector3d& c)
+			{
+				std::array<double, 3> x, y, z;
+				const math::Vector3d* points[3] = {&a, &b, &c};
+				for (int i = 0; i < 3; ++i)
+				{
+					x[i] = (math::Dot(*points[i], basis_.u) - u0_) / texel_;
+					y[i] = (math::Dot(*points[i], basis_.v) - v0_) / texel_;
+					z[i] = math::Dot(*points[i], basis_.along) - reference_;
+				}
+				double area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+				if (std::abs(area) < 1e-12)
+					return;
+				int minX = std::max(0, static_cast<int>(std::floor(std::min({x[0], x[1], x[2]}))));
+				int maxX = std::min(width_ - 1, static_cast<int>(std::floor(std::max({x[0], x[1], x[2]}))));
+				int minY = std::max(0, static_cast<int>(std::floor(std::min({y[0], y[1], y[2]}))));
+				int maxY = std::min(height_ - 1, static_cast<int>(std::floor(std::max({y[0], y[1], y[2]}))));
+				for (int py = minY; py <= maxY; ++py)
+				{
+					for (int px = minX; px <= maxX; ++px)
+					{
+						double cx = px + 0.5, cy = py + 0.5;
+						double w0 = ((x[1] - cx) * (y[2] - cy) - (x[2] - cx) * (y[1] - cy)) / area;
+						double w1 = ((x[2] - cx) * (y[0] - cy) - (x[0] - cx) * (y[2] - cy)) / area;
+						double w2 = 1.0 - w0 - w1;
+						if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0)
+							continue;
+						auto depth = static_cast<float>(w0 * z[0] + w1 * z[1] + w2 * z[2]);
+						auto& at = depth_[static_cast<std::size_t>(py) * width_ + px];
+						at = std::min(at, depth);
+					}
+				}
+			}
+
+			/// How much of the sun a point sees, 0 to 1, the soft edge's share of texels around it
+			double Visible(const math::Vector3d& point, double bias) const
+			{
+				double x = (math::Dot(point, basis_.u) - u0_) / texel_;
+				double y = (math::Dot(point, basis_.v) - v0_) / texel_;
+				double depth = math::Dot(point, basis_.along) - reference_ - bias;
+				int cx = static_cast<int>(std::floor(x)), cy = static_cast<int>(std::floor(y));
+				int lit = 0, total = 0;
+				for (int dy = -Soften; dy <= Soften; ++dy)
+				{
+					for (int dx = -Soften; dx <= Soften; ++dx)
+					{
+						int px = cx + dx, py = cy + dy;
+						++total;
+						if (px < 0 || py < 0 || px >= width_ || py >= height_ ||
+							depth <= depth_[static_cast<std::size_t>(py) * width_ + px])
+							++lit;
+					}
+				}
+				return static_cast<double>(lit) / total;
+			}
+
+			double Texel() const { return texel_; }
+
+		private:
+			SunBasis basis_;
+			double u0_, v0_, reference_, texel_;
+			int width_ = 0, height_ = 0;
+			std::vector<float> depth_;
+		};
+
+		enum class CasterKind
+		{
+			Meshes,
+			Column,
+			Instances,
+		};
+
+		struct Caster
+		{
+			CasterKind kind;
+			std::uint32_t index;
+			Footprint footprint;
+		};
+
+		bool Opaque(const Level& level, const gmxmap::Mesh& mesh)
+		{
+			if (mesh.flags & gmxmap::MeshTranslucent)
+				return false;
+			const auto& material = level.materials[mesh.material];
+			return !(material.flags & (gmxmap::MaterialTranslucent | gmxmap::MaterialWater | gmxmap::MaterialNoDraw));
+		}
+
+		partition::Bounds ColumnBounds(const Level& level, const Column& column)
+		{
+			const auto& world = level.world;
+			double low = column.record.heightMin * world.heightScale + world.heightOffset;
+			double high = column.record.heightMax * world.heightScale + world.heightOffset;
+			math::Vector3d corner{column.record.index[0] * world.tileSize, column.record.index[1] * world.tileSize, 0.0};
+			return {{corner.x, corner.y, low}, {corner.x + world.tileSize, corner.y + world.tileSize, high}};
+		}
+
+		/// An instance's model-to-world rotation and scale, rows
+		std::array<math::Vector3d, 3> InstanceMatrix(const gmxmap::Instance& instance)
+		{
+			double x = instance.rotation[0], y = instance.rotation[1], z = instance.rotation[2], w = instance.rotation[3];
+			double s = instance.scale;
+			return {math::Vector3d{1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)} * s,
+				math::Vector3d{2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)} * s,
+				math::Vector3d{2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)} * s};
+		}
+
+		/// Everything that can cast, and which are where from the sun: a grid of tile sized cells across the sun's view
+		class Casters
+		{
+		public:
+			Casters(const Level& level, const SunBasis& basis) : level_(level), basis_(basis)
+			{
+				for (std::uint32_t t = 0; t < level.tiles.size(); ++t)
+				{
+					const auto& tile = level.tiles[t];
+					auto footprint = Footprint::Of(basis, level.BoundsOf(tile));
+					bool opaque = false;
+					for (std::uint32_t m = 0; m < tile.meshCount && !opaque; ++m)
+						opaque = Opaque(level, level.meshes[tile.meshFirst + m]);
+					if (opaque)
+						Add({CasterKind::Meshes, t, footprint});
+					if (tile.instanceCount)
+						Add({CasterKind::Instances, t, footprint});
+				}
+				for (std::uint32_t c = 0; c < level.columns.size(); ++c)
+					Add({CasterKind::Column, c, Footprint::Of(basis, ColumnBounds(level, level.columns[c]))});
+			}
+
+			/// Those that can cast into the area, before limit along the sun
+			template <class Fn>
+			void ForEachInto(const Footprint& area, Fn&& fn) const
+			{
+				std::vector<bool> seen(casters_.size());
+				for (auto y = Cell(area.v0); y <= Cell(area.v1); ++y)
+				{
+					for (auto x = Cell(area.u0); x <= Cell(area.u1); ++x)
+					{
+						auto found = cells_.find(Key(x, y));
+						if (found == cells_.end())
+							continue;
+						for (auto index : found->second)
+						{
+							if (seen[index])
+								continue;
+							seen[index] = true;
+							const auto& caster = casters_[index];
+							if (caster.footprint.Overlaps(area) && caster.footprint.near <= area.far)
+								fn(caster);
+						}
+					}
+				}
+			}
+
+		private:
+			std::int64_t Cell(double coordinate) const { return static_cast<std::int64_t>(std::floor(coordinate / level_.world.tileSize)); }
+			static std::uint64_t Key(std::int64_t x, std::int64_t y)
+			{
+				return (static_cast<std::uint64_t>(x) << 32) ^ static_cast<std::uint64_t>(y & 0xffffffff);
+			}
+
+			void Add(const Caster& caster)
+			{
+				auto index = static_cast<std::uint32_t>(casters_.size());
+				casters_.push_back(caster);
+				for (auto y = Cell(caster.footprint.v0); y <= Cell(caster.footprint.v1); ++y)
+					for (auto x = Cell(caster.footprint.u0); x <= Cell(caster.footprint.u1); ++x)
+						cells_[Key(x, y)].push_back(index);
+			}
+
+			const Level& level_;
+			SunBasis basis_;
+			std::vector<Caster> casters_;
+			std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> cells_;
+		};
+
+		void DrawCaster(const Level& level, const Caster& caster, const CasterShapeFn& shapes, DepthMap& map)
+		{
+			switch (caster.kind)
+			{
+			case CasterKind::Meshes:
+			{
+				const auto& tile = level.tiles[caster.index];
+				auto corner = level.Corner(tile);
+				for (std::uint32_t m = 0; m < tile.meshCount; ++m)
+				{
+					const auto& mesh = level.meshes[tile.meshFirst + m];
+					if (!Opaque(level, mesh))
+						continue;
+					auto point = [&](std::uint32_t i) {
+						const auto& p = level.vertices[mesh.vertexFirst + level.indices[mesh.indexFirst + i]].position;
+						return corner + math::Vector3d{p[0], p[1], p[2]};
+					};
+					for (std::uint32_t i = 0; i + 2 < mesh.indexCount; i += 3)
+						map.Triangle(point(i), point(i + 1), point(i + 2));
+				}
+				break;
+			}
+			case CasterKind::Column:
+			{
+				const auto& column = level.columns[caster.index];
+				auto last = level.world.samplesPerColumn - 1;
+				for (std::uint32_t j = 0; j < last; ++j)
+				{
+					for (std::uint32_t i = 0; i < last; ++i)
+					{
+						if (level.IsHole(column, i, j))
+							continue;
+						auto p00 = level.SamplePoint(column, i, j), p10 = level.SamplePoint(column, i + 1, j);
+						auto p11 = level.SamplePoint(column, i + 1, j + 1), p01 = level.SamplePoint(column, i, j + 1);
+						map.Triangle(p00, p10, p11);
+						map.Triangle(p00, p11, p01);
+					}
+				}
+				break;
+			}
+			case CasterKind::Instances:
+			{
+				const auto& tile = level.tiles[caster.index];
+				for (std::uint32_t i = 0; i < tile.instanceCount; ++i)
+				{
+					const auto& instance = level.instances[tile.instanceFirst + i];
+					if (!(instance.flags & gmxmap::InstanceCastsShadows))
+						continue;
+					const auto* triangles = shapes ? shapes(instance.model) : nullptr;
+					if (!triangles)
+						continue;
+					auto rows = InstanceMatrix(instance);
+					math::Vector3d origin{instance.origin[0], instance.origin[1], instance.origin[2]};
+					auto place = [&](const math::Vector3f& p) {
+						math::Vector3d local(p);
+						return origin + math::Vector3d{math::Dot(rows[0], local), math::Dot(rows[1], local), math::Dot(rows[2], local)};
+					};
+					for (std::size_t k = 0; k + 2 < triangles->size(); k += 3)
+						map.Triangle(place((*triangles)[k]), place((*triangles)[k + 1]), place((*triangles)[k + 2]));
+				}
+				break;
+			}
+			}
+		}
+
+		/// A depth map around a lit area, at texel units (coarser if the area is too large), with all that casts into it
+		DepthMap MapAround(const Level& level, const Casters& casters, const SunBasis& basis, const CasterShapeFn& shapes,
+			const partition::Bounds& lit, double texel)
+		{
+			auto area = Footprint::Of(basis, lit);
+			double reach = std::max(area.u1 - area.u0, area.v1 - area.v0);
+			texel = std::max(texel, reach / (MaxDepthTexels - 2 * (Soften + 2)));
+			double margin = texel * (Soften + 2);
+			area.u0 -= margin;
+			area.v0 -= margin;
+			area.u1 += margin;
+			area.v1 += margin;
+			// anything nearer the sun than the area's far side can shade it
+			DepthMap map(basis, area, texel);
+			casters.ForEachInto(area, [&](const Caster& caster) { DrawCaster(level, caster, shapes, map); });
+			return map;
+		}
+
+		/// How far a surface's point is moved toward the sun before comparing, so it doesn't shade itself
+		double Bias(const SunBasis& basis, const math::Vector3d& normal, double texel)
+		{
+			double facing = std::max(-math::Dot(normal, basis.along), 0.05);
+			double tangent = std::min(std::sqrt(std::max(0.0, 1.0 - facing * facing)) / facing, 10.0);
+			return texel * (1.5 + 2.0 * tangent) + 1.0;
+		}
+
+		math::Vector3d GroundNormal(const Level& level, double x, double y, double h)
+		{
+			auto at = [&](double px, double py) { return level.GroundHeight(px, py).value_or(h); };
+			double step = GroundTexel * 0.5;
+			double dx = (at(x + step, y) - at(x - step, y)) / (2.0 * step);
+			double dy = (at(x, y + step) - at(x, y - step)) / (2.0 * step);
+			return math::Normalized(math::Vector3d{-dx, -dy, 1.0});
+		}
+
+		LightTexture LightColumn(const Level& level, const Casters& casters, const SunBasis& basis, const world::SkyLight& sky,
+			const CasterShapeFn& shapes, const Column& column, bool sunLit)
+		{
+			const auto& world = level.world;
+			int n = static_cast<int>(std::lround(world.tileSize / GroundTexel)) + 1;
+			LightTexture texture{n, n, std::vector<math::Vector3f>(static_cast<std::size_t>(n) * n)};
+			std::optional<DepthMap> map;
+			if (sunLit)
+				map.emplace(MapAround(level, casters, basis, shapes, ColumnBounds(level, column), GroundTexel * 0.5));
+			double cornerX = column.record.index[0] * world.tileSize, cornerY = column.record.index[1] * world.tileSize;
+			auto edge = static_cast<std::uint32_t>(world.samplesPerColumn - 1);
+			for (int j = 0; j < n; ++j)
+			{
+				for (int i = 0; i < n; ++i)
+				{
+					double x = cornerX + i * GroundTexel, y = cornerY + j * GroundTexel;
+					// the sample nearest, for where the ground has a hole
+					auto si = static_cast<std::uint32_t>(std::min<double>(std::lround(i * GroundTexel / world.heightSpacing), edge));
+					auto sj = static_cast<std::uint32_t>(std::min<double>(std::lround(j * GroundTexel / world.heightSpacing), edge));
+					double h = level.GroundHeight(x, y).value_or(level.SampleHeight(column, si, sj));
+					auto normal = GroundNormal(level, x, y, h);
+					double visible = map ? map->Visible({x, y, h}, Bias(basis, normal, map->Texel())) : 0.0;
+					texture.texels[static_cast<std::size_t>(j) * n + i] = SurfaceLight(sky, normal, visible);
+				}
+			}
+			return texture;
+		}
+
+		/// Unlit texels take their lit neighbours' light, so bilinear filtering past a face's edge finds light
+		void Dilate(LightTexture& texture, std::vector<bool>& covered)
+		{
+			for (int pass = 0; pass < 2; ++pass)
+			{
+				auto next = covered;
+				for (int y = 0; y < texture.height; ++y)
+				{
+					for (int x = 0; x < texture.width; ++x)
+					{
+						auto at = static_cast<std::size_t>(y) * texture.width + x;
+						if (covered[at])
+							continue;
+						math::Vector3d sum{};
+						int count = 0;
+						for (int dy = -1; dy <= 1; ++dy)
+						{
+							for (int dx = -1; dx <= 1; ++dx)
+							{
+								int nx = x + dx, ny = y + dy;
+								if (nx < 0 || ny < 0 || nx >= texture.width || ny >= texture.height)
+									continue;
+								auto from = static_cast<std::size_t>(ny) * texture.width + nx;
+								if (!covered[from])
+									continue;
+								sum += math::Vector3d(texture.texels[from]);
+								++count;
+							}
+						}
+						if (count)
+						{
+							texture.texels[at] = (sum / count).ToFloat();
+							next[at] = true;
+						}
+					}
+				}
+				covered = std::move(next);
+			}
+		}
+
+		LightTexture LightChart(const Level& level, const SunBasis& basis, const world::SkyLight& sky, const DepthMap* map,
+			const gmxmap::Mesh& mesh, const math::Vector3d& corner)
+		{
+			LightTexture texture{mesh.chartWidth, mesh.chartHeight,
+				std::vector<math::Vector3f>(static_cast<std::size_t>(mesh.chartWidth) * mesh.chartHeight)};
+			std::vector<bool> covered(texture.texels.size());
+			for (std::uint32_t t = 0; t + 2 < mesh.indexCount; t += 3)
+			{
+				const gmxmap::Vertex* v[3];
+				for (int k = 0; k < 3; ++k)
+					v[k] = &level.vertices[mesh.vertexFirst + level.indices[mesh.indexFirst + t + k]];
+				float nx = 0, ny = 0, nz = 0;
+				gmxmap::UnpackNormal(v[0]->normal, nx, ny, nz);
+				auto normal = math::Normalized(math::Vector3d{nx, ny, nz});
+				double x0 = v[0]->luxel[0], y0 = v[0]->luxel[1], x1 = v[1]->luxel[0], y1 = v[1]->luxel[1], x2 = v[2]->luxel[0], y2 = v[2]->luxel[1];
+				double area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+				if (std::abs(area) < 1e-9)
+					continue;
+				auto position = [&](int k) { return corner + math::Vector3d{v[k]->position[0], v[k]->position[1], v[k]->position[2]}; };
+				std::array<math::Vector3d, 3> p{position(0), position(1), position(2)};
+				int minX = std::max(0, static_cast<int>(std::floor(std::min({x0, x1, x2}) - 0.5)));
+				int maxX = std::min(texture.width - 1, static_cast<int>(std::floor(std::max({x0, x1, x2}))));
+				int minY = std::max(0, static_cast<int>(std::floor(std::min({y0, y1, y2}) - 0.5)));
+				int maxY = std::min(texture.height - 1, static_cast<int>(std::floor(std::max({y0, y1, y2}))));
+				for (int py = minY; py <= maxY; ++py)
+				{
+					for (int px = minX; px <= maxX; ++px)
+					{
+						double cx = px + 0.5, cy = py + 0.5;
+						double w0 = ((x1 - cx) * (y2 - cy) - (x2 - cx) * (y1 - cy)) / area;
+						double w1 = ((x2 - cx) * (y0 - cy) - (x0 - cx) * (y2 - cy)) / area;
+						double w2 = 1.0 - w0 - w1;
+						// a luxel half outside still belongs to the face: its edge luxels are filtered from
+						constexpr double Slack = -0.25;
+						if (w0 < Slack || w1 < Slack || w2 < Slack)
+							continue;
+						auto at = static_cast<std::size_t>(py) * texture.width + px;
+						bool inside = w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0;
+						if (covered[at] && !inside)
+							continue;
+						w0 = std::max(w0, 0.0);
+						w1 = std::max(w1, 0.0);
+						w2 = std::max(w2, 0.0);
+						double sum = w0 + w1 + w2;
+						auto point = (p[0] * w0 + p[1] * w1 + p[2] * w2) / sum;
+						double visible = map ? map->Visible(point, Bias(basis, normal, map->Texel())) : 0.0;
+						texture.texels[at] = SurfaceLight(sky, normal, visible);
+						covered[at] = true;
+					}
+				}
+			}
+			Dilate(texture, covered);
+			return texture;
+		}
+	}
+
+	math::Vector3f SurfaceLight(const world::SkyLight& sky, const math::Vector3d& normal, double sunVisible)
+	{
+		double facing = std::max(0.0, -math::Dot(normal, math::Normalized(sky.direction)));
+		// the share of the sky a surface faces, as vrad's hemisphere of sky samples weighs it over open ground
+		double skyShare = (1.0 + normal.z) * 0.5;
+		return ((sky.sun * (facing * sunVisible) + sky.ambient * skyShare) * (1.0 / 255.0)).ToFloat();
+	}
+
+	LevelLight LightLevel(const Level& level, const world::SkyLight& sky, const CasterShapeFn& shapes, int threads)
+	{
+		LevelLight light;
+		light.columns.resize(level.columns.size());
+		light.meshes.resize(level.meshes.size());
+		auto basis = BasisOf(sky.direction);
+		bool sunLit = math::LengthSqr(sky.sun) > 0.0;
+		Casters casters(level, basis);
+
+		// a unit of work: a column, or a tile's meshes
+		std::vector<std::pair<bool, std::uint32_t>> work;
+		for (std::uint32_t c = 0; c < level.columns.size(); ++c)
+			work.emplace_back(true, c);
+		for (std::uint32_t t = 0; t < level.tiles.size(); ++t)
+		{
+			const auto& tile = level.tiles[t];
+			for (std::uint32_t m = 0; m < tile.meshCount; ++m)
+			{
+				if (level.meshes[tile.meshFirst + m].chartWidth)
+				{
+					work.emplace_back(false, t);
+					break;
+				}
+			}
+		}
+		std::atomic<std::size_t> next = 0;
+		auto run = [&] {
+			for (std::size_t i; (i = next++) < work.size();)
+			{
+				auto [isColumn, index] = work[i];
+				if (isColumn)
+				{
+					light.columns[index] = LightColumn(level, casters, basis, sky, shapes, level.columns[index], sunLit);
+					continue;
+				}
+				const auto& tile = level.tiles[index];
+				auto corner = level.Corner(tile);
+				double finest = 1e300;
+				for (std::uint32_t m = 0; m < tile.meshCount; ++m)
+				{
+					const auto& mesh = level.meshes[tile.meshFirst + m];
+					if (mesh.chartWidth && mesh.luxelSize > 0.0f)
+						finest = std::min(finest, static_cast<double>(mesh.luxelSize));
+				}
+				std::optional<DepthMap> map;
+				if (sunLit)
+					map.emplace(MapAround(level, casters, basis, shapes, level.BoundsOf(tile), std::min(finest, GroundTexel)));
+				for (std::uint32_t m = 0; m < tile.meshCount; ++m)
+				{
+					const auto& mesh = level.meshes[tile.meshFirst + m];
+					if (mesh.chartWidth && mesh.chartHeight)
+						light.meshes[tile.meshFirst + m] = LightChart(level, basis, sky, map ? &*map : nullptr, mesh, corner);
+				}
+			}
+		};
+		std::vector<std::thread> workers;
+		for (int t = 1; t < std::max(threads, 1); ++t)
+			workers.emplace_back(run);
+		run();
+		for (auto& worker : workers)
+			worker.join();
+		return light;
+	}
+}
