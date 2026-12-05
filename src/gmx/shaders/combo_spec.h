@@ -22,9 +22,16 @@ namespace gmx::shaders
 		std::string name;
 		int min = 0;
 		int max = 0;
+		/// C++ the generated index class starts the variable with ([= expr] on its line). Empty when the shader sets it
+		std::string init;
 
 		int Count() const { return max - min + 1; }
 	};
+
+	/// The .fxc a shader name is built from: name.fxc, else _ps20, _ps20b and _ps30 from _ps2x.fxc (_ps20b and _ps30
+	/// from _ps20b.fxc when there's no _ps2x) and _vs20 and _vs30 from _vs20.fxc, like Valve's build. Empty when there's
+	/// none (the asm shaders of dx8 and older)
+	std::string FxcSourceFor(std::string_view shaderName, const SourceReader& read);
 
 	class SkipExpression;
 
@@ -34,6 +41,9 @@ namespace gmx::shaders
 		/// shaderName picks the lines tagged for its version ("lightmappedgeneric_ps30" keeps [ps30] lines)
 		static std::expected<ComboSpec, std::string> Parse(std::string_view shaderName, std::string_view fileName,
 			const SourceReader& read);
+
+		/// The "# STATIC:" and "# DYNAMIC:" lines of a dx8 .vsh or .psh. They only ever need index headers, so no skips
+		static ComboSpec ParseAsm(std::string_view text);
 
 		ComboSpec(ComboSpec&&) noexcept;
 		ComboSpec& operator=(ComboSpec&&) noexcept;

@@ -29,8 +29,7 @@ namespace gmx::shaders
 		/// shader API, the static combo times the dynamic combo count
 		std::expected<CompiledStatic, std::string> CompileStatic(std::string_view shaderName, std::int64_t staticIndex);
 
-		/// The .fxc a shader name comes from: name.fxc, else lightmappedgeneric_ps30 from lightmappedgeneric_ps2x.fxc
-		/// and _vs30 from _vs20.fxc, like Valve's build
+		/// The .fxc a shader name comes from (FxcSourceFor)
 		std::expected<std::string, std::string> SourceFile(std::string_view shaderName) const;
 
 	private:
@@ -38,6 +37,7 @@ namespace gmx::shaders
 		{
 			std::string file;
 			std::string profile;
+			std::string define;
 			ComboSpec spec;
 		};
 

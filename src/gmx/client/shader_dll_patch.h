@@ -8,6 +8,9 @@
 
 namespace gmx::client
 {
+	/// Leaves the game's own shaders in place: gmx.dll isn't loaded as a shader DLL
+	inline constexpr std::string_view StockShadersOption = "-gmx_stock_shaders";
+
 	class ShaderDllPatch final : public Patch
 	{
 	public:

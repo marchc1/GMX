@@ -68,13 +68,28 @@ namespace gmx::shaders
 			return text.size() >= end.size() && text.substr(text.size() - end.size()) == end;
 		}
 
-		std::string_view Profile(std::string_view shaderName)
+		struct Target
 		{
-			if (EndsWith(shaderName, "_ps30"))
-				return "ps_3_0";
-			if (EndsWith(shaderName, "_vs30"))
-				return "vs_3_0";
-			return {};
+			std::string_view suffix;
+			std::string_view profile;
+			std::string_view define;
+		};
+
+		// the targets Valve's .fxc build makes, and the SHADER_MODEL_* each one defines
+		constexpr Target Targets[] = {
+			{"_ps30", "ps_3_0", "SHADER_MODEL_PS_3_0"},
+			{"_vs30", "vs_3_0", "SHADER_MODEL_VS_3_0"},
+			{"_ps20b", "ps_2_b", "SHADER_MODEL_PS_2_B"},
+			{"_ps20", "ps_2_0", "SHADER_MODEL_PS_2_0"},
+			{"_vs20", "vs_2_0", "SHADER_MODEL_VS_2_0"},
+		};
+
+		const Target* TargetOf(std::string_view shaderName)
+		{
+			for (const auto& target : Targets)
+				if (EndsWith(shaderName, target.suffix))
+					return &target;
+			return nullptr;
 		}
 	}
 
@@ -82,15 +97,10 @@ namespace gmx::shaders
 
 	std::expected<std::string, std::string> ShaderCompiler::SourceFile(std::string_view shaderName) const
 	{
-		std::string exact = std::string(shaderName) + ".fxc";
-		if (read_(exact))
-			return exact;
-
-		std::string base(shaderName.substr(0, shaderName.size() - 5));
-		std::string built = EndsWith(shaderName, "_ps30") ? base + "_ps2x.fxc" : base + "_vs20.fxc";
-		if (read_(built))
-			return built;
-		return std::unexpected(std::format("no source for {} ({} or {})", shaderName, exact, built));
+		auto file = FxcSourceFor(shaderName, read_);
+		if (file.empty())
+			return std::unexpected(std::format("no .fxc for {}", shaderName));
+		return file;
 	}
 
 	std::expected<ShaderCompiler::Shader*, std::string> ShaderCompiler::Find(std::string_view shaderName)
@@ -98,9 +108,9 @@ namespace gmx::shaders
 		if (auto it = shaders_.find(shaderName); it != shaders_.end())
 			return &it->second;
 
-		auto profile = Profile(shaderName);
-		if (profile.empty())
-			return std::unexpected(std::format("{}: only ps30 and vs30 shaders compile at run time", shaderName));
+		const Target* target = TargetOf(shaderName);
+		if (!target)
+			return std::unexpected(std::format("{}: only ps20, ps20b, ps30, vs20 and vs30 shaders compile at run time", shaderName));
 		auto file = SourceFile(shaderName);
 		if (!file)
 			return std::unexpected(file.error());
@@ -108,7 +118,7 @@ namespace gmx::shaders
 		if (!spec)
 			return std::unexpected(spec.error());
 
-		auto [it, added] = shaders_.emplace(std::string(shaderName), Shader{*file, std::string(profile), std::move(*spec)});
+		auto [it, added] = shaders_.emplace(std::string(shaderName), Shader{*file, std::string(target->profile), std::string(target->define), std::move(*spec)});
 		return &it->second;
 	}
 
@@ -152,7 +162,7 @@ namespace gmx::shaders
 				defines.emplace_back(var.name, std::to_string(values[at++]));
 			defines.emplace_back("SHADERCOMBO", std::to_string(staticIndex + dynamic));
 			defines.emplace_back("CENTROIDMASK", std::to_string(shader.spec.CentroidMask()));
-			defines.emplace_back(vertex ? "SHADER_MODEL_VS_3_0" : "SHADER_MODEL_PS_3_0", "1");
+			defines.emplace_back(shader.define, "1");
 			// register( D3DVERTEXTEXTURESAMPLER0, s0 ) in Valve's vertex shaders, which d3dcompiler_47 takes as register( vs, s0 )
 			if (vertex)
 				defines.emplace_back("D3DVERTEXTEXTURESAMPLER0", "vs");

@@ -39,6 +39,7 @@ add_executable(gmx_tests
 	world/prop_files_tests.cpp
 	world/relight_tests.cpp
 	shaders/combo_spec_tests.cpp
+	shaders/index_header_tests.cpp
 	shaders/shader_compiler_tests.cpp
 	world/triangle_mesh_tests.cpp
 	world/world_tests.cpp

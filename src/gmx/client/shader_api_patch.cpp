@@ -104,7 +104,8 @@ namespace gmx::client
 		{
 			std::string_view name = std::string_view(creating).substr(Prefix.size());
 			auto start = std::chrono::steady_clock::now();
-			auto compiled = Compiler().CompileStatic(name, lookup->staticIndex);
+			// unsigned, like shaderapidx9 divides it: big shaders' static indexes pass 2^31
+			auto compiled = Compiler().CompileStatic(name, static_cast<std::uint32_t>(lookup->staticIndex));
 			if (!compiled)
 			{
 				Log::Error("shaders: {}", compiled.error());

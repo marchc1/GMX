@@ -36,6 +36,8 @@ namespace gmx::client
 		void LoadAllShaderDllsHook(void* shaderSystem)
 		{
 			Current().original(shaderSystem);
+			if (platform::HasLaunchOption(StockShadersOption))
+				return;
 
 			auto path = platform::ThisModulePath().string();
 			auto load = reinterpret_cast<LoadShaderDllFn>((*reinterpret_cast<void***>(shaderSystem))[LoadShaderDllSlot]);

@@ -159,6 +159,7 @@ if(WIN32)
 		gmx/platform/windows/watchpoints.cpp
 		gmx/client/shader_api_patch.cpp
 		gmx/shaders/embedded_sources.cpp
+	gmx/shaders/index_header.cpp
 		gmx/shaders/shader_compiler.cpp
 	)
 endif()
@@ -242,6 +243,56 @@ ${shaderTable}	};
 	set_source_files_properties(${generatedShaders}.rc PROPERTIES OBJECT_DEPENDS "${sdkShaderSources};${gmxShaderSources}")
 	target_sources(gmx_client PRIVATE ${generatedShaders}.rc ${generatedShaders}.cpp)
 	target_include_directories(gmx_client PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+	# The .inc combo headers Source shader C++ includes, written from the shaders' sources at build time
+	add_executable(gmx_shaderinc shaderinc/main.cpp gmx/shaders/combo_spec.cpp gmx/shaders/index_header.cpp)
+	target_include_directories(gmx_shaderinc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+	gmx_configure_target(gmx_shaderinc)
+
+	# The stdshaders gmx.dll replaces the game's with. Their shaders are asked for as gmx_<name>
+	# (stdshaders/gmx_shader_names.h), so they compile at run time from the sources above
+	set(stdshaderSources
+		BaseVSShader.cpp
+		cloak_blended_pass_helper.cpp
+		emissive_scroll_blended_pass_helper.cpp
+		flesh_interior_blended_pass_helper.cpp
+		lightmappedgeneric_dx9.cpp
+		lightmappedgeneric_dx9_helper.cpp
+		skin_dx9_helper.cpp
+		unlitgeneric_dx9.cpp
+		vertexlitgeneric_dx9.cpp
+		vertexlitgeneric_dx9_helper.cpp
+		worldvertextransition.cpp
+		worldvertextransition_dx8_helper.cpp
+	)
+	list(TRANSFORM stdshaderSources PREPEND ${GMX_SDK_STDSHADERS_DIR}/)
+	set(shaderIncs "")
+	foreach(source IN LISTS stdshaderSources sdkShaderSources)
+		file(STRINGS ${source} includes REGEX "#include[ \t]+\"[A-Za-z0-9_]+\\.inc\"")
+		foreach(line IN LISTS includes)
+			string(REGEX REPLACE ".*\"([A-Za-z0-9_]+)\\.inc\".*" "\\1" incName "${line}")
+			list(APPEND shaderIncs ${incName})
+		endforeach()
+	endforeach()
+	list(REMOVE_DUPLICATES shaderIncs)
+	set(incDir ${CMAKE_CURRENT_BINARY_DIR}/generated/shaderinc)
+	set(incFiles "")
+	foreach(incName IN LISTS shaderIncs)
+		add_custom_command(OUTPUT ${incDir}/${incName}.inc
+			COMMAND gmx_shaderinc ${incDir}/${incName}.inc ${incName} ${GMX_SDK_STDSHADERS_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/shaders
+			DEPENDS gmx_shaderinc ${sdkShaderSources} ${gmxShaderSources}
+			VERBATIM)
+		list(APPEND incFiles ${incDir}/${incName}.inc)
+	endforeach()
+	add_custom_target(gmx_shader_incs DEPENDS ${incFiles})
+
+	add_library(gmx_stdshaders OBJECT ${stdshaderSources} stdshaders/shared_convars.cpp)
+	add_dependencies(gmx_stdshaders gmx_shader_incs)
+	target_link_libraries(gmx_stdshaders PRIVATE sdk_shaderlib)
+	target_include_directories(gmx_stdshaders PRIVATE ${incDir} ${CMAKE_CURRENT_SOURCE_DIR}/stdshaders)
+	target_compile_definitions(gmx_stdshaders PRIVATE STDSHADER_DX9_DLL_EXPORT)
+	target_compile_options(gmx_stdshaders PRIVATE /w /FIminmax.h /FIgmx_shader_names.h)
+	target_sources(gmx_client PRIVATE $<TARGET_OBJECTS:gmx_stdshaders>)
 endif()
 
 # The game client's launcher.dll: hands over to the stock one, loading gmx.dll first with -gmx

@@ -234,6 +234,28 @@ namespace gmx::shaders
 		};
 	}
 
+	std::string FxcSourceFor(std::string_view shaderName, const SourceReader& read)
+	{
+		std::string exact = std::string(shaderName) + ".fxc";
+		if (read(exact))
+			return exact;
+
+		static const std::regex built(R"((.*)_(ps|vs)(20b|20|30)$)", std::regex::icase);
+		std::string name(shaderName);
+		std::smatch match;
+		if (!std::regex_match(name, match, built))
+			return {};
+		bool pixel = Lower(match[2].str()) == "ps";
+		std::string file = match[1].str() + (pixel ? "_ps2x.fxc" : "_vs20.fxc");
+		if (read(file))
+			return file;
+		// skin_ps20b.fxc is built as skin_ps20b and skin_ps30
+		std::string version = Lower(match[3].str());
+		if (pixel && (version == "30" || version == "20b") && read(match[1].str() + "_ps20b.fxc"))
+			return match[1].str() + "_ps20b.fxc";
+		return {};
+	}
+
 	ComboSpec::ComboSpec() = default;
 	ComboSpec::ComboSpec(ComboSpec&&) noexcept = default;
 	ComboSpec& ComboSpec::operator=(ComboSpec&&) noexcept = default;
@@ -260,6 +282,7 @@ namespace gmx::shaders
 		static const std::regex psTag(R"(\[ps\d+\w?\])", std::regex::icase);
 		static const std::regex vsTag(R"(\[vs\d+\w?\])", std::regex::icase);
 		static const std::regex firstTag(R"(\[[^\[\]]*\])");
+		static const std::regex initTag(R"(\[=([^\]]+)\])");
 		static const std::regex staticLine(R"re(^\s*//\s*STATIC\s*:\s*"(.*)"\s+"(\d+)\.\.(\d+)")re");
 		static const std::regex dynamicLine(R"re(^\s*//\s*DYNAMIC\s*:\s*"(.*)"\s+"(\d+)\.\.(\d+)")re");
 		static const std::regex skipLine(R"(^\s*//\s*SKIP\s*:\s*(.*)$)");
@@ -277,13 +300,16 @@ namespace gmx::shaders
 			if (!vsVersion.empty() && std::regex_search(line, vsTag) &&
 				!std::regex_search(line, std::regex("\\[vs" + vsVersion + "\\]", std::regex::icase)))
 				line.clear();
+			std::smatch match;
+			std::string init;
+			if (std::regex_search(line, match, initTag))
+				init = match[1].str();
 			line = std::regex_replace(line, firstTag, "", std::regex_constants::format_first_only);
 
-			std::smatch match;
 			if (std::regex_search(line, match, staticLine))
-				spec.statics_.push_back({match[1].str(), std::stoi(match[2].str()), std::stoi(match[3].str())});
+				spec.statics_.push_back({match[1].str(), std::stoi(match[2].str()), std::stoi(match[3].str()), init});
 			else if (std::regex_search(line, match, dynamicLine))
-				spec.dynamics_.push_back({match[1].str(), std::stoi(match[2].str()), std::stoi(match[3].str())});
+				spec.dynamics_.push_back({match[1].str(), std::stoi(match[2].str()), std::stoi(match[3].str()), ""});
 			else if (std::regex_search(line, match, skipLine))
 				skipText += "(" + match[1].str() + ")||";
 			else if (std::regex_search(line, match, centroidLine))
@@ -305,6 +331,33 @@ namespace gmx::shaders
 			return std::unexpected(std::format("{}: {}", fileName, root.error()));
 		spec.skip_ = std::make_unique<SkipExpression>();
 		spec.skip_->root = std::move(*root);
+		return spec;
+	}
+
+	ComboSpec ComboSpec::ParseAsm(std::string_view text)
+	{
+		static const std::regex varLine(R"re(^\s*#\s*(STATIC|DYNAMIC)\s*:\s*"(.*)"\s+"(\d+)\.\.(\d+)")re");
+		ComboSpec spec;
+		std::string all(text);
+		std::size_t start = 0;
+		while (start < all.size())
+		{
+			auto end = all.find('\n', start);
+			if (end == std::string::npos)
+				end = all.size();
+			std::string line = all.substr(start, end - start);
+			start = end + 1;
+
+			std::smatch match;
+			if (!std::regex_search(line, match, varLine))
+				continue;
+			ComboVar var{match[2].str(), std::stoi(match[3].str()), std::stoi(match[4].str()), ""};
+			(match[1].str() == "STATIC" ? spec.statics_ : spec.dynamics_).push_back(std::move(var));
+		}
+
+		auto never = std::make_unique<SkipExpression::Node>();
+		spec.skip_ = std::make_unique<SkipExpression>();
+		spec.skip_->root = std::move(never);
 		return spec;
 	}
 
