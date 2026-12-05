@@ -1,6 +1,7 @@
 #include "gmx/engine/map_bounds.h"
 
 #include "gmx/engine/map_files_patch.h"
+#include "gmx/level/level.h"
 #include "gmx/log.h"
 #include "gmx/world/world.h"
 
@@ -44,6 +45,10 @@ namespace gmx::engine
 		world::SetCurrentWorld(world);
 		if (world)
 			Log::Info("map {}: GMX world on", world->map);
+		auto level = LastOpenedLevel();
+		level::SetCurrentLevel(level);
+		if (level)
+			Log::Info("map {}: GMX map on", level->name);
 	}
 
 	void ForgetMapBounds()
@@ -52,6 +57,7 @@ namespace gmx::engine
 		std::scoped_lock lock(state.mutex);
 		state.map.reset();
 		world::SetCurrentWorld(nullptr);
+		level::SetCurrentLevel(nullptr);
 	}
 
 	std::uint64_t MapLoads()
@@ -67,6 +73,6 @@ namespace gmx::engine
 
 	bool InOpenSpace(const math::Vector3d& point)
 	{
-		return OutsideMap({point, point}) || world::CurrentWorld() != nullptr;
+		return OutsideMap({point, point}) || world::CurrentWorld() != nullptr || level::CurrentLevel() != nullptr;
 	}
 }

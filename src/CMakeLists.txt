@@ -12,6 +12,7 @@ add_library(gmx STATIC
 	gmx/client/far_plane_patch.cpp
 	gmx/client/frame_step_shift.cpp
 	gmx/client/bsp_insert_renderer.cpp
+	gmx/client/level_renderer.cpp
 	gmx/client/model_lighting_patch.cpp
 	gmx/client/render_space.cpp
 	gmx/client/world_objects.cpp
@@ -41,6 +42,8 @@ add_library(gmx STATIC
 	gmx/engine/trace_patch.cpp
 	gmx/fatal.cpp
 	gmx/log.cpp
+	gmx/level/level.cpp
+	gmx/level/level_trace.cpp
 	gmx/lua/lua_api.cpp
 	gmx/lua/anchored_functions.cpp
 	gmx/lua/addon_fixes.cpp
@@ -98,6 +101,7 @@ add_library(gmx STATIC
 	gmx/vphysics/hull_patch.cpp
 	gmx/vphysics/impact_patch.cpp
 	gmx/vphysics/bsp_insert_physics.cpp
+	gmx/vphysics/level_physics.cpp
 	gmx/vphysics/physics_object_double.cpp
 	gmx/vphysics/constraint_solver_patch.cpp
 	gmx/vphysics/mindist_patch.cpp

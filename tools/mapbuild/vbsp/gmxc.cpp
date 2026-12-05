@@ -190,6 +190,7 @@ namespace
 		material.name = builder.strings.Add( lower );
 		material.surfaceProp = gmxmap::NoIndex;
 		material.reflectivity[0] = material.reflectivity[1] = material.reflectivity[2] = 0.5f;
+		material.surfaceFlags = (std::uint32_t)textureref[FindMiptex( lower.c_str() )].flags;
 		bool exists = false;
 		MaterialSystemMaterial_t handle = FindMaterial( lower.c_str(), &exists, false );
 		if ( exists )
@@ -433,7 +434,8 @@ namespace
 		tile.Add( origin + DVector( radius, radius, radius ) );
 	}
 
-	/// The world's brushes give way to one small one, out of the way, which keeps the stub a map the engine loads
+	/// The world's brushes give way to one small one, out of the way, which keeps the stub a map the engine loads. The engine
+	/// wants it to have faces, and lighting data: a map without any is drawn fullbright, models and all
 	void MakeStubBrush( entity_t *world )
 	{
 		CMapFile *map = g_MainMap;
@@ -468,7 +470,7 @@ namespace
 			side->planenum = map->FindFloatPlane( normal, dist );
 			brush_texture_t &texture = map->side_brushtextures[side - map->brushsides];
 			texture = brush_texture_t();
-			V_strncpy( texture.name, "TOOLS/TOOLSNODRAW", sizeof( texture.name ) );
+			V_strncpy( texture.name, "TOOLS/TOOLSBLACK", sizeof( texture.name ) );
 			texture.UAxis = axis == 0 ? DVector( 0, 1, 0 ) : DVector( 1, 0, 0 );
 			texture.VAxis = axis == 2 ? DVector( 0, -1, 0 ) : DVector( 0, 0, -1 );
 			texture.shift[0] = texture.shift[1] = 0.0;
@@ -832,6 +834,11 @@ void GmxcCollect()
 	}
 	MakeStubBrush( world );
 	g_MainMap->entities[0] = *world;
+	for ( auto *lighting : { &dlightdataLDR, &dlightdataHDR } )
+	{
+		lighting->SetCount( 4 );
+		memset( lighting->Base(), 0, 4 );
+	}
 
 	if ( !guarded )
 	{

@@ -20,6 +20,7 @@
 #include "gmx/vphysics/constraint_frames.h"
 #include "gmx/vphysics/creation_patch.h"
 #include "gmx/vphysics/bsp_insert_physics.h"
+#include "gmx/vphysics/level_physics.h"
 #include "gmx/vphysics/position_patch.h"
 #include "gmx/vphysics/vphysics_patch.h"
 
@@ -405,6 +406,7 @@ namespace gmx::server
 			UpdateColliderChunks();
 			engine::UpdateChunks();
 			vphysics::UpdateBspInsertPhysics();
+			vphysics::UpdateLevelPhysics();
 			if (!state.tracing)
 				return;
 

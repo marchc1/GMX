@@ -1,0 +1,302 @@
+#include "gmx/level/level.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <format>
+
+namespace gmx::level
+{
+	namespace
+	{
+		template <class T>
+		bool Read(const gmxmap::Map& map, int lump, std::vector<T>& out, std::string& error)
+		{
+			const auto& data = map.lumps[static_cast<std::size_t>(lump)].data;
+			if (data.size() % sizeof(T) != 0)
+			{
+				error = std::format("lump {} is {} bytes, not a whole number of {} byte records", lump, data.size(), sizeof(T));
+				return false;
+			}
+			out = gmxmap::RecordsOf<T>(data);
+			return true;
+		}
+
+		std::atomic<std::shared_ptr<const Level>>& Loaded()
+		{
+			static std::atomic<std::shared_ptr<const Level>> level;
+			return level;
+		}
+	}
+
+	std::expected<std::shared_ptr<Level>, std::string> Level::Load(std::string name, const gmxmap::Map& map)
+	{
+		auto level = std::make_shared<Level>();
+		level->name = std::move(name);
+		level->entities = map.entities;
+		std::string error;
+		std::vector<gmxmap::World> worlds;
+		if (!Read(map, gmxmap::WorldLump, worlds, error))
+			return std::unexpected(error);
+		if (worlds.size() != 1)
+			return std::unexpected(std::format("WORLD holds {} records, not 1", worlds.size()));
+		level->world = worlds.front();
+		const auto& world = level->world;
+		if (!(world.tileSize >= 1.0))
+			return std::unexpected(std::format("its tile size is {}", world.tileSize));
+		if (world.columnCount && (!(world.heightSpacing > 0.0) || world.samplesPerColumn < 2 ||
+			std::abs((world.samplesPerColumn - 1) * world.heightSpacing - world.tileSize) > 1e-6))
+			return std::unexpected("its heightfield's spacing doesn't fit its tiles");
+
+		if (!gmxmap::ReadStrings(map.lumps[gmxmap::StringsLump].data, level->strings, &error) ||
+			!Read(map, gmxmap::MaterialsLump, level->materials, error) || !Read(map, gmxmap::TilesLump, level->tiles, error) ||
+			!Read(map, gmxmap::VerticesLump, level->vertices, error) || !Read(map, gmxmap::IndicesLump, level->indices, error) ||
+			!Read(map, gmxmap::MeshesLump, level->meshes, error) || !Read(map, gmxmap::ModelsLump, level->models, error) ||
+			!Read(map, gmxmap::ModelMeshesLump, level->modelMeshes, error) || !Read(map, gmxmap::HullsLump, level->hulls, error) ||
+			!gmxmap::ReadHullData(map.lumps[gmxmap::HullDataLump].data, level->hullData, &error) ||
+			!Read(map, gmxmap::PiecesLump, level->pieces, error) || !Read(map, gmxmap::InstancesLump, level->instances, error) ||
+			!Read(map, gmxmap::SeasLump, level->seas, error))
+			return std::unexpected(error);
+		if (level->tiles.size() != world.tileCount || level->seas.size() != world.seaCount)
+			return std::unexpected("its counts don't match WORLD's");
+
+		// every index in range, so nothing past here checks
+		auto within = [](std::uint64_t first, std::uint64_t count, std::size_t size) { return first + count <= size; };
+		for (const auto& tile : level->tiles)
+		{
+			if (!within(tile.meshFirst, tile.meshCount, level->meshes.size()) ||
+				!within(tile.instanceFirst, tile.instanceCount, level->instances.size()) ||
+				!within(tile.pieceFirst, tile.pieceCount, level->pieces.size()))
+				return std::unexpected("a tile's ranges are past their lumps");
+		}
+		auto meshFits = [&](const gmxmap::Mesh& mesh) {
+			if (!within(mesh.vertexFirst, mesh.vertexCount, level->vertices.size()) ||
+				!within(mesh.indexFirst, mesh.indexCount, level->indices.size()) || mesh.material >= level->materials.size())
+				return false;
+			for (std::uint32_t i = 0; i < mesh.indexCount; ++i)
+			{
+				if (level->indices[mesh.indexFirst + i] >= mesh.vertexCount)
+					return false;
+			}
+			return true;
+		};
+		for (const auto& mesh : level->meshes)
+		{
+			if (!meshFits(mesh))
+				return std::unexpected("a mesh's ranges are past their lumps");
+		}
+		for (const auto& mesh : level->modelMeshes)
+		{
+			if (!meshFits(mesh))
+				return std::unexpected("a model mesh's ranges are past their lumps");
+		}
+		for (const auto& model : level->models)
+		{
+			if (model.name >= level->strings.size())
+				return std::unexpected("a model's name is past STRINGS");
+			if (model.kind == gmxmap::EmbeddedModel && (!within(model.meshFirst, model.meshCount, level->modelMeshes.size()) ||
+				!within(model.hullFirst, model.hullCount, level->hulls.size())))
+				return std::unexpected("a model's ranges are past their lumps");
+		}
+		for (const auto& hull : level->hulls)
+		{
+			if (!within(hull.vertexFirst, hull.vertexCount, level->hullData.vertices.size()) ||
+				!within(hull.planeFirst, hull.planeCount, level->hullData.planes.size()))
+				return std::unexpected("a hull's ranges are past HULL_DATA");
+		}
+		for (const auto& piece : level->pieces)
+		{
+			if (piece.hull >= level->hulls.size() || (piece.faceMesh != gmxmap::NoIndex && piece.faceMesh >= level->meshes.size()))
+				return std::unexpected("a piece's indices are past their lumps");
+		}
+		for (const auto& instance : level->instances)
+		{
+			if (instance.model >= level->models.size())
+				return std::unexpected("an instance's model is past MODELS");
+		}
+		for (const auto& material : level->materials)
+		{
+			if (material.name >= level->strings.size() ||
+				(material.surfaceProp != gmxmap::NoIndex && material.surfaceProp >= level->strings.size()))
+				return std::unexpected("a material's strings are past STRINGS");
+		}
+
+		level->hullBounds.reserve(level->hulls.size());
+		for (const auto& hull : level->hulls)
+		{
+			partition::Bounds bounds{{1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
+			for (std::uint32_t v = 0; v < hull.vertexCount; ++v)
+			{
+				const auto& p = level->hullData.vertices[hull.vertexFirst + v].position;
+				for (std::size_t axis = 0; axis < 3; ++axis)
+				{
+					bounds.min[axis] = std::min(bounds.min[axis], static_cast<double>(p[axis]));
+					bounds.max[axis] = std::max(bounds.max[axis], static_cast<double>(p[axis]));
+				}
+			}
+			level->hullBounds.push_back(bounds);
+		}
+
+		for (std::uint32_t i = 0; i < level->tiles.size(); ++i)
+		{
+			const auto& tile = level->tiles[i];
+			level->tileIndex_.emplace(Key{tile.index[0], tile.index[1], tile.index[2]}, i);
+			for (std::size_t axis = 0; axis < 3; ++axis)
+			{
+				auto below = static_cast<std::int32_t>(std::ceil(-tile.boundsMin[axis] / world.tileSize));
+				auto above = static_cast<std::int32_t>(std::ceil(tile.boundsMax[axis] / world.tileSize)) - 1;
+				level->overhang_ = std::max({level->overhang_, below, above});
+			}
+		}
+
+		const auto& columnLump = map.lumps[gmxmap::ColumnsLump].data;
+		if (columnLump.size() < static_cast<std::size_t>(world.columnCount) * sizeof(gmxmap::Column))
+			return std::unexpected("COLUMNS is shorter than its records");
+		level->columns.resize(world.columnCount);
+		for (std::uint32_t i = 0; i < world.columnCount; ++i)
+		{
+			auto& column = level->columns[i];
+			std::memcpy(&column.record, columnLump.data() + static_cast<std::size_t>(i) * sizeof(gmxmap::Column), sizeof(gmxmap::Column));
+			if (column.record.material >= level->materials.size())
+				return std::unexpected("a column's material is past MATERIALS");
+			gmxmap::ColumnSamples samples;
+			if (!gmxmap::ReadColumnSamples(columnLump, column.record.dataOffset, world.samplesPerColumn, samples, &error))
+				return std::unexpected(error);
+			column.heights = std::move(samples.heights);
+			column.blend = std::move(samples.blend);
+			column.holes = std::move(samples.holes);
+			level->columnIndex_.emplace(Key{column.record.index[0], column.record.index[1], 0}, i);
+		}
+		return level;
+	}
+
+	math::Vector3d Level::Corner(const gmxmap::Tile& tile) const
+	{
+		return {tile.index[0] * world.tileSize, tile.index[1] * world.tileSize, tile.index[2] * world.tileSize};
+	}
+
+	partition::Bounds Level::BoundsOf(const gmxmap::Tile& tile) const
+	{
+		auto corner = Corner(tile);
+		return {corner + math::Vector3d{tile.boundsMin[0], tile.boundsMin[1], tile.boundsMin[2]},
+			corner + math::Vector3d{tile.boundsMax[0], tile.boundsMax[1], tile.boundsMax[2]}};
+	}
+
+	const gmxmap::Tile* Level::TileAt(std::int32_t x, std::int32_t y, std::int32_t z) const
+	{
+		auto found = tileIndex_.find(Key{x, y, z});
+		return found == tileIndex_.end() ? nullptr : &tiles[found->second];
+	}
+
+	std::int32_t Level::TileIndexOf(double coordinate) const
+	{
+		double index = std::floor(coordinate / world.tileSize);
+		return static_cast<std::int32_t>(std::clamp(index, -2147483647.0, 2147483647.0));
+	}
+
+	const Column* Level::ColumnAt(std::int32_t x, std::int32_t y) const
+	{
+		auto found = columnIndex_.find(Key{x, y, 0});
+		return found == columnIndex_.end() ? nullptr : &columns[found->second];
+	}
+
+	double Level::SampleHeight(const Column& column, std::uint32_t i, std::uint32_t j) const
+	{
+		return column.heights[static_cast<std::size_t>(j) * world.samplesPerColumn + i] * world.heightScale + world.heightOffset;
+	}
+
+	math::Vector3d Level::SamplePoint(const Column& column, std::uint32_t i, std::uint32_t j) const
+	{
+		return {column.record.index[0] * world.tileSize + i * world.heightSpacing, column.record.index[1] * world.tileSize + j * world.heightSpacing,
+			SampleHeight(column, i, j)};
+	}
+
+	bool Level::IsHole(const Column& column, std::uint32_t i, std::uint32_t j) const
+	{
+		auto at = static_cast<std::size_t>(j) * world.samplesPerColumn + i;
+		return (column.holes[at / 8] >> (at % 8)) & 1;
+	}
+
+	std::optional<double> Level::GroundHeight(double x, double y) const
+	{
+		if (columns.empty())
+			return std::nullopt;
+		const auto* column = ColumnAt(TileIndexOf(x), TileIndexOf(y));
+		if (!column)
+			return std::nullopt;
+		double u = (x - column->record.index[0] * world.tileSize) / world.heightSpacing;
+		double v = (y - column->record.index[1] * world.tileSize) / world.heightSpacing;
+		auto last = world.samplesPerColumn - 2;
+		auto i = static_cast<std::uint32_t>(std::clamp(std::floor(u), 0.0, static_cast<double>(last)));
+		auto j = static_cast<std::uint32_t>(std::clamp(std::floor(v), 0.0, static_cast<double>(last)));
+		if (IsHole(*column, i, j))
+			return std::nullopt;
+		double fu = std::clamp(u - i, 0.0, 1.0);
+		double fv = std::clamp(v - j, 0.0, 1.0);
+		double h00 = SampleHeight(*column, i, j);
+		double h10 = SampleHeight(*column, i + 1, j);
+		double h11 = SampleHeight(*column, i + 1, j + 1);
+		double h01 = SampleHeight(*column, i, j + 1);
+		// east of the diagonal: (0,0) (1,0) (1,1). North of it: (0,0) (1,1) (0,1)
+		if (fu >= fv)
+			return h00 + (h10 - h00) * fu + (h11 - h10) * fv;
+		return h00 + (h11 - h01) * fu + (h01 - h00) * fv;
+	}
+
+	const std::string& Level::MaterialName(std::uint32_t material) const
+	{
+		static const std::string none;
+		return material < materials.size() ? strings[materials[material].name] : none;
+	}
+
+	Level::SurfaceInfo Level::Surface(std::uint32_t material) const
+	{
+		if (material >= materials.size())
+			return {};
+		SurfaceInfo info;
+		info.name = strings[materials[material].name].c_str();
+		info.props = material < surfaceIndices.size() ? surfaceIndices[material] : 0;
+		info.flags = static_cast<std::uint16_t>(materials[material].surfaceFlags);
+		return info;
+	}
+
+	void Level::ResolveSurfaces(const std::function<int(const char* name)>& indexOf)
+	{
+		surfaceIndices.assign(materials.size(), 0);
+		for (std::size_t i = 0; i < materials.size(); ++i)
+		{
+			const auto& surface = materials[i].surfaceProp == gmxmap::NoIndex ? std::string("default") : strings[materials[i].surfaceProp];
+			surfaceIndices[i] = static_cast<std::int16_t>(std::max(indexOf(surface.c_str()), 0));
+		}
+	}
+
+	const std::string& Level::String(std::uint32_t index) const
+	{
+		static const std::string none;
+		return index < strings.size() ? strings[index] : none;
+	}
+
+	std::size_t Level::Bytes() const
+	{
+		std::size_t bytes = entities.size() + materials.size() * sizeof(gmxmap::Material) + tiles.size() * sizeof(gmxmap::Tile) +
+			vertices.size() * sizeof(gmxmap::Vertex) + indices.size() * 4 + (meshes.size() + modelMeshes.size()) * sizeof(gmxmap::Mesh) +
+			models.size() * sizeof(gmxmap::Model) + hulls.size() * (sizeof(gmxmap::Hull) + sizeof(partition::Bounds)) +
+			hullData.vertices.size() * sizeof(gmxmap::HullVertex) + hullData.planes.size() * sizeof(gmxmap::HullPlane) +
+			pieces.size() * sizeof(gmxmap::Piece) + instances.size() * sizeof(gmxmap::Instance);
+		for (const auto& text : strings)
+			bytes += text.size() + sizeof(std::string);
+		for (const auto& column : columns)
+			bytes += sizeof(Column) + column.heights.size() * 2 + column.blend.size() + column.holes.size();
+		return bytes;
+	}
+
+	std::shared_ptr<const Level> CurrentLevel()
+	{
+		return Loaded().load();
+	}
+
+	void SetCurrentLevel(std::shared_ptr<const Level> level)
+	{
+		Loaded().store(std::move(level));
+	}
+}

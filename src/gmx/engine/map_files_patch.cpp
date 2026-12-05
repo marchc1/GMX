@@ -3,15 +3,19 @@
 #include "gmx/engine/bsp_header.h"
 #include "gmx/engine/chunk_streaming.h"
 #include "gmx/hooking/detour.h"
+#include "gmx/level/level.h"
 #include "gmx/log.h"
 #include "gmx/platform/module.h"
 #include "gmx/platform/rtti.h"
+#include "gmx/vphysics/static_objects.h"
 #include "gmx/world/bsp_insert_catalog.h"
 #include "gmx/world/pakfile.h"
 
 #include "gmxbsplib.h"
+#include "gmxmaplib.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <filesystem>
 #include <format>
@@ -39,6 +43,9 @@ namespace gmx::engine
 		constexpr int ReadSlot = 0;
 		constexpr int OpenSlot = 2;
 		constexpr int CloseSlot = 3;
+		/// Seek(file, position, FILESYSTEM_SEEK_HEAD)
+		constexpr int SeekSlot = 4;
+		constexpr int SeekHead = 0;
 
 		constexpr int LightingLump = 8;
 		constexpr int LightingHdrLump = 53;
@@ -49,6 +56,7 @@ namespace gmx::engine
 		using GetSearchPathFn = int (*)(void* self, const char* pathId, bool packFiles, char* out, int outSize);
 		using ReadFn = int (*)(void* self, void* out, int size, void* file);
 		using CloseFn = void (*)(void* self, void* file);
+		using SeekFn = void (*)(void* self, void* file, int position, int seekType);
 
 		struct Converted
 		{
@@ -56,6 +64,15 @@ namespace gmx::engine
 			std::uint64_t hash = 0;
 			std::string stockPath;
 			std::shared_ptr<const world::World> world;
+		};
+
+		/// A GMX map read when it was opened, kept while its file looks the same
+		struct OpenedLevel
+		{
+			/// Its header, game lump entries and GMX directory
+			std::vector<std::uint8_t> fingerprint;
+			std::chrono::steady_clock::time_point loaded;
+			std::shared_ptr<const level::Level> level;
 		};
 
 		struct State
@@ -67,6 +84,8 @@ namespace gmx::engine
 			std::mutex mutex;
 			std::map<std::string, Converted> converted;
 			std::shared_ptr<const world::World> lastOpened;
+			std::map<std::string, OpenedLevel> levels;
+			std::shared_ptr<const level::Level> lastOpenedLevel;
 		};
 
 		State& Current()
@@ -153,6 +172,121 @@ namespace gmx::engine
 			}
 			Slot<CloseFn>(base, CloseSlot)(base, file);
 			return data;
+		}
+
+		/// size bytes from position, false if the file has fewer
+		bool ReadAt(void* base, void* file, std::size_t position, std::size_t size, std::vector<std::uint8_t>& out)
+		{
+			out.resize(size);
+			Slot<SeekFn>(base, SeekSlot)(base, file, static_cast<int>(position), SeekHead);
+			return Slot<ReadFn>(base, ReadSlot)(base, out.data(), static_cast<int>(size), file) == static_cast<int>(size);
+		}
+
+		/// A GMX map's header, game lump entries and directory. Empty when the file isn't a GMX map
+		std::vector<std::uint8_t> GmxFingerprint(void* base, void* file)
+		{
+			std::vector<std::uint8_t> header;
+			if (!ReadAt(base, file, 0, sizeof(gmxmap::StockHeader), header))
+				return {};
+			auto probe = gmxmap::DirectoryProbeSize(header.data(), header.size());
+			if (probe <= header.size())
+				return {};
+			gmxmap::StockHeader stock;
+			std::memcpy(&stock, header.data(), sizeof(stock));
+			std::vector<std::uint8_t> entries;
+			auto gameAt = static_cast<std::size_t>(stock.lumps[gmxmap::StockGameLump].offset);
+			if (probe <= gameAt || !ReadAt(base, file, gameAt, probe - gameAt, entries))
+				return {};
+			// HasDirectory wants the game lump where the header says it is
+			std::vector<std::uint8_t> start(probe);
+			std::memcpy(start.data(), header.data(), header.size());
+			std::memcpy(start.data() + gameAt, entries.data(), entries.size());
+			if (!gmxmap::HasDirectory(start.data(), start.size()))
+				return {};
+			std::int32_t count = 0;
+			std::memcpy(&count, entries.data(), 4);
+			for (std::int32_t i = 0; i < count; ++i)
+			{
+				gmxmap::GameLumpEntry entry;
+				std::memcpy(&entry, entries.data() + 4 + static_cast<std::size_t>(i) * sizeof(entry), sizeof(entry));
+				std::vector<std::uint8_t> directory;
+				if (entry.id == gmxmap::DirectoryId && ReadAt(base, file, static_cast<std::size_t>(entry.offset), sizeof(gmxmap::Directory), directory))
+				{
+					header.insert(header.end(), entries.begin(), entries.end());
+					header.insert(header.end(), directory.begin(), directory.end());
+					return header;
+				}
+			}
+			return {};
+		}
+
+		/// The world of the GMX map at path, read once while it stays the same. Nullopt when it isn't a GMX map, null when
+		/// it's one GMX can't read
+		std::optional<std::shared_ptr<const level::Level>> OpenLevel(void* fileSystem, const std::string& name, const char* path,
+			const char* pathId)
+		{
+			auto& state = Current();
+			void* file = state.openEx(fileSystem, path, "rb", 0, pathId, nullptr);
+			if (!file)
+				return std::nullopt;
+			auto* base = BaseOf(fileSystem);
+			auto close = [&] { Slot<CloseFn>(base, CloseSlot)(base, file); };
+			auto fingerprint = GmxFingerprint(base, file);
+			if (fingerprint.empty())
+			{
+				close();
+				return std::nullopt;
+			}
+			auto now = std::chrono::steady_clock::now();
+			{
+				std::scoped_lock lock(state.mutex);
+				auto known = state.levels.find(name);
+				// a level in use, or one read moments ago while the map loads
+				if (known != state.levels.end() && known->second.fingerprint == fingerprint &&
+					(known->second.level == level::CurrentLevel() || now - known->second.loaded < std::chrono::seconds(60)))
+				{
+					close();
+					return known->second.level;
+				}
+			}
+			std::vector<std::uint8_t> data;
+			constexpr int Chunk = 1 << 20;
+			Slot<SeekFn>(base, SeekSlot)(base, file, 0, SeekHead);
+			for (;;)
+			{
+				auto at = data.size();
+				data.resize(at + Chunk);
+				int read = Slot<ReadFn>(base, ReadSlot)(base, data.data() + at, Chunk, file);
+				data.resize(at + std::max(read, 0));
+				if (read < Chunk)
+					break;
+			}
+			close();
+
+			auto started = std::chrono::steady_clock::now();
+			std::shared_ptr<level::Level> loaded;
+			gmxmap::Map map;
+			std::string error;
+			if (!gmxmap::Load(data.data(), data.size(), map, &error))
+				Log::Error("map {}: not a GMX map GMX can read: {}", name, error);
+			else if (auto made = level::Level::Load(name, map); !made)
+				Log::Error("map {}: not a GMX map GMX can read: {}", name, made.error());
+			else
+			{
+				loaded = std::move(*made);
+				if (const auto* props = vphysics::PhysicsInterfaces().surfaceProps)
+				{
+					loaded->ResolveSurfaces([props](const char* surface) {
+						return vphysics::Virtual<vphysics::GetSurfaceIndexFn>(props, vphysics::GetSurfaceIndexSlot)(props, surface);
+					});
+				}
+				Log::Info("map {}: GMX map, {} tiles, {} columns, {} instances, {:.1f} MB, read in {:.2f} s", name, loaded->tiles.size(),
+					loaded->columns.size(), loaded->instances.size(), loaded->Bytes() / 1048576.0,
+					std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+			}
+			std::scoped_lock lock(state.mutex);
+			state.levels[name] = OpenedLevel{std::move(fingerprint), now, loaded};
+			return std::shared_ptr<const level::Level>(loaded);
 		}
 
 		/// The MOD search path's folders, in order. The list also holds VPKs
@@ -278,12 +412,23 @@ namespace gmx::engine
 			if (auto file = world::RegisteredMapFile(*name))
 				return file->string();
 			auto& state = Current();
+			// a GMX map is a stock map the engine reads as it is
+			if (auto level = OpenLevel(fileSystem, *name, path, pathId))
+			{
+				std::scoped_lock lock(state.mutex);
+				state.lastOpenedLevel = std::move(*level);
+				state.lastOpened.reset();
+				return std::nullopt;
+			}
 			auto data = ReadIfGmx(fileSystem, path, pathId);
 			if (!data || data->empty())
 			{
 				std::scoped_lock lock(state.mutex);
 				if (data)
+				{
 					state.lastOpened.reset();
+					state.lastOpenedLevel.reset();
+				}
 				return std::nullopt;
 			}
 
@@ -298,6 +443,7 @@ namespace gmx::engine
 				known = state.converted.insert_or_assign(*name, std::move(*converted)).first;
 			}
 			state.lastOpened = known->second.world;
+			state.lastOpenedLevel.reset();
 			return known->second.stockPath;
 		}
 
@@ -402,6 +548,13 @@ namespace gmx::engine
 		auto& state = Current();
 		std::scoped_lock lock(state.mutex);
 		return state.lastOpened;
+	}
+
+	std::shared_ptr<const level::Level> LastOpenedLevel()
+	{
+		auto& state = Current();
+		std::scoped_lock lock(state.mutex);
+		return state.lastOpenedLevel;
 	}
 
 	std::expected<void, std::string> MapFilesPatch::Apply(const ModuleImage& image)

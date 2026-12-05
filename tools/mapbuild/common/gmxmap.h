@@ -168,7 +168,7 @@ namespace gmxmap
 		/// In stored steps
 		std::int16_t heightMin, heightMax;
 		/// From the start of the lump: i16 heights[n * n], u8 blend[n * n][3], u8 holes[(n * n + 7) / 8], n being
-		/// samplesPerColumn. Rows south to north, each west to east
+		/// samplesPerColumn. Rows south to north, each west to east. A hole bit is the cell from its sample up and east
 		std::uint64_t dataOffset;
 		std::uint32_t reserved[2];
 	};
@@ -342,7 +342,9 @@ namespace gmxmap
 		std::uint32_t flags;
 		/// Its texture's average colour, linear
 		float reflectivity[3];
-		std::uint32_t reserved[2];
+		/// SURF_ flags, as a trace's surface gives them
+		std::uint32_t surfaceFlags;
+		std::uint32_t reserved;
 	};
 	static_assert(sizeof(Material) == 32);
 

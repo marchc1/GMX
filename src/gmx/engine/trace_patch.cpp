@@ -11,6 +11,7 @@
 #include "gmx/world/bsp_insert_generators.h"
 #include "gmx/world/world.h"
 #include "gmx/hooking/detour.h"
+#include "gmx/level/level_trace.h"
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
 #include "gmx/mirror/mirror.h"
@@ -75,7 +76,10 @@ namespace gmx::engine
 		constexpr std::ptrdiff_t TraceAllSolid = 0x36;
 		constexpr std::ptrdiff_t TraceStartSolid = 0x37;
 		constexpr std::ptrdiff_t TraceFractionLeftSolid = 0x38;
-		/// csurface_t at 0x40
+		/// csurface_t at 0x40: name, surfaceProps and flags
+		constexpr std::ptrdiff_t TraceSurfaceName = 0x40;
+		constexpr std::ptrdiff_t TraceSurfaceProps = 0x48;
+		constexpr std::ptrdiff_t TraceSurfaceFlags = 0x4A;
 		constexpr std::ptrdiff_t TraceSurfaceEnd = 0x50;
 		/// What CM_BoxTrace fills
 		constexpr std::size_t BspInsertTraceSize = 0x68;
@@ -316,9 +320,47 @@ namespace gmx::engine
 			});
 		}
 
+		/// The GMX map's world, where it's nearer than what's found so far
+		void TraceLevel(const level::Level& level, const std::byte* ray, int mask, std::byte* trace, const math::Vector3d& start,
+			const math::Vector3d& delta)
+		{
+			auto hit = level::Trace(level, start, delta, DoubleAt(ray, RayExtents), static_cast<std::uint32_t>(mask));
+			if (hit.startSolid)
+				Put(trace, TraceStartSolid, true);
+			if (hit.allSolid)
+				Put(trace, TraceAllSolid, true);
+			if (hit.fraction >= Get<float>(trace, TraceFraction) && !hit.allSolid)
+			{
+				if (hit.startSolid)
+					Put(trace, TraceContents, static_cast<int>(hit.contents));
+				return;
+			}
+			Put(trace, TraceNormal, mirror::Narrow(hit.normal));
+			Put(trace, TraceDistance, 0.0f);
+			PutPlaneKind(trace, hit.normal);
+			Put(trace, TraceFraction, static_cast<float>(hit.fraction));
+			Put(trace, TraceContents, static_cast<int>(hit.contents));
+			Put(trace, TraceFractionLeftSolid, static_cast<float>(hit.fractionLeftSolid));
+			auto surface = level.Surface(hit.material);
+			Put(trace, TraceSurfaceName, surface.name);
+			Put(trace, TraceSurfaceProps, surface.props);
+			Put(trace, TraceSurfaceFlags, surface.flags);
+			PutTrace(trace, start + DoubleAt(ray, RayStartOffset), delta, hit.distance);
+		}
+
 		void BoxTraceHook(const std::byte* ray, int headNode, int mask, bool computeEndpoint, std::byte* trace)
 		{
 			auto& state = Current();
+			auto level = headNode == 0 ? level::CurrentLevel() : nullptr;
+			if (level)
+			{
+				// the stub's own brush is out of the way: the world is the GMX map's
+				math::Vector3d start, delta;
+				SweptBox(ray, start, delta);
+				state.clearTrace(trace);
+				PutTrace(trace, start + DoubleAt(ray, RayStartOffset), delta, 0.0);
+				return TraceLevel(*level, ray, mask, trace, start, delta);
+			}
 			if (state.client && !FrameOrigin())
 			{
 				std::shared_lock lock(DisplacementLock());
@@ -362,6 +404,8 @@ namespace gmx::engine
 		int PointContentsHook(const float* point, int headNode)
 		{
 			auto& state = Current();
+			if (auto level = headNode == 0 ? level::CurrentLevel() : nullptr)
+				return static_cast<int>(level::PointContents(*level, DoublePoint(point)));
 			if (state.client && !FrameOrigin())
 				return state.originalPointContents(point, headNode);
 			auto world = headNode == 0 ? world::CurrentWorld() : nullptr;

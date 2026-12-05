@@ -10,11 +10,16 @@
 #include "gmx/platform/process.h"
 #include "gmx/platform/rtti.h"
 
+#include <algorithm>
 #include <array>
+#include <cstring>
 #include <format>
 #include <optional>
 #include <string>
+#include <vector>
 #include <windows.h>
+
+#include "gmxmaplib.h"
 
 namespace gmx::engine
 {
@@ -52,7 +57,11 @@ namespace gmx::engine
 		constexpr std::ptrdiff_t ReadSlot = 0;
 		constexpr std::ptrdiff_t OpenSlot = 2;
 		constexpr std::ptrdiff_t CloseSlot = 3;
+		/// Seek(file, position, FILESYSTEM_SEEK_HEAD)
+		constexpr std::ptrdiff_t SeekSlot = 4;
+		constexpr int SeekHead = 0;
 		using ReadFn = int (*)(void* self, void* output, int size, void* file);
+		using SeekFn = void (*)(void* self, void* file, int position, int seekType);
 		using OpenFn = void* (*)(void* self, const char* name, const char* options, const char* pathId);
 		using CloseFn = void (*)(void* self, void* file);
 		using CreateInterfaceFn = void* (*)(const char* name, int* code);
@@ -110,12 +119,30 @@ namespace gmx::engine
 			auto* file = Slot<OpenFn>(files, OpenSlot)(files, path.c_str(), "rb", "GAME");
 			if (!file)
 				return std::nullopt;
-			std::array<std::byte, 8> start{};
+			std::vector<std::uint8_t> start(sizeof(gmxmap::StockHeader));
 			int got = Slot<ReadFn>(files, ReadSlot)(files, start.data(), static_cast<int>(start.size()), file);
-			Slot<CloseFn>(files, CloseSlot)(files, file);
-			if (got != static_cast<int>(start.size()))
+			if (got < 8)
+			{
+				Slot<CloseFn>(files, CloseSlot)(files, file);
 				return MapFormat::NotBsp;
-			return MapFormatOf(start);
+			}
+			auto format = MapFormatOf({reinterpret_cast<const std::byte*>(start.data()), 8});
+			// a GMX map is a stock one with a GMX directory in its game lump
+			auto probe = got == static_cast<int>(start.size()) ? gmxmap::DirectoryProbeSize(start.data(), start.size()) : 0;
+			if (format == MapFormat::Stock && probe > start.size())
+			{
+				gmxmap::StockHeader header;
+				std::memcpy(&header, start.data(), sizeof(header));
+				auto gameAt = static_cast<std::size_t>(header.lumps[gmxmap::StockGameLump].offset);
+				start.resize(std::max(probe, gameAt));
+				Slot<SeekFn>(files, SeekSlot)(files, file, static_cast<int>(gameAt), SeekHead);
+				auto size = static_cast<int>(probe - gameAt);
+				if (probe > gameAt && Slot<ReadFn>(files, ReadSlot)(files, start.data() + gameAt, size, file) == size &&
+					gmxmap::HasDirectory(start.data(), start.size()))
+					format = MapFormat::Gmx;
+			}
+			Slot<CloseFn>(files, CloseSlot)(files, file);
+			return format;
 		}
 
 		/// Every client with a connection runs retry

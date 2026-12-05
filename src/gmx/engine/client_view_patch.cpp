@@ -168,7 +168,7 @@ namespace gmx::engine
 			std::atomic<bool> searched = false;
 			std::mutex mutex;
 			std::unordered_map<const std::byte*, LeafList> lists;
-			std::atomic<WorldListsDrawnFn> worldListsDrawn = nullptr;
+			std::array<std::atomic<WorldListsDrawnFn>, 4> worldListsDrawn{};
 		};
 
 		State& Current()
@@ -176,11 +176,26 @@ namespace gmx::engine
 			static State state;
 			return state;
 		}
+
+		void WorldListsDrawn(State& state, unsigned long flags, const math::Vector3d& view)
+		{
+			for (auto& slot : state.worldListsDrawn)
+			{
+				if (auto drawn = slot.load())
+					drawn(flags, view);
+			}
+		}
 	}
 
 	void OnWorldListsDrawn(WorldListsDrawnFn drawn)
 	{
-		Current().worldListsDrawn = drawn;
+		for (auto& slot : Current().worldListsDrawn)
+		{
+			WorldListsDrawnFn empty = nullptr;
+			if (slot.load() == drawn || slot.compare_exchange_strong(empty, drawn))
+				return;
+		}
+		Log::Error("view: no room for another world lists callback");
 	}
 
 	void SetWaterQueries(const WaterQueries& queries)
@@ -530,8 +545,7 @@ namespace gmx::engine
 			if (!context)
 			{
 				state.drawWorldLists(self, list, flags, waterZAdjust, extra);
-				if (auto drawn = state.worldListsDrawn.load())
-					drawn(flags, DoubleAt(ViewOriginOf(self)));
+				WorldListsDrawn(state, flags, DoubleAt(ViewOriginOf(self)));
 				return;
 			}
 
@@ -551,8 +565,7 @@ namespace gmx::engine
 			reinterpret_cast<MatrixFn>(vtable[PopMatrixSlot])(context);
 			using ReleaseFn = int (*)(void* self);
 			reinterpret_cast<ReleaseFn>(vtable[ReleaseSlot])(context);
-			if (auto drawn = state.worldListsDrawn.load())
-				drawn(flags, DoubleAt(ViewOriginOf(self)));
+			WorldListsDrawn(state, flags, DoubleAt(ViewOriginOf(self)));
 		}
 
 		/// The sky is built around the view, in the frame's coordinates already. Undoes the map's move for it

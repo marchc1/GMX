@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gmx/level/level.h"
 #include "gmx/patching/patch.h"
 #include "gmx/world/world.h"
 
@@ -37,6 +38,10 @@ namespace gmx::engine
 
 	/// The world of the GMX map the engine opened last, or null when that was a stock map
 	std::shared_ptr<const world::World> LastOpenedWorld();
+
+	/// The GMX map (gmxmap.h) the engine opened last, or null when that was another map. The engine reads it as the stock
+	/// map it is, and GMX reads its world when it's opened
+	std::shared_ptr<const level::Level> LastOpenedLevel();
 
 	class MapFilesPatch final : public Patch
 	{
