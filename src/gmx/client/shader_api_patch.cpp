@@ -15,12 +15,17 @@
 
 #include <d3d9.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <format>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace gmx::client
 {
@@ -75,9 +80,18 @@ namespace gmx::client
 			return state;
 		}
 
+		/// The model shaders built with GMX_SUN, which shadow the sun: their C++ sets its constants (stdshaders/gmx_sun.h)
+		constexpr std::array<std::string_view, 6> SunShaders = {"skin_vs30", "skin_ps30", "vertexlit_and_unlit_generic_vs30",
+			"vertexlit_and_unlit_generic_ps30", "vertexlit_and_unlit_generic_bump_vs30", "vertexlit_and_unlit_generic_bump_ps30"};
+
 		shaders::ShaderCompiler& Compiler()
 		{
-			static shaders::ShaderCompiler compiler(shaders::EmbeddedSources());
+			static shaders::ShaderCompiler compiler(shaders::EmbeddedSources(), [](std::string_view shaderName) {
+				std::vector<std::pair<std::string, std::string>> extra;
+				if (std::ranges::find(SunShaders, shaderName) != SunShaders.end())
+					extra.emplace_back("GMX_SUN", "1");
+				return extra;
+			});
 			return compiler;
 		}
 
@@ -87,8 +101,11 @@ namespace gmx::client
 		const shaders::ShaderCache& Cache()
 		{
 			static const shaders::ShaderCache cache = [] {
-				std::uint64_t version = shaders::Hash(std::format("{} {} {}", CacheFormat, shaders::EmbeddedSourcesHash(),
-					shaders::ShaderCompiler::CompilerVersion()));
+				std::string sunShaders;
+				for (auto name : SunShaders)
+					sunShaders += std::format(" {}", name);
+				std::uint64_t version = shaders::Hash(std::format("{} {} {}{}", CacheFormat, shaders::EmbeddedSourcesHash(),
+					shaders::ShaderCompiler::CompilerVersion(), sunShaders));
 				shaders::ShaderCache made(platform::ThisModulePath().replace_filename("gmx_cache") / "shaders", version);
 				made.RemoveOtherVersions();
 				Log::Info("shaders: cache in {}", made.Directory().string());

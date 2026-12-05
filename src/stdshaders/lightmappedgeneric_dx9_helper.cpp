@@ -17,11 +17,7 @@
 #include "lightmappedgeneric_vs30.inc"
 #include "tier0/icommandline.h"
 #include "gmx/client/sun_shadows.h"
-
-static void ReleaseSunAtlas( void *pApi )
-{
-	static_cast<IShaderDynamicAPI *>( pApi )->BindStandardTexture( SHADER_SAMPLER14, TEXTURE_WHITE );
-}
+#include "gmx_sun.h"
 
 #include "tier0/memdbgon.h"
 
@@ -561,8 +557,7 @@ void DrawLightmappedGeneric_DX9_Internal(CBaseVSShader *pShader, IMaterialVar** 
 				if ( g_pHardwareConfig->SupportsShaderModel_3_0() )
 				{
 					flags |= VERTEX_TANGENT_S | VERTEX_TANGENT_T | VERTEX_NORMAL;
-					pShaderShadow->EnableTexture( SHADER_SAMPLER14, true );
-					pShaderShadow->SetShadowDepthFiltering( SHADER_SAMPLER14 );
+					GmxSunShadowState( pShaderShadow );
 				}
 
 				int nDetailBlendMode = 0;
@@ -1168,26 +1163,8 @@ void DrawLightmappedGeneric_DX9_Internal(CBaseVSShader *pShader, IMaterialVar** 
 			SET_DYNAMIC_PIXEL_SHADER_CMD( DynamicCmdsOut, lightmappedgeneric_ps30 );
 
 			// GMX's sun, on faces whose lightmaps leave it out
-			gmx::client::SetSunAtlasRelease( ReleaseSunAtlas, pShaderAPI );
-			const gmx::client::SunShadowFrame &sun = gmx::client::CurrentSunShadow();
-			float sunConstants[gmx::client::SunRegisters][4];
-			memcpy( sunConstants, sun.constants, sizeof( sunConstants ) );
-			float *sunColour = sunConstants[gmx::client::SunColourRegister];
-			bool bSunApart = sunColour[3] > 0.0f && pShaderAPI->GetIntRenderingParameter( gmx::client::SunApartParameter ) != 0;
-			float flSunScale = bSunApart ? 1.0f / pShaderAPI->GetLightMapScaleFactor() : 0.0f;
-			sunColour[0] *= flSunScale;
-			sunColour[1] *= flSunScale;
-			sunColour[2] *= flSunScale;
-			sunColour[3] = bSunApart ? 1.0f : 0.0f;
-			if ( bSunApart && sun.atlas )
-			{
-				pShader->BindTexture( SHADER_SAMPLER14, (ITexture *)sun.atlas );
-				if ( !gmx::client::SunAtlasTexture() )
-					gmx::client::NoteSunAtlasBound();
-			}
-			else
-				pShaderAPI->BindStandardTexture( SHADER_SAMPLER14, TEXTURE_WHITE );
-			DynamicCmdsOut.SetPixelShaderConstant( gmx::client::SunFirstRegister, sunConstants[0], gmx::client::SunRegisters );
+			GmxSunDynamicState( pShader, pShaderAPI, pShaderAPI->GetIntRenderingParameter( gmx::client::SunApartParameter ) != 0,
+				1.0f / pShaderAPI->GetLightMapScaleFactor() );
 		}
 		else if ( g_pHardwareConfig->SupportsPixelShaders_2_b() )
 		{

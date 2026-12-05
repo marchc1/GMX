@@ -261,17 +261,18 @@ ${shaderTable}	};
 		emissive_scroll_blended_pass_helper.cpp
 		flesh_interior_blended_pass_helper.cpp
 		lightmappedgeneric_dx9.cpp
-		skin_dx9_helper.cpp
 		unlitgeneric_dx9.cpp
 		vertexlitgeneric_dx9.cpp
-		vertexlitgeneric_dx9_helper.cpp
 		worldvertextransition.cpp
 		worldvertextransition_dx8_helper.cpp
 	)
 	list(TRANSFORM stdshaderSources PREPEND ${GMX_SDK_STDSHADERS_DIR}/)
 	# GMX's own copies of SDK shader C++, changed for GMX
 	set(gmxStdshaderSources
+		stdshaders/gmx_sun.cpp
 		stdshaders/lightmappedgeneric_dx9_helper.cpp
+		stdshaders/skin_dx9_helper.cpp
+		stdshaders/vertexlitgeneric_dx9_helper.cpp
 	)
 	list(TRANSFORM gmxStdshaderSources PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/)
 	set(shaderIncs "")

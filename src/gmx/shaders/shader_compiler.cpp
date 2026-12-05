@@ -106,7 +106,7 @@ namespace gmx::shaders
 		return (static_cast<std::uint64_t>(nt->FileHeader.TimeDateStamp) << 32) | nt->OptionalHeader.SizeOfImage;
 	}
 
-	ShaderCompiler::ShaderCompiler(SourceReader read) : read_(std::move(read)) {}
+	ShaderCompiler::ShaderCompiler(SourceReader read, ExtraDefines extra) : read_(std::move(read)), extra_(std::move(extra)) {}
 
 	std::expected<std::string, std::string> ShaderCompiler::SourceFile(std::string_view shaderName) const
 	{
@@ -157,6 +157,7 @@ namespace gmx::shaders
 			return std::unexpected(std::format("{} not found", shader.file));
 
 		bool vertex = shader.profile[0] == 'v';
+		auto extra = extra_ ? extra_(shaderName) : std::vector<std::pair<std::string, std::string>>{};
 		CompiledStatic compiled;
 		compiled.dynamics.resize(dynamicCount);
 		std::vector<int> pending;
@@ -185,6 +186,7 @@ namespace gmx::shaders
 				defines.emplace_back("SHADERCOMBO", std::to_string(staticIndex + dynamic));
 				defines.emplace_back("CENTROIDMASK", std::to_string(shader.spec.CentroidMask()));
 				defines.emplace_back(shader.define, "1");
+				defines.insert(defines.end(), extra.begin(), extra.end());
 				// register( D3DVERTEXTEXTURESAMPLER0, s0 ) in Valve's vertex shaders, which d3dcompiler_47 takes as register( vs, s0 )
 				if (vertex)
 					defines.emplace_back("D3DVERTEXTEXTURESAMPLER0", "vs");

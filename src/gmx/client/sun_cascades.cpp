@@ -82,7 +82,7 @@ namespace gmx::client
 			put(7 + i, cascade->nearDepth - origin.nearDepth, 1.0 / (cascade->farDepth - cascade->nearDepth), 0.0, 0.0);
 		}
 		put(SunColourRegister, sun.x / 255.0, sun.y / 255.0, sun.z / 255.0, 1.0);
-		put(12, -basis.travel.x, -basis.travel.y, -basis.travel.z, 1.0 / SunAtlasTexels);
+		put(SunTowardRegister, -basis.travel.x, -basis.travel.y, -basis.travel.z, 1.0 / SunAtlasTexels);
 		put(13, debug ? 1.0 : 0.0, 0.0, 0.0, 0.0);
 	}
 }

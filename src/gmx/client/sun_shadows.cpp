@@ -5,6 +5,8 @@
 #include <windows.h>
 #include <d3d9.h>
 
+#include <cstring>
+
 namespace gmx::client
 {
 	namespace
@@ -18,6 +20,9 @@ namespace gmx::client
 		void (*release_)(void* api) = nullptr;
 		void* releaseApi_ = nullptr;
 		IDirect3DBaseTexture9* atlas_ = nullptr;
+		/// What the device's pixel shader registers c40 on hold, as last set this frame
+		float written_[SunRegisters][4] = {};
+		bool writtenValid_ = false;
 	}
 
 	const SunShadowFrame& CurrentSunShadow()
@@ -30,6 +35,7 @@ namespace gmx::client
 		Current() = frame;
 		// held without a reference, which would stop the device resetting: found again each frame
 		atlas_ = nullptr;
+		writtenValid_ = false;
 	}
 
 	void ReleaseSunAtlas()
@@ -48,7 +54,7 @@ namespace gmx::client
 	{
 		auto* device = static_cast<IDirect3DDevice9*>(platform::GameDevice());
 		IDirect3DBaseTexture9* bound = nullptr;
-		if (!device || FAILED(device->GetTexture(14, &bound)) || !bound)
+		if (!device || FAILED(device->GetTexture(15, &bound)) || !bound)
 			return;
 		// only a depth texture: anything else isn't the atlas
 		D3DSURFACE_DESC desc{};
@@ -62,5 +68,17 @@ namespace gmx::client
 	void* SunAtlasTexture()
 	{
 		return atlas_;
+	}
+
+	void SetSunPixelConstants(const float (&constants)[SunRegisters][4])
+	{
+		if (writtenValid_ && std::memcmp(written_, constants, sizeof(written_)) == 0)
+			return;
+		auto* device = static_cast<IDirect3DDevice9*>(platform::GameDevice());
+		if (!device)
+			return;
+		device->SetPixelShaderConstantF(SunFirstRegister, &constants[0][0], SunRegisters);
+		std::memcpy(written_, constants, sizeof(written_));
+		writtenValid_ = true;
 	}
 }

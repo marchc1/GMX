@@ -1482,13 +1482,13 @@ float4 PsDepth(DepthOut i) : COLOR
 				bool shadowed = atlas && sun.constants[SunColourRegister][3] > 0.0f;
 				sun.constants[SunColourRegister][3] = shadowed ? 1.0f : 0.0f;
 				device.SetPixelShaderConstantF(SunFirstRegister, &sun.constants[0][0], SunRegisters);
-				device.SetTexture(14, shadowed ? atlas : nullptr);
-				device.SetSamplerState(14, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-				device.SetSamplerState(14, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-				device.SetSamplerState(14, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-				device.SetSamplerState(14, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-				device.SetSamplerState(14, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-				device.SetSamplerState(14, D3DSAMP_SRGBTEXTURE, FALSE);
+				device.SetTexture(15, shadowed ? atlas : nullptr);
+				device.SetSamplerState(15, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+				device.SetSamplerState(15, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+				device.SetSamplerState(15, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+				device.SetSamplerState(15, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+				device.SetSamplerState(15, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+				device.SetSamplerState(15, D3DSAMP_SRGBTEXTURE, FALSE);
 			}
 			device.SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
 			device.SetRenderState(D3DRS_ZWRITEENABLE, TRUE);

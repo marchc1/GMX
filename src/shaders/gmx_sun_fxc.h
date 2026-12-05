@@ -8,7 +8,7 @@ const float4 g_GmxSunColour			: register( c51 );
 const float4 g_GmxToSun				: register( c52 );
 const float4 g_GmxSunDebug			: register( c53 );
 
-sampler GmxSunAtlasSampler			: register( s14 );
+sampler GmxSunAtlasSampler			: register( s15 );
 
 // how far along its normal a point is pushed before it's looked up, in its cascade's texels
 #define GMX_SUN_NORMAL_OFFSET	1.5
