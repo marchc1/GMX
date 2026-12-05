@@ -12,6 +12,7 @@
 #include "gmx/world/world.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/level/level_trace.h"
+#include "gmx/vphysics/level_physics.h"
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
 #include "gmx/mirror/mirror.h"
@@ -348,6 +349,57 @@ namespace gmx::engine
 			PutTrace(trace, start + DoubleAt(ray, RayStartOffset), delta, hit.distance);
 		}
 
+		/// The map's solid instances, where nearer, each traced in its own coordinates through vphysics as the engine traces
+		/// static props
+		void TraceInstances(const level::Level& level, const std::byte* ray, int mask, std::byte* trace, const math::Vector3d& start,
+			const math::Vector3d& delta, const partition::Bounds& swept)
+		{
+			if (!(mask & ContentsSolid))
+				return;
+			auto shapes = vphysics::LevelInstanceShapes();
+			if (!shapes)
+				return;
+			auto startPos = start + DoubleAt(ray, RayStartOffset);
+			level.ForEachTileTouching(swept, [&](const gmxmap::Tile& tile) {
+				for (std::uint32_t i = 0; i < tile.instanceCount && !Get<bool>(trace, TraceAllSolid); ++i)
+				{
+					const auto& instance = level.instances[tile.instanceFirst + i];
+					const auto* collide = (instance.flags & gmxmap::InstanceSolid) ? shapes->Collide(instance.model) : nullptr;
+					if (!collide)
+						continue;
+					math::Vector3d origin{instance.origin[0], instance.origin[1], instance.origin[2]};
+					auto radius = level::InstanceRadius(level, instance);
+					if (origin.x + radius < swept.min.x || origin.y + radius < swept.min.y || origin.z + radius < swept.min.z ||
+						origin.x - radius > swept.max.x || origin.y - radius > swept.max.y || origin.z - radius > swept.max.z)
+						continue;
+					alignas(16) std::byte local[RaySize];
+					RayFrom(ray, start - origin, delta, local);
+					alignas(16) std::byte hit[BspInsertTraceSize]{};
+					Put(hit, TraceFraction, 1.0f);
+					vphysics::TraceCollide(local, collide, level::InstanceAngles(instance), hit);
+					bool startSolid = Get<bool>(hit, TraceStartSolid);
+					bool allSolid = Get<bool>(hit, TraceAllSolid);
+					if (startSolid)
+						Put(trace, TraceStartSolid, true);
+					if (allSolid)
+						Put(trace, TraceAllSolid, true);
+					if (Get<float>(hit, TraceFraction) >= Get<float>(trace, TraceFraction) && !allSolid)
+						continue;
+					auto normal = DoubleAt(hit, TraceNormal);
+					Put(trace, TraceNormal, mirror::Narrow(normal));
+					Put(trace, TraceDistance, Get<float>(hit, TraceDistance));
+					PutPlaneKind(trace, normal);
+					Put(trace, TraceFraction, Get<float>(hit, TraceFraction));
+					Put(trace, TraceContents, ContentsSolid);
+					Put(trace, TraceFractionLeftSolid, Get<float>(hit, TraceFractionLeftSolid));
+					Put(trace, TraceSurfaceName, static_cast<const char*>("**studio**"));
+					Put(trace, TraceSurfaceProps, static_cast<std::int16_t>(shapes->Surface(instance.model)));
+					Put(trace, TraceSurfaceFlags, std::uint16_t{0});
+					PutTrace(trace, startPos, delta, math::Dot(normal, origin));
+				}
+			});
+		}
+
 		void BoxTraceHook(const std::byte* ray, int headNode, int mask, bool computeEndpoint, std::byte* trace)
 		{
 			auto& state = Current();
@@ -356,10 +408,11 @@ namespace gmx::engine
 			{
 				// the stub's own brush is out of the way: the world is the GMX map's
 				math::Vector3d start, delta;
-				SweptBox(ray, start, delta);
+				auto swept = SweptBox(ray, start, delta);
 				state.clearTrace(trace);
 				PutTrace(trace, start + DoubleAt(ray, RayStartOffset), delta, 0.0);
-				return TraceLevel(*level, ray, mask, trace, start, delta);
+				TraceLevel(*level, ray, mask, trace, start, delta);
+				return TraceInstances(*level, ray, mask, trace, start, delta, swept);
 			}
 			if (state.client && !FrameOrigin())
 			{

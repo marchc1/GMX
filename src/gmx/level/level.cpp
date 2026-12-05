@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <numbers>
 
 namespace gmx::level
 {
@@ -288,6 +289,29 @@ namespace gmx::level
 		for (const auto& column : columns)
 			bytes += sizeof(Column) + column.heights.size() * 2 + column.blend.size() + column.holes.size();
 		return bytes;
+	}
+
+	math::Vector3f InstanceAngles(const gmxmap::Instance& instance)
+	{
+		double x = instance.rotation[0], y = instance.rotation[1], z = instance.rotation[2], w = instance.rotation[3];
+		math::Vector3d forward{1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y)};
+		math::Vector3d left{2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)};
+		double upZ = 1.0 - 2.0 * (x * x + y * y);
+		constexpr double ToDegrees = 180.0 / std::numbers::pi;
+		double flat = std::sqrt(forward.x * forward.x + forward.y * forward.y);
+		double pitch = std::atan2(-forward.z, flat);
+		double yaw = flat > 0.001 ? std::atan2(forward.y, forward.x) : std::atan2(-left.x, left.y);
+		double roll = flat > 0.001 ? std::atan2(left.z, upZ) : 0.0;
+		return {static_cast<float>(pitch * ToDegrees), static_cast<float>(yaw * ToDegrees), static_cast<float>(roll * ToDegrees)};
+	}
+
+	double InstanceRadius(const Level& level, const gmxmap::Instance& instance)
+	{
+		const auto& model = level.models[instance.model];
+		double reach = 0.0;
+		for (std::size_t axis = 0; axis < 3; ++axis)
+			reach = std::max({reach, std::abs(static_cast<double>(model.boundsMin[axis])), std::abs(static_cast<double>(model.boundsMax[axis]))});
+		return reach * std::sqrt(3.0) * instance.scale;
 	}
 
 	std::shared_ptr<const Level> CurrentLevel()

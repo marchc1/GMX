@@ -1,12 +1,55 @@
 #pragma once
 
+#include "gmx/math/vector.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
 // A GMX map's world (level/level.h) in this process's physics environment, made once when the map's environment is: its
 // pieces as convex hulls, one static object per tile, contents and surface, and its heightfield as a triangle soup per
 // column. Each object is made at its tile's corner, so its shapes are small floats.
-// Instances have no collision here, and seas no fluid
+// Its solid instances are static objects of their models' first collision solid (the .phy's), as the engine makes a
+// static prop's, and traces meet them through vphysics as they meet stock static props.
+// Seas have no fluid
 
 namespace gmx::vphysics
 {
 	/// Main thread, once a frame
 	void UpdateLevelPhysics();
+
+	/// The current map's models' collision, loaded once per map for the whole process
+	class InstanceShapes
+	{
+	public:
+		InstanceShapes() = default;
+		~InstanceShapes();
+		InstanceShapes(const InstanceShapes&) = delete;
+		InstanceShapes& operator=(const InstanceShapes&) = delete;
+
+		/// The model's first solid, null when it has none
+		const void* Collide(std::uint32_t model) const { return model < models_.size() ? models_[model].collide : nullptr; }
+		/// Its surface data index
+		int Surface(std::uint32_t model) const { return model < models_.size() ? models_[model].surface : 0; }
+
+	private:
+		friend std::shared_ptr<const InstanceShapes> LevelInstanceShapes();
+
+		struct Model
+		{
+			/// vcollide_t, as VCollideLoad fills it
+			alignas(8) std::byte vcollide[0x20]{};
+			void* collide = nullptr;
+			int surface = 0;
+		};
+		std::vector<Model> models_;
+	};
+
+	/// The current map's, loaded the first time it's asked for. Null without a GMX map or vphysics. Any thread
+	std::shared_ptr<const InstanceShapes> LevelInstanceShapes();
+
+	/// IPhysicsCollision::TraceBox(const Ray_t&, const CPhysCollide*, origin, angles, trace_t*): ray and trace as the engine
+	/// lays them out, the collide at the origin
+	void TraceCollide(const std::byte* ray, const void* collide, const math::Vector3f& angles, std::byte* trace);
 }

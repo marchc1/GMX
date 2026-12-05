@@ -1,5 +1,6 @@
 #include "gmx/vphysics/level_physics.h"
 
+#include "gmx/client/game_files.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/level/level.h"
 #include "gmx/log.h"
@@ -9,8 +10,11 @@
 #include "gmx/vphysics/vphysics_patch.h"
 
 #include <array>
+#include <cstring>
 #include <chrono>
 #include <map>
+#include <mutex>
+#include <string_view>
 #include <memory>
 #include <tuple>
 #include <vector>
@@ -27,6 +31,15 @@ namespace gmx::vphysics
 		constexpr int PolysoupAddTriangleSlot = 12;
 		constexpr int ConvertPolysoupToCollideSlot = 13;
 		constexpr int ConvertConvexToCollideSlot = 14;
+		/// TraceBox(const Ray_t&, const CPhysCollide*, const Vector& origin, const QAngle& angles, trace_t*): the overload
+		/// that passes a mask of -1 on to slot 31 (vphysics.dll 0x18000a3d0 in 2026.12.03)
+		constexpr int TraceBoxSlot = 32;
+		/// VCollideLoad(vcollide_t*, int solidCount, const char* buffer, int size, bool swap) and VCollideUnload
+		constexpr int VCollideLoadSlot = 36;
+		constexpr int VCollideUnloadSlot = 37;
+		// vcollide_t: solid count (15 bits), solids, key values
+		constexpr std::ptrdiff_t CollideSolids = 0x8;
+		constexpr std::ptrdiff_t CollideKeyValues = 0x10;
 		// IPhysicsEnvironment
 		constexpr int IsCollisionModelUsedSlot = 55;
 		/// vphysics drops a triangle smaller than 7.75e-4 square inches with a warning
@@ -41,6 +54,16 @@ namespace gmx::vphysics
 		{
 			void* object = nullptr;
 			void* collide = nullptr;
+			/// Made for the object, destroyed with it. Instances' are their shapes'
+			bool owned = true;
+		};
+
+		/// A body's collide, kept until the environment's dead objects no longer use it
+		struct Retired
+		{
+			void* collide = nullptr;
+			bool owned = true;
+			std::shared_ptr<const InstanceShapes> shapes;
 		};
 
 		struct State
@@ -48,9 +71,9 @@ namespace gmx::vphysics
 			void* environment = nullptr;
 			void* worldEntity = nullptr;
 			std::shared_ptr<const level::Level> level;
+			std::shared_ptr<const InstanceShapes> shapes;
 			std::vector<Body> bodies;
-			/// Destroyed with their level, kept until the environment's dead objects no longer use them
-			std::vector<void*> retired;
+			std::vector<Retired> retired;
 		};
 
 		State& Current()
@@ -129,13 +152,14 @@ namespace gmx::vphysics
 			return collide;
 		}
 
-		void* MakeObject(State& state, void* collide, int surface, unsigned contents, const math::Vector3d& corner, const char* name)
+		void* MakeObject(State& state, void* collide, int surface, unsigned contents, const math::Vector3d& corner, const char* name,
+			const math::Vector3f& turned = {}, bool owned = true)
 		{
 			auto* environment = state.environment;
 			// a client's physics is in its frame, and moves with it
 			auto origin = corner - engine::ClientFrame().value_or(math::Vector3d{});
 			Vector3f position{static_cast<float>(origin.x), static_cast<float>(origin.y), static_cast<float>(origin.z)};
-			Vector3f angles{0.0f, 0.0f, 0.0f};
+			Vector3f angles{turned.x, turned.y, turned.z};
 			ObjectParams params;
 			params.name = name;
 			params.gameData = state.worldEntity;
@@ -148,8 +172,8 @@ namespace gmx::vphysics
 			Virtual<SetContentsFn>(object, SetContentsSlot)(object, contents);
 			// made through float metres: far out it goes where the double says
 			if (DoublePhysicsObjects() && IsFar(origin))
-				DoublePhysicsObjects()->SetPosition(static_cast<GamePhysicsObject*>(object), origin, {}, true);
-			state.bodies.push_back({object, collide});
+				DoublePhysicsObjects()->SetPosition(static_cast<GamePhysicsObject*>(object), origin, {turned.x, turned.y, turned.z}, true);
+			state.bodies.push_back({object, collide, owned});
 			return object;
 		}
 
@@ -192,8 +216,25 @@ namespace gmx::vphysics
 				else
 					Virtual<void (*)(void*, void*)>(collision, DestroyCollideSlot)(collision, collide);
 			}
-			Log::Info("map {}: {} hulls and {} ground columns in {} static objects, in {:.0f} ms", level.name, hullCount, columns,
-				state.bodies.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+			int instances = 0;
+			if (state.shapes)
+			{
+				for (const auto& instance : level.instances)
+				{
+					if (!(instance.flags & gmxmap::InstanceSolid))
+						continue;
+					auto* collide = const_cast<void*>(state.shapes->Collide(instance.model));
+					if (!collide)
+						continue;
+					math::Vector3d origin{instance.origin[0], instance.origin[1], instance.origin[2]};
+					if (MakeObject(state, collide, state.shapes->Surface(instance.model), gmxmap::ContentsSolid, origin, "gmx instance",
+							level::InstanceAngles(instance), false))
+						++instances;
+				}
+			}
+			Log::Info("map {}: {} hulls, {} ground columns and {} instances in {} static objects, in {:.0f} ms", level.name, hullCount,
+				columns, instances, state.bodies.size(),
+				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
 		}
 	}
 
@@ -217,10 +258,11 @@ namespace gmx::vphysics
 			return;
 		auto* collision = interfaces.collision;
 		// with the delete queue on (the server's), a destroyed object stays in the world until the queue is cleaned up
-		std::erase_if(state.retired, [&](void* collide) {
-			if (Virtual<IsCollisionModelUsedFn>(environment, IsCollisionModelUsedSlot)(environment, collide))
+		std::erase_if(state.retired, [&](const Retired& retired) {
+			if (Virtual<IsCollisionModelUsedFn>(environment, IsCollisionModelUsedSlot)(environment, retired.collide))
 				return false;
-			Virtual<void (*)(void*, void*)>(collision, DestroyCollideSlot)(collision, collide);
+			if (retired.owned)
+				Virtual<void (*)(void*, void*)>(collision, DestroyCollideSlot)(collision, retired.collide);
 			return true;
 		});
 
@@ -230,10 +272,11 @@ namespace gmx::vphysics
 		for (auto& body : state.bodies)
 		{
 			Virtual<DestroyObjectFn>(environment, DestroyObjectSlot)(environment, body.object);
-			state.retired.push_back(body.collide);
+			state.retired.push_back({body.collide, body.owned, body.owned ? nullptr : state.shapes});
 		}
 		state.bodies.clear();
 		state.level.reset();
+		state.shapes.reset();
 		if (!level)
 			return;
 		if (!state.worldEntity)
@@ -245,6 +288,110 @@ namespace gmx::vphysics
 				return;
 		}
 		state.level = level;
+		state.shapes = LevelInstanceShapes();
 		Make(state, *level);
+	}
+
+	InstanceShapes::~InstanceShapes()
+	{
+		auto* collision = PhysicsInterfaces().collision;
+		for (auto& model : models_)
+		{
+			if (model.collide && collision)
+				Virtual<void (*)(void*, void*)>(collision, VCollideUnloadSlot)(collision, model.vcollide);
+		}
+	}
+
+	std::shared_ptr<const InstanceShapes> LevelInstanceShapes()
+	{
+		static std::mutex mutex;
+		static std::weak_ptr<const level::Level> loadedFor;
+		static std::shared_ptr<const InstanceShapes> loaded;
+		auto level = level::CurrentLevel();
+		std::scoped_lock lock(mutex);
+		if (!level)
+		{
+			loaded.reset();
+			loadedFor.reset();
+			return nullptr;
+		}
+		if (loaded && loadedFor.lock() == level)
+			return loaded;
+		const auto& interfaces = PhysicsInterfaces();
+		if (!interfaces.collision || !interfaces.surfaceProps)
+			return nullptr;
+		auto started = std::chrono::steady_clock::now();
+		auto shapes = std::make_shared<InstanceShapes>();
+		shapes->models_.resize(level->models.size());
+		std::vector<bool> wanted(level->models.size());
+		for (const auto& instance : level->instances)
+		{
+			if (instance.flags & gmxmap::InstanceSolid)
+				wanted[instance.model] = true;
+		}
+		int loadedCount = 0;
+		for (std::size_t m = 0; m < level->models.size(); ++m)
+		{
+			const auto& record = level->models[m];
+			if (!wanted[m] || record.kind != gmxmap::StudioModel)
+				continue;
+			auto path = client::Normalized(level->String(record.name));
+			if (path.ends_with(".mdl"))
+				path.resize(path.size() - 4);
+			auto bytes = client::ReadGameFile(path + ".phy");
+			// phyheader_t: its size, id, solid count and checksum
+			if (!bytes || bytes->size() < 16)
+				continue;
+			std::int32_t headerSize = 0, solidCount = 0;
+			std::memcpy(&headerSize, bytes->data(), 4);
+			std::memcpy(&solidCount, bytes->data() + 8, 4);
+			if (headerSize < 16 || static_cast<std::size_t>(headerSize) >= bytes->size() || solidCount < 1)
+				continue;
+			auto& model = shapes->models_[m];
+			Virtual<void (*)(void*, void*, int, const char*, int, bool)>(interfaces.collision, VCollideLoadSlot)(interfaces.collision,
+				model.vcollide, solidCount, reinterpret_cast<const char*>(bytes->data() + headerSize),
+				static_cast<int>(bytes->size() - static_cast<std::size_t>(headerSize)), false);
+			void** solids = nullptr;
+			std::memcpy(&solids, model.vcollide + CollideSolids, sizeof(solids));
+			std::uint16_t count = 0;
+			std::memcpy(&count, model.vcollide, sizeof(count));
+			if (!solids || (count & 0x7fff) == 0)
+				continue;
+			model.collide = solids[0];
+			// the solid's surfaceprop, as the model's $surfaceprop names it
+			const char* keys = nullptr;
+			std::memcpy(&keys, model.vcollide + CollideKeyValues, sizeof(keys));
+			std::string surface = "default";
+			if (keys)
+			{
+				std::string_view text(keys);
+				if (auto at = text.find("\"surfaceprop\""); at != std::string_view::npos)
+				{
+					auto open = text.find('"', at + 13);
+					auto close = open == std::string_view::npos ? open : text.find('"', open + 1);
+					if (close != std::string_view::npos)
+						surface = std::string(text.substr(open + 1, close - open - 1));
+				}
+			}
+			model.surface = std::max(0, Virtual<GetSurfaceIndexFn>(interfaces.surfaceProps, GetSurfaceIndexSlot)(interfaces.surfaceProps,
+				surface.c_str()));
+			++loadedCount;
+		}
+		Log::Info("map {}: {} instance models' collision loaded in {:.0f} ms", level->name, loadedCount,
+			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+		loaded = shapes;
+		loadedFor = level;
+		return loaded;
+	}
+
+	void TraceCollide(const std::byte* ray, const void* collide, const math::Vector3f& angles, std::byte* trace)
+	{
+		auto* collision = PhysicsInterfaces().collision;
+		if (!collision || !collide)
+			return;
+		Vector3f origin{0.0f, 0.0f, 0.0f};
+		Vector3f turned{angles.x, angles.y, angles.z};
+		Virtual<void (*)(void*, const std::byte*, const void*, const Vector3f*, const Vector3f*, std::byte*)>(collision, TraceBoxSlot)(
+			collision, ray, collide, &origin, &turned, trace);
 	}
 }

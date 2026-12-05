@@ -151,6 +151,12 @@ namespace gmx::level
 		std::int32_t overhang_ = 0;
 	};
 
+	/// Pitch, yaw and roll in degrees of an instance's rotation, as QuaternionAngles gives them
+	math::Vector3f InstanceAngles(const gmxmap::Instance& instance);
+
+	/// How far from its origin an instance reaches, however it's turned
+	double InstanceRadius(const Level& level, const gmxmap::Instance& instance);
+
 	/// The GMX map loaded now, or null
 	std::shared_ptr<const Level> CurrentLevel();
 	void SetCurrentLevel(std::shared_ptr<const Level> level);
