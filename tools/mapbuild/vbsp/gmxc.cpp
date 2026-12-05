@@ -1,0 +1,1003 @@
+// gmxc: vbsp's .vmf handling, then the world as GMX lumps instead of a BSP tree (gmxmap.h).
+// The world's brushes become convex pieces and their faces meshes, prop_static entities become instances and gmx_map's
+// ground a heightfield. vbsp then writes a stub map with the entities, the brush entities and one small brush, and the
+// GMX lumps are added to it
+
+#include "vbsp.h"
+#include "utilmatlib.h"
+#include "gmxmaplib.h"
+#include "studio.h"
+#include "filesystem.h"
+#include "tier1/utlbuffer.h"
+#include "mathlib/mathlib.h"
+
+#include <algorithm>
+#include <array>
+#include <climits>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace
+{
+	// A stock server turns every client away from a GMX map. A GMX server has a gmx table, and the guard does nothing
+	const char *GuardCode =
+		"if gmx then return end "
+		"hook.Add('CheckPassword', 'gmx_map', function() return false, 'This server needs GMX to run this map' end)";
+
+	/// What a brush keeps of its contents as a piece. Area portals, origins and hints aren't pieces
+	const int PieceContents = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENTS_AUX | CONTENTS_GRATE | CONTENTS_SLIME | CONTENTS_WATER |
+		CONTENTS_BLOCKLOS | CONTENTS_OPAQUE | CONTENTS_MOVEABLE | CONTENTS_PLAYERCLIP | CONTENTS_MONSTERCLIP | CONTENTS_LADDER;
+
+	/// Faces with these aren't drawn
+	const int UndrawnSurfaces = SURF_NODRAW | SURF_SKY | SURF_SKY2D | SURF_HINT | SURF_SKIP | SURF_TRIGGER;
+
+	struct TileKey
+	{
+		int x, y, z;
+
+		bool operator<( const TileKey &other ) const
+		{
+			if ( z != other.z )
+				return z < other.z;
+			if ( y != other.y )
+				return y < other.y;
+			return x < other.x;
+		}
+	};
+
+	struct MeshBuild
+	{
+		std::vector<gmxmap::Vertex> vertices;
+		std::vector<std::uint32_t> indices;
+	};
+
+	struct TileBuild
+	{
+		DVector corner;
+		std::map<std::uint32_t, MeshBuild> meshes;
+		std::vector<gmxmap::Instance> instances;
+		std::vector<std::uint32_t> hulls;
+		bool solid = false;
+		double mins[3] = { 1e300, 1e300, 1e300 };
+		double maxs[3] = { -1e300, -1e300, -1e300 };
+
+		void Add( const DVector &point )
+		{
+			for ( int i = 0; i < 3; ++i )
+			{
+				mins[i] = std::min( mins[i], point[i] );
+				maxs[i] = std::max( maxs[i], point[i] );
+			}
+		}
+	};
+
+	struct MaterialInfo
+	{
+		std::uint32_t index = gmxmap::NoIndex;
+		int width = 1;
+		int height = 1;
+		std::uint32_t flags = 0;
+	};
+
+	struct Ground
+	{
+		bool on = false;
+		std::string material;
+		double spacing = 512.0;
+		double texelSize = 1.0;
+		// flat
+		double height = 0.0;
+		double extent = 32768.0;
+		// from a heightmap file
+		std::vector<std::int16_t> heights;
+		std::uint32_t columns = 0, rows = 0;
+		double sourceSpacing = 1.0, originX = 0.0, originY = 0.0, scale = 1.0;
+		// from a blend map file, four weights a sample
+		std::vector<std::uint8_t> weights;
+		std::uint32_t blendColumns = 0, blendRows = 0;
+		double blendSpacing = 1.0, blendOriginX = 0.0, blendOriginY = 0.0;
+	};
+
+	struct Sea
+	{
+		bool on = false;
+		double surface = 0.0;
+		double depth = 8192.0;
+		std::string material;
+		std::string underside;
+	};
+
+	struct Builder
+	{
+		double tileSize = gmxmap::DefaultTileSize;
+		gmxmap::StringTable strings;
+		std::vector<gmxmap::Material> materials;
+		std::map<std::string, MaterialInfo> materialInfo;
+		std::vector<gmxmap::Hull> hulls;
+		gmxmap::HullData hullData;
+		std::vector<gmxmap::Model> models;
+		std::map<std::string, std::uint32_t> modelIndex;
+		std::map<TileKey, TileBuild> tiles;
+		Ground ground;
+		Sea sea;
+		int skippedDisplacements = 0;
+		int removedOverlays = 0;
+	};
+
+	Builder *g_Builder = nullptr;
+
+	std::string NormalizedPath( const char *text )
+	{
+		std::string out( text );
+		for ( auto &c : out )
+		{
+			if ( c == '\\' )
+				c = '/';
+			c = (char)tolower( (unsigned char)c );
+		}
+		return out;
+	}
+
+	bool IsPowerOfTwo( double value )
+	{
+		if ( value < 1.0 || value != floor( value ) )
+			return false;
+		auto bits = (unsigned long long)value;
+		return ( bits & ( bits - 1 ) ) == 0;
+	}
+
+	int TileIndex( double coordinate, double tileSize )
+	{
+		return (int)floor( coordinate / tileSize );
+	}
+
+	TileBuild &TileAt( const DVector &point )
+	{
+		auto &builder = *g_Builder;
+		TileKey key{ TileIndex( point.x, builder.tileSize ), TileIndex( point.y, builder.tileSize ), TileIndex( point.z, builder.tileSize ) };
+		auto found = builder.tiles.find( key );
+		if ( found != builder.tiles.end() )
+			return found->second;
+		auto &tile = builder.tiles[key];
+		tile.corner = DVector( key.x * builder.tileSize, key.y * builder.tileSize, key.z * builder.tileSize );
+		return tile;
+	}
+
+	bool Equals( const char *a, const char *b )
+	{
+		return a && b && !stricmp( a, b );
+	}
+
+	bool True( const char *value )
+	{
+		return value && ( !strcmp( value, "1" ) || !stricmp( value, "true" ) );
+	}
+
+	const MaterialInfo &MaterialOf( const std::string &name )
+	{
+		auto &builder = *g_Builder;
+		auto lower = NormalizedPath( name.c_str() );
+		auto found = builder.materialInfo.find( lower );
+		if ( found != builder.materialInfo.end() )
+			return found->second;
+
+		MaterialInfo info;
+		gmxmap::Material material{};
+		material.name = builder.strings.Add( lower );
+		material.surfaceProp = gmxmap::NoIndex;
+		material.reflectivity[0] = material.reflectivity[1] = material.reflectivity[2] = 0.5f;
+		bool exists = false;
+		MaterialSystemMaterial_t handle = FindMaterial( lower.c_str(), &exists, false );
+		if ( exists )
+		{
+			GetMaterialDimensions( handle, &info.width, &info.height );
+			const char *surfaceProp = GetMaterialVar( handle, "$surfaceprop" );
+			if ( surfaceProp && *surfaceProp )
+				material.surfaceProp = builder.strings.Add( NormalizedPath( surfaceProp ) );
+			GetMaterialReflectivity( handle, material.reflectivity );
+			const char *shader = GetMaterialShaderName( handle );
+			if ( Equals( shader, "Lightmapped_4WayBlend" ) )
+				material.flags |= gmxmap::MaterialFourWayBlend;
+			if ( Equals( shader, "Water" ) )
+				material.flags |= gmxmap::MaterialWater;
+			if ( True( GetMaterialVar( handle, "$translucent" ) ) )
+				material.flags |= gmxmap::MaterialTranslucent;
+			const char *bump = GetMaterialVar( handle, "$bumpmap" );
+			if ( bump && *bump )
+				material.flags |= gmxmap::MaterialBumped;
+		}
+		else
+		{
+			Warning( "gmxc: material %s isn't there\n", lower.c_str() );
+		}
+		info.width = std::max( info.width, 1 );
+		info.height = std::max( info.height, 1 );
+		info.flags = material.flags;
+		info.index = (std::uint32_t)builder.materials.size();
+		builder.materials.push_back( material );
+		return builder.materialInfo.emplace( lower, info ).first->second;
+	}
+
+	/// What's taken off a texture coordinate so it stays small: whole textures
+	double TextureOrigin( double coordinate, int size )
+	{
+		return floor( coordinate / size ) * size;
+	}
+
+	void SetBounds( float *mins, float *maxs, const TileBuild &tile )
+	{
+		for ( int i = 0; i < 3; ++i )
+		{
+			bool empty = tile.mins[i] > tile.maxs[i];
+			mins[i] = empty ? 0.0f : (float)( tile.mins[i] - tile.corner[i] );
+			maxs[i] = empty ? 0.0f : (float)( tile.maxs[i] - tile.corner[i] );
+		}
+	}
+
+	/// A side's face as triangles in its tile's mesh of its material, clockwise seen from the front as Source's
+	void AddFace( TileBuild &tile, const side_t &side, const brush_texture_t &texture, const plane_t &plane )
+	{
+		const winding_t *w = side.winding;
+		if ( !w || w->numpoints < 3 )
+			return;
+		const auto &material = MaterialOf( texture.name );
+		auto &mesh = tile.meshes[material.index];
+		auto first = (std::uint32_t)mesh.vertices.size();
+
+		double scaleU = texture.textureWorldUnitsPerTexel[0] ? texture.textureWorldUnitsPerTexel[0] : 1.0;
+		double scaleV = texture.textureWorldUnitsPerTexel[1] ? texture.textureWorldUnitsPerTexel[1] : 1.0;
+		double originU = TextureOrigin( DotProduct( tile.corner, texture.UAxis ) / scaleU + texture.shift[0], material.width );
+		double originV = TextureOrigin( DotProduct( tile.corner, texture.VAxis ) / scaleV + texture.shift[1], material.height );
+		auto normal = gmxmap::PackNormal( (float)plane.normal.x, (float)plane.normal.y, (float)plane.normal.z );
+		for ( int i = 0; i < w->numpoints; ++i )
+		{
+			const DVector &p = w->p[i];
+			gmxmap::Vertex vertex{};
+			for ( int axis = 0; axis < 3; ++axis )
+				vertex.position[axis] = (float)( p[axis] - tile.corner[axis] );
+			vertex.normal = normal;
+			vertex.uv[0] = (float)( DotProduct( p, texture.UAxis ) / scaleU + texture.shift[0] - originU );
+			vertex.uv[1] = (float)( DotProduct( p, texture.VAxis ) / scaleV + texture.shift[1] - originV );
+			vertex.colour = 0xFFFFFFFFu;
+			mesh.vertices.push_back( vertex );
+			tile.Add( p );
+		}
+		for ( int i = 1; i + 1 < w->numpoints; ++i )
+		{
+			std::uint32_t a = first, b = first + i, c = first + i + 1;
+			DVector ab = w->p[i] - w->p[0];
+			DVector ac = w->p[i + 1] - w->p[0];
+			if ( DotProduct( CrossProduct( ab, ac ), plane.normal ) > 0.0 )
+				std::swap( b, c );
+			mesh.indices.push_back( a );
+			mesh.indices.push_back( b );
+			mesh.indices.push_back( c );
+		}
+	}
+
+	void CollectBrush( mapbrush_t *b )
+	{
+		auto &builder = *g_Builder;
+		if ( b->numsides <= 0 || !( b->contents & PieceContents ) )
+			return;
+		for ( int i = 0; i < b->numsides; ++i )
+		{
+			if ( b->original_sides[i].pMapDisp )
+			{
+				++builder.skippedDisplacements;
+				return;
+			}
+		}
+		if ( b->mins[0] > b->maxs[0] )
+			return;
+		DVector center = ( b->mins + b->maxs ) * 0.5;
+		auto &tile = TileAt( center );
+		CMapFile *map = g_MainMap;
+
+		std::uint32_t brushMaterial = gmxmap::NoIndex;
+		for ( int i = 0; i < b->numsides && brushMaterial == gmxmap::NoIndex; ++i )
+		{
+			const side_t &side = b->original_sides[i];
+			const auto &texture = map->side_brushtextures[&side - map->brushsides];
+			if ( !side.bevel && texture.name[0] )
+				brushMaterial = MaterialOf( texture.name ).index;
+		}
+
+		gmxmap::Hull hull{};
+		hull.contents = (std::uint32_t)( b->contents & PieceContents );
+		hull.material = brushMaterial;
+		hull.vertexFirst = (std::uint32_t)builder.hullData.vertices.size();
+		hull.planeFirst = (std::uint32_t)builder.hullData.planes.size();
+		for ( int i = 0; i < b->numsides; ++i )
+		{
+			const side_t &side = b->original_sides[i];
+			const plane_t &plane = map->mapplanes[side.planenum];
+			const auto &texture = map->side_brushtextures[&side - map->brushsides];
+			gmxmap::HullPlane out{};
+			for ( int axis = 0; axis < 3; ++axis )
+				out.normal[axis] = (float)plane.normal[axis];
+			out.distance = (float)( plane.dist - DotProduct( plane.normal, tile.corner ) );
+			out.material = !side.bevel && texture.name[0] ? MaterialOf( texture.name ).index : brushMaterial;
+			builder.hullData.planes.push_back( out );
+			if ( side.bevel || !side.winding )
+				continue;
+			for ( int k = 0; k < side.winding->numpoints; ++k )
+			{
+				DVector local = side.winding->p[k] - tile.corner;
+				bool known = false;
+				for ( std::uint32_t v = hull.vertexFirst; v < builder.hullData.vertices.size() && !known; ++v )
+				{
+					const float *at = builder.hullData.vertices[v].position;
+					known = fabs( at[0] - local.x ) < 0.01 && fabs( at[1] - local.y ) < 0.01 && fabs( at[2] - local.z ) < 0.01;
+				}
+				if ( !known )
+					builder.hullData.vertices.push_back( { { (float)local.x, (float)local.y, (float)local.z } } );
+			}
+			tile.Add( side.winding->p[0] );
+			if ( !( side.surf & UndrawnSurfaces ) && texture.name[0] )
+				AddFace( tile, side, texture, plane );
+		}
+		hull.vertexCount = (std::uint32_t)builder.hullData.vertices.size() - hull.vertexFirst;
+		hull.planeCount = (std::uint32_t)builder.hullData.planes.size() - hull.planeFirst;
+		tile.hulls.push_back( (std::uint32_t)builder.hulls.size() );
+		builder.hulls.push_back( hull );
+		tile.Add( b->mins );
+		tile.Add( b->maxs );
+		if ( b->contents & CONTENTS_SOLID )
+			tile.solid = true;
+	}
+
+	/// A game model in the library, once
+	std::uint32_t StudioModelOf( const std::string &path )
+	{
+		auto &builder = *g_Builder;
+		auto found = builder.modelIndex.find( path );
+		if ( found != builder.modelIndex.end() )
+			return found->second;
+		gmxmap::Model model{};
+		model.kind = gmxmap::StudioModel;
+		model.name = builder.strings.Add( path );
+		model.meshFirst = model.hullFirst = model.lodFirst = gmxmap::NoIndex;
+		CUtlBuffer buffer;
+		if ( g_pFullFileSystem->ReadFile( path.c_str(), NULL, buffer ) && buffer.TellPut() >= (int)sizeof( studiohdr_t ) &&
+			!strncmp( (const char *)buffer.Base(), "IDST", 4 ) )
+		{
+			const studiohdr_t *header = (const studiohdr_t *)buffer.Base();
+			for ( int i = 0; i < 3; ++i )
+			{
+				model.boundsMin[i] = header->hull_min[i];
+				model.boundsMax[i] = header->hull_max[i];
+			}
+		}
+		else
+		{
+			Warning( "gmxc: model %s isn't there\n", path.c_str() );
+			for ( int i = 0; i < 3; ++i )
+			{
+				model.boundsMin[i] = -64.0f;
+				model.boundsMax[i] = 64.0f;
+			}
+		}
+		auto index = (std::uint32_t)builder.models.size();
+		builder.models.push_back( model );
+		builder.modelIndex.emplace( path, index );
+		return index;
+	}
+
+	void CollectStaticProp( entity_t *entity )
+	{
+		auto &builder = *g_Builder;
+		const char *modelName = ValueForKey( entity, "model" );
+		if ( !*modelName )
+			return;
+		auto path = NormalizedPath( modelName );
+		DVector origin;
+		GetDVectorForKey( entity, "origin", origin );
+		QAngle angles;
+		GetAnglesForKey( entity, "angles", angles );
+		Quaternion rotation;
+		AngleQuaternion( angles, rotation );
+
+		gmxmap::Instance instance{};
+		instance.origin[0] = origin.x;
+		instance.origin[1] = origin.y;
+		instance.origin[2] = origin.z;
+		instance.rotation[0] = rotation.x;
+		instance.rotation[1] = rotation.y;
+		instance.rotation[2] = rotation.z;
+		instance.rotation[3] = rotation.w;
+		instance.scale = FloatForKeyWithDefault( entity, "modelscale", 1.0f );
+		if ( instance.scale <= 0.0f )
+			instance.scale = 1.0f;
+		instance.model = StudioModelOf( path );
+		instance.skin = (std::uint32_t)std::max( 0, IntForKey( entity, "skin" ) );
+		if ( IntForKeyWithDefault( entity, "solid", 6 ) != 0 )
+			instance.flags |= gmxmap::InstanceSolid;
+		if ( !IntForKey( entity, "disableshadows" ) )
+			instance.flags |= gmxmap::InstanceCastsShadows;
+		instance.fadeMin = std::max( 0.0f, FloatForKey( entity, "fademindist" ) );
+		instance.fadeMax = std::max( 0.0f, FloatForKey( entity, "fademaxdist" ) );
+
+		auto &tile = TileAt( origin );
+		tile.instances.push_back( instance );
+		const auto &model = builder.models[instance.model];
+		double radius = 0.0;
+		for ( int i = 0; i < 3; ++i )
+			radius = std::max( radius, (double)std::max( fabs( model.boundsMin[i] ), fabs( model.boundsMax[i] ) ) );
+		radius *= instance.scale * sqrt( 3.0 );
+		tile.Add( origin - DVector( radius, radius, radius ) );
+		tile.Add( origin + DVector( radius, radius, radius ) );
+	}
+
+	/// The world's brushes give way to one small one, out of the way, which keeps the stub a map the engine loads
+	void MakeStubBrush( entity_t *world )
+	{
+		CMapFile *map = g_MainMap;
+		for ( int i = 0; i < world->numbrushes; ++i )
+			map->mapbrushes[world->firstbrush + i].numsides = 0;
+		if ( map->nummapbrushsides + 6 > MAX_MAP_BRUSHSIDES )
+			Error( "gmxc: no brush sides left for the stub\n" );
+		if ( world->numbrushes == 0 )
+		{
+			if ( map->nummapbrushes >= MAX_MAP_BRUSHES )
+				Error( "gmxc: no brushes left for the stub\n" );
+			world->firstbrush = map->nummapbrushes++;
+		}
+		world->numbrushes = 1;
+		mapbrush_t *b = &map->mapbrushes[world->firstbrush];
+		b->entitynum = 0;
+		b->brushnum = 0;
+		b->original_sides = &map->brushsides[map->nummapbrushsides];
+		b->numsides = 6;
+		b->contents = CONTENTS_SOLID;
+		map->nummapbrushsides += 6;
+
+		DVector mins( -16, -16, -15040 ), maxs( 16, 16, -15008 );
+		for ( int i = 0; i < 6; ++i )
+		{
+			int axis = i / 2;
+			bool positive = ( i % 2 ) == 0;
+			side_t *side = &b->original_sides[i];
+			DVector normal( 0, 0, 0 );
+			normal[axis] = positive ? 1.0 : -1.0;
+			double dist = positive ? maxs[axis] : -mins[axis];
+			side->planenum = map->FindFloatPlane( normal, dist );
+			brush_texture_t &texture = map->side_brushtextures[side - map->brushsides];
+			texture = brush_texture_t();
+			V_strncpy( texture.name, "TOOLS/TOOLSNODRAW", sizeof( texture.name ) );
+			texture.UAxis = axis == 0 ? DVector( 0, 1, 0 ) : DVector( 1, 0, 0 );
+			texture.VAxis = axis == 2 ? DVector( 0, -1, 0 ) : DVector( 0, 0, -1 );
+			texture.shift[0] = texture.shift[1] = 0.0;
+			texture.rotate = 0.0f;
+			texture.textureWorldUnitsPerTexel[0] = texture.textureWorldUnitsPerTexel[1] = 0.25f;
+			texture.lightmapWorldUnitsPerLuxel = 16.0f;
+			int miptex = FindMiptex( texture.name );
+			texture.flags = textureref[miptex].flags;
+			side->contents = textureref[miptex].contents;
+			side->surf = texture.flags;
+			side->texinfo = TexinfoForBrushTexture( &map->mapplanes[side->planenum], &texture, DVector( 0, 0, 0 ) );
+			side->pMapDisp = NULL;
+			side->winding = NULL;
+			side->original = NULL;
+			side->bevel = false;
+			side->visible = true;
+			side->tested = false;
+			side->next = NULL;
+			side->id = -1;
+			side->smoothingGroups = 0;
+			side->m_bDynamicShadowsEnabled = true;
+		}
+		map->MakeBrushWindings( b );
+		ClearBounds( map->map_mins, map->map_maxs );
+		AddPointToBounds( b->mins, map->map_mins, map->map_maxs );
+		AddPointToBounds( b->maxs, map->map_mins, map->map_maxs );
+	}
+
+	entity_t *AddEntity( const char *className )
+	{
+		if ( num_entities >= MAX_MAP_ENTITIES )
+			Error( "gmxc: no room for a %s entity\n", className );
+		entity_t *entity = &entities[num_entities++];
+		memset( entity, 0, sizeof( *entity ) );
+		SetKeyValue( entity, "classname", className );
+		return entity;
+	}
+
+	std::string NearSource( const char *file )
+	{
+		if ( !*file || file[0] == '/' || file[0] == '\\' || ( file[0] && file[1] == ':' ) )
+			return file;
+		char folder[1024];
+		V_strncpy( folder, source, sizeof( folder ) );
+		V_StripFilename( folder );
+		return std::string( folder ) + ( *folder ? "/" : "" ) + file;
+	}
+
+	bool ReadWholeFile( const std::string &path, std::vector<std::uint8_t> &out )
+	{
+		FILE *file = fopen( path.c_str(), "rb" );
+		if ( !file )
+			return false;
+		fseek( file, 0, SEEK_END );
+		long size = ftell( file );
+		fseek( file, 0, SEEK_SET );
+		out.resize( size > 0 ? (size_t)size : 0 );
+		bool read = out.empty() || fread( out.data(), 1, out.size(), file ) == out.size();
+		fclose( file );
+		return read;
+	}
+
+	template <class T>
+	T ReadAt( const std::vector<std::uint8_t> &bytes, size_t at )
+	{
+		T value;
+		memcpy( &value, bytes.data() + at, sizeof( T ) );
+		return value;
+	}
+
+	/// A GMXH heightmap: "GMXH", version 1, columns and rows, spacing, the first sample's x and y and the step's height,
+	/// then int16 heights from the south row up, each row from the west
+	void LoadHeightmap( const std::string &path, Ground &ground )
+	{
+		std::vector<std::uint8_t> bytes;
+		if ( !ReadWholeFile( path, bytes ) )
+			Error( "gmxc: can't read the heightmap %s\n", path.c_str() );
+		if ( bytes.size() < 48 || ReadAt<std::uint32_t>( bytes, 0 ) != 0x48584d47 || ReadAt<std::uint32_t>( bytes, 4 ) != 1 )
+			Error( "gmxc: %s isn't a version 1 GMXH heightmap\n", path.c_str() );
+		ground.columns = ReadAt<std::uint32_t>( bytes, 8 );
+		ground.rows = ReadAt<std::uint32_t>( bytes, 12 );
+		ground.sourceSpacing = ReadAt<double>( bytes, 16 );
+		ground.originX = ReadAt<double>( bytes, 24 );
+		ground.originY = ReadAt<double>( bytes, 32 );
+		ground.scale = ReadAt<double>( bytes, 40 );
+		size_t samples = (size_t)ground.columns * ground.rows;
+		if ( ground.columns < 2 || ground.rows < 2 || !( ground.sourceSpacing > 0.0 ) || bytes.size() != 48 + samples * 2 )
+			Error( "gmxc: %s: its size doesn't match its header\n", path.c_str() );
+		ground.heights.resize( samples );
+		memcpy( ground.heights.data(), bytes.data() + 48, samples * 2 );
+	}
+
+	/// A GMXW blend map: "GMXW", version 1, columns and rows, spacing and the first sample's x and y, then four uint8
+	/// weights a sample, the four textures of a four-way blend material
+	void LoadBlendMap( const std::string &path, Ground &ground )
+	{
+		std::vector<std::uint8_t> bytes;
+		if ( !ReadWholeFile( path, bytes ) )
+			Error( "gmxc: can't read the blend map %s\n", path.c_str() );
+		if ( bytes.size() < 40 || ReadAt<std::uint32_t>( bytes, 0 ) != 0x57584d47 || ReadAt<std::uint32_t>( bytes, 4 ) != 1 )
+			Error( "gmxc: %s isn't a version 1 GMXW blend map\n", path.c_str() );
+		ground.blendColumns = ReadAt<std::uint32_t>( bytes, 8 );
+		ground.blendRows = ReadAt<std::uint32_t>( bytes, 12 );
+		ground.blendSpacing = ReadAt<double>( bytes, 16 );
+		ground.blendOriginX = ReadAt<double>( bytes, 24 );
+		ground.blendOriginY = ReadAt<double>( bytes, 32 );
+		size_t samples = (size_t)ground.blendColumns * ground.blendRows;
+		if ( ground.blendColumns < 2 || ground.blendRows < 2 || !( ground.blendSpacing > 0.0 ) || bytes.size() != 40 + samples * 4 )
+			Error( "gmxc: %s: its size doesn't match its header\n", path.c_str() );
+		ground.weights.assign( bytes.begin() + 40, bytes.end() );
+	}
+
+	/// Bilinear between the samples around a point, the edge's past them
+	double Bilinear( double x, double y, double originX, double originY, double spacing, std::uint32_t columns, std::uint32_t rows,
+		const std::function<double( std::uint32_t, std::uint32_t )> &at )
+	{
+		double fx = std::min( std::max( ( x - originX ) / spacing, 0.0 ), (double)( columns - 1 ) );
+		double fy = std::min( std::max( ( y - originY ) / spacing, 0.0 ), (double)( rows - 1 ) );
+		std::uint32_t i = std::min( (std::uint32_t)fx, columns - 1 ), j = std::min( (std::uint32_t)fy, rows - 1 );
+		std::uint32_t i1 = std::min( i + 1, columns - 1 ), j1 = std::min( j + 1, rows - 1 );
+		double tx = fx - i, ty = fy - j;
+		double bottom = at( i, j ) + ( at( i1, j ) - at( i, j ) ) * tx;
+		double top = at( i, j1 ) + ( at( i1, j1 ) - at( i, j1 ) ) * tx;
+		return bottom + ( top - bottom ) * ty;
+	}
+
+	/// Lightmapped_4WayBlend's layers from four shares: each of the top three covers its share of what's above it left
+	void BlendLayers( const double shares[4], std::uint8_t out[3] )
+	{
+		double total = shares[0] + shares[1] + shares[2] + shares[3];
+		out[0] = out[1] = out[2] = 0;
+		if ( total <= 0.0 )
+			return;
+		double left = 1.0;
+		for ( int k = 3; k >= 1; --k )
+		{
+			double share = shares[k] / total;
+			double amount = left > 1e-9 ? std::min( std::max( share / left, 0.0 ), 1.0 ) : 0.0;
+			out[k - 1] = (std::uint8_t)lround( amount * 255.0 );
+			left -= share;
+		}
+	}
+
+	void ReadSettings( entity_t *settings )
+	{
+		auto &builder = *g_Builder;
+		const char *tileSize = ValueForKey( settings, "tilesize" );
+		if ( *tileSize )
+		{
+			builder.tileSize = atof( tileSize );
+			if ( !IsPowerOfTwo( builder.tileSize ) || builder.tileSize < 1024.0 )
+				Error( "gmxc: gmx_map's tilesize %s isn't a power of two of 1024 or more\n", tileSize );
+		}
+
+		auto &ground = builder.ground;
+		const char *kind = ValueForKey( settings, "ground" );
+		if ( *kind )
+		{
+			ground.on = true;
+			ground.material = ValueForKey( settings, "ground_material" );
+			if ( ground.material.empty() )
+				Error( "gmxc: gmx_map's ground needs a ground_material\n" );
+			const char *spacing = ValueForKey( settings, "ground_spacing" );
+			if ( *spacing )
+				ground.spacing = atof( spacing );
+			if ( !IsPowerOfTwo( ground.spacing ) || ground.spacing > builder.tileSize )
+				Error( "gmxc: gmx_map's ground_spacing %g isn't a power of two up to the tile size\n", ground.spacing );
+			const char *texelSize = ValueForKey( settings, "ground_texelsize" );
+			if ( *texelSize )
+				ground.texelSize = std::max( atof( texelSize ), 1.0 / 64.0 );
+			if ( !stricmp( kind, "flat" ) )
+			{
+				ground.height = FloatForKey( settings, "ground_height" );
+				const char *extent = ValueForKey( settings, "ground_extent" );
+				if ( *extent )
+					ground.extent = atof( extent );
+			}
+			else if ( !stricmp( kind, "heightmap" ) )
+			{
+				LoadHeightmap( NearSource( ValueForKey( settings, "ground_file" ) ), ground );
+				const char *blend = ValueForKey( settings, "ground_blendfile" );
+				if ( *blend )
+					LoadBlendMap( NearSource( blend ), ground );
+			}
+			else
+			{
+				Error( "gmxc: gmx_map's ground is %s, not flat or heightmap\n", kind );
+			}
+		}
+
+		auto &sea = builder.sea;
+		const char *seaMaterial = ValueForKey( settings, "sea_material" );
+		if ( *seaMaterial )
+		{
+			sea.on = true;
+			sea.material = seaMaterial;
+			sea.underside = ValueForKey( settings, "sea_undersidematerial" );
+			sea.surface = FloatForKey( settings, "sea_height" );
+			const char *depth = ValueForKey( settings, "sea_depth" );
+			if ( *depth )
+				sea.depth = atof( depth );
+		}
+	}
+
+	void WriteGround( gmxmap::World &world, std::vector<gmxmap::Column> &columns, gmxmap::Bytes &data )
+	{
+		auto &builder = *g_Builder;
+		const auto &ground = builder.ground;
+		world.heightSpacing = ground.spacing;
+		world.heightScale = 1.0;
+		world.heightOffset = 0.0;
+		world.samplesPerColumn = (std::uint32_t)( builder.tileSize / ground.spacing ) + 1;
+		world.groundTexelSize = (float)ground.texelSize;
+		if ( !ground.on )
+			return;
+
+		double minX, minY, maxX, maxY;
+		bool fromFile = !ground.heights.empty();
+		if ( fromFile )
+		{
+			world.heightScale = ground.scale;
+			minX = ground.originX;
+			minY = ground.originY;
+			maxX = ground.originX + ( ground.columns - 1 ) * ground.sourceSpacing;
+			maxY = ground.originY + ( ground.rows - 1 ) * ground.sourceSpacing;
+		}
+		else
+		{
+			world.heightOffset = ground.height;
+			minX = minY = -ground.extent;
+			maxX = maxY = ground.extent;
+		}
+		auto material = MaterialOf( ground.material ).index;
+		std::uint32_t n = world.samplesPerColumn;
+		auto heightAt = [&]( double x, double y ) {
+			if ( !fromFile )
+				return 0.0;
+			return Bilinear( x, y, ground.originX, ground.originY, ground.sourceSpacing, ground.columns, ground.rows,
+				[&]( std::uint32_t i, std::uint32_t j ) { return (double)ground.heights[(size_t)j * ground.columns + i]; } );
+		};
+		int firstX = TileIndex( minX, builder.tileSize ), lastX = TileIndex( maxX - 1e-6, builder.tileSize );
+		int firstY = TileIndex( minY, builder.tileSize ), lastY = TileIndex( maxY - 1e-6, builder.tileSize );
+		for ( int cy = firstY; cy <= lastY; ++cy )
+		{
+			for ( int cx = firstX; cx <= lastX; ++cx )
+			{
+				gmxmap::ColumnSamples samples;
+				samples.heights.resize( (size_t)n * n );
+				samples.blend.assign( (size_t)n * n * 3, 0 );
+				samples.holes.assign( ( (size_t)n * n + 7 ) / 8, 0 );
+				std::int16_t low = 32767, high = -32768;
+				for ( std::uint32_t j = 0; j < n; ++j )
+				{
+					for ( std::uint32_t i = 0; i < n; ++i )
+					{
+						double x = cx * builder.tileSize + i * ground.spacing;
+						double y = cy * builder.tileSize + j * ground.spacing;
+						double steps = std::min( std::max( heightAt( x, y ), -32768.0 ), 32767.0 );
+						auto height = (std::int16_t)lround( steps );
+						size_t at = (size_t)j * n + i;
+						samples.heights[at] = height;
+						low = std::min( low, height );
+						high = std::max( high, height );
+						if ( !ground.weights.empty() )
+						{
+							double shares[4];
+							for ( int k = 0; k < 4; ++k )
+							{
+								shares[k] = Bilinear( x, y, ground.blendOriginX, ground.blendOriginY, ground.blendSpacing, ground.blendColumns,
+									ground.blendRows, [&]( std::uint32_t a, std::uint32_t b ) {
+										return (double)ground.weights[( (size_t)b * ground.blendColumns + a ) * 4 + k];
+									} );
+							}
+							BlendLayers( shares, &samples.blend[at * 3] );
+						}
+					}
+				}
+				gmxmap::Column column{};
+				column.index[0] = cx;
+				column.index[1] = cy;
+				column.material = material;
+				column.heightMin = low;
+				column.heightMax = high;
+				column.dataOffset = data.size();
+				gmxmap::WriteColumnSamples( samples, data );
+				columns.push_back( column );
+			}
+		}
+		Msg( "gmxc: ground of %d columns, %u samples a side each, %g units apart\n", (int)columns.size(), n, ground.spacing );
+	}
+}
+
+void GmxcWorldBounds( DVector &mins, DVector &maxs )
+{
+	auto &builder = *g_Builder;
+	ClearBounds( mins, maxs );
+	for ( const auto &entry : builder.tiles )
+	{
+		const auto &tile = entry.second;
+		if ( tile.mins[0] > tile.maxs[0] )
+			continue;
+		AddPointToBounds( DVector( tile.mins[0], tile.mins[1], tile.mins[2] ), mins, maxs );
+		AddPointToBounds( DVector( tile.maxs[0], tile.maxs[1], tile.maxs[2] ), mins, maxs );
+	}
+	const auto &ground = builder.ground;
+	if ( ground.on && ground.heights.empty() )
+	{
+		AddPointToBounds( DVector( -ground.extent, -ground.extent, ground.height ), mins, maxs );
+		AddPointToBounds( DVector( ground.extent, ground.extent, ground.height ), mins, maxs );
+	}
+	else if ( ground.on )
+	{
+		auto [low, high] = std::minmax_element( ground.heights.begin(), ground.heights.end() );
+		AddPointToBounds( DVector( ground.originX, ground.originY, *low * ground.scale ), mins, maxs );
+		AddPointToBounds( DVector( ground.originX + ( ground.columns - 1 ) * ground.sourceSpacing,
+			ground.originY + ( ground.rows - 1 ) * ground.sourceSpacing, *high * ground.scale ), mins, maxs );
+	}
+	if ( mins.x > maxs.x )
+		mins = maxs = DVector( 0, 0, 0 );
+}
+
+void GmxcCollect()
+{
+	g_Builder = new Builder();
+	auto &builder = *g_Builder;
+
+	entity_t *settings = NULL;
+	bool guarded = false;
+	for ( int i = 0; i < num_entities; ++i )
+	{
+		const char *className = ValueForKey( &entities[i], "classname" );
+		if ( !strcmp( className, gmxmap::MapEntity ) )
+			settings = &entities[i];
+		if ( !strcmp( className, "lua_run" ) && !strcmp( ValueForKey( &entities[i], "targetname" ), "gmx_guard" ) )
+			guarded = true;
+	}
+	if ( !settings )
+		settings = AddEntity( gmxmap::MapEntity );
+	ReadSettings( settings );
+
+	entity_t *world = &entities[0];
+	for ( int i = 0; i < world->numbrushes; ++i )
+		CollectBrush( &g_MainMap->mapbrushes[world->firstbrush + i] );
+
+	int props = 0;
+	for ( int i = 0; i < num_entities; ++i )
+	{
+		entity_t *entity = &entities[i];
+		const char *className = ValueForKey( entity, "classname" );
+		if ( !strcmp( className, "prop_static" ) )
+		{
+			CollectStaticProp( entity );
+			entity->epairs = NULL;
+			++props;
+		}
+		else if ( !strcmp( className, "info_overlay" ) || !strcmp( className, "info_overlay_transition" ) )
+		{
+			entity->epairs = NULL;
+			++builder.removedOverlays;
+		}
+	}
+	MakeStubBrush( world );
+	g_MainMap->entities[0] = *world;
+
+	if ( !guarded )
+	{
+		entity_t *guard = AddEntity( "lua_run" );
+		SetKeyValue( guard, "targetname", "gmx_guard" );
+		SetKeyValue( guard, "spawnflags", "1" );
+		SetKeyValue( guard, "Code", GuardCode );
+	}
+
+	Msg( "gmxc: %d pieces, %d props in %d tiles of %g units\n", (int)builder.hulls.size(), props, (int)builder.tiles.size(),
+		builder.tileSize );
+	if ( builder.skippedDisplacements )
+		Warning( "gmxc: %d brushes with displacements left out\n", builder.skippedDisplacements );
+	if ( builder.removedOverlays )
+		Warning( "gmxc: %d overlays left out\n", builder.removedOverlays );
+}
+
+void GmxcWrite()
+{
+	auto &builder = *g_Builder;
+	std::array<gmxmap::Lump, gmxmap::LumpCount> lumps{};
+
+	gmxmap::World world{};
+	world.tileSize = builder.tileSize;
+	std::vector<gmxmap::Column> columns;
+	gmxmap::Bytes columnData;
+	WriteGround( world, columns, columnData );
+
+	std::vector<gmxmap::Tile> tiles;
+	std::vector<gmxmap::Mesh> meshes;
+	std::vector<gmxmap::Vertex> vertices;
+	std::vector<std::uint32_t> indices;
+	std::vector<gmxmap::Instance> instances;
+	std::vector<gmxmap::Piece> pieces;
+	for ( int i = 0; i < 3; ++i )
+	{
+		world.tileMin[i] = INT_MAX;
+		world.tileMax[i] = INT_MIN;
+	}
+	for ( auto &entry : builder.tiles )
+	{
+		const auto &key = entry.first;
+		auto &tile = entry.second;
+		gmxmap::Tile out{};
+		out.index[0] = key.x;
+		out.index[1] = key.y;
+		out.index[2] = key.z;
+		out.flags = tile.solid ? gmxmap::TileSolid : 0;
+		out.lodNode = gmxmap::NoIndex;
+		out.meshFirst = (std::uint32_t)meshes.size();
+		for ( auto &meshEntry : tile.meshes )
+		{
+			// 16 bit indices when drawn
+			auto &mesh = meshEntry.second;
+			size_t triangle = 0;
+			while ( triangle * 3 < mesh.indices.size() )
+			{
+				gmxmap::Mesh record{};
+				record.material = meshEntry.first;
+				record.vertexFirst = (std::uint32_t)vertices.size();
+				record.indexFirst = (std::uint32_t)indices.size();
+				const auto &info = builder.materials[meshEntry.first];
+				record.flags = gmxmap::MeshLightmapped;
+				if ( info.flags & gmxmap::MaterialTranslucent )
+					record.flags |= gmxmap::MeshTranslucent;
+				std::map<std::uint32_t, std::uint32_t> remap;
+				for ( ; triangle * 3 < mesh.indices.size(); ++triangle )
+				{
+					if ( remap.size() + 3 > 65535 )
+						break;
+					for ( int k = 0; k < 3; ++k )
+					{
+						auto from = mesh.indices[triangle * 3 + k];
+						auto found = remap.find( from );
+						if ( found == remap.end() )
+						{
+							found = remap.emplace( from, (std::uint32_t)( vertices.size() - record.vertexFirst ) ).first;
+							vertices.push_back( mesh.vertices[from] );
+						}
+						indices.push_back( found->second );
+					}
+				}
+				record.vertexCount = (std::uint32_t)vertices.size() - record.vertexFirst;
+				record.indexCount = (std::uint32_t)indices.size() - record.indexFirst;
+				meshes.push_back( record );
+			}
+		}
+		out.meshCount = (std::uint32_t)meshes.size() - out.meshFirst;
+		out.instanceFirst = (std::uint32_t)instances.size();
+		instances.insert( instances.end(), tile.instances.begin(), tile.instances.end() );
+		out.instanceCount = (std::uint32_t)tile.instances.size();
+		out.pieceFirst = (std::uint32_t)pieces.size();
+		for ( auto hull : tile.hulls )
+			pieces.push_back( { hull, gmxmap::NoIndex } );
+		out.pieceCount = (std::uint32_t)tile.hulls.size();
+		SetBounds( out.boundsMin, out.boundsMax, tile );
+		tiles.push_back( out );
+		int index[3] = { key.x, key.y, key.z };
+		for ( int i = 0; i < 3; ++i )
+		{
+			world.tileMin[i] = std::min( world.tileMin[i], index[i] );
+			world.tileMax[i] = std::max( world.tileMax[i], index[i] );
+		}
+	}
+	if ( tiles.empty() )
+	{
+		for ( int i = 0; i < 3; ++i )
+			world.tileMin[i] = world.tileMax[i] = 0;
+	}
+	world.tileCount = (std::uint32_t)tiles.size();
+	world.columnCount = (std::uint32_t)columns.size();
+
+	std::vector<gmxmap::Sea> seas;
+	if ( builder.sea.on )
+	{
+		gmxmap::Sea sea{};
+		sea.surface = builder.sea.surface;
+		sea.bottom = builder.sea.surface - builder.sea.depth;
+		// the whole map, and more
+		sea.areaMin[0] = sea.areaMin[1] = -GMX_MAX_COORD;
+		sea.areaMax[0] = sea.areaMax[1] = GMX_MAX_COORD;
+		sea.surfaceMaterial = MaterialOf( builder.sea.material ).index;
+		sea.undersideMaterial = builder.sea.underside.empty() ? gmxmap::NoIndex : MaterialOf( builder.sea.underside ).index;
+		sea.contents = CONTENTS_WATER;
+		seas.push_back( sea );
+	}
+	world.seaCount = (std::uint32_t)seas.size();
+
+	gmxmap::Bytes columnLump = gmxmap::BytesOf( columns );
+	for ( auto &column : columns )
+		column.dataOffset += columnLump.size();
+	columnLump = gmxmap::BytesOf( columns );
+	columnLump.insert( columnLump.end(), columnData.begin(), columnData.end() );
+
+	lumps[gmxmap::WorldLump].data = gmxmap::BytesOf( std::vector<gmxmap::World>{ world } );
+	lumps[gmxmap::TilesLump].data = gmxmap::BytesOf( tiles );
+	lumps[gmxmap::ColumnsLump].data = columnLump;
+	lumps[gmxmap::VerticesLump].data = gmxmap::BytesOf( vertices );
+	lumps[gmxmap::IndicesLump].data = gmxmap::BytesOf( indices );
+	lumps[gmxmap::MeshesLump].data = gmxmap::BytesOf( meshes );
+	lumps[gmxmap::ModelsLump].data = gmxmap::BytesOf( builder.models );
+	lumps[gmxmap::HullsLump].data = gmxmap::BytesOf( builder.hulls );
+	lumps[gmxmap::HullDataLump].data = gmxmap::WriteHullData( builder.hullData );
+	lumps[gmxmap::PiecesLump].data = gmxmap::BytesOf( pieces );
+	lumps[gmxmap::InstancesLump].data = gmxmap::BytesOf( instances );
+	lumps[gmxmap::SeasLump].data = gmxmap::BytesOf( seas );
+	lumps[gmxmap::MaterialsLump].data = gmxmap::BytesOf( builder.materials );
+	// last: MaterialOf adds strings
+	lumps[gmxmap::StringsLump].data = builder.strings.Write();
+
+	char fileName[1024];
+	V_strncpy( fileName, source, sizeof( fileName ) );
+	V_DefaultExtension( fileName, ".bsp", sizeof( fileName ) );
+	std::vector<std::uint8_t> stub;
+	if ( !ReadWholeFile( fileName, stub ) )
+		Error( "gmxc: can't read back %s\n", fileName );
+	gmxmap::Bytes out;
+	std::string error;
+	if ( !gmxmap::Attach( stub, lumps, out, &error ) )
+		Error( "gmxc: %s: %s\n", fileName, error.c_str() );
+	FILE *file = fopen( fileName, "wb" );
+	if ( !file || fwrite( out.data(), 1, out.size(), file ) != out.size() )
+		Error( "gmxc: can't write %s\n", fileName );
+	fclose( file );
+	Msg( "gmxc: wrote %s, %d tiles, %d meshes, %d vertices, %d instances, %d columns, %.1f MB\n", fileName, (int)tiles.size(),
+		(int)meshes.size(), (int)vertices.size(), (int)instances.size(), (int)columns.size(), out.size() / 1048576.0 );
+	delete g_Builder;
+	g_Builder = nullptr;
+}

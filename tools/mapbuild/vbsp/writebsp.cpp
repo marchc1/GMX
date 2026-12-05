@@ -1585,6 +1585,10 @@ void AddDispsToBounds( int nHeadNode, CUtlVector<int>& skipAreas, Vector &vecMin
 //-----------------------------------------------------------------------------
 // Compute the bounding box, excluding 3D skybox + skybox, add it to keyvalues
 //-----------------------------------------------------------------------------
+#ifdef GMXC
+void GmxcWorldBounds( DVector &mins, DVector &maxs );
+#endif
+
 void ComputeBoundsNoSkybox( )
 {
 	// Iterate over all world leaves, skip those which are part of skybox
@@ -1611,6 +1615,11 @@ void ComputeBoundsNoSkybox( )
 		minsD = ToDVector( mins );
 		maxsD = ToDVector( maxs );
 	}
+
+#ifdef GMXC
+	// a GMX map's stub has nothing drawn: its keys are the GMX world's bounds
+	GmxcWorldBounds( minsD, maxsD );
+#endif
 
 	// Add the bounds to the worldspawn data
 	for (int i = 0; i < num_entities; ++i)

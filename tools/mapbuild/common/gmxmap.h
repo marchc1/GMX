@@ -131,7 +131,9 @@ namespace gmxmap
 		std::uint32_t samplesPerColumn;
 		std::uint32_t columnCount;
 		std::uint32_t seaCount;
-		std::uint32_t reserved[6];
+		/// World units per texel of the ground's material
+		float groundTexelSize;
+		std::uint32_t reserved[5];
 	};
 	static_assert(sizeof(World) == 96);
 
@@ -189,7 +191,7 @@ namespace gmxmap
 	};
 	static_assert(sizeof(Vertex) == 40);
 
-	/// MESHES, MODEL_MESHES and LOD_MESHES
+	/// MESHES, MODEL_MESHES and LOD_MESHES. Triangles are wound clockwise seen from the front, as Source's are
 	struct Mesh
 	{
 		/// MATERIALS

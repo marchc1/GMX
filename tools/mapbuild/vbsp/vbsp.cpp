@@ -1052,6 +1052,12 @@ void PrintCommandLine( int argc, char **argv )
 }
 
 
+#ifdef GMXC
+// gmxc.cpp: the world taken out of the loaded map, then written as GMX lumps into the stub vbsp wrote
+void GmxcCollect();
+void GmxcWrite();
+#endif
+
 int RunVBSP( int argc, char **argv )
 {
 	int		i;
@@ -1612,6 +1618,9 @@ int RunVBSP( int argc, char **argv )
 		}
 
 		LoadMapFile (name);
+#ifdef GMXC
+		GmxcCollect();
+#endif
 		WorldVertexTransitionFixup();
 		if( ( g_nDXLevel == 0 ) || ( g_nDXLevel >= 70 ) )
 		{
@@ -1630,6 +1639,9 @@ int RunVBSP( int argc, char **argv )
 			AddDirToPak( GetPakFile(), g_szEmbedDir );
 			WriteBSPFile( mapFile );
 		}
+#ifdef GMXC
+		GmxcWrite();
+#endif
 	}
 
 	end = Plat_FloatTime();
