@@ -19,6 +19,7 @@ add_executable(gmx_tests
 	signature_tests.cpp
 	lua/addon_fixes_tests.cpp
 	mapbuild/gmxbsp_layout_tests.cpp
+	mapbuild/gmxmap_tests.cpp
 	math/agreement_tests.cpp
 	math/convention_tests.cpp
 	math/precision_tests.cpp

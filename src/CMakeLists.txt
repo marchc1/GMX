@@ -181,6 +181,7 @@ set_target_properties(gmx PROPERTIES COMPILE_PDB_NAME gmx_static)
 set(GMX_MAPBUILD_COMMON ${PROJECT_SOURCE_DIR}/tools/mapbuild/common)
 add_library(gmx_bsp STATIC
 	${GMX_MAPBUILD_COMMON}/gmxbsplib.cpp
+	${GMX_MAPBUILD_COMMON}/gmxmaplib.cpp
 	${GMX_MAPBUILD_COMMON}/lzma/C/LzmaDec.c
 	gmxbsp/lzma.cpp
 )
