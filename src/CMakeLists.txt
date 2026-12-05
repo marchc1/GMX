@@ -15,6 +15,7 @@ add_library(gmx STATIC
 	gmx/client/model_lighting_patch.cpp
 	gmx/client/render_space.cpp
 	gmx/client/world_objects.cpp
+	gmx/client/shader_dll_patch.cpp
 	gmx/client/showpos_patch.cpp
 	gmx/engine/partition_binary.cpp
 	gmx/engine/chunk_streaming.cpp
@@ -206,6 +207,10 @@ target_compile_definitions(ghostinj PRIVATE SWDS)
 
 if(WIN32)
 	gmx_add_host_dll(gmx_client gmx)
+
+	# gmx.dll is a shader DLL as well (client/shader_dll_patch.h)
+	target_sources(gmx_client PRIVATE $<TARGET_OBJECTS:sdk_shaderlib>)
+	target_link_libraries(gmx_client PRIVATE ${GMX_SDK_IMPORT_LIBS})
 endif()
 
 # The game client's launcher.dll: hands over to the stock one, loading gmx.dll first with -gmx

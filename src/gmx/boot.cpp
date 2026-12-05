@@ -22,6 +22,7 @@ namespace gmx
 		std::mutex patchMutex;
 		std::atomic<int> applied = 0;
 		std::atomic<int> failed = 0;
+		AddHostPatchesFn hostPatches = nullptr;
 
 		Host ThisHost()
 		{
@@ -33,6 +34,8 @@ namespace gmx
 			static PatchRegistry registry = [] {
 				PatchRegistry patches;
 				AddPatches(patches, ThisHost());
+				if (hostPatches)
+					hostPatches(patches);
 				return patches;
 			}();
 			return registry;
@@ -67,8 +70,10 @@ namespace gmx
 		return {.applied = applied.load(), .failed = failed.load()};
 	}
 
-	void Boot()
+	void Boot(AddHostPatchesFn addHostPatches)
 	{
+		hostPatches = addHostPatches;
+
 		auto logPath = platform::ThisModulePath().replace_filename("gmx.log");
 		Log::AddSink(std::make_unique<FileLogSink>(logPath));
 		Log::AddSink(std::make_unique<DebugOutputLogSink>());
