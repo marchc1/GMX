@@ -13,4 +13,6 @@ namespace gmx::client
 	/// Main thread, while a view is drawn. False when it can't be: no device yet, or the material system's call queue
 	/// isn't what this build of GMX knows
 	bool OnRenderThread(std::function<void(IDirect3DDevice9& device)> work);
+	/// Work that leaves the device alone, in order with the frame's drawing the same way, with nothing put back after it
+	bool QueueOnRenderThread(std::function<void()> work);
 }

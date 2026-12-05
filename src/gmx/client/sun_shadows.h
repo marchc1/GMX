@@ -1,0 +1,40 @@
+#pragma once
+
+// The world's sun drawn by GMX's LightmappedGeneric over lightmaps that leave it out, shadowed from a depth atlas of four
+// cascades drawn from the sun (client/sun_cascades.h). client/bsp_insert_renderer.cpp draws the atlas and says per draw
+// whether the faces' lightmaps leave the sun out.
+// Plain types only: the shaders' C++ includes this beside the SDK's headers
+
+namespace gmx::client
+{
+	/// Pixel shader registers c40 to c53:
+	/// 0 to 2: right, up and travel of the sun's light space in xyz, w their offsets for points in the frame
+	/// 3 to 6: per cascade its middle in xy, from the light space's origin, z 1 / its side, w its texel's size
+	/// 7 to 10: per cascade x its nearest depth, y 1 / its depth range
+	/// 11: the sun in lightmap units in rgb, w 1 when it's drawn
+	/// 12: toward the sun in xyz, w 1 / the atlas's side
+	/// 13: x 1 to draw how lit each point is, tinted by its cascade, instead of the world
+	inline constexpr int SunFirstRegister = 40;
+	inline constexpr int SunRegisters = 14;
+	inline constexpr int SunColourRegister = 11;
+
+	/// The int rendering parameter that's 1 while drawing faces whose lightmaps leave the sun out
+	inline constexpr int SunApartParameter = 19;
+
+	struct SunShadowFrame
+	{
+		/// The depth atlas, an ITexture. Null when the sun isn't drawn
+		void* atlas = nullptr;
+		float constants[SunRegisters][4] = {};
+	};
+
+	/// Render thread
+	const SunShadowFrame& CurrentSunShadow();
+	void SetCurrentSunShadow(const SunShadowFrame& frame);
+
+	/// Takes the atlas off the sampler the shaders read it from, before it's drawn into: drawing into a texture still bound
+	/// to a sampler draws nothing. Render thread
+	void ReleaseSunAtlas();
+	/// What ReleaseSunAtlas calls, with api. The shaders set it the first time they draw. Render thread
+	void SetSunAtlasRelease(void (*release)(void* api), void* api);
+}

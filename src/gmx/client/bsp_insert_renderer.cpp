@@ -3,6 +3,8 @@
 #include "gmx/client/game_files.h"
 #include "gmx/client/render_space.h"
 #include "gmx/client/static_props.h"
+#include "gmx/client/sun_shadow_pass.h"
+#include "gmx/client/sun_shadows.h"
 
 #include "gmx/engine/chunk_streaming.h"
 #include "gmx/engine/client_view_patch.h"
@@ -83,6 +85,7 @@ namespace gmx::client
 		constexpr int DestroyStaticMeshSlot = 53;
 		/// Binds the texture as lightmap page -3, the user's
 		constexpr int BindLightmapTextureSlot = 108;
+		constexpr int SetIntParameterSlot = 113;
 		// IMesh
 		constexpr int DrawSlot = 13;
 		constexpr int LockMeshSlot = 18;
@@ -181,6 +184,8 @@ namespace gmx::client
 			/// Width and height of each page
 			std::vector<std::pair<int, int>> pageSizes;
 			std::vector<Batch> batches;
+			/// Its pages leave the sun out: the shader draws it over them
+			bool sunApart = false;
 		};
 
 		/// A relight pass: the map's pages and model lighting, and its mesh from far away coloured by them
@@ -192,6 +197,8 @@ namespace gmx::client
 			std::vector<world::ModelLightState> props;
 			/// The passes run: 1 once lit
 			int pass = 0;
+			/// Its pages leave the sun out
+			bool sunApart = false;
 		};
 
 		/// A map lit again with the world's sky by the relight queue, once at the fine quality. It waits in ready for the main
@@ -322,6 +329,10 @@ namespace gmx::client
 		constexpr std::string_view LightThreadsOption = "-gmx_light_threads";
 		/// Relit on the CPU only, never the GPU
 		constexpr std::string_view CpuLightOption = "-gmx_cpu_light";
+		/// The sun baked into the lightmaps as vrad does, with no shadow maps
+		constexpr std::string_view BakedSunOption = "-gmx_baked_sun";
+		/// How lit each point is by the sun drawn instead of the world, tinted by its cascade
+		constexpr std::string_view SunDebugOption = "-gmx_sun_debug";
 		/// The share of the GPU's time relighting takes, the rest left for drawing. Its batches are short enough that frames
 		/// get through between them
 		constexpr float GpuLightShare = 1.0f;
@@ -664,6 +675,13 @@ namespace gmx::client
 			std::optional<world::SkyKeys> skyOverride;
 			int skyChanges = 0;
 			int skyChangesSeen = 0;
+			/// The sun drawn over relit lightmaps that leave it out, unless -gmx_baked_sun
+			bool sunApart = false;
+			SunShadowPass sun;
+			/// The main view hasn't drawn the sun's cascades this frame yet
+			bool sunDue = false;
+			/// SunApartParameter as last set while drawing, -1 for not yet
+			int sunParameter = -1;
 		};
 
 		State& Current()
@@ -1078,10 +1096,12 @@ namespace gmx::client
 				std::shared_ptr<const world::ModelLighting> lighting;
 				std::vector<math::Vector3d> propPoints;
 				std::unique_ptr<world::BspInsertRelighter> relighter;
+				bool sunApart = false;
 				std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 			};
 			auto work = std::make_shared<Work>(Work{std::move(bsp), std::move(mesh), std::move(opaque), *worldSky, hdr, std::move(probes),
-				std::move(triangles), chunk, state.world, state.chunkCache, state.relightAreas, std::move(lighting), std::move(propPoints)});
+				std::move(triangles), chunk, state.world, state.chunkCache, state.relightAreas, std::move(lighting), std::move(propPoints), nullptr,
+				state.sunApart});
 			int threads = std::max(1, LightThreads() / RelightQueue::Workers);
 			job->run = [job = job.get(), work, map, threads](int pass) {
 				auto below = [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); };
@@ -1114,12 +1134,27 @@ namespace gmx::client
 					}
 					w.relighter->UseGpu(!platform::HasLaunchOption(CpuLightOption), GpuLightShare);
 				}
-				auto lit = w.relighter->Light(w.sky, world::FineRelight, threads, job->stop, w.probes, below);
+				auto quality = world::FineRelight;
+				quality.sun = !w.sunApart;
+				auto lit = w.relighter->Light(w.sky, quality, threads, job->stop, w.probes, below);
 				if (!lit)
 					return false;
-				// far away it's coloured by the same light
+				// far away it's coloured by the same light, the sun in it
 				for (std::size_t i = 0; i < w.mesh.pages.size() && i < lit->pages.size(); ++i)
-					w.mesh.pages[i].texels = lit->pages[i].texels;
+				{
+					auto& texels = w.mesh.pages[i].texels;
+					texels = lit->pages[i].texels;
+					if (i < lit->sun.size() && lit->sun[i].texels.size() == texels.size())
+					{
+						for (std::size_t t = 0; t < texels.size(); ++t)
+						{
+							const auto& sun = lit->sun[i].texels[t];
+							texels[t] = {texels[t].x + sun.x, texels[t].y + sun.y, texels[t].z + sun.z};
+						}
+					}
+				}
+				bool sunApart = !lit->sun.empty();
+				lit->sun.clear();
 				auto distant = world::FarMeshOf(w.mesh, w.opaque, DistantMaterial);
 				for (auto& page : w.mesh.pages)
 					page.texels.clear();
@@ -1160,7 +1195,7 @@ namespace gmx::client
 				if (pass + 1 >= RelightPasses)
 					w.relighter.reset();
 				std::scoped_lock lock(job->mutex);
-				job->ready = RelitPass{std::move(*lit), std::move(distant), std::move(props), pass + 1};
+				job->ready = RelitPass{std::move(*lit), std::move(distant), std::move(props), pass + 1, sunApart};
 				return true;
 			};
 			if (job->passes < RelightPasses)
@@ -1194,6 +1229,7 @@ namespace gmx::client
 				Virtual<void (*)(void*)>(pages[i], TextureReleaseSlot)(pages[i]);
 				pages[i] = texture;
 			}
+			graphics.full->sunApart = relit->sunApart;
 			if (graphics.lighting && !relit->lit.probes.empty())
 			{
 				graphics.lighting = std::make_shared<const world::ModelLighting>(graphics.lighting->WithSamples(relit->lit.probes));
@@ -1239,6 +1275,7 @@ namespace gmx::client
 				}
 				graphics->pages.push_back(texture);
 			}
+			graphics->sunApart = reusable && reuse->sunApart;
 
 			translucent = 0;
 			for (const auto& batch : mesh.batches)
@@ -1465,8 +1502,20 @@ namespace gmx::client
 			return {{std::min(a.x, b.x), std::min(a.y, b.y), std::min(a.z, b.z)}, {std::max(a.x, b.x), std::max(a.y, b.y), std::max(a.z, b.z)}};
 		}
 
+		/// Whether what's drawn next leaves the sun out of its lightmaps, for the shader to draw it
+		void SetSunApart(void* c, bool apart)
+		{
+			auto& state = Current();
+			int value = apart ? 1 : 0;
+			if (state.sunParameter == value)
+				return;
+			state.sunParameter = value;
+			Virtual<void (*)(void*, int, int)>(c, SetIntParameterSlot)(c, SunApartParameter, value);
+		}
+
 		void Bind(void* c, const Graphics& graphics, const Batch& batch)
 		{
+			SetSunApart(c, graphics.sunApart);
 			++Current().stats.binds;
 			Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, batch.material, nullptr);
 			if (batch.page >= 0)
@@ -1556,6 +1605,7 @@ namespace gmx::client
 				else if (placement->props)
 					props.push_back({placement->props, placement->origin, placement->turns});
 			}
+			SetSunApart(c, false);
 			DrawStaticProps(props, (flags & ReflectionPass) != 0);
 
 			// water's surface, not into its own reflection or refraction
@@ -1594,6 +1644,54 @@ namespace gmx::client
 		void DrawBspInserts(unsigned long flags, const math::Vector3d& view);
 		void DrawGhost(void* c, const math::Vector3d& frame);
 
+		/// What the placements touching a cascade are, in no order
+		std::uint64_t SunCasterSignature(const State& state, const SunBasis& basis, const SunCascade& cascade)
+		{
+			std::uint64_t signature = 0;
+			for (const auto& placement : state.placements)
+			{
+				if (!placement.graphics || !CascadeTouches(basis, cascade, placement.bounds.min, placement.bounds.max))
+					continue;
+				std::uint64_t hash = 1469598103934665603ull;
+				for (std::uint64_t part : {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(placement.graphics.get())),
+						 std::bit_cast<std::uint64_t>(placement.origin.x), std::bit_cast<std::uint64_t>(placement.origin.y),
+						 std::bit_cast<std::uint64_t>(placement.origin.z), static_cast<std::uint64_t>(placement.turns)})
+					hash = (hash ^ part) * 1099511628211ull;
+				signature += hash;
+			}
+			return signature;
+		}
+
+		/// The opaque batches touching a cascade, with the bound material
+		void DrawSunCasters(const State& state, void* c, const SunBasis& basis, const SunCascade& cascade, const math::Vector3d& frame)
+		{
+			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
+			for (const auto& placement : state.placements)
+			{
+				if (!placement.graphics || !CascadeTouches(basis, cascade, placement.bounds.min, placement.bounds.max))
+					continue;
+				for (const auto& batch : placement.graphics->batches)
+				{
+					if (!batch.mesh || batch.translucent || batch.water)
+						continue;
+					auto [mins, maxs] = Turned(batch.mins, batch.maxs, placement.turns);
+					if (CascadeTouches(basis, cascade, mins + placement.origin, maxs + placement.origin))
+						DrawPlaced(c, placement, frame, batch.mesh);
+				}
+			}
+		}
+
+		/// The sun's cascades due this frame, and its constants for the frame
+		void UpdateSun(State& state, void* c, const math::Vector3d& view, const math::Vector3d& frame)
+		{
+			auto sky = WorldSky();
+			state.sun.Update(c, sky ? std::optional(sky->direction) : std::nullopt, sky ? sky->sun : math::Vector3d{}, view + frame, frame,
+				[&state](const SunBasis& basis, const SunCascade& cascade) { return SunCasterSignature(state, basis, cascade); },
+				[&state, frame](void* context, const SunBasis& basis, const SunCascade& cascade) {
+					DrawSunCasters(state, context, basis, cascade, frame);
+				});
+		}
+
 		void Draw(unsigned long flags, const math::Vector3d& view)
 		{
 			auto& state = Current();
@@ -1615,6 +1713,13 @@ namespace gmx::client
 				return;
 			auto* c = *context;
 			auto frame = engine::ClientFrame().value_or(math::Vector3d{});
+			state.sunParameter = -1;
+			// the main view's lists, which have the skybox flag when it draws the sky
+			if (state.sunDue && state.sunApart && !(flags & (ShadowDepthPass | RefractionPass | ReflectionPass)))
+			{
+				state.sunDue = false;
+				UpdateSun(state, c, view, frame);
+			}
 			auto frustum = engine::ViewFrustum();
 			std::vector<const Placement*> inView;
 			for (const auto& placement : state.placements)
@@ -1624,6 +1729,7 @@ namespace gmx::client
 			}
 			if (inView.empty())
 			{
+				SetSunApart(c, false);
 				DrawGhost(c, frame);
 				return;
 			}
@@ -1654,6 +1760,7 @@ namespace gmx::client
 				}
 			}
 			DrawPlacements(c, closer, flags, view, frame, frustum);
+			SetSunApart(c, false);
 			DrawGhost(c, frame);
 		}
 
@@ -1691,6 +1798,10 @@ namespace gmx::client
 		state.hidden = platform::HasLaunchOption(HiddenOption);
 		if (state.hidden)
 			Log::Info("{}: inserts aren't drawn", HiddenOption);
+		state.sunApart = !platform::HasLaunchOption(BakedSunOption);
+		state.sun.debug = platform::HasLaunchOption(SunDebugOption);
+		if (!state.sunApart)
+			Log::Info("{}: the sun stays in the lightmaps, without shadow maps", BakedSunOption);
 		engine::OnWorldListsDrawn(&Draw);
 		return {};
 	}
@@ -1984,7 +2095,11 @@ namespace gmx::client
 				state.prepared.clear();
 				state.world = world;
 				state.skyChangesSeen = state.skyChanges;
+				state.sun.Forget();
 			}
+			if (state.sunApart && state.world)
+				state.sun.Prepare(state.materials);
+			state.sunDue = true;
 
 			for (auto& [map, graphics] : state.maps)
 				TakeRelit(state, graphics);

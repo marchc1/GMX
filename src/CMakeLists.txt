@@ -16,6 +16,9 @@ add_library(gmx STATIC
 	gmx/client/render_space.cpp
 	gmx/client/world_objects.cpp
 	gmx/client/shader_dll_patch.cpp
+	gmx/client/sun_cascades.cpp
+	gmx/client/sun_shadow_pass.cpp
+	gmx/client/sun_shadows.cpp
 	gmx/shaders/combo_spec.cpp
 	gmx/client/showpos_patch.cpp
 	gmx/engine/partition_binary.cpp
@@ -258,7 +261,6 @@ ${shaderTable}	};
 		emissive_scroll_blended_pass_helper.cpp
 		flesh_interior_blended_pass_helper.cpp
 		lightmappedgeneric_dx9.cpp
-		lightmappedgeneric_dx9_helper.cpp
 		skin_dx9_helper.cpp
 		unlitgeneric_dx9.cpp
 		vertexlitgeneric_dx9.cpp
@@ -267,8 +269,13 @@ ${shaderTable}	};
 		worldvertextransition_dx8_helper.cpp
 	)
 	list(TRANSFORM stdshaderSources PREPEND ${GMX_SDK_STDSHADERS_DIR}/)
+	# GMX's own copies of SDK shader C++, changed for GMX
+	set(gmxStdshaderSources
+		stdshaders/lightmappedgeneric_dx9_helper.cpp
+	)
+	list(TRANSFORM gmxStdshaderSources PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/)
 	set(shaderIncs "")
-	foreach(source IN LISTS stdshaderSources sdkShaderSources)
+	foreach(source IN LISTS stdshaderSources gmxStdshaderSources sdkShaderSources)
 		file(STRINGS ${source} includes REGEX "#include[ \t]+\"[A-Za-z0-9_]+\\.inc\"")
 		foreach(line IN LISTS includes)
 			string(REGEX REPLACE ".*\"([A-Za-z0-9_]+)\\.inc\".*" "\\1" incName "${line}")
@@ -287,10 +294,10 @@ ${shaderTable}	};
 	endforeach()
 	add_custom_target(gmx_shader_incs DEPENDS ${incFiles})
 
-	add_library(gmx_stdshaders OBJECT ${stdshaderSources} stdshaders/shared_convars.cpp)
+	add_library(gmx_stdshaders OBJECT ${stdshaderSources} ${gmxStdshaderSources} stdshaders/shared_convars.cpp)
 	add_dependencies(gmx_stdshaders gmx_shader_incs)
 	target_link_libraries(gmx_stdshaders PRIVATE sdk_shaderlib)
-	target_include_directories(gmx_stdshaders PRIVATE ${incDir} ${CMAKE_CURRENT_SOURCE_DIR}/stdshaders)
+	target_include_directories(gmx_stdshaders PRIVATE ${incDir} ${CMAKE_CURRENT_SOURCE_DIR}/stdshaders ${CMAKE_CURRENT_SOURCE_DIR})
 	target_compile_definitions(gmx_stdshaders PRIVATE STDSHADER_DX9_DLL_EXPORT)
 	target_compile_options(gmx_stdshaders PRIVATE /w /FIminmax.h /FIgmx_shader_names.h)
 	target_sources(gmx_client PRIVATE $<TARGET_OBJECTS:gmx_stdshaders>)

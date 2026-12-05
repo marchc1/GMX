@@ -37,6 +37,9 @@ namespace gmx::world
 // models' ambient light are swapped in when that lands. Until then it shows its own bake. A few run at a time, the nearest
 // chunk first.
 // -gmx_light_threads N sets the threads, half the CPU's by default. A chunk made again when the anchor moves keeps its light.
+// Relit lightmaps leave the sun out: GMX's LightmappedGeneric draws it over them, shadowed from cascades of the world
+// around the eye drawn from the sun (client/sun_shadow_pass.h). Far meshes keep it in their colours. -gmx_baked_sun keeps
+// it in the lightmaps as vrad does, and -gmx_sun_debug draws how lit each point is by it instead, tinted by its cascade.
 // Rays are traced on the GPU where there's a DirectX 11 one (gpu/ray_tracer.h), unless -gmx_cpu_light.
 // BSP-inserts placed while the map runs (engine/chunk_streaming.h) are drawn as the world's own are, and a preview of one
 // can be drawn see-through.

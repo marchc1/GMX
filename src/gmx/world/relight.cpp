@@ -1449,7 +1449,7 @@ namespace gmx::world
 		}
 		const auto& bounced = bouncedHeld ? *bouncedHeld : none;
 
-		RelitBspInsert relit{pages_, std::vector<LightCube>(probes.size())};
+		RelitBspInsert relit{pages_, {}, std::vector<LightCube>(probes.size())};
 		auto& pages = relit.pages;
 		for (auto& page : pages)
 			page.texels.resize(static_cast<std::size_t>(page.width) * static_cast<std::size_t>(page.height));
@@ -1532,7 +1532,7 @@ namespace gmx::world
 				luxelPoint(i, point, cluster);
 				if (!ownSmooth[i])
 					point.flags |= gpu::ShadeHard;
-			}, AllTerms, sampling, quality.bounceRays, bouncedOnGpu, &soft);
+			}, quality.sun ? AllTerms : AllTerms & ~SunTerm, sampling, quality.bounceRays, bouncedOnGpu, &soft);
 			if (directOnGpu)
 			{
 				for (std::size_t i = 0; i < luxels_.size(); ++i)
@@ -1552,7 +1552,7 @@ namespace gmx::world
 			const auto& luxel = luxels_[i];
 			auto light = directOnGpu ? (*directOnGpu)[i]
 									 : Direct(luxel.position, luxel.normal, luxel.bumped ? &luxel.bump : nullptr, sky, sampling, luxel.cluster,
-										   SunTerm | LampTerm | SurfaceTerm, rays);
+										   (quality.sun ? SunTerm : 0u) | LampTerm | SurfaceTerm, rays);
 			auto between = smooth[i];
 			if (!ownSmooth[i])
 			{
@@ -1574,179 +1574,212 @@ namespace gmx::world
 		if (stop)
 			return std::nullopt;
 
-		// FinalLightFace: each luxel the weighted samples around it, its face's and its neighbours'
-		parallel(grids_.size(), [&](std::size_t g) {
-			const auto& grid = grids_[g];
-			auto& texels = pages[static_cast<std::size_t>(grid.page)].texels;
-			auto write = [&](int x, int y, const std::array<Vector3f, 4>& light) {
-				auto texel = grid.texel + static_cast<std::size_t>(y) * grid.pageWidth + static_cast<std::size_t>(x);
-				for (int m = 0; m < (grid.bumped ? 4 : 1); ++m)
-					texels[texel + static_cast<std::size_t>(m) * static_cast<std::size_t>(grid.width)] = Scale(light[static_cast<std::size_t>(m)], 1.0f / 255.0f);
-			};
-			if (grid.displacement)
+		// the sun apart, hard edged: it's only seen from far away
+		std::vector<std::array<Vector3f, 4>> sunLit;
+		if (!quality.sun)
+		{
+			sunLit.resize(luxels_.size());
+			Sampling oneRay{1, sampling.sky};
+			std::optional<std::vector<gpu::ShadeLight>> sunOnGpu;
+			if (gpu_)
+				sunOnGpu = shaded(luxels_.size(), luxelPoint, SunTerm, oneRay, 0, {});
+			if (sunOnGpu)
 			{
-				// a mesh's buried luxels, as under a road laid over the ground, take their open neighbours' light: the
-				// texture filter would bleed their dark into what shows
-				auto count = static_cast<std::size_t>(grid.width) * static_cast<std::size_t>(grid.height);
-				std::vector<std::array<Vector3f, 4>> light(count);
-				std::vector<char> known(count, 0);
-				for (std::size_t k = 0; k < count; ++k)
+				for (std::size_t i = 0; i < luxels_.size(); ++i)
+					sunLit[i] = (*sunOnGpu)[i];
+			}
+			else
+				traced(luxels_.size(), [&](std::size_t i, Rays* rays) {
+					const auto& luxel = luxels_[i];
+					sunLit[i] = Direct(luxel.position, luxel.normal, luxel.bumped ? &luxel.bump : nullptr, sky, oneRay, luxel.cluster, SunTerm, rays);
+				});
+			if (stop)
+				return std::nullopt;
+		}
+
+		// FinalLightFace: each luxel the weighted samples around it, its face's and its neighbours'
+		auto finish = [&](const std::vector<std::array<Vector3f, 4>>& from, std::vector<LightmapPage>& into) {
+			parallel(grids_.size(), [&](std::size_t g) {
+				const auto& grid = grids_[g];
+				auto& texels = into[static_cast<std::size_t>(grid.page)].texels;
+				auto write = [&](int x, int y, const std::array<Vector3f, 4>& light) {
+					auto texel = grid.texel + static_cast<std::size_t>(y) * grid.pageWidth + static_cast<std::size_t>(x);
+					for (int m = 0; m < (grid.bumped ? 4 : 1); ++m)
+						texels[texel + static_cast<std::size_t>(m) * static_cast<std::size_t>(grid.width)] = Scale(light[static_cast<std::size_t>(m)], 1.0f / 255.0f);
+				};
+				if (grid.displacement)
 				{
-					auto at = grid.luxels[k];
-					if (at >= 0)
+					// a mesh's buried luxels, as under a road laid over the ground, take their open neighbours' light: the
+					// texture filter would bleed their dark into what shows
+					auto count = static_cast<std::size_t>(grid.width) * static_cast<std::size_t>(grid.height);
+					std::vector<std::array<Vector3f, 4>> light(count);
+					std::vector<char> known(count, 0);
+					for (std::size_t k = 0; k < count; ++k)
 					{
-						light[k] = lit[static_cast<std::size_t>(at)];
-						known[k] = !grid.mesh || !buried_[static_cast<std::size_t>(at)];
+						auto at = grid.luxels[k];
+						if (at >= 0)
+						{
+							light[k] = from[static_cast<std::size_t>(at)];
+							known[k] = !grid.mesh || !buried_[static_cast<std::size_t>(at)];
+						}
 					}
-				}
-				for (int pass = 0; pass < 8; ++pass)
-				{
-					auto before = known;
-					bool filled = false;
+					for (int pass = 0; pass < 8; ++pass)
+					{
+						auto before = known;
+						bool filled = false;
+						for (int y = 0; y < grid.height; ++y)
+						{
+							for (int x = 0; x < grid.width; ++x)
+							{
+								auto k = static_cast<std::size_t>(y) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(x);
+								if (before[k] || grid.luxels[k] < 0)
+									continue;
+								std::array<Vector3f, 4> sum{};
+								float weight = 0.0f;
+								for (int dy = -1; dy <= 1; ++dy)
+								{
+									for (int dx = -1; dx <= 1; ++dx)
+									{
+										int nx = x + dx, ny = y + dy;
+										if (nx < 0 || ny < 0 || nx >= grid.width || ny >= grid.height)
+											continue;
+										auto n = static_cast<std::size_t>(ny) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(nx);
+										if (!before[n])
+											continue;
+										for (std::size_t m = 0; m < 4; ++m)
+											sum[m] = Add(sum[m], light[n][m]);
+										weight += 1.0f;
+									}
+								}
+								if (weight > 0.0f)
+								{
+									for (std::size_t m = 0; m < 4; ++m)
+										light[k][m] = Scale(sum[m], 1.0f / weight);
+									known[k] = 1;
+									filled = true;
+								}
+							}
+						}
+						if (!filled)
+							break;
+					}
 					for (int y = 0; y < grid.height; ++y)
 					{
 						for (int x = 0; x < grid.width; ++x)
 						{
 							auto k = static_cast<std::size_t>(y) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(x);
-							if (before[k] || grid.luxels[k] < 0)
-								continue;
-							std::array<Vector3f, 4> sum{};
-							float weight = 0.0f;
-							for (int dy = -1; dy <= 1; ++dy)
-							{
-								for (int dx = -1; dx <= 1; ++dx)
-								{
-									int nx = x + dx, ny = y + dy;
-									if (nx < 0 || ny < 0 || nx >= grid.width || ny >= grid.height)
-										continue;
-									auto n = static_cast<std::size_t>(ny) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(nx);
-									if (!before[n])
-										continue;
-									for (std::size_t m = 0; m < 4; ++m)
-										sum[m] = Add(sum[m], light[n][m]);
-									weight += 1.0f;
-								}
-							}
-							if (weight > 0.0f)
-							{
-								for (std::size_t m = 0; m < 4; ++m)
-									light[k][m] = Scale(sum[m], 1.0f / weight);
-								known[k] = 1;
-								filled = true;
-							}
+							if (grid.luxels[k] >= 0)
+								write(x, y, light[k]);
 						}
 					}
-					if (!filled)
-						break;
+					return;
 				}
-				for (int y = 0; y < grid.height; ++y)
-				{
-					for (int x = 0; x < grid.width; ++x)
-					{
-						auto k = static_cast<std::size_t>(y) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(x);
-						if (grid.luxels[k] >= 0)
-							write(x, y, light[k]);
-					}
-				}
-				return;
-			}
 
-			auto count = static_cast<std::size_t>(grid.width) * static_cast<std::size_t>(grid.height);
-			std::vector<std::array<Vector3f, 4>> sum(count);
-			std::vector<float> weight(count, 0.0f);
-			// AddDirectToRadial
-			auto spread = [&](double s, double t, std::array<double, 2> mins, std::array<double, 2> maxs, const std::array<Vector3f, 4>& light,
-							  bool bumped) {
-				int sMin = std::max(static_cast<int>(mins[0]), 0);
-				int tMin = std::max(static_cast<int>(mins[1]), 0);
-				int sMax = std::min(static_cast<int>(maxs[0] + 0.9999) + 1, grid.width);
-				int tMax = std::min(static_cast<int>(maxs[1] + 0.9999) + 1, grid.height);
-				for (int x = sMin; x < sMax; ++x)
-				{
-					for (int y = tMin; y < tMax; ++y)
+				auto count = static_cast<std::size_t>(grid.width) * static_cast<std::size_t>(grid.height);
+				std::vector<std::array<Vector3f, 4>> sum(count);
+				std::vector<float> weight(count, 0.0f);
+				// AddDirectToRadial
+				auto spread = [&](double s, double t, std::array<double, 2> mins, std::array<double, 2> maxs, const std::array<Vector3f, 4>& light,
+								  bool bumped) {
+					int sMin = std::max(static_cast<int>(mins[0]), 0);
+					int tMin = std::max(static_cast<int>(mins[1]), 0);
+					int sMax = std::min(static_cast<int>(maxs[0] + 0.9999) + 1, grid.width);
+					int tMax = std::min(static_cast<int>(maxs[1] + 0.9999) + 1, grid.height);
+					for (int x = sMin; x < sMax; ++x)
 					{
-						double s0 = std::max(mins[0] - x, -1.0);
-						double t0 = std::max(mins[1] - y, -1.0);
-						double s1 = std::min(maxs[0] - x, 1.0);
-						double t1 = std::min(maxs[1] - y, 1.0);
-						double area = (s1 - s0) * (t1 - t0);
-						if (area <= Valid)
-							continue;
-						double r = std::max(std::abs(s - x), std::abs(t - y));
-						auto w = static_cast<float>(area / std::max(r, 0.1));
-						auto i = static_cast<std::size_t>(y) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(x);
-						sum[i][0] = Add(sum[i][0], Scale(light[0], w));
-						if (grid.bumped)
+						for (int y = tMin; y < tMax; ++y)
 						{
-							// a flat neighbour lights the bump ones with its flat light
-							for (std::size_t m = 1; m < 4; ++m)
-								sum[i][m] = Add(sum[i][m], bumped ? Scale(light[m], w) : Scale(light[0], w * 0.57735027f));
+							double s0 = std::max(mins[0] - x, -1.0);
+							double t0 = std::max(mins[1] - y, -1.0);
+							double s1 = std::min(maxs[0] - x, 1.0);
+							double t1 = std::min(maxs[1] - y, 1.0);
+							double area = (s1 - s0) * (t1 - t0);
+							if (area <= Valid)
+								continue;
+							double r = std::max(std::abs(s - x), std::abs(t - y));
+							auto w = static_cast<float>(area / std::max(r, 0.1));
+							auto i = static_cast<std::size_t>(y) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(x);
+							sum[i][0] = Add(sum[i][0], Scale(light[0], w));
+							if (grid.bumped)
+							{
+								// a flat neighbour lights the bump ones with its flat light
+								for (std::size_t m = 1; m < 4; ++m)
+									sum[i][m] = Add(sum[i][m], bumped ? Scale(light[m], w) : Scale(light[0], w * 0.57735027f));
+							}
+							weight[i] += w;
 						}
-						weight[i] += w;
 					}
-				}
-			};
-			for (auto at : grid.luxels)
-			{
-				if (at < 0)
-					continue;
-				const auto& sample = luxels_[static_cast<std::size_t>(at)];
-				spread(sample.s, sample.t, {sample.mins[0], sample.mins[1]}, {sample.maxs[0], sample.maxs[1]}, lit[static_cast<std::size_t>(at)],
-					grid.bumped);
-			}
-			auto here = [&](const math::Vector3d& p) {
-				return std::array<double, 2>{math::Dot(grid.axes[0], p) + grid.offsets[0], math::Dot(grid.axes[1], p) + grid.offsets[1]};
-			};
-			for (auto n : grid.neighbours)
-			{
-				const auto& other = grids_[n];
-				auto world = [&](double s, double t) { return other.origin + other.u * s + other.v * t; };
-				for (auto at : other.luxels)
+				};
+				for (auto at : grid.luxels)
 				{
 					if (at < 0)
 						continue;
 					const auto& sample = luxels_[static_cast<std::size_t>(at)];
-					auto middle = here(world(sample.s, sample.t));
-					spread(middle[0], middle[1], here(world(sample.mins[0], sample.mins[1])), here(world(sample.maxs[0], sample.maxs[1])),
-						lit[static_cast<std::size_t>(at)], other.bumped);
+					spread(sample.s, sample.t, {sample.mins[0], sample.mins[1]}, {sample.maxs[0], sample.maxs[1]}, from[static_cast<std::size_t>(at)],
+						grid.bumped);
 				}
-			}
-
-			// a luxel no sample reached takes the nearest one that was
-			constexpr float WeightEpsilon = 0.00001f;
-			for (int y = 0; y < grid.height; ++y)
-			{
-				for (int x = 0; x < grid.width; ++x)
+				auto here = [&](const math::Vector3d& p) {
+					return std::array<double, 2>{math::Dot(grid.axes[0], p) + grid.offsets[0], math::Dot(grid.axes[1], p) + grid.offsets[1]};
+				};
+				for (auto n : grid.neighbours)
 				{
-					int best = -1;
-					int bestDistance = std::numeric_limits<int>::max();
-					for (int ring = 0; ring < std::max(grid.width, grid.height) && best < 0; ++ring)
+					const auto& other = grids_[n];
+					auto world = [&](double s, double t) { return other.origin + other.u * s + other.v * t; };
+					for (auto at : other.luxels)
 					{
-						for (int yy = y - ring; yy <= y + ring; ++yy)
+						if (at < 0)
+							continue;
+						const auto& sample = luxels_[static_cast<std::size_t>(at)];
+						auto middle = here(world(sample.s, sample.t));
+						spread(middle[0], middle[1], here(world(sample.mins[0], sample.mins[1])), here(world(sample.maxs[0], sample.maxs[1])),
+							from[static_cast<std::size_t>(at)], other.bumped);
+					}
+				}
+
+				// a luxel no sample reached takes the nearest one that was
+				constexpr float WeightEpsilon = 0.00001f;
+				for (int y = 0; y < grid.height; ++y)
+				{
+					for (int x = 0; x < grid.width; ++x)
+					{
+						int best = -1;
+						int bestDistance = std::numeric_limits<int>::max();
+						for (int ring = 0; ring < std::max(grid.width, grid.height) && best < 0; ++ring)
 						{
-							for (int xx = x - ring; xx <= x + ring; ++xx)
+							for (int yy = y - ring; yy <= y + ring; ++yy)
 							{
-								if (xx < 0 || yy < 0 || xx >= grid.width || yy >= grid.height || (std::abs(xx - x) != ring && std::abs(yy - y) != ring))
-									continue;
-								auto i = static_cast<std::size_t>(yy) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(xx);
-								int distance = (xx - x) * (xx - x) + (yy - y) * (yy - y);
-								if (weight[i] > WeightEpsilon && distance < bestDistance)
+								for (int xx = x - ring; xx <= x + ring; ++xx)
 								{
-									best = static_cast<int>(i);
-									bestDistance = distance;
+									if (xx < 0 || yy < 0 || xx >= grid.width || yy >= grid.height || (std::abs(xx - x) != ring && std::abs(yy - y) != ring))
+										continue;
+									auto i = static_cast<std::size_t>(yy) * static_cast<std::size_t>(grid.width) + static_cast<std::size_t>(xx);
+									int distance = (xx - x) * (xx - x) + (yy - y) * (yy - y);
+									if (weight[i] > WeightEpsilon && distance < bestDistance)
+									{
+										best = static_cast<int>(i);
+										bestDistance = distance;
+									}
 								}
 							}
 						}
+						if (best < 0)
+							continue;
+						std::array<Vector3f, 4> light;
+						for (std::size_t m = 0; m < 4; ++m)
+							light[m] = Scale(sum[static_cast<std::size_t>(best)][m], 1.0f / weight[static_cast<std::size_t>(best)]);
+						write(x, y, light);
 					}
-					if (best < 0)
-						continue;
-					std::array<Vector3f, 4> light;
-					for (std::size_t m = 0; m < 4; ++m)
-						light[m] = Scale(sum[static_cast<std::size_t>(best)][m], 1.0f / weight[static_cast<std::size_t>(best)]);
-					write(x, y, light);
 				}
-			}
-		});
+			});
+		};
+		finish(lit, pages);
+		if (!quality.sun)
+		{
+			relit.sun = pages_;
+			for (auto& page : relit.sun)
+				page.texels.assign(static_cast<std::size_t>(page.width) * static_cast<std::size_t>(page.height), Vector3f{});
+			finish(sunLit, relit.sun);
+		}
 		if (stop)
 			return std::nullopt;
 

@@ -55,6 +55,7 @@ if(WIN32)
 		platform/windows/rtti_tests.cpp
 		platform/windows/watchpoint_tests.cpp
 		client/client_binary_tests.cpp
+		client/sun_cascades_tests.cpp
 		engine/bsp_insert_shell_tests.cpp
 		engine/partition_binary_tests.cpp
 		lua/userdata_binary_tests.cpp

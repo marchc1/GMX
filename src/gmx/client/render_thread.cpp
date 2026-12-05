@@ -76,6 +76,8 @@ namespace gmx::client
 			unsigned userId = 0;
 			std::atomic<int> references{1};
 			std::function<void(IDirect3DDevice9& device)> work;
+			/// Run as it is, without the device
+			std::function<void()> plain;
 
 			static int AddRef(QueuedWork* self) { return ++self->references; }
 			static int Release(QueuedWork* self)
@@ -85,7 +87,13 @@ namespace gmx::client
 					delete self;
 				return left;
 			}
-			static void Call(QueuedWork* self) { Run(self->work); }
+			static void Call(QueuedWork* self)
+			{
+				if (self->plain)
+					self->plain();
+				else
+					Run(self->work);
+			}
 			static const void* const Table[4];
 		};
 		const void* const QueuedWork::Table[4] = {reinterpret_cast<const void*>(&QueuedWork::AddRef),
@@ -133,34 +141,50 @@ namespace gmx::client
 		}
 	}
 
-	bool OnRenderThread(std::function<void(IDirect3DDevice9& device)> work)
+	namespace
 	{
-		auto& state = Current();
-		if (!platform::GameDevice() || !Ready(state))
-			return false;
-		auto* context = Virtual<void* (*)(void*)>(state.materials, GetRenderContextSlot)(state.materials);
-		if (!context)
-			return false;
-		switch (KindOf(context))
+		bool Queue(std::function<void(IDirect3DDevice9& device)> work, std::function<void()> plain)
 		{
-		case QueueKind::Immediate:
-			Run(work);
-			return true;
-		case QueueKind::Queued:
-			if (auto* queue = Virtual<void* (*)(void*)>(context, GetCallQueueSlot)(context))
+			auto& state = Current();
+			if (!platform::GameDevice() || !Ready(state))
+				return false;
+			auto* context = Virtual<void* (*)(void*)>(state.materials, GetRenderContextSlot)(state.materials);
+			if (!context)
+				return false;
+			switch (KindOf(context))
 			{
-				state.queue(queue, new QueuedWork{QueuedWork::Table, 0, 1, std::move(work)});
+			case QueueKind::Immediate:
+				if (plain)
+					plain();
+				else
+					Run(work);
 				return true;
+			case QueueKind::Queued:
+				if (auto* queue = Virtual<void* (*)(void*)>(context, GetCallQueueSlot)(context))
+				{
+					state.queue(queue, new QueuedWork{QueuedWork::Table, 0, 1, std::move(work), std::move(plain)});
+					return true;
+				}
+				return false;
+			case QueueKind::Unknown:
+				break;
+			}
+			if (!state.broken)
+			{
+				state.broken = true;
+				Log::Error("render thread: the render context's GetCallQueue isn't at slot {}, nothing is drawn on its device", GetCallQueueSlot);
 			}
 			return false;
-		case QueueKind::Unknown:
-			break;
 		}
-		if (!state.broken)
-		{
-			state.broken = true;
-			Log::Error("render thread: the render context's GetCallQueue isn't at slot {}, nothing is drawn on its device", GetCallQueueSlot);
-		}
-		return false;
+	}
+
+	bool OnRenderThread(std::function<void(IDirect3DDevice9& device)> work)
+	{
+		return Queue(std::move(work), {});
+	}
+
+	bool QueueOnRenderThread(std::function<void()> work)
+	{
+		return Queue({}, std::move(work));
 	}
 }

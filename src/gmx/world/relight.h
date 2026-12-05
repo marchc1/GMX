@@ -44,6 +44,8 @@ namespace gmx::world
 		int bounceRays = 0;
 		/// Sky and bounce worked out at every other luxel each way and blended between
 		bool halfResolution = false;
+		/// The sun's own light in the pages. Without it, RelitBspInsert::sun has it, traced with one ray a luxel
+		bool sun = true;
 	};
 
 	inline constexpr RelightQuality CoarseRelight{1, 16, 0, false};
@@ -52,6 +54,8 @@ namespace gmx::world
 	struct RelitBspInsert
 	{
 		std::vector<LightmapPage> pages;
+		/// The sun's own light alone, laid out as pages, when the quality leaves it out of them
+		std::vector<LightmapPage> sun;
 		/// Ambient cubes for models at the positions asked for, as vrad bakes leaf ambient: the sky, light bounced off
 		/// the BSP-insert, and its glowing surfaces. Not the sun or its other lights, which the engine adds per model
 		std::vector<LightCube> probes;
