@@ -138,6 +138,12 @@ namespace gmx::client
 		const math::Vector3d& eye, const math::Vector3d& frame, const SignatureFn& signature, const CastersFn& casters)
 	{
 		SunShadowFrame published;
+		// a reset device lost the atlas
+		if (int resets = platform::DeviceResets(); resets != resets_)
+		{
+			resets_ = resets;
+			drawn_ = {};
+		}
 		if (sunDirection)
 		{
 			auto basis = SunBasis::Of(*sunDirection);

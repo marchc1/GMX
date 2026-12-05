@@ -45,6 +45,7 @@ namespace gmx::client
 		void* colour_ = nullptr;
 		void* material_ = nullptr;
 		bool tried_ = false;
+		int resets_ = 0;
 		std::optional<SunBasis> basis_;
 		std::array<std::optional<SunCascade>, SunCascadeCount> drawn_;
 		std::array<std::uint64_t, SunCascadeCount> signatures_{};

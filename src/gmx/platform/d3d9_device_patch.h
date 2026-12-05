@@ -29,6 +29,9 @@ namespace gmx::platform
 	/// The game's IDirect3DDevice9, null until it's made. Any thread
 	void* GameDevice();
 
+	/// How many times the game's device has been reset, which loses what its render targets held. Any thread
+	int DeviceResets();
+
 	/// work runs with the game's IDirect3DDevice9 on the render thread just before each frame is shown. Only before the
 	/// device is made
 	void BeforePresent(std::function<void(void* device)> work);

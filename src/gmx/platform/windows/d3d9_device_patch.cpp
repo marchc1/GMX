@@ -28,6 +28,9 @@ namespace gmx::platform
 		constexpr int CreateDeviceExSlot = 20;
 		constexpr int PresentSlot = 17;
 		constexpr int PresentExSlot = 121;
+		// IDirect3DDevice9::Reset, IDirect3DDevice9Ex::ResetEx
+		constexpr int ResetSlot = 16;
+		constexpr int ResetExSlot = 132;
 
 		// how often to look for a request
 		constexpr int FramesPerCheck = 30;
@@ -40,6 +43,8 @@ namespace gmx::platform
 			D3DDISPLAYMODEEX*, IDirect3DDevice9Ex**);
 		using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
 		using PresentExFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9Ex*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD);
+		using ResetFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+		using ResetExFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9Ex*, D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*);
 
 		struct State
 		{
@@ -51,6 +56,7 @@ namespace gmx::platform
 			std::map<void*, void*> originals;
 			std::atomic<int> frames = 0;
 			std::atomic<IDirect3DDevice9*> device = nullptr;
+			std::atomic<int> resets = 0;
 			bool capture = false;
 			std::vector<std::function<void(void*)>> beforePresent;
 		};
@@ -245,9 +251,28 @@ namespace gmx::platform
 			return OriginalOf<PresentExFn>(device, PresentExSlot)(device, source, destination, window, dirty, flags);
 		}
 
+		HRESULT STDMETHODCALLTYPE ResetHook(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* parameters)
+		{
+			auto result = OriginalOf<ResetFn>(device, ResetSlot)(device, parameters);
+			if (SUCCEEDED(result))
+				++Current().resets;
+			return result;
+		}
+
+		HRESULT STDMETHODCALLTYPE ResetExHook(IDirect3DDevice9Ex* device, D3DPRESENT_PARAMETERS* parameters, D3DDISPLAYMODEEX* mode)
+		{
+			auto result = OriginalOf<ResetExFn>(device, ResetExSlot)(device, parameters, mode);
+			if (SUCCEEDED(result))
+				++Current().resets;
+			return result;
+		}
+
 		void WatchDevice(IDirect3DDevice9* device, bool ex)
 		{
 			Current().device = device;
+			HookOnce(device, ResetSlot, reinterpret_cast<void*>(&ResetHook));
+			if (ex)
+				HookOnce(device, ResetExSlot, reinterpret_cast<void*>(&ResetExHook));
 			if (!Current().capture && Current().beforePresent.empty())
 				return;
 			HookOnce(device, PresentSlot, reinterpret_cast<void*>(&PresentHook));
@@ -308,6 +333,11 @@ namespace gmx::platform
 	void* GameDevice()
 	{
 		return Current().device.load();
+	}
+
+	int DeviceResets()
+	{
+		return Current().resets.load();
 	}
 
 	void BeforePresent(std::function<void(void* device)> work)
