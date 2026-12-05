@@ -1,5 +1,7 @@
 #include "gmx/shaders/embedded_sources.h"
 
+#include "gmx/shaders/shader_cache.h"
+
 #include <windows.h>
 
 #include <algorithm>
@@ -56,5 +58,17 @@ namespace gmx::shaders
 				return std::nullopt;
 			return std::string(static_cast<const char*>(data), SizeofResource(module, resource));
 		};
+	}
+
+	std::uint64_t EmbeddedSourcesHash()
+	{
+		auto read = EmbeddedSources();
+		std::uint64_t hash = Hash("");
+		for (const auto& [fileName, resourceId] : Index())
+		{
+			hash = Hash(fileName, hash);
+			hash = Hash(read(fileName).value_or(""), hash);
+		}
+		return hash;
 	}
 }

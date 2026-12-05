@@ -29,6 +29,9 @@ namespace gmx::shaders
 		/// shader API, the static combo times the dynamic combo count
 		std::expected<CompiledStatic, std::string> CompileStatic(std::string_view shaderName, std::int64_t staticIndex);
 
+		/// Changes when d3dcompiler_47.dll does (its PE timestamp and size), 0 when it isn't available
+		static std::uint64_t CompilerVersion();
+
 		/// The .fxc a shader name comes from (FxcSourceFor)
 		std::expected<std::string, std::string> SourceFile(std::string_view shaderName) const;
 

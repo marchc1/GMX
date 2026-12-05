@@ -6,7 +6,9 @@
 #include "gmx/memory/signature.h"
 #include "gmx/platform/d3d9_device_patch.h"
 #include "gmx/platform/rtti.h"
+#include "gmx/platform/process.h"
 #include "gmx/shaders/embedded_sources.h"
+#include "gmx/shaders/shader_cache.h"
 #include "gmx/shaders/shader_compiler.h"
 
 #include <windows.h>
@@ -16,6 +18,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <format>
 #include <optional>
 #include <string_view>
 
@@ -78,6 +81,22 @@ namespace gmx::client
 			return compiler;
 		}
 
+		// gmx_cache/shaders beside gmx.dll. A new GMX build or compiler starts a new cache
+		constexpr std::uint64_t CacheFormat = 1;
+
+		const shaders::ShaderCache& Cache()
+		{
+			static const shaders::ShaderCache cache = [] {
+				std::uint64_t version = shaders::Hash(std::format("{} {} {}", CacheFormat, shaders::EmbeddedSourcesHash(),
+					shaders::ShaderCompiler::CompilerVersion()));
+				shaders::ShaderCache made(platform::ThisModulePath().replace_filename("gmx_cache") / "shaders", version);
+				made.RemoveOtherVersions();
+				Log::Info("shaders: cache in {}", made.Directory().string());
+				return made;
+			}();
+			return cache;
+		}
+
 		// the gmx_* shader this thread is creating, between Create*Shader and the LoadAndCreateShaders it calls
 		thread_local const char* creating = nullptr;
 
@@ -105,12 +124,20 @@ namespace gmx::client
 			std::string_view name = std::string_view(creating).substr(Prefix.size());
 			auto start = std::chrono::steady_clock::now();
 			// unsigned, like shaderapidx9 divides it: big shaders' static indexes pass 2^31
-			auto compiled = Compiler().CompileStatic(name, static_cast<std::uint32_t>(lookup->staticIndex));
-			if (!compiled)
+			std::int64_t staticIndex = static_cast<std::uint32_t>(lookup->staticIndex);
+			auto compiled = Cache().Load(name, staticIndex);
+			bool cached = compiled.has_value();
+			if (!cached)
 			{
-				Log::Error("shaders: {}", compiled.error());
-				lookup->flags |= LookupFailed;
-				return false;
+				auto fresh = Compiler().CompileStatic(name, staticIndex);
+				if (!fresh)
+				{
+					Log::Error("shaders: {}", fresh.error());
+					lookup->flags |= LookupFailed;
+					return false;
+				}
+				Cache().Store(name, staticIndex, *fresh);
+				compiled = std::move(*fresh);
 			}
 
 			auto* device = static_cast<IDirect3DDevice9*>(platform::GameDevice());
@@ -151,8 +178,8 @@ namespace gmx::client
 			lookup->fileCache = nullptr;
 
 			auto took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-			Log::Info("shaders: {} static {} compiled, {} of {} combos in {:.0f} ms", creating, lookup->staticIndex, created,
-				count, took);
+			Log::Info("shaders: {} static {} {}, {} of {} combos in {:.0f} ms", creating, staticIndex, cached ? "from cache" : "compiled",
+				created, count, took);
 			return true;
 		}
 

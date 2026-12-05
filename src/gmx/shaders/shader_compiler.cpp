@@ -4,7 +4,10 @@
 
 #include <d3dcompiler.h>
 
+#include <algorithm>
+#include <atomic>
 #include <format>
+#include <thread>
 
 namespace gmx::shaders
 {
@@ -93,6 +96,16 @@ namespace gmx::shaders
 		}
 	}
 
+	std::uint64_t ShaderCompiler::CompilerVersion()
+	{
+		if (!Compiler())
+			return 0;
+		auto* base = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(L"d3dcompiler_47.dll"));
+		auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+		auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+		return (static_cast<std::uint64_t>(nt->FileHeader.TimeDateStamp) << 32) | nt->OptionalHeader.SizeOfImage;
+	}
+
 	ShaderCompiler::ShaderCompiler(SourceReader read) : read_(std::move(read)) {}
 
 	std::expected<std::string, std::string> ShaderCompiler::SourceFile(std::string_view shaderName) const
@@ -146,46 +159,71 @@ namespace gmx::shaders
 		bool vertex = shader.profile[0] == 'v';
 		CompiledStatic compiled;
 		compiled.dynamics.resize(dynamicCount);
-		Includes includes(read_);
+		std::vector<int> pending;
 		for (int dynamic = 0; dynamic < dynamicCount; dynamic++)
-		{
-			if (shader.spec.Skipped(staticCombo, dynamic))
-				continue;
+			if (!shader.spec.Skipped(staticCombo, dynamic))
+				pending.push_back(dynamic);
 
-			// the defines Valve's shader compilers pass, by fxc_prep's names
-			std::vector<std::pair<std::string, std::string>> defines;
-			auto values = shader.spec.Values(staticCombo, dynamic);
-			std::size_t at = 0;
-			for (const auto& var : shader.spec.Statics())
-				defines.emplace_back(var.name, std::to_string(values[at++]));
-			for (const auto& var : shader.spec.Dynamics())
-				defines.emplace_back(var.name, std::to_string(values[at++]));
-			defines.emplace_back("SHADERCOMBO", std::to_string(staticIndex + dynamic));
-			defines.emplace_back("CENTROIDMASK", std::to_string(shader.spec.CentroidMask()));
-			defines.emplace_back(shader.define, "1");
-			// register( D3DVERTEXTEXTURESAMPLER0, s0 ) in Valve's vertex shaders, which d3dcompiler_47 takes as register( vs, s0 )
-			if (vertex)
-				defines.emplace_back("D3DVERTEXTEXTURESAMPLER0", "vs");
+		// one combo per task, on every core: d3dcompiler_47 compiles in parallel
+		std::atomic<std::size_t> next = 0;
+		std::mutex errorMutex;
+		std::string error;
+		auto work = [&] {
+			Includes includes(read_);
+			for (std::size_t i = next++; i < pending.size(); i = next++)
+			{
+				int dynamic = pending[i];
 
-			std::vector<D3D_SHADER_MACRO> macros;
-			for (const auto& [name, value] : defines)
-				macros.push_back({name.c_str(), value.c_str()});
-			macros.push_back({nullptr, nullptr});
+				// the defines Valve's shader compilers pass, by fxc_prep's names
+				std::vector<std::pair<std::string, std::string>> defines;
+				auto values = shader.spec.Values(staticCombo, dynamic);
+				std::size_t at = 0;
+				for (const auto& var : shader.spec.Statics())
+					defines.emplace_back(var.name, std::to_string(values[at++]));
+				for (const auto& var : shader.spec.Dynamics())
+					defines.emplace_back(var.name, std::to_string(values[at++]));
+				defines.emplace_back("SHADERCOMBO", std::to_string(staticIndex + dynamic));
+				defines.emplace_back("CENTROIDMASK", std::to_string(shader.spec.CentroidMask()));
+				defines.emplace_back(shader.define, "1");
+				// register( D3DVERTEXTEXTURESAMPLER0, s0 ) in Valve's vertex shaders, which d3dcompiler_47 takes as register( vs, s0 )
+				if (vertex)
+					defines.emplace_back("D3DVERTEXTEXTURESAMPLER0", "vs");
 
-			ID3DBlob* code = nullptr;
-			ID3DBlob* errors = nullptr;
-			HRESULT result = compile(source->data(), source->size(), shader.file.c_str(), macros.data(), &includes, "main",
-				shader.profile.c_str(), 0, 0, &code, &errors);
-			std::string message = errors ? std::string(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize()) : "";
-			if (errors)
-				errors->Release();
-			if (FAILED(result) || !code)
-				return std::unexpected(std::format("{} static {} dynamic {}: {}", shaderName, staticCombo, dynamic, message));
+				std::vector<D3D_SHADER_MACRO> macros;
+				for (const auto& [name, value] : defines)
+					macros.push_back({name.c_str(), value.c_str()});
+				macros.push_back({nullptr, nullptr});
 
-			auto* bytes = static_cast<const std::uint8_t*>(code->GetBufferPointer());
-			compiled.dynamics[dynamic].assign(bytes, bytes + code->GetBufferSize());
-			code->Release();
-		}
+				ID3DBlob* code = nullptr;
+				ID3DBlob* errors = nullptr;
+				HRESULT result = compile(source->data(), source->size(), shader.file.c_str(), macros.data(), &includes, "main",
+					shader.profile.c_str(), 0, 0, &code, &errors);
+				std::string message = errors ? std::string(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize()) : "";
+				if (errors)
+					errors->Release();
+				if (FAILED(result) || !code)
+				{
+					std::scoped_lock errorLock(errorMutex);
+					if (error.empty())
+						error = std::format("{} static {} dynamic {}: {}", shaderName, staticCombo, dynamic, message);
+					continue;
+				}
+
+				auto* bytes = static_cast<const std::uint8_t*>(code->GetBufferPointer());
+				compiled.dynamics[dynamic].assign(bytes, bytes + code->GetBufferSize());
+				code->Release();
+			}
+		};
+
+		std::size_t threads = std::min<std::size_t>(pending.size(), std::max(1u, std::thread::hardware_concurrency()));
+		std::vector<std::jthread> workers;
+		for (std::size_t i = 1; i < threads; i++)
+			workers.emplace_back(work);
+		work();
+		workers.clear();
+
+		if (!error.empty())
+			return std::unexpected(error);
 		return compiled;
 	}
 }

@@ -159,6 +159,7 @@ if(WIN32)
 		gmx/platform/windows/watchpoints.cpp
 		gmx/client/shader_api_patch.cpp
 		gmx/shaders/embedded_sources.cpp
+	gmx/shaders/shader_cache.cpp
 	gmx/shaders/index_header.cpp
 		gmx/shaders/shader_compiler.cpp
 	)
