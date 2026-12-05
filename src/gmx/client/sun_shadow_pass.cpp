@@ -210,5 +210,6 @@ namespace gmx::client
 		}
 		Virtual<void (*)(void*)>(c, PopTargetSlot)(c);
 		drawn_[static_cast<std::size_t>(index)] = cascade;
+		++draws;
 	}
 }

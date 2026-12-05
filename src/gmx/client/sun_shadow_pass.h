@@ -35,6 +35,8 @@ namespace gmx::client
 
 		/// Draws how lit each point is instead of the world
 		bool debug = false;
+		/// Cascades drawn so far
+		long long draws = 0;
 
 	private:
 		void Draw(void* context, int index, const SunCascade& cascade, const math::Vector3d& frame, const CastersFn& casters);

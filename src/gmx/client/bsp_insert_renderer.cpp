@@ -435,6 +435,9 @@ namespace gmx::client
 			std::optional<std::chrono::steady_clock::time_point> lastFrame;
 			int wants = 0;
 			double wantMs = 0.0;
+			/// The sun's cascades drawn, and the time spent on them
+			long long sunDraws = 0;
+			double sunMs = 0.0;
 		};
 
 		constexpr std::string_view StatsOption = "-gmx_island_stats";
@@ -1694,12 +1697,16 @@ namespace gmx::client
 		/// The sun's cascades due this frame, and its constants for the frame
 		void UpdateSun(State& state, void* c, const math::Vector3d& view, const math::Vector3d& frame)
 		{
+			auto start = std::chrono::steady_clock::now();
+			auto draws = state.sun.draws;
 			auto sky = WorldSky();
 			state.sun.Update(c, sky ? std::optional(sky->direction) : std::nullopt, sky ? sky->sun : math::Vector3d{}, view + frame, frame,
 				[&state](const SunBasis& basis, const SunCascade& cascade) { return SunCasterSignature(state, basis, cascade); },
 				[&state, frame](void* context, const SunBasis& basis, const SunCascade& cascade) {
 					DrawSunCasters(state, context, basis, cascade, frame);
 				});
+			state.stats.sunDraws += state.sun.draws - draws;
+			state.stats.sunMs += MillisecondsSince(start);
 		}
 
 		void Draw(unsigned long flags, const math::Vector3d& view)
@@ -2253,11 +2260,11 @@ namespace gmx::client
 			double frames = stats.frames;
 			Log::Info("insert stats: {:.2f} ms a frame ({:.0f} FPS), worst {:.1f} ms, {:.1f} passes, {:.0f} draws, {:.0f} binds, {:.1f} cities "
 				"in view a pass, draw {:.2f} ms, update {:.2f} ms, worst {:.1f} ms; far cells {} wanted, {} made, {} drawn, picked {} times "
-				"taking {:.1f} ms", elapsed / frames, frames * 1000.0 / elapsed, stats.worstFrameMs, stats.passes / frames,
+				"taking {:.1f} ms; sun cascades {:.2f} drawn, {:.2f} ms", elapsed / frames, frames * 1000.0 / elapsed, stats.worstFrameMs, stats.passes / frames,
 				static_cast<double>(stats.draws) / frames, static_cast<double>(stats.binds) / frames,
 				stats.passes > 0 ? static_cast<double>(stats.placements) / stats.passes : 0.0, stats.drawMs / frames, stats.updateMs / frames,
 				stats.worstUpdateMs, state.farWanted.size(), state.farCells.size(), state.farDrawn.size(), stats.wants,
-				stats.wants > 0 ? stats.wantMs / stats.wants : 0.0);
+				stats.wants > 0 ? stats.wantMs / stats.wants : 0.0, static_cast<double>(stats.sunDraws) / frames, stats.sunMs / frames);
 			stats = Stats{.on = true, .lastFrame = stats.lastFrame};
 		}
 	}
