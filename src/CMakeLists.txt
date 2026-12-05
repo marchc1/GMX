@@ -157,6 +157,8 @@ if(WIN32)
 		gmx/platform/windows/d3d9_device_patch.cpp
 		gmx/platform/windows/rtti.cpp
 		gmx/platform/windows/watchpoints.cpp
+		gmx/client/shader_api_patch.cpp
+		gmx/shaders/embedded_sources.cpp
 		gmx/shaders/shader_compiler.cpp
 	)
 endif()
@@ -213,6 +215,33 @@ if(WIN32)
 	# gmx.dll is a shader DLL as well (client/shader_dll_patch.h)
 	target_sources(gmx_client PRIVATE $<TARGET_OBJECTS:sdk_shaderlib>)
 	target_link_libraries(gmx_client PRIVATE ${GMX_SDK_IMPORT_LIBS})
+
+	# The shader sources gmx.dll compiles at run time (shaders/embedded_sources.h): the SDK's stdshaders, then GMX's own
+	file(GLOB sdkShaderSources ${GMX_SDK_STDSHADERS_DIR}/*.fxc ${GMX_SDK_STDSHADERS_DIR}/*.h)
+	file(GLOB gmxShaderSources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.fxc ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.h)
+	set(shaderResources "")
+	set(shaderTable "")
+	set(resourceId 1000)
+	foreach(file IN LISTS sdkShaderSources gmxShaderSources)
+		get_filename_component(fileName ${file} NAME)
+		string(APPEND shaderResources "${resourceId} RCDATA \"${file}\"\n")
+		string(APPEND shaderTable "\t\t{\"${fileName}\", ${resourceId}},\n")
+		math(EXPR resourceId "${resourceId} + 1")
+	endforeach()
+	set(generatedShaders ${CMAKE_CURRENT_BINARY_DIR}/generated/shader_sources)
+	file(CONFIGURE OUTPUT ${generatedShaders}.rc CONTENT "${shaderResources}" @ONLY)
+	file(CONFIGURE OUTPUT ${generatedShaders}.cpp CONTENT "#include \"gmx/shaders/embedded_sources.h\"
+
+namespace gmx::shaders
+{
+	const EmbeddedSource EmbeddedSourceTable[] = {
+${shaderTable}	};
+	const int EmbeddedSourceCount = sizeof(EmbeddedSourceTable) / sizeof(EmbeddedSourceTable[0]);
+}
+" @ONLY)
+	set_source_files_properties(${generatedShaders}.rc PROPERTIES OBJECT_DEPENDS "${sdkShaderSources};${gmxShaderSources}")
+	target_sources(gmx_client PRIVATE ${generatedShaders}.rc ${generatedShaders}.cpp)
+	target_include_directories(gmx_client PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
 
 # The game client's launcher.dll: hands over to the stock one, loading gmx.dll first with -gmx

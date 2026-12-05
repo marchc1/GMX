@@ -2,6 +2,7 @@
 #include "gmx/platform/cpu_features.h"
 
 #if !defined(SWDS)
+#include "gmx/client/shader_api_patch.h"
 #include "gmx/client/shader_dll_patch.h"
 #include "gmx/patching/patch_registry.h"
 
@@ -17,6 +18,7 @@ namespace
 	void AddClientPatches(gmx::PatchRegistry& registry)
 	{
 		registry.Add(std::make_unique<gmx::client::ShaderDllPatch>());
+		registry.Add(std::make_unique<gmx::client::ShaderApiPatch>());
 	}
 #endif
 
