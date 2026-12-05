@@ -42,6 +42,7 @@ if(WIN32)
 		${sourcesdk_SOURCE_DIR}/tier1/convar.cpp
 		${sourcesdk_SOURCE_DIR}/tier1/generichash.cpp
 		${sourcesdk_SOURCE_DIR}/tier1/interface.cpp
+		${sourcesdk_SOURCE_DIR}/tier1/keyvalues.cpp
 		${sourcesdk_SOURCE_DIR}/tier1/strtools.cpp
 		${sourcesdk_SOURCE_DIR}/tier1/strtools_unicode.cpp
 		${sourcesdk_SOURCE_DIR}/tier1/tier1.cpp

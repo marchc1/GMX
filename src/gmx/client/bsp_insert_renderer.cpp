@@ -7,6 +7,7 @@
 #include "gmx/client/static_props.h"
 #include "gmx/client/sun_shadow_pass.h"
 #include "gmx/client/sun_shadows.h"
+#include "gmx/client/world_shader.h"
 
 #include "gmx/engine/chunk_streaming.h"
 #include "gmx/engine/client_view_patch.h"
@@ -62,6 +63,7 @@ namespace gmx::client
 
 		// IMaterialSystem
 		constexpr const char* MaterialSystemVersion = "VMaterialSystem080";
+		constexpr int CreateMaterialSlot = 70;
 		constexpr int FindMaterialSlot = 71;
 		constexpr int GetRenderContextSlot = 98;
 		/// CreateNamedTextureFromBitsEx(name, group, width, height, mips, format, size, bits, flags), which copies the bits
@@ -102,7 +104,19 @@ namespace gmx::client
 		constexpr int AlphaModulateSlot = 27;
 		constexpr int ColorModulateSlot = 28;
 		constexpr int VertexFormatSlot = 20;
+		constexpr int FindVarSlot = 11;
+		constexpr int HasProxySlot = 21;
+		constexpr int ShaderParamCountSlot = 40;
+		constexpr int ShaderParamsSlot = 41;
 		constexpr int ShaderNameSlot = 49;
+		constexpr int RecomputeSnapshotsSlot = 16;
+		constexpr int SetVarFlagSlot = 29;
+		constexpr int GetVarFlagSlot = 30;
+		// IMaterialVar
+		constexpr int VarNameSlot = 1;
+		constexpr int VarStringSlot = 6;
+		constexpr int VarIsDefinedSlot = 17;
+		constexpr int VarCopyFromSlot = 22;
 		// ITexture
 		constexpr int TextureAddRefSlot = 10;
 		constexpr int TextureReleaseSlot = 11;
@@ -678,6 +692,10 @@ namespace gmx::client
 			std::optional<BspInsertPreview> preview;
 			std::optional<Placement> ghost;
 			void* ghostMaterial = nullptr;
+			/// GMX_World's copies of materials, by the material's name. Kept while the game runs
+			std::map<std::string, void*, std::less<>> worldMaterials;
+			/// gmx.dll is a shader DLL, so GMX_World draws BSP-inserts
+			bool worldShader = false;
 			/// gmx.sky's, over the world's own until the map changes, and how often it has changed
 			std::optional<world::SkyKeys> skyOverride;
 			int skyChanges = 0;
@@ -1064,18 +1082,101 @@ namespace gmx::client
 		/// Materials by lower case name
 		using SunKeptMaterials = std::set<std::string, std::less<>>;
 
-		/// Whether the material's shader draws the sun over its lightmap: GMX's LightmappedGeneric and the shaders made on it
-		bool DrawsSun(void* material)
+		bool SameName(std::string_view a, std::string_view b)
+		{
+			return std::ranges::equal(a, b, [](char x, char y) { return std::tolower(static_cast<unsigned char>(x)) ==
+				std::tolower(static_cast<unsigned char>(y)); });
+		}
+
+		std::string_view ShaderOf(void* material)
 		{
 			const char* shader = Virtual<const char* (*)(void*)>(material, ShaderNameSlot)(material);
-			if (!shader)
-				return false;
-			std::string_view name(shader);
-			auto is = [&](std::string_view other) {
-				return std::ranges::equal(name, other, [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) ==
-					std::tolower(static_cast<unsigned char>(b)); });
-			};
-			return is("LightmappedGeneric") || is("WorldVertexTransition");
+			return shader ? std::string_view(shader) : std::string_view();
+		}
+
+		constexpr std::string_view WorldShader = "GMX_World";
+
+		/// Whether the material's shader draws the sun over its lightmap
+		bool DrawsSun(void* material)
+		{
+			return SameName(ShaderOf(material), WorldShader);
+		}
+
+		/// The material a BSP-insert's batch is drawn with: a copy on GMX_World of one whose shader it draws, made the first
+		/// time, else the material itself. Null for none
+		void* WorldMaterial(State& state, const std::string& name)
+		{
+			auto* material = Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(state.materials, FindMaterialSlot)(
+				state.materials, name.c_str(), "World textures", true, nullptr);
+			const auto& keyValues = WorldMaterialKeyValues();
+			if (!material || !state.worldShader || !keyValues.make)
+				return material;
+			if (auto found = state.worldMaterials.find(name); found != state.worldMaterials.end())
+				return found->second ? found->second : material;
+
+			// the mapping size precaches it, and its vars with it
+			Virtual<int (*)(void*)>(material, MappingWidthSlot)(material);
+			auto shader = ShaderOf(material);
+			bool drawn = SameName(shader, "LightmappedGeneric") || SameName(shader, "WorldVertexTransition") ||
+				SameName(shader, "Lightmapped_4WayBlend");
+			void* copy = nullptr;
+			if (drawn && !Virtual<bool (*)(void*)>(material, HasProxySlot)(material))
+			{
+				// its vars as a VMT would give them, but for its flags and matrices
+				auto* vmt = keyValues.make();
+				auto count = Virtual<int (*)(void*)>(material, ShaderParamCountSlot)(material);
+				auto** vars = Virtual<void** (*)(void*)>(material, ShaderParamsSlot)(material);
+				std::vector<void*> matrices;
+				for (int i = 0; vars && i < count; ++i)
+				{
+					auto* var = vars[i];
+					if (!var || !Virtual<bool (*)(void*)>(var, VarIsDefinedSlot)(var))
+						continue;
+					std::string_view varName = Virtual<const char* (*)(void*)>(var, VarNameSlot)(var);
+					if (varName.starts_with("$flags"))
+						continue;
+					if (varName.ends_with("transform"))
+					{
+						matrices.push_back(var);
+						continue;
+					}
+					const char* value = Virtual<const char* (*)(void*)>(var, VarStringSlot)(var);
+					if (value)
+						keyValues.set(vmt, varName.data(), value);
+				}
+				auto copyName = std::format("gmx_world/{}", name);
+				copy = Virtual<void* (*)(void*, const char*, void*)>(state.materials, CreateMaterialSlot)(state.materials, copyName.c_str(), vmt);
+				if (copy)
+				{
+					Virtual<int (*)(void*)>(copy, MappingWidthSlot)(copy);
+					for (auto* var : matrices)
+					{
+						bool found = false;
+						const char* varName = Virtual<const char* (*)(void*)>(var, VarNameSlot)(var);
+						if (auto* to = Virtual<void* (*)(void*, const char*, bool*, bool)>(copy, FindVarSlot)(copy, varName, &found, false))
+							Virtual<void (*)(void*, void*)>(to, VarCopyFromSlot)(to, var);
+					}
+					for (int bit = 0; bit < 32; ++bit)
+					{
+						auto flag = 1 << bit;
+						if (Virtual<bool (*)(void*, int)>(material, GetVarFlagSlot)(material, flag))
+							Virtual<void (*)(void*, int, bool)>(copy, SetVarFlagSlot)(copy, flag, true);
+					}
+					Virtual<void (*)(void*)>(copy, RecomputeSnapshotsSlot)(copy);
+				}
+			}
+			if (copy)
+			{
+				if (DrawsSun(copy))
+					Virtual<void (*)(void*)>(copy, MaterialAddRefSlot)(copy);
+				else
+				{
+					Log::Warning("material {}: its GMX_World copy has shader {}", name, ShaderOf(copy));
+					copy = nullptr;
+				}
+			}
+			state.worldMaterials.emplace(name, copy);
+			return copy ? copy : material;
 		}
 
 		/// Starts lighting the map again under the world's sky. Even under its own sky: its bake may lack the bounced light
@@ -1311,8 +1412,7 @@ namespace gmx::client
 			translucent = 0;
 			for (const auto& batch : mesh.batches)
 			{
-				auto* material = Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(state.materials, FindMaterialSlot)(
-					state.materials, batch.material.c_str(), "World textures", true, nullptr);
+				auto* material = WorldMaterial(state, batch.material);
 				if (!material)
 					continue;
 				Virtual<void (*)(void*)>(material, MaterialAddRefSlot)(material);
@@ -1391,8 +1491,7 @@ namespace gmx::client
 			auto sunKept = std::make_shared<SunKeptMaterials>();
 			for (const auto& batch : mesh.batches)
 			{
-				auto* material = Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(state.materials, FindMaterialSlot)(
-					state.materials, batch.material.c_str(), "World textures", true, nullptr);
+				auto* material = WorldMaterial(state, batch.material);
 				opaque.push_back(material && !Virtual<bool (*)(void*)>(material, IsTranslucentSlot)(material));
 				if (material && !DrawsSun(material))
 				{
@@ -1854,6 +1953,7 @@ namespace gmx::client
 			Log::Info("{}: inserts aren't drawn", HiddenOption);
 		// the stock shaders don't draw the sun over the lightmaps
 		bool stockShaders = platform::HasLaunchOption(StockShadersOption);
+		state.worldShader = !stockShaders;
 		state.sunApart = !platform::HasLaunchOption(BakedSunOption) && !stockShaders;
 		state.sun.debug = platform::HasLaunchOption(SunDebugOption);
 		if (!state.sunApart)

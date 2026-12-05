@@ -20,6 +20,7 @@ add_library(gmx STATIC
 	gmx/client/sun_cascades.cpp
 	gmx/client/sun_shadow_pass.cpp
 	gmx/client/sun_shadows.cpp
+	gmx/client/world_shader.cpp
 	gmx/shaders/combo_spec.cpp
 	gmx/client/showpos_patch.cpp
 	gmx/engine/partition_binary.cpp
@@ -254,23 +255,21 @@ ${shaderTable}	};
 	target_include_directories(gmx_shaderinc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 	gmx_configure_target(gmx_shaderinc)
 
-	# The stdshaders gmx.dll replaces the game's with. Their shaders are asked for as gmx_<name>
+	# The stdshaders gmx.dll replaces the game's with, and GMX_World. Their shaders are asked for as gmx_<name>
 	# (stdshaders/gmx_shader_names.h), so they compile at run time from the sources above
 	set(stdshaderSources
 		BaseVSShader.cpp
 		cloak_blended_pass_helper.cpp
 		emissive_scroll_blended_pass_helper.cpp
 		flesh_interior_blended_pass_helper.cpp
-		lightmappedgeneric_dx9.cpp
 		unlitgeneric_dx9.cpp
 		vertexlitgeneric_dx9.cpp
-		worldvertextransition.cpp
-		worldvertextransition_dx8_helper.cpp
 	)
 	list(TRANSFORM stdshaderSources PREPEND ${GMX_SDK_STDSHADERS_DIR}/)
 	# GMX's own copies of SDK shader C++, changed for GMX
 	set(gmxStdshaderSources
 		stdshaders/gmx_sun.cpp
+		stdshaders/gmx_world.cpp
 		stdshaders/lightmappedgeneric_dx9_helper.cpp
 		stdshaders/skin_dx9_helper.cpp
 		stdshaders/vertexlitgeneric_dx9_helper.cpp

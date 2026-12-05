@@ -1,6 +1,6 @@
 #pragma once
 
-// The world's sun drawn by GMX's LightmappedGeneric over lightmaps that leave it out, shadowed from a depth atlas of four
+// The world's sun drawn by GMX_World over lightmaps that leave it out, shadowed from a depth atlas of four
 // cascades drawn from the sun (client/sun_cascades.h). client/bsp_insert_renderer.cpp draws the atlas and says per draw
 // whether the faces' lightmaps leave the sun out.
 // Plain types only: the shaders' C++ includes this beside the SDK's headers
