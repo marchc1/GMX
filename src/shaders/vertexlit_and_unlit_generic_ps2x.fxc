@@ -344,8 +344,8 @@ float4 main( PS_INPUT i ) : COLOR
 	if ( bDiffuseLighting && !bVertexColor && g_GmxSunColour.w > 0.0f && i.color.a > 0.0f )
 	{
 		float3 sunTint = g_GmxSunColour.rgb / max( dot( g_GmxSunColour.rgb, float3( 0.299f, 0.587f, 0.114f ) ), 0.0001f );
-		float cascade;
-		float sunShadow = GmxSunShadow( i.worldPos_projPosZ.xyz, normalize( i.worldSpaceNormal ), cascade );
+		float level;
+		float sunShadow = GmxSunShadow( i.worldPos_projPosZ.xyz, normalize( i.worldSpaceNormal ), level );
 		diffuseLighting = max( diffuseLighting - sunTint * i.color.a * ( 1.0f - sunShadow ), 0.0f );
 	}
 #endif

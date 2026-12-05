@@ -584,8 +584,8 @@ float SunReaching(float3 at, float3 surface)
 {
 	if (g_GmxSunColour.w <= 0)
 		return 1.0;
-	float cascade;
-	return GmxSunShadow(at, surface, cascade);
+	float level;
+	return GmxSunShadow(at, surface, level);
 }
 
 struct DepthOut
@@ -594,7 +594,7 @@ struct DepthOut
 	float2 uv : TEXCOORD0;
 };
 
-// the sun's shadow cascades: depth alone, through viewProjection
+// the sun's shadow tiles: depth alone, through viewProjection
 DepthOut VsDepth(VsIn i)
 {
 	DepthOut o;
@@ -720,7 +720,7 @@ float4 PsDepth(DepthOut i) : COLOR
 			std::array<IDirect3DVertexShader9*, VertexVariants.size()> vertexShaders{};
 			std::array<IDirect3DPixelShader9*, Variants> pixelShaders{};
 			std::array<bool, Variants> pixelTried{};
-			/// The sun's cascades: depth alone, then with alpha test
+			/// The sun's tiles: depth alone, then with alpha test
 			IDirect3DVertexShader9* depthVertex = nullptr;
 			std::array<IDirect3DPixelShader9*, 2> depthPixel{};
 			bool depthTried = false;
@@ -1357,16 +1357,21 @@ float4 PsDepth(DepthOut i) : COLOR
 		}
 	}
 
-	void DrawStaticPropDepth(std::span<const PropPlacement> placements, const std::array<float, 16>& clip)
+	void DrawStaticPropDepth(std::span<const PropPlacement> placements, const std::array<float, 16>& clip, const std::array<int, 4>& viewport)
 	{
 		auto placed = PlacedOf(placements);
 		if (placed.empty())
 			return;
 		auto eye = CurrentEye().value_or(std::array<float, 3>{});
-		OnRenderThread([placed = std::move(placed), clip, eye](IDirect3DDevice9& device) {
+		OnRenderThread([placed = std::move(placed), clip, eye, viewport](IDirect3DDevice9& device) {
 			auto& gpu = GpuNow();
 			if (!MakeShared(gpu, device) || !MakeDepthShaders(gpu, device))
 				return;
+			// the shader API may not have put its viewport on the device yet, and a new render target resets it to the whole
+			// target
+			D3DVIEWPORT9 rectangle{static_cast<DWORD>(viewport[0]), static_cast<DWORD>(viewport[1]), static_cast<DWORD>(viewport[2]),
+				static_cast<DWORD>(viewport[3]), 0.0f, 1.0f};
+			device.SetViewport(&rectangle);
 			device.SetVertexDeclaration(gpu.declaration);
 			device.SetVertexShaderConstantF(0, clip.data(), 4);
 			device.SetVertexShader(gpu.depthVertex);

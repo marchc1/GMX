@@ -17,7 +17,7 @@ add_library(gmx STATIC
 	gmx/client/world_objects.cpp
 	gmx/client/shader_dll_patch.cpp
 	gmx/client/shadow_direction.cpp
-	gmx/client/sun_cascades.cpp
+	gmx/client/sun_tiles.cpp
 	gmx/client/sun_shadow_pass.cpp
 	gmx/client/sun_shadows.cpp
 	gmx/client/world_shader.cpp

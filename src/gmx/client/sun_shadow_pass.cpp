@@ -57,6 +57,8 @@ namespace gmx::client
 		constexpr const char* ColourName = "_rt_GmxSunAtlasColour";
 		/// The engine's, for shadow depth without alpha test or culling
 		constexpr const char* DepthMaterial = "__DepthWrite00";
+		/// Tiles drawn again in a frame because what casts into them changed
+		constexpr int ChangedTilesPerFrame = 4;
 
 		template <class Fn>
 		Fn Virtual(void* object, int slot)
@@ -123,15 +125,26 @@ namespace gmx::client
 			atlas_ = nullptr;
 			return false;
 		}
-		Log::Info("sun shadows: {} cascades of {} texels, {} colour", SunCascadeCount, SunCascadeTexels,
-			formats.colour == NvNull ? "a null" : "an RGBA");
+		Log::Info("sun shadows: {} levels of {} by {} tiles of {} texels, {} colour", SunLevels, SunWindowTiles, SunWindowTiles,
+			SunTileTexels, formats.colour == NvNull ? "a null" : "an RGBA");
 		return true;
 	}
 
 	void SunShadowPass::Forget()
 	{
-		drawn_ = {};
+		windows_ = {};
+		windowSignatures_ = {};
+		slots_ = {};
 		basis_.reset();
+	}
+
+	SunShadowPass::Slot& SunShadowPass::SlotOf(const SunTile& tile)
+	{
+		auto wrapped = [](std::int64_t value) {
+			auto at = value % SunWindowTiles;
+			return static_cast<std::size_t>(at < 0 ? at + SunWindowTiles : at);
+		};
+		return slots_[static_cast<std::size_t>(tile.level)][wrapped(tile.y) * SunWindowTiles + wrapped(tile.x)];
 	}
 
 	void SunShadowPass::Update(void* context, const std::optional<math::Vector3d>& sunDirection, const math::Vector3d& sun,
@@ -142,60 +155,73 @@ namespace gmx::client
 		if (int resets = platform::DeviceResets(); resets != resets_)
 		{
 			resets_ = resets;
-			drawn_ = {};
+			Forget();
 		}
 		if (sunDirection)
 		{
 			auto basis = SunBasis::Of(*sunDirection);
 			if (basis_ != basis)
 			{
+				Forget();
 				basis_ = basis;
-				drawn_ = {};
 			}
 			if (atlas_)
 			{
-				bool none = std::ranges::none_of(drawn_, [](const auto& cascade) { return cascade.has_value(); });
-				int due = -1;
-				std::array<SunCascade, SunCascadeCount> wanted;
-				std::array<std::uint64_t, SunCascadeCount> holds{};
-				for (int i = 0; i < SunCascadeCount; ++i)
+				// tiles new to a window are drawn at once. Those whose casters changed take turns, a few a frame
+				int redraws = ChangedTilesPerFrame;
+				for (int level = 0; level < SunLevels; ++level)
 				{
-					auto at = static_cast<std::size_t>(i);
-					wanted[at] = CascadeAround(basis, i, eye);
-					holds[at] = signature(basis, wanted[at]);
-					bool current = drawn_[at] && *drawn_[at] == wanted[at] && signatures_[at] == holds[at];
-					if (current)
-						continue;
-					// all at once the first time, then one a frame
-					if (none)
+					auto at = static_cast<std::size_t>(level);
+					auto window = WindowAround(basis, level, eye, windows_[at]);
+					auto holds = signature(basis, SquareOf(level, window));
+					bool changed = holds != windowSignatures_[at];
+					bool checked = true;
+					for (std::int64_t y = window.y; y < window.y + SunWindowTiles; ++y)
 					{
-						Draw(context, i, wanted[at], frame, casters);
-						signatures_[at] = holds[at];
+						for (std::int64_t x = window.x; x < window.x + SunWindowTiles; ++x)
+						{
+							SunTile tile{level, x, y};
+							auto& slot = SlotOf(tile);
+							if (slot.tile != tile)
+							{
+								slot.signature = signature(basis, SquareOf(tile));
+								Draw(context, tile, frame, casters);
+								slot.tile = tile;
+								continue;
+							}
+							if (!changed)
+								continue;
+							if (redraws == 0)
+							{
+								checked = false;
+								continue;
+							}
+							auto now = signature(basis, SquareOf(tile));
+							if (now == slot.signature)
+								continue;
+							slot.signature = now;
+							Draw(context, tile, frame, casters);
+							--redraws;
+						}
 					}
-					else if (due < 0)
-						due = i;
-				}
-				if (due >= 0)
-				{
-					auto at = static_cast<std::size_t>(due);
-					Draw(context, due, wanted[at], frame, casters);
-					signatures_[at] = holds[at];
+					windows_[at] = window;
+					if (checked)
+						windowSignatures_[at] = holds;
 				}
 			}
 			published.atlas = atlas_;
-			FillSunConstants(published.constants, basis, drawn_, frame, sun, debug);
+			FillSunConstants(published.constants, basis, windows_, frame, sun, debug);
 		}
 		QueueOnRenderThread([published] { SetCurrentSunShadow(published); });
 	}
 
-	void SunShadowPass::Draw(void* context, int index, const SunCascade& cascade, const math::Vector3d& frame, const CastersFn& casters)
+	void SunShadowPass::Draw(void* context, const SunTile& tile, const math::Vector3d& frame, const CastersFn& casters)
 	{
 		auto* c = context;
 		QueueOnRenderThread([] { ReleaseSunAtlas(); });
-		auto clip = CascadeClip(*basis_, cascade, frame);
-		int x = (index % 2) * SunCascadeTexels;
-		int y = (index / 2) * SunCascadeTexels;
-		Virtual<void (*)(void*, void*, void*, int, int, int, int)>(c, PushTargetSlot)(c, colour_, atlas_, x, y, SunCascadeTexels, SunCascadeTexels);
+		auto clip = SunTileClip(*basis_, tile, frame);
+		auto [x, y] = SunTileSlot(tile);
+		Virtual<void (*)(void*, void*, void*, int, int, int, int)>(c, PushTargetSlot)(c, colour_, atlas_, x, y, SunTileTexels, SunTileTexels);
 		Virtual<void (*)(void*, bool, bool, bool)>(c, ClearBuffersSlot)(c, false, true, false);
 		for (int mode : {MaterialView, MaterialProjection, MaterialModel})
 		{
@@ -208,14 +234,13 @@ namespace gmx::client
 		}
 		Virtual<void (*)(void*, float, float)>(c, ShadowDepthBiasSlot)(c, 0.0f, 0.0f);
 		Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, material_, nullptr);
-		casters(c, *basis_, cascade);
+		casters(c, *basis_, SquareOf(tile), clip, {x, y, SunTileTexels, SunTileTexels});
 		for (int mode : {MaterialModel, MaterialProjection, MaterialView})
 		{
 			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, mode);
 			Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
 		}
 		Virtual<void (*)(void*)>(c, PopTargetSlot)(c);
-		drawn_[static_cast<std::size_t>(index)] = cascade;
 		++draws;
 	}
 }

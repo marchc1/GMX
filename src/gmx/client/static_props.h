@@ -26,8 +26,8 @@ namespace gmx::world
 // Lit as the engine lights a prop (world::LightModel): the insert's ambient light at it, with up to 4 of the insert's
 // lights and the world's sun that reach it lighting each vertex. Bumped ones are lit a pixel at a time by the cube and the
 // sun, as a bumped VertexLitGeneric is; their other lights come from one direction per vertex, the sum of theirs.
-// The sun's light on them is shadowed a pixel at a time from the sun's cascades (client/sun_shadows.h) once the world's
-// shaders have bound them in the frame, and they're drawn into the cascades, alpha tested ones cut out.
+// The sun's light on them is shadowed a pixel at a time from the sun's tiles (client/sun_shadows.h) once the world's
+// shaders have bound them in the frame, and they're drawn into the tiles, alpha tested ones cut out.
 // Materials take $basetexture, $detail (its scale, blend factor and mod2x blend), $color2, $alphatest, $nocull, $bumpmap,
 // $halflambert, $selfillum, $selfillumtint and $selfillummask. Fog and HDR tone mapping are the view's, as the engine's
 // shaders take them. A prop with fade distances fades out by the engine's alpha, dithered rather than blended. Models,
@@ -68,8 +68,9 @@ namespace gmx::client
 	void DrawStaticProps(std::span<const PropPlacement> placements, bool mirrored = false);
 
 	/// The placements' props into the depth being drawn as clip sees them, both sides, alpha tested ones cut out: the sun's
-	/// shadow cascades. clip takes points in the view's frame to D3D clip space, row major. Main thread
-	void DrawStaticPropDepth(std::span<const PropPlacement> placements, const std::array<float, 16>& clip);
+	/// shadow tiles. clip takes points in the view's frame to D3D clip space, row major. Main thread
+	/// viewport is the depth's rectangle being drawn into: x, y, width and height
+	void DrawStaticPropDepth(std::span<const PropPlacement> placements, const std::array<float, 16>& clip, const std::array<int, 4>& viewport);
 
 	/// Lets every model, material and texture go, as when the world changes. Main thread
 	void ForgetStaticPropFiles();

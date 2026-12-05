@@ -349,7 +349,7 @@ namespace gmx::client
 		constexpr std::string_view CpuLightOption = "-gmx_cpu_light";
 		/// The sun baked into the lightmaps as vrad does, with no shadow maps
 		constexpr std::string_view BakedSunOption = "-gmx_baked_sun";
-		/// How lit each point is by the sun drawn instead of the world, tinted by its cascade
+		/// How lit each point is by the sun drawn instead of the world, tinted by its level
 		constexpr std::string_view SunDebugOption = "-gmx_sun_debug";
 		/// The share of the GPU's time relighting takes, the rest left for drawing. Its batches are short enough that frames
 		/// get through between them
@@ -453,7 +453,7 @@ namespace gmx::client
 			std::optional<std::chrono::steady_clock::time_point> lastFrame;
 			int wants = 0;
 			double wantMs = 0.0;
-			/// The sun's cascades drawn, and the time spent on them
+			/// The sun's tiles drawn, and the time spent on them
 			long long sunDraws = 0;
 			double sunMs = 0.0;
 		};
@@ -703,7 +703,7 @@ namespace gmx::client
 			/// The sun drawn over relit lightmaps that leave it out, unless -gmx_baked_sun
 			bool sunApart = false;
 			SunShadowPass sun;
-			/// The main view hasn't drawn the sun's cascades this frame yet
+			/// The main view hasn't drawn the sun's tiles this frame yet
 			bool sunDue = false;
 			/// SunApartParameter as last set while drawing, -1 for not yet
 			int sunParameter = -1;
@@ -1783,13 +1783,20 @@ namespace gmx::client
 		void DrawBspInserts(unsigned long flags, const math::Vector3d& view);
 		void DrawGhost(void* c, const math::Vector3d& frame);
 
-		/// What the placements touching a cascade and their props are, in no order
-		std::uint64_t SunCasterSignature(const State& state, const SunBasis& basis, const SunCascade& cascade)
+		/// Whether placements far away cast into a square: only the coarse levels'. Their ground overlaps the loaded chunks'
+		/// and stands a little above it, which the finer levels' smaller biases would see as shadow
+		bool FarCasts(const SunSquare& square)
+		{
+			return square.half >= SunTileSize(2) * 0.5;
+		}
+
+		/// What the placements casting into a square and their props are, in no order
+		std::uint64_t SunCasterSignature(const State& state, const SunBasis& basis, const SunSquare& square)
 		{
 			std::uint64_t signature = 0;
 			for (const auto& placement : state.placements)
 			{
-				if (!CascadeTouches(basis, cascade, placement.bounds.min, placement.bounds.max))
+				if ((placement.farAway && !FarCasts(square)) || !SquareTouches(basis, square, placement.bounds.min, placement.bounds.max))
 					continue;
 				const auto* props = placement.source && placement.source->props ? placement.source->props.get() : placement.props.get();
 				std::uint64_t hash = 1469598103934665603ull;
@@ -1803,14 +1810,15 @@ namespace gmx::client
 			return signature;
 		}
 
-		/// The opaque batches touching a cascade, with the bound material, and their props
-		void DrawSunCasters(const State& state, void* c, const SunBasis& basis, const SunCascade& cascade, const math::Vector3d& frame)
+		/// The opaque batches casting into a square, with the bound material, and their props
+		void DrawSunCasters(const State& state, void* c, const SunBasis& basis, const SunSquare& square, const std::array<float, 16>& clip,
+			const std::array<int, 4>& viewport, const math::Vector3d& frame)
 		{
 			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
 			std::vector<PropPlacement> props;
 			for (const auto& placement : state.placements)
 			{
-				if (!CascadeTouches(basis, cascade, placement.bounds.min, placement.bounds.max))
+				if ((placement.farAway && !FarCasts(square)) || !SquareTouches(basis, square, placement.bounds.min, placement.bounds.max))
 					continue;
 				if (placement.source && placement.source->props)
 					props.push_back({placement.source->props, placement.origin, placement.turns});
@@ -1823,24 +1831,23 @@ namespace gmx::client
 					if (!batch.mesh || batch.translucent || batch.water)
 						continue;
 					auto [mins, maxs] = Turned(batch.mins, batch.maxs, placement.turns);
-					if (CascadeTouches(basis, cascade, mins + placement.origin, maxs + placement.origin))
+					if (SquareTouches(basis, square, mins + placement.origin, maxs + placement.origin))
 						DrawPlaced(c, placement, frame, batch.mesh);
 				}
 			}
-			DrawStaticPropDepth(props, CascadeClip(basis, cascade, frame));
+			DrawStaticPropDepth(props, clip, viewport);
 		}
 
-		/// The sun's cascades due this frame, and its constants for the frame
+		/// The sun's tiles due this frame, and its constants for the frame
 		void UpdateSun(State& state, void* c, const math::Vector3d& view, const math::Vector3d& frame)
 		{
 			auto start = std::chrono::steady_clock::now();
 			auto draws = state.sun.draws;
 			auto sky = WorldSky();
 			state.sun.Update(c, sky ? std::optional(sky->direction) : std::nullopt, sky ? sky->sun : math::Vector3d{}, view + frame, frame,
-				[&state](const SunBasis& basis, const SunCascade& cascade) { return SunCasterSignature(state, basis, cascade); },
-				[&state, frame](void* context, const SunBasis& basis, const SunCascade& cascade) {
-					DrawSunCasters(state, context, basis, cascade, frame);
-				});
+				[&state](const SunBasis& basis, const SunSquare& square) { return SunCasterSignature(state, basis, square); },
+				[&state, frame](void* context, const SunBasis& basis, const SunSquare& square, const std::array<float, 16>& clip,
+					const std::array<int, 4>& viewport) { DrawSunCasters(state, context, basis, square, clip, viewport, frame); });
 			state.stats.sunDraws += state.sun.draws - draws;
 			state.stats.sunMs += MillisecondsSince(start);
 		}
@@ -2406,7 +2413,7 @@ namespace gmx::client
 			double frames = stats.frames;
 			Log::Info("insert stats: {:.2f} ms a frame ({:.0f} FPS), worst {:.1f} ms, {:.1f} passes, {:.0f} draws, {:.0f} binds, {:.1f} cities "
 				"in view a pass, draw {:.2f} ms, update {:.2f} ms, worst {:.1f} ms; far cells {} wanted, {} made, {} drawn, picked {} times "
-				"taking {:.1f} ms; sun cascades {:.2f} drawn, {:.2f} ms", elapsed / frames, frames * 1000.0 / elapsed, stats.worstFrameMs, stats.passes / frames,
+				"taking {:.1f} ms; sun tiles {:.2f} drawn, {:.2f} ms", elapsed / frames, frames * 1000.0 / elapsed, stats.worstFrameMs, stats.passes / frames,
 				static_cast<double>(stats.draws) / frames, static_cast<double>(stats.binds) / frames,
 				stats.passes > 0 ? static_cast<double>(stats.placements) / stats.passes : 0.0, stats.drawMs / frames, stats.updateMs / frames,
 				stats.worstUpdateMs, state.farWanted.size(), state.farCells.size(), state.farDrawn.size(), stats.wants,

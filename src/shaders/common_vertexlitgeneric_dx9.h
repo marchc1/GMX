@@ -138,8 +138,8 @@ float GmxLightAtten( const float fAtten, const float3 worldPos, const float3 wor
 #if defined( SHADER_MODEL_PS_3_0 )
 	if ( g_GmxSunColour.w > 0.0f )
 	{
-		float cascade;
-		atten *= GmxSunShadow( worldPos, normalize( worldNormal ), cascade );
+		float level;
+		atten *= GmxSunShadow( worldPos, normalize( worldNormal ), level );
 	}
 #endif
 	return atten;

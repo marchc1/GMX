@@ -39,10 +39,10 @@ namespace gmx::world
 // -gmx_light_threads N sets the threads, half the CPU's by default. A chunk made again when the anchor moves keeps its light.
 // BSP-inserts' LightmappedGeneric, WorldVertexTransition and Lightmapped_4WayBlend materials are drawn with copies of them on
 // GMX_World (client/world_shader.h), named gmx_world/<material>. Materials with proxies stay as they are.
-// Relit lightmaps leave the sun out: GMX_World draws it over them, shadowed from cascades of the world around the eye drawn
-// from the sun (client/sun_shadow_pass.h). Faces of materials on other shaders keep it in their lightmaps, and far meshes
+// Relit lightmaps leave the sun out: GMX_World draws it over them, shadowed from tiles of the world drawn from the sun and kept
+// (client/sun_shadow_pass.h). Faces of materials on other shaders keep it in their lightmaps, and far meshes
 // keep it in their colours. -gmx_baked_sun and -gmx_stock_shaders keep it in all lightmaps as vrad does, and
-// -gmx_sun_debug draws how lit each point is by it instead, tinted by its cascade.
+// -gmx_sun_debug draws how lit each point is by it instead, tinted by its level.
 // Rays are traced on the GPU where there's a DirectX 11 one (gpu/ray_tracer.h), unless -gmx_cpu_light.
 // BSP-inserts placed while the map runs (engine/chunk_streaming.h) are drawn as the world's own are, and a preview of one
 // can be drawn see-through.
