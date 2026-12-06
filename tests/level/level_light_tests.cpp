@@ -64,10 +64,23 @@ TEST(LevelLight, TheRoofShadesTheGroundUnderIt)
 	ASSERT_TRUE(level);
 	auto light = gmx::level::LightLevel(*level, Overhead(), nullptr, 2);
 	ASSERT_EQ(light.columns.size(), level->columns.size());
-	// sky only under the roof, sun and sky beside it
-	EXPECT_NEAR(GroundTexel(*level, light, 256, 256).x, 0.1f, 1e-3f);
-	EXPECT_NEAR(GroundTexel(*level, light, 2048, 2048).x, 1.1f, 1e-3f);
-	EXPECT_NEAR(GroundTexel(*level, light, -2048, 256).x, 1.1f, 1e-3f);
+	// under the roof the sky its sides let in, beside it the sun and all of the sky
+	auto under = GroundTexel(*level, light, 256, 256).x;
+	EXPECT_GT(under, 0.03f);
+	EXPECT_LT(under, 0.09f);
+	EXPECT_NEAR(GroundTexel(*level, light, 2048, 2048).x, 1.1f, 2e-3f);
+	EXPECT_NEAR(GroundTexel(*level, light, -2048, 256).x, 1.1f, 2e-3f);
+}
+
+TEST(LevelLight, GroundFarFromTheRoofSeesAllOfTheSky)
+{
+	auto level = RoofedLevel();
+	ASSERT_TRUE(level);
+	auto sky = Overhead();
+	sky.sun = {};
+	auto light = gmx::level::LightLevel(*level, sky, nullptr, 2);
+	EXPECT_NEAR(GroundTexel(*level, light, -6000, -6000).x, 0.1f, 5e-4f);
+	EXPECT_NEAR(GroundTexel(*level, light, 6000, -6000).x, 0.1f, 5e-4f);
 }
 
 TEST(LevelLight, TheRoofItselfIsInTheSun)
@@ -88,6 +101,7 @@ TEST(LevelLight, SurfacesSeeTheSkyByWhichWayTheyFace)
 	EXPECT_NEAR(gmx::level::SurfaceLight(sky, {0, 0, 1}, 0.0).x, 0.1f, 1e-6f);
 	EXPECT_NEAR(gmx::level::SurfaceLight(sky, {1, 0, 0}, 1.0).x, 0.05f, 1e-6f);
 	EXPECT_NEAR(gmx::level::SurfaceLight(sky, {0, 0, -1}, 1.0).x, 0.0f, 1e-6f);
+	EXPECT_NEAR(gmx::level::SurfaceLight(sky, {0, 0, 1}, 0.0, 0.5).x, 0.05f, 1e-6f);
 }
 
 // The map gmxc wrote, from GMX_LEVEL_TEST_MAP, lit by its light_environment. Skipped without it

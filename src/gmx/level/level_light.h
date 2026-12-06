@@ -11,7 +11,8 @@
 // A GMX map's light, worked out when it loads, by rasterizing and never by tracing rays: what the sun can see is a depth
 // map of the world drawn from the sun around each part of the map that's lit, with what casts into it (the tiles'
 // opaque meshes, the heightfield and the instances' shapes). A point is in sunlight where it isn't behind that depth,
-// softened over the texels around it. The sky lights a surface by how much of the sky it faces.
+// softened over the texels around it. The sky lights a surface by how much of the sky it faces and sees: a depth map
+// toward each of a few dozen directions over the sky, with what's near.
 // The heightfield has a light texture per column, a texel every GroundTexel units with one on each edge, so a column's
 // edge texels are where its neighbours' are. A column under a sea has a texel per height sample instead, and no
 // shadows. The tiles' meshes have a texel per luxel of their charts (gmxmap.h)
@@ -46,6 +47,7 @@ namespace gmx::level
 
 	LevelLight LightLevel(const Level& level, const world::SkyLight& sky, const CasterShapeFn& shapes, int threads);
 
-	/// The light of a surface that sees all of the sky, and the sun as much as visible, as a texel holds it
-	math::Vector3f SurfaceLight(const world::SkyLight& sky, const math::Vector3d& normal, double sunVisible);
+	/// The light of a surface that sees the sun and the sky as much as visible, as a texel holds it. Sky visibility is the
+	/// share of the sky the surface faces that it sees
+	math::Vector3f SurfaceLight(const world::SkyLight& sky, const math::Vector3d& normal, double sunVisible, double skyVisible = 1.0);
 }
