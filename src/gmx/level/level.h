@@ -56,6 +56,8 @@ namespace gmx::level
 		std::vector<gmxmap::Sea> seas;
 		/// Each hull's bounds, in its own coordinates
 		std::vector<partition::Bounds> hullBounds;
+		/// By MESHES record, its vertices' bounds in its tile
+		std::vector<partition::Bounds> meshBounds;
 
 		double TileSize() const { return world.tileSize; }
 		math::Vector3d Corner(const gmxmap::Tile& tile) const;

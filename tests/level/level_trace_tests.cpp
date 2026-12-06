@@ -102,6 +102,49 @@ TEST(LevelTrace, GroundHeightFollowsTheTriangles)
 	EXPECT_FALSE(level->GroundHeight(9000.0, 0.0));
 }
 
+TEST(LevelTrace, RayLandsOnACollidingMesh)
+{
+	auto level = MakeLevel(true);
+	ASSERT_TRUE(level);
+	auto hit = gmx::level::Trace(*level, {1100, 1100, 500}, {0, 0, -1000}, {}, MaskSolid);
+	ASSERT_LT(hit.fraction, 1.0);
+	EXPECT_NEAR(500.0 - 1000.0 * hit.fraction, 50.0, 0.1);
+	EXPECT_NEAR(hit.normal.y, -0.4472136, 1e-6);
+	EXPECT_NEAR(hit.normal.z, 0.8944272, 1e-6);
+	EXPECT_EQ(hit.material, 0u);
+}
+
+TEST(LevelTrace, BoxRestsOnACollidingMeshsSlope)
+{
+	auto level = MakeLevel(true);
+	ASSERT_TRUE(level);
+	auto hit = gmx::level::Trace(*level, {1100, 1100, 500}, {0, 0, -1000}, {16, 16, 16}, MaskSolid);
+	ASSERT_LT(hit.fraction, 1.0);
+	// its corner on the plane: 16 up for the box's half height, 8 more for its half width up the slope
+	EXPECT_NEAR(500.0 - 1000.0 * hit.fraction, 74.0, 0.1);
+}
+
+TEST(LevelTrace, BoxPassesJustOverACollidingMesh)
+{
+	auto level = MakeLevel(true);
+	ASSERT_TRUE(level);
+	// the slope reaches 58 under the box, whose bottom is at 64
+	auto hit = gmx::level::Trace(*level, {900, 1100, 80}, {400, 0, 0}, {16, 16, 16}, MaskSolid);
+	EXPECT_EQ(hit.fraction, 1.0);
+	EXPECT_FALSE(hit.startSolid);
+}
+
+TEST(LevelTrace, CollidingMeshIsSolidBehindItsFront)
+{
+	auto level = MakeLevel(true);
+	ASSERT_TRUE(level);
+	// 5 under the front, into the mesh's side
+	auto hit = gmx::level::Trace(*level, {800, 1100, 45}, {400, 0, 0}, {}, MaskSolid);
+	ASSERT_LT(hit.fraction, 1.0);
+	EXPECT_NEAR(800.0 + 400.0 * hit.fraction, 1000.0, 0.1);
+	EXPECT_NEAR(hit.normal.x, -1.0, 1e-6);
+}
+
 // A map gmxc wrote, from GMX_LEVEL_TEST_MAP. Skipped without it
 TEST(LevelTrace, CompiledMapLoadsAndTraces)
 {

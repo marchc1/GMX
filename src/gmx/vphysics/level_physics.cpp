@@ -175,6 +175,34 @@ namespace gmx::vphysics
 			return collide;
 		}
 
+		/// Colliding meshes' triangles, relative to their tile's corner
+		void* MeshesCollide(void* collision, const level::Level& level, const std::vector<std::uint32_t>& meshes)
+		{
+			auto* soup = Virtual<void* (*)(void*)>(collision, PolysoupCreateSlot)(collision);
+			if (!soup)
+				return nullptr;
+			int triangles = 0;
+			for (auto index : meshes)
+			{
+				const auto& mesh = level.meshes[index];
+				auto point = [&](std::uint32_t i) {
+					const auto& p = level.vertices[mesh.vertexFirst + level.indices[mesh.indexFirst + i]].position;
+					return Vector3f{p[0], p[1], p[2]};
+				};
+				for (std::uint32_t t = 0; t + 2 < mesh.indexCount; t += 3)
+				{
+					Virtual<void (*)(void*, void*, const Vector3f&, const Vector3f&, const Vector3f&, int)>(collision, PolysoupAddTriangleSlot)(
+						collision, soup, point(t), point(t + 1), point(t + 2), 0);
+					++triangles;
+				}
+			}
+			void* collide = nullptr;
+			if (triangles)
+				collide = Virtual<void* (*)(void*, void*, bool)>(collision, ConvertPolysoupToCollideSlot)(collision, soup, false);
+			Virtual<void (*)(void*, void*)>(collision, PolysoupDestroySlot)(collision, soup);
+			return collide;
+		}
+
 		/// A static object of the world entity's. Without contents it keeps vphysics' own, as the engine leaves a world fluid's
 		void* MakeObject(State& state, void* collide, int surface, std::optional<unsigned> contents, const math::Vector3d& corner, const char* name,
 			const math::Vector3f& turned = {}, bool owned = true)
@@ -328,7 +356,7 @@ namespace gmx::vphysics
 		{
 			auto* collision = PhysicsInterfaces().collision;
 			auto start = std::chrono::steady_clock::now();
-			int hullCount = 0;
+			int hullCount = 0, meshCount = 0;
 			for (const auto& tile : level.tiles)
 			{
 				// one object per contents and surface
@@ -349,6 +377,23 @@ namespace gmx::vphysics
 					if (!MakeObject(state, collide, surface, contents, corner, "gmx world"))
 						Virtual<void (*)(void*, void*)>(collision, DestroyCollideSlot)(collision, collide);
 					hullCount += static_cast<int>(hulls.size());
+				}
+				std::map<int, std::vector<std::uint32_t>> colliding;
+				for (std::uint32_t m = 0; m < tile.meshCount; ++m)
+				{
+					const auto& mesh = level.meshes[tile.meshFirst + m];
+					if (mesh.flags & gmxmap::MeshCollides)
+						colliding[SurfaceOf(level, mesh.material)].push_back(tile.meshFirst + m);
+				}
+				for (const auto& [surface, meshes] : colliding)
+				{
+					auto* collide = MeshesCollide(collision, level, meshes);
+					if (!collide)
+						continue;
+					if (MakeObject(state, collide, surface, gmxmap::ContentsSolid, corner, "gmx mesh"))
+						meshCount += static_cast<int>(meshes.size());
+					else
+						Virtual<void (*)(void*, void*)>(collision, DestroyCollideSlot)(collision, collide);
 				}
 			}
 			int columns = 0;
@@ -380,8 +425,8 @@ namespace gmx::vphysics
 				}
 			}
 			int seas = MakeSeas(state, level);
-			Log::Info("map {}: {} hulls, {} ground columns, {} instances and {} sea boxes in {} static objects, in {:.0f} ms", level.name, hullCount,
-				columns, instances, seas, state.bodies.size(),
+			Log::Info("map {}: {} hulls, {} meshes, {} ground columns, {} instances and {} sea boxes in {} static objects, in {:.0f} ms", level.name,
+				hullCount, meshCount, columns, instances, seas, state.bodies.size(),
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
 		}
 	}

@@ -12,8 +12,9 @@
 namespace gmx::level::test
 {
 	/// A cube from (0, 0, 0) to (64, 64, 64) in tile (0, 0, 0), flat ground at height -100 over the columns from -1 to 0 on
-	/// x and y, and a sea up to -50
-	inline std::shared_ptr<gmx::level::Level> MakeLevel()
+	/// x and y, and a sea up to -50. With ramp, a colliding mesh too: a square from x and y 1000 to 1200, rising from 0 at
+	/// y 1000 to 100 at y 1200
+	inline std::shared_ptr<gmx::level::Level> MakeLevel(bool ramp = false)
 	{
 		gmxmap::Map map;
 		gmxmap::StringTable strings;
@@ -37,6 +38,23 @@ namespace gmx::level::test
 		tile.lodNode = gmxmap::NoIndex;
 		for (int axis = 0; axis < 3; ++axis)
 			tile.boundsMax[axis] = 64.0f;
+		if (ramp)
+		{
+			auto up = gmxmap::PackNormal(0.0f, -0.4472136f, 0.8944272f);
+			std::vector<gmxmap::Vertex> vertices{{{1000, 1000, 0}, up}, {{1200, 1000, 0}, up}, {{1200, 1200, 100}, up}, {{1000, 1200, 100}, up}};
+			// clockwise from above
+			std::vector<std::uint32_t> indices{0, 3, 2, 0, 2, 1};
+			gmxmap::Mesh mesh{};
+			mesh.vertexCount = 4;
+			mesh.indexCount = 6;
+			mesh.flags = gmxmap::MeshCollides;
+			map.lumps[gmxmap::VerticesLump].data = gmxmap::BytesOf(vertices);
+			map.lumps[gmxmap::IndicesLump].data = gmxmap::BytesOf(indices);
+			map.lumps[gmxmap::MeshesLump].data = gmxmap::BytesOf(std::vector<gmxmap::Mesh>{mesh});
+			tile.meshCount = 1;
+			tile.boundsMax[0] = tile.boundsMax[1] = 1200.0f;
+			tile.boundsMax[2] = 100.0f;
+		}
 		map.lumps[gmxmap::TilesLump].data = gmxmap::BytesOf(std::vector<gmxmap::Tile>{tile});
 
 		gmxmap::World world{};

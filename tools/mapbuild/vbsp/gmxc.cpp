@@ -4,6 +4,8 @@
 // GMX lumps are added to it
 
 #include "vbsp.h"
+#include "disp_vbsp.h"
+#include "builddisp.h"
 #include "utilmatlib.h"
 #include "gmxmaplib.h"
 #include "studio.h"
@@ -51,6 +53,8 @@ namespace
 
 	/// A face's lightmap is at most this many luxels on a side: larger faces get larger luxels
 	const int MaxFaceLuxels = 256;
+	/// A tile's meshes are by material, this bit on for the displacements' colliding meshes
+	const std::uint32_t DisplacementMesh = 0x80000000u;
 	/// Faces' lightmaps are laid out in rows this wide in a mesh's chart
 	const int ChartWidth = 512;
 
@@ -152,7 +156,7 @@ namespace
 		std::map<TileKey, TileBuild> tiles;
 		Ground ground;
 		Sea sea;
-		int skippedDisplacements = 0;
+		int displacements = 0;
 		int removedOverlays = 0;
 	};
 
@@ -348,14 +352,6 @@ namespace
 		auto &builder = *g_Builder;
 		if ( b->numsides <= 0 || !( b->contents & PieceContents ) )
 			return;
-		for ( int i = 0; i < b->numsides; ++i )
-		{
-			if ( b->original_sides[i].pMapDisp )
-			{
-				++builder.skippedDisplacements;
-				return;
-			}
-		}
 		if ( b->mins[0] > b->maxs[0] )
 			return;
 		DVector center = ( b->mins + b->maxs ) * 0.5;
@@ -413,6 +409,107 @@ namespace
 		tile.Add( b->maxs );
 		if ( b->contents & CONTENTS_SOLID )
 			tile.solid = true;
+	}
+
+	/// A displacement as triangles in its tile's colliding mesh of its material: CCoreDispInfo built as
+	/// DispMapToCoreDispInfo builds it, its texture coordinates spread from its base face's corners as the engine's, and a
+	/// block of its mesh's chart for its luxels
+	void CollectDisplacement( mapdispinfo_t &disp )
+	{
+		const face_t &face = disp.face;
+		const side_t *side = face.originalface;
+		const winding_t *w = face.w ? face.w : ( side ? side->winding : NULL );
+		if ( !side || !w || w->numpoints != 4 || face.texinfo < 0 )
+			return;
+		CMapFile *map = g_MainMap;
+		const auto &texture = map->side_brushtextures[side - map->brushsides];
+		if ( !texture.name[0] || ( side->surf & UndrawnSurfaces ) )
+			return;
+		DVector center = ( w->p[0] + w->p[1] + w->p[2] + w->p[3] ) * 0.25;
+		auto &tile = TileAt( center );
+		const auto &material = MaterialOf( texture.name );
+		auto &mesh = tile.meshes[material.index | DisplacementMesh];
+
+		double scaleU = texture.textureWorldUnitsPerTexel[0] ? texture.textureWorldUnitsPerTexel[0] : 1.0;
+		double scaleV = texture.textureWorldUnitsPerTexel[1] ? texture.textureWorldUnitsPerTexel[1] : 1.0;
+		double originU = TextureOrigin( DotProduct( tile.corner, texture.UAxis ) / scaleU + texture.shift[0], material.width );
+		double originV = TextureOrigin( DotProduct( tile.corner, texture.VAxis ) / scaleV + texture.shift[1], material.height );
+
+		CCoreDispInfo core;
+		CCoreDispSurface *surf = core.GetSurface();
+		int contents = face.contents;
+		if ( !( contents & ( ALL_VISIBLE_CONTENTS | CONTENTS_PLAYERCLIP | CONTENTS_MONSTERCLIP ) ) )
+			contents |= CONTENTS_SOLID;
+		surf->SetContents( contents );
+		surf->SetPointCount( 4 );
+		for ( int i = 0; i < 4; ++i )
+		{
+			const DVector &p = w->p[i];
+			surf->SetPoint( i, ToVector( p - tile.corner ) );
+			surf->SetTexCoord( i, Vector2D( (float)( DotProduct( p, texture.UAxis ) / scaleU + texture.shift[0] - originU ),
+				(float)( DotProduct( p, texture.VAxis ) / scaleV + texture.shift[1] - originV ) ) );
+		}
+		surf->SetPointStart( ToVector( disp.startPositionD - tile.corner ) );
+		surf->FindSurfPointStartIndex();
+		surf->AdjustSurfPointData();
+		const texinfo_t &info = texinfo[face.texinfo];
+		Vector luxelU( info.lightmapVecsLuxelsPerWorldUnits[0][0], info.lightmapVecsLuxelsPerWorldUnits[0][1], info.lightmapVecsLuxelsPerWorldUnits[0][2] );
+		Vector luxelV( info.lightmapVecsLuxelsPerWorldUnits[1][0], info.lightmapVecsLuxelsPerWorldUnits[1][1], info.lightmapVecsLuxelsPerWorldUnits[1][2] );
+		int luxelSize = luxelU.Length() > 0.0f ? (int)( 1.0f / luxelU.Length() ) : 16;
+		surf->CalcLuxelCoords( std::max( luxelSize, 1 ), false, luxelU, luxelV );
+
+		int size = ( ( 1 << disp.power ) + 1 ) * ( ( 1 << disp.power ) + 1 );
+		static Vector vectorDisps[MAX_DISPVERTS];
+		static float dispDists[MAX_DISPVERTS];
+		for ( int j = 0; j < size; ++j )
+		{
+			Vector v;
+			VectorScale( disp.vectorDisps[j], disp.dispDists[j], v );
+			VectorAdd( v, disp.vectorOffsets[j], v );
+			dispDists[j] = VectorLength( v );
+			VectorNormalize( v );
+			vectorDisps[j] = v;
+		}
+		core.InitDispInfo( disp.power, disp.minTess, disp.smoothingAngle, disp.alphaValues, vectorDisps, dispDists );
+		core.Create();
+
+		int chartX = 0, chartY = 0;
+		mesh.Place( surf->GetLuxelU() + 1, surf->GetLuxelV() + 1, chartX, chartY );
+		mesh.luxelSize = mesh.luxelSize > 0.0f ? std::min( mesh.luxelSize, (float)luxelSize ) : (float)luxelSize;
+		auto first = (std::uint32_t)mesh.vertices.size();
+		for ( int i = 0; i < core.GetSize(); ++i )
+		{
+			const Vector &p = core.GetVert( i );
+			const Vector &n = core.GetNormal( i );
+			Vector2D uv, luxel;
+			core.GetTexCoord( i, uv );
+			core.GetLuxelCoord( 0, i, luxel );
+			gmxmap::Vertex vertex{};
+			vertex.position[0] = p.x;
+			vertex.position[1] = p.y;
+			vertex.position[2] = p.z;
+			vertex.normal = gmxmap::PackNormal( n.x, n.y, n.z );
+			vertex.uv[0] = uv.x;
+			vertex.uv[1] = uv.y;
+			vertex.luxel[0] = luxel.x + chartX;
+			vertex.luxel[1] = luxel.y + chartY;
+			// the blend between its material's two textures, as vertex alpha
+			auto alpha = (std::uint32_t)std::clamp( (int)( core.GetAlpha( i ) + 0.5f ), 0, 255 );
+			vertex.colour = ( alpha << 24 ) | 0x00FFFFFFu;
+			mesh.vertices.push_back( vertex );
+			tile.Add( DVector( p.x, p.y, p.z ) + tile.corner );
+		}
+		for ( int t = 0; t < core.GetTriCount(); ++t )
+		{
+			unsigned short a, b, c;
+			core.GetTriIndices( t, a, b, c );
+			mesh.indices.push_back( first + a );
+			mesh.indices.push_back( first + b );
+			mesh.indices.push_back( first + c );
+		}
+		if ( contents & CONTENTS_SOLID )
+			tile.solid = true;
+		++g_Builder->displacements;
 	}
 
 	/// A game model in the library, once
@@ -877,6 +974,14 @@ void GmxcCollect()
 	entity_t *world = &entities[0];
 	for ( int i = 0; i < world->numbrushes; ++i )
 		CollectBrush( &g_MainMap->mapbrushes[world->firstbrush + i] );
+	// vbsp keeps a displacement's brush out of the world, and its displacement here
+	for ( int i = 0; i < nummapdispinfo; ++i )
+	{
+		if ( mapdispinfo[i].entitynum == 0 )
+			CollectDisplacement( mapdispinfo[i] );
+	}
+	// they're the GMX map's: the stub keeps none
+	nummapdispinfo = 0;
 
 	int props = 0;
 	for ( int i = 0; i < num_entities; ++i )
@@ -911,10 +1016,8 @@ void GmxcCollect()
 		SetKeyValue( guard, "Code", GuardCode );
 	}
 
-	Msg( "gmxc: %d pieces, %d props in %d tiles of %g units\n", (int)builder.hulls.size(), props, (int)builder.tiles.size(),
-		builder.tileSize );
-	if ( builder.skippedDisplacements )
-		Warning( "gmxc: %d brushes with displacements left out\n", builder.skippedDisplacements );
+	Msg( "gmxc: %d pieces, %d displacements, %d props in %d tiles of %g units\n", (int)builder.hulls.size(), builder.displacements,
+		props, (int)builder.tiles.size(), builder.tileSize );
 	if ( builder.removedOverlays )
 		Warning( "gmxc: %d overlays left out\n", builder.removedOverlays );
 }
@@ -960,11 +1063,13 @@ void GmxcWrite()
 			while ( triangle * 3 < mesh.indices.size() )
 			{
 				gmxmap::Mesh record{};
-				record.material = meshEntry.first;
+				record.material = meshEntry.first & ~DisplacementMesh;
 				record.vertexFirst = (std::uint32_t)vertices.size();
 				record.indexFirst = (std::uint32_t)indices.size();
-				const auto &info = builder.materials[meshEntry.first];
+				const auto &info = builder.materials[record.material];
 				record.flags = gmxmap::MeshLightmapped;
+				if ( meshEntry.first & DisplacementMesh )
+					record.flags |= gmxmap::MeshCollides;
 				record.chartWidth = (std::uint16_t)std::min( mesh.chartWidth, 65535 );
 				record.chartHeight = (std::uint16_t)std::min( mesh.ChartHeight(), 65535 );
 				record.luxelSize = mesh.luxelSize;

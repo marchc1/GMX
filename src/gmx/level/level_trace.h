@@ -7,7 +7,8 @@
 
 // Traces through a GMX map's world, as CM_BoxTrace goes through a BSP's brushes: the box is clipped against each convex
 // piece by its planes and bevels the way CM_ClipBoxToBrush does it, the heightfield's cells are prisms solid down from
-// the ground, and a sea is a box of water. The nearest hit wins. Only what has contents in the mask is seen.
+// the ground, a colliding mesh's triangles are slabs MeshSlab thick behind their fronts, and a sea is a box of water.
+// The nearest hit wins. Only what has contents in the mask is seen.
 // Instances aren't traced here
 
 namespace gmx::level

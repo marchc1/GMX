@@ -138,6 +138,22 @@ namespace gmx::level
 			level->hullBounds.push_back(bounds);
 		}
 
+		level->meshBounds.reserve(level->meshes.size());
+		for (const auto& mesh : level->meshes)
+		{
+			partition::Bounds bounds{{1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
+			for (std::uint32_t v = 0; v < mesh.vertexCount; ++v)
+			{
+				const auto& p = level->vertices[mesh.vertexFirst + v].position;
+				for (std::size_t axis = 0; axis < 3; ++axis)
+				{
+					bounds.min[axis] = std::min(bounds.min[axis], static_cast<double>(p[axis]));
+					bounds.max[axis] = std::max(bounds.max[axis], static_cast<double>(p[axis]));
+				}
+			}
+			level->meshBounds.push_back(bounds);
+		}
+
 		for (std::uint32_t i = 0; i < level->tiles.size(); ++i)
 		{
 			const auto& tile = level->tiles[i];

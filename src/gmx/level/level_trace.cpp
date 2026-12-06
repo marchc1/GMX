@@ -11,6 +11,8 @@ namespace gmx::level
 		/// CM's DIST_EPSILON
 		constexpr double DistEpsilon = 0.03125;
 		constexpr double NeverUpdated = -9999.0;
+		/// How thick a colliding mesh's triangles are behind their fronts
+		constexpr double MeshSlab = 16.0;
 
 		struct Plane
 		{
@@ -139,18 +141,73 @@ namespace gmx::level
 			});
 		}
 
-		/// A heightfield cell's triangle as a prism down to bottom, with the bevels a box needs (vbsp's AddBrushBevels)
+		bool Has(const std::array<Plane, 20>& planes, std::size_t count, const math::Vector3d& normal)
+		{
+			for (std::size_t i = 0; i < count; ++i)
+			{
+				if (math::Dot(planes[i].normal, normal) > 0.9999)
+					return true;
+			}
+			return false;
+		}
+
+		/// The bevels a box needs against a convex of these corners (vbsp's AddBrushBevels): the axial planes it hasn't got,
+		/// then planes along the front's edges that touch it
+		std::size_t AddBevels(const std::array<math::Vector3d, 6>& corners, const std::array<math::Vector3d, 3>& front, std::uint32_t material,
+			std::array<Plane, 20>& out, std::size_t count)
+		{
+			for (std::size_t axis = 0; axis < 3; ++axis)
+			{
+				for (double sign : {-1.0, 1.0})
+				{
+					math::Vector3d normal{};
+					normal[axis] = sign;
+					if (Has(out, count, normal))
+						continue;
+					double farthest = -1e300;
+					for (const auto& corner : corners)
+						farthest = std::max(farthest, math::Dot(normal, corner));
+					out[count++] = {normal, farthest, material};
+				}
+			}
+			for (std::size_t e = 0; e < 3 && count < out.size(); ++e)
+			{
+				auto edge = front[(e + 1) % 3] - front[e];
+				for (std::size_t axis = 0; axis < 3 && count < out.size(); ++axis)
+				{
+					for (double sign : {-1.0, 1.0})
+					{
+						math::Vector3d unit{};
+						unit[axis] = sign;
+						auto normal = math::Cross(edge, unit);
+						double size = math::Length(normal);
+						if (size < 1e-6 * (1.0 + math::Length(edge)))
+							continue;
+						normal = normal / size;
+						if (Has(out, count, normal))
+							continue;
+						double distance = math::Dot(normal, front[e]);
+						bool bevel = true;
+						for (const auto& corner : corners)
+						{
+							if (math::Dot(normal, corner) - distance > 0.1)
+							{
+								bevel = false;
+								break;
+							}
+						}
+						if (bevel && count < out.size())
+							out[count++] = {normal, distance, material};
+					}
+				}
+			}
+			return count;
+		}
+
+		/// A heightfield cell's triangle as a prism down to bottom, with the bevels a box needs
 		std::size_t PrismPlanes(const std::array<math::Vector3d, 3>& top, double bottom, std::uint32_t material, std::array<Plane, 20>& out)
 		{
 			std::size_t count = 0;
-			auto has = [&](const math::Vector3d& normal) {
-				for (std::size_t i = 0; i < count; ++i)
-				{
-					if (math::Dot(out[i].normal, normal) > 0.9999)
-						return true;
-				}
-				return false;
-			};
 			std::array<math::Vector3d, 6> corners{top[0], top[1], top[2], {top[0].x, top[0].y, bottom}, {top[1].x, top[1].y, bottom},
 				{top[2].x, top[2].y, bottom}};
 
@@ -175,57 +232,90 @@ namespace gmx::level
 				side = side / size;
 				if (math::Dot(side, c - a) > 0.0)
 					side = -side;
-				if (!has(side))
+				if (!Has(out, count, side))
 					out[count++] = {side, math::Dot(side, a), material};
 			}
-			// box bevels
-			for (std::size_t axis = 0; axis < 3; ++axis)
+			return AddBevels(corners, top, material, out, count);
+		}
+
+		/// A colliding mesh's triangle as a slab depth thick behind its front (the way facing faces), with the bevels a box needs
+		std::size_t SlabPlanes(const std::array<math::Vector3d, 3>& front, const math::Vector3d& facing, double depth, std::uint32_t material,
+			std::array<Plane, 20>& out)
+		{
+			auto normal = math::Cross(front[1] - front[0], front[2] - front[0]);
+			double length = math::Length(normal);
+			if (!(length > 0.0))
+				return 0;
+			normal = normal / length;
+			if (math::Dot(normal, facing) < 0.0)
+				normal = -normal;
+			auto back = normal * depth;
+			std::array<math::Vector3d, 6> corners{front[0], front[1], front[2], front[0] - back, front[1] - back, front[2] - back};
+			std::size_t count = 0;
+			out[count++] = {normal, math::Dot(normal, front[0]), material};
+			out[count++] = {-normal, -math::Dot(normal, front[0]) + depth, material};
+			for (std::size_t e = 0; e < 3; ++e)
 			{
-				for (double sign : {-1.0, 1.0})
-				{
-					math::Vector3d normal{};
-					normal[axis] = sign;
-					if (has(normal))
-						continue;
-					double farthest = -1e300;
-					for (const auto& corner : corners)
-						farthest = std::max(farthest, math::Dot(normal, corner));
-					out[count++] = {normal, farthest, material};
-				}
+				const auto& a = front[e];
+				const auto& b = front[(e + 1) % 3];
+				const auto& c = front[(e + 2) % 3];
+				auto side = math::Cross(b - a, normal);
+				double size = math::Length(side);
+				if (!(size > 0.0))
+					continue;
+				side = side / size;
+				if (math::Dot(side, c - a) > 0.0)
+					side = -side;
+				if (!Has(out, count, side))
+					out[count++] = {side, math::Dot(side, a), material};
 			}
-			// edge bevels, along the top's sloping edges
-			for (std::size_t e = 0; e < 3 && count < out.size(); ++e)
-			{
-				auto edge = top[(e + 1) % 3] - top[e];
-				for (std::size_t axis = 0; axis < 3 && count < out.size(); ++axis)
+			return AddBevels(corners, front, material, out, count);
+		}
+
+		void TraceMeshes(const Level& level, const Sweep& sweep, std::uint32_t mask, TraceResult& trace)
+		{
+			if (!(mask & gmxmap::ContentsSolid))
+				return;
+			std::array<Plane, 20> planes;
+			level.ForEachTileTouching(sweep.bounds, [&](const gmxmap::Tile& tile) {
+				auto corner = level.Corner(tile);
+				for (std::uint32_t m = 0; m < tile.meshCount && !trace.allSolid; ++m)
 				{
-					for (double sign : {-1.0, 1.0})
+					auto meshIndex = tile.meshFirst + m;
+					const auto& mesh = level.meshes[meshIndex];
+					if (!(mesh.flags & gmxmap::MeshCollides))
+						continue;
+					math::Vector3d slab{MeshSlab, MeshSlab, MeshSlab};
+					const auto& local = level.meshBounds[meshIndex];
+					if (!Overlap({local.min + corner - slab, local.max + corner + slab}, sweep.bounds))
+						continue;
+					auto vertex = [&](std::uint32_t i) -> const gmxmap::Vertex& { return level.vertices[mesh.vertexFirst + level.indices[mesh.indexFirst + i]]; };
+					for (std::uint32_t t = 0; t + 2 < mesh.indexCount && !trace.allSolid; t += 3)
 					{
-						math::Vector3d unit{};
-						unit[axis] = sign;
-						auto normal = math::Cross(edge, unit);
-						double size = math::Length(normal);
-						if (size < 1e-6 * (1.0 + math::Length(edge)))
-							continue;
-						normal = normal / size;
-						if (has(normal))
-							continue;
-						double distance = math::Dot(normal, top[e]);
-						bool bevel = true;
-						for (const auto& corner : corners)
+						std::array<math::Vector3d, 3> front;
+						math::Vector3d facing{};
+						partition::Bounds bounds{{1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
+						for (std::uint32_t k = 0; k < 3; ++k)
 						{
-							if (math::Dot(normal, corner) - distance > 0.1)
+							const auto& v = vertex(t + k);
+							front[k] = corner + math::Vector3d{v.position[0], v.position[1], v.position[2]};
+							float nx = 0, ny = 0, nz = 0;
+							gmxmap::UnpackNormal(v.normal, nx, ny, nz);
+							facing += math::Vector3d{nx, ny, nz};
+							for (std::size_t axis = 0; axis < 3; ++axis)
 							{
-								bevel = false;
-								break;
+								bounds.min[axis] = std::min(bounds.min[axis], front[k][axis] - MeshSlab);
+								bounds.max[axis] = std::max(bounds.max[axis], front[k][axis] + MeshSlab);
 							}
 						}
-						if (bevel && count < out.size())
-							out[count++] = {normal, distance, material};
+						if (!Overlap(bounds, sweep.bounds))
+							continue;
+						auto count = SlabPlanes(front, facing, MeshSlab, mesh.material, planes);
+						if (count)
+							ClipToBrush(sweep, planes.data(), count, gmxmap::ContentsSolid, trace);
 					}
 				}
-			}
-			return count;
+			});
 		}
 
 		/// The cells of a row the sweep's box can touch, from first to last
@@ -361,6 +451,8 @@ namespace gmx::level
 		}
 		TraceResult trace;
 		TracePieces(level, sweep, mask, trace);
+		if (!trace.allSolid)
+			TraceMeshes(level, sweep, mask, trace);
 		if (!trace.allSolid)
 			TraceGround(level, sweep, mask, trace);
 		if (!trace.allSolid)
