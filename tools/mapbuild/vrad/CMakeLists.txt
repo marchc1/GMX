@@ -4,10 +4,11 @@ mb_sdk2013(mb_raytrace)
 target_include_directories(mb_raytrace PRIVATE ${MB}/common)
 
 add_library(vrad_dll SHARED
-	disp_vrad.cpp frame_bsp.cpp frames.cpp gmod_float.cpp imagepacker.cpp trace_world.cpp incremental.cpp leaf_ambient_lighting.cpp lightmap.cpp macro_texture.cpp
+	disp_vrad.cpp frame_bsp.cpp frames.cpp gmod_float.cpp gmx_light.cpp imagepacker.cpp trace_world.cpp incremental.cpp leaf_ambient_lighting.cpp lightmap.cpp macro_texture.cpp
 	radial.cpp samplehash.cpp trace.cpp vismat.cpp vrad.cpp vrad_dispcoll.cpp vraddetailprops.cpp
 	vraddisps.cpp vraddll.cpp vradstaticprops.cpp
 	${MB_COMMON_SOURCES}
+	${MB}/common/gmxmaplib.cpp
 	${MB}/common/map_shared.cpp
 	${MB}/common/physdll.cpp
 	${MB}/common/polylib.cpp

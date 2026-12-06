@@ -10,6 +10,7 @@
 
 #include "vrad.h"
 #include "gmod_float.h"
+#include "gmx_light.h"
 #include "physdll.h"
 #include "lightmap.h"
 #include "tier1/strtools.h"
@@ -2183,6 +2184,7 @@ void VRAD_LoadBSP( char const *pFilename )
 
 	Msg( "Loading %s\n", source );
 	LoadBSPFile (source);
+	GmxLoadMap( source );
 
 	// Add this bsp to our search path so embedded resources can be found
 	{
@@ -2253,10 +2255,17 @@ void VRAD_LoadBSP( char const *pFilename )
 		clusterChildren[ndx] = clusterChildren.InvalidIndex();
 	}
 
-	// Setup ray tracer
-	AddBrushesForRayTrace();
-	StaticDispMgr()->AddPolysForRayTrace();
-	StaticPropMgr()->AddPolysForRayTrace();
+	// Setup ray tracer: a GMX map's stub stays out, its world goes in
+	if ( GmxIsMap() )
+	{
+		GmxAddRayTraceGeometry();
+	}
+	else
+	{
+		AddBrushesForRayTrace();
+		StaticDispMgr()->AddPolysForRayTrace();
+		StaticPropMgr()->AddPolysForRayTrace();
+	}
 
 	// Dump raytracer for glview
 	if ( g_bDumpRtEnv )
@@ -2933,6 +2942,16 @@ int RunVRAD( int argc, char **argv )
 	Msg( g_bHDR ? "Compiling High Dynamic Range (HDR) lighting\n" : "Compiling Standard Dynamic Range (SDR) lighting\n" );
 
 	VRAD_LoadBSP( argv[i] );
+
+	if ( GmxIsMap() )
+	{
+		GmxLightAndWrite();
+		StaticPropMgr()->Shutdown();
+		ReleasePakFileLumps();
+		DeleteCmdLine( argc, argv );
+		CmdLib_Cleanup();
+		return 0;
+	}
 
 	if ( (! onlydetail) && (! g_bOnlyStaticProps ) )
 	{
