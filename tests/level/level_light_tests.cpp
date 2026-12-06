@@ -38,6 +38,54 @@ namespace
 		return level;
 	}
 
+	/// The test level with a closed room from 0 to 512 on x and y and 0 to 200 high: four walls and a roof, 16 thick. The
+	/// wall at x 0 faces into the room and has a chart, 16 units a luxel
+	std::shared_ptr<gmx::level::Level> ClosedRoomLevel()
+	{
+		auto level = gmx::level::test::MakeLevel();
+		if (!level)
+			return nullptr;
+		auto quad = [&](std::array<gmx::math::Vector3f, 4> corners, gmx::math::Vector3f normal, bool charted) {
+			auto first = static_cast<std::uint32_t>(level->vertices.size());
+			auto packed = gmxmap::PackNormal(normal.x, normal.y, normal.z);
+			for (const auto& c : corners)
+				level->vertices.push_back({{c.x, c.y, c.z}, packed, {c.y, c.z}, {c.y / 16.0f + 0.5f, c.z / 16.0f + 0.5f}, 0xffffffffu, 0u});
+			auto indexFirst = static_cast<std::uint32_t>(level->indices.size());
+			for (std::uint32_t i : {0u, 1u, 2u, 0u, 2u, 3u})
+				level->indices.push_back(i);
+			gmxmap::Mesh mesh{};
+			mesh.vertexFirst = first;
+			mesh.vertexCount = 4;
+			mesh.indexFirst = indexFirst;
+			mesh.indexCount = 6;
+			mesh.flags = gmxmap::MeshLightmapped;
+			if (charted)
+			{
+				mesh.chartWidth = 33;
+				mesh.chartHeight = 14;
+				mesh.luxelSize = 16.0f;
+			}
+			level->meshes.push_back(mesh);
+		};
+		quad({{{0, 0, 0}, {0, 512, 0}, {0, 512, 200}, {0, 0, 200}}}, {1, 0, 0}, true);
+		quad({{{512, 0, 0}, {512, 512, 0}, {512, 512, 200}, {512, 0, 200}}}, {-1, 0, 0}, false);
+		quad({{{0, 0, 0}, {512, 0, 0}, {512, 0, 200}, {0, 0, 200}}}, {0, 1, 0}, false);
+		quad({{{0, 512, 0}, {512, 512, 0}, {512, 512, 200}, {0, 512, 200}}}, {0, -1, 0}, false);
+		quad({{{0, 0, 200}, {512, 0, 200}, {512, 512, 200}, {0, 512, 200}}}, {0, 0, -1}, false);
+		// the walls and roof are 16 thick, as brushes are
+		quad({{{-16, -16, 0}, {-16, 528, 0}, {-16, 528, 216}, {-16, -16, 216}}}, {-1, 0, 0}, false);
+		quad({{{528, -16, 0}, {528, 528, 0}, {528, 528, 216}, {528, -16, 216}}}, {1, 0, 0}, false);
+		quad({{{-16, -16, 0}, {528, -16, 0}, {528, -16, 216}, {-16, -16, 216}}}, {0, -1, 0}, false);
+		quad({{{-16, 528, 0}, {528, 528, 0}, {528, 528, 216}, {-16, 528, 216}}}, {0, 1, 0}, false);
+		quad({{{-16, -16, 216}, {528, -16, 216}, {528, 528, 216}, {-16, 528, 216}}}, {0, 0, 1}, false);
+		auto& tile = level->tiles[0];
+		tile.meshCount = static_cast<std::uint32_t>(level->meshes.size());
+		tile.boundsMin[0] = tile.boundsMin[1] = -16.0f;
+		tile.boundsMax[0] = tile.boundsMax[1] = 528.0f;
+		tile.boundsMax[2] = 216.0f;
+		return level;
+	}
+
 	gmx::world::SkyLight Overhead()
 	{
 		gmx::world::SkyLight sky;
@@ -93,6 +141,30 @@ TEST(LevelLight, TheRoofItselfIsInTheSun)
 	ASSERT_EQ(chart.height, 33);
 	EXPECT_NEAR(chart.texels[16 * 33 + 16].x, 1.1f, 1e-3f);
 	EXPECT_NEAR(chart.texels[0].x, 1.1f, 1e-3f);
+}
+
+TEST(LevelLight, NoLightGetsIntoAClosedRoom)
+{
+	auto level = ClosedRoomLevel();
+	ASSERT_TRUE(level);
+	// a sun 56 degrees up, shining toward the wall under test
+	auto sky = Overhead();
+	sky.direction = gmx::math::Normalized(gmx::math::Vector3d{-0.559, 0.0, -0.829});
+	auto light = gmx::level::LightLevel(*level, sky, {}, nullptr, 2);
+	const auto& chart = light.meshes[0];
+	ASSERT_EQ(chart.width, 33);
+	ASSERT_EQ(chart.height, 14);
+	float brightest = 0.0f;
+	int at = 0;
+	for (int i = 0; i < static_cast<int>(chart.texels.size()); ++i)
+	{
+		if (chart.texels[i].x > brightest)
+		{
+			brightest = chart.texels[i].x;
+			at = i;
+		}
+	}
+	EXPECT_LT(brightest, 0.005f) << "luxel " << at % chart.width << ", " << at / chart.width;
 }
 
 TEST(LevelLight, ModelsInTheOpenGetTheOpenGroundsCube)

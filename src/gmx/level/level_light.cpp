@@ -26,6 +26,8 @@ namespace gmx::level
 		constexpr int SkyDirectionCount = 24;
 		/// World units between the sky's depth map texels
 		constexpr double SkyTexel = 128.0;
+		/// Around a tile's meshes they're twice its finest luxel, at least this and at most SkyTexel
+		constexpr double MeshSkyTexel = 32.0;
 		/// How far around a surface things can hide the sky from it
 		constexpr double SkyReach = 16384.0;
 		/// The sky is looked for from every this many ground texels. The texels between take it from those around
@@ -173,6 +175,17 @@ namespace gmx::level
 					}
 				}
 				return static_cast<double>(lit) / total;
+			}
+
+			/// How much of the light a surface's point sees. The point is moved off the surface along its normal, far enough
+			/// that the surface's own depth in every texel compared stays behind it
+			double SurfaceVisible(const math::Vector3d& point, const math::Vector3d& normal, int soften = Soften) const
+			{
+				double facing = -math::Dot(normal, basis_.along);
+				double sine = std::sqrt(std::max(0.0, 1.0 - facing * facing));
+				// the farthest texel centre compared, across the light
+				double across = (soften + 0.5) * std::numbers::sqrt2 * texel_;
+				return Visible(point + normal * (across * sine), 1.0, soften);
 			}
 
 			double Texel() const { return texel_; }
@@ -417,16 +430,10 @@ namespace gmx::level
 			return map;
 		}
 
-		/// How far a surface's point is moved toward the sun before comparing, so it doesn't shade itself
-		double Bias(const SunBasis& basis, const math::Vector3d& normal, double texel)
-		{
-			double facing = std::max(-math::Dot(normal, basis.along), 0.05);
-			double tangent = std::min(std::sqrt(std::max(0.0, 1.0 - facing * facing)) / facing, 10.0);
-			return texel * (1.5 + 2.0 * tangent) + 1.0;
-		}
-
-		/// A depth map toward each of the sky's directions around a lit area, with what's within SkyReach of it
-		std::vector<DepthMap> SkyMapsAround(const Level& level, const Casters& casters, const CasterShapeFn& shapes, const partition::Bounds& lit)
+		/// A depth map toward each of the sky's directions around a lit area, with what's within SkyReach of it, at texel units
+		/// (coarser if the area is too large)
+		std::vector<DepthMap> SkyMapsAround(const Level& level, const Casters& casters, const CasterShapeFn& shapes, const partition::Bounds& lit,
+			double texel = SkyTexel)
 		{
 			partition::Bounds reach{{lit.min.x - SkyReach, lit.min.y - SkyReach, lit.min.z}, {lit.max.x + SkyReach, lit.max.y + SkyReach, lit.max.z}};
 			auto near = casters.Near(reach);
@@ -436,12 +443,12 @@ namespace gmx::level
 			{
 				auto basis = BasisOf(-direction);
 				auto area = Footprint::Of(basis, lit);
-				double texel = std::max(SkyTexel, std::max(area.u1 - area.u0, area.v1 - area.v0) / (MaxDepthTexels - 4));
-				area.u0 -= 2.0 * texel;
-				area.v0 -= 2.0 * texel;
-				area.u1 += 2.0 * texel;
-				area.v1 += 2.0 * texel;
-				auto& map = maps.emplace_back(basis, area, texel);
+				double spacing = std::max(texel, std::max(area.u1 - area.u0, area.v1 - area.v0) / (MaxDepthTexels - 4));
+				area.u0 -= 2.0 * spacing;
+				area.v0 -= 2.0 * spacing;
+				area.u1 += 2.0 * spacing;
+				area.v1 += 2.0 * spacing;
+				auto& map = maps.emplace_back(basis, area, spacing);
 				for (const auto* caster : near)
 				{
 					auto footprint = Footprint::Of(basis, caster->bounds);
@@ -462,10 +469,8 @@ namespace gmx::level
 				double weight = math::Dot(normal, directions[k]);
 				if (weight <= 0.0)
 					continue;
-				// a single texel: the surface's depth there is off by at most its slope over half a diagonal
-				double tangent = std::min(std::sqrt(std::max(0.0, 1.0 - weight * weight)) / weight, 8.0);
 				facing += weight;
-				seen += weight * maps[k].Visible(point, maps[k].Texel() * 0.75 * tangent + 2.0, 0);
+				seen += weight * maps[k].SurfaceVisible(point, normal, 0);
 			}
 			return facing > 0.0 ? seen / facing : 0.0;
 		}
@@ -728,7 +733,7 @@ namespace gmx::level
 				{
 					math::Vector3d normal;
 					auto point = pointAt(i, j, normal);
-					double visible = map ? map->Visible(point, Bias(basis, normal, map->Texel())) : (submerged ? 1.0 : 0.0);
+					double visible = map ? map->SurfaceVisible(point, normal) : (submerged ? 1.0 : 0.0);
 					texture.texels[static_cast<std::size_t>(j) * n + i] =
 						(math::Vector3d(SurfaceLight(sky, normal, visible, skyBetween(i, j))) + LampLight(lamps, point, normal)).ToFloat();
 				}
@@ -776,7 +781,7 @@ namespace gmx::level
 			}
 		}
 
-		LightTexture LightChart(const Level& level, const SunBasis& basis, const world::SkyLight& sky, const DepthMap* map,
+		LightTexture LightChart(const Level& level, const world::SkyLight& sky, const DepthMap* map,
 			const std::vector<DepthMap>& skyMaps, const std::vector<const LitLamp*>& lamps, const gmxmap::Mesh& mesh,
 			const math::Vector3d& corner)
 		{
@@ -795,6 +800,10 @@ namespace gmx::level
 				double area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
 				if (std::abs(area) < 1e-9)
 					continue;
+				// in luxels, from each corner to the side across from it
+				auto side = [](double ax, double ay, double bx, double by) { return std::sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay)); };
+				std::array<double, 3> heights{std::abs(area) / std::max(side(x1, y1, x2, y2), 1e-9), std::abs(area) / std::max(side(x2, y2, x0, y0), 1e-9),
+					std::abs(area) / std::max(side(x0, y0, x1, y1), 1e-9)};
 				auto position = [&](int k) { return corner + math::Vector3d{v[k]->position[0], v[k]->position[1], v[k]->position[2]}; };
 				std::array<math::Vector3d, 3> p{position(0), position(1), position(2)};
 				int minX = std::max(0, static_cast<int>(std::floor(std::min({x0, x1, x2}) - 0.5)));
@@ -821,8 +830,26 @@ namespace gmx::level
 						w1 = std::max(w1, 0.0);
 						w2 = std::max(w2, 0.0);
 						double sum = w0 + w1 + w2;
-						auto point = (p[0] * w0 + p[1] * w1 + p[2] * w2) / sum;
-						double visible = map ? map->Visible(point, Bias(basis, normal, map->Texel())) : 0.0;
+						w0 /= sum;
+						w1 /= sum;
+						w2 /= sum;
+						// a luxel on the face's edge is lit from half a luxel inside it, or the soft edge of a shadow takes in
+						// what's past the edge: past a wall's thickness at a room's corner
+						double fromEdge = 1e300, middle = 1e300;
+						for (auto [w, height] : {std::pair{w0, heights[0]}, {w1, heights[1]}, {w2, heights[2]}})
+						{
+							fromEdge = std::min(fromEdge, w * height);
+							middle = std::min(middle, height / 3.0);
+						}
+						if (fromEdge < 0.5 && middle > fromEdge)
+						{
+							double k = std::min((0.5 - fromEdge) / (middle - fromEdge), 1.0);
+							w0 += (1.0 / 3.0 - w0) * k;
+							w1 += (1.0 / 3.0 - w1) * k;
+							w2 += (1.0 / 3.0 - w2) * k;
+						}
+						auto point = p[0] * w0 + p[1] * w1 + p[2] * w2;
+						double visible = map ? map->SurfaceVisible(point, normal) : 0.0;
 						double skyVisible = skyMaps.empty() ? 1.0 : SkyVisible(skyMaps, point, normal);
 						texture.texels[at] = (math::Vector3d(SurfaceLight(sky, normal, visible, skyVisible)) + LampLight(lamps, point, normal)).ToFloat();
 						covered[at] = true;
@@ -932,13 +959,13 @@ namespace gmx::level
 				std::optional<DepthMap> map;
 				if (sunLit)
 					map.emplace(MapAround(level, casters, basis, shapes, level.BoundsOf(tile), std::min(finest, GroundTexel)));
-				auto skyMaps = SkyMapsAround(level, casters, shapes, level.BoundsOf(tile));
+				auto skyMaps = SkyMapsAround(level, casters, shapes, level.BoundsOf(tile), std::clamp(2.0 * finest, MeshSkyTexel, SkyTexel));
 				auto tileLamps = LampsInto(lamps, level.BoundsOf(tile));
 				for (std::uint32_t m = 0; m < tile.meshCount; ++m)
 				{
 					const auto& mesh = level.meshes[tile.meshFirst + m];
 					if (mesh.chartWidth && mesh.chartHeight)
-						light.meshes[tile.meshFirst + m] = LightChart(level, basis, sky, map ? &*map : nullptr, skyMaps, tileLamps, mesh, corner);
+						light.meshes[tile.meshFirst + m] = LightChart(level, sky, map ? &*map : nullptr, skyMaps, tileLamps, mesh, corner);
 				}
 			}
 		};
