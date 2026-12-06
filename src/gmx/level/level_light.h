@@ -2,10 +2,13 @@
 
 #include "gmx/level/level.h"
 #include "gmx/math/vector.h"
+#include "gmx/world/model_lighting.h"
 #include "gmx/world/sky_light.h"
 
+#include <array>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <vector>
 
 // A GMX map's light, worked out when it loads, by rasterizing and never by tracing rays: what the sun can see is a depth
@@ -46,6 +49,19 @@ namespace gmx::level
 	using CasterShapeFn = std::function<const std::vector<math::Vector3f>*(std::uint32_t model)>;
 
 	LevelLight LightLevel(const Level& level, const world::SkyLight& sky, const CasterShapeFn& shapes, int threads);
+
+	/// What the lit ground reflects into a model's cube from below, near enough for any ground
+	inline constexpr double GroundReflectivity = 0.25;
+
+	/// A model's ambient cube from the share of the sky it sees toward +x, -x, +y, -y and up, and how much of the sun.
+	/// The ground's reflection below takes the sky above and the sun
+	world::LightCube AmbientCubeOf(const world::SkyLight& sky, const std::array<double, 5>& skyVisible, double sunVisible);
+
+	/// The ambient light around each point as a model takes it: each face of the cube gets the sky that way the point
+	/// sees, and the one below the ground's reflection, darker where the point is out of the sun. As the open ground's
+	/// cube (world::OpenGroundAmbient) where nothing's near
+	std::vector<world::LightCube> AmbientCubes(const Level& level, const world::SkyLight& sky, const CasterShapeFn& shapes,
+		std::span<const math::Vector3d> points, int threads);
 
 	/// The light of a surface that sees the sun and the sky as much as visible, as a texel holds it. Sky visibility is the
 	/// share of the sky the surface faces that it sees

@@ -95,6 +95,22 @@ TEST(LevelLight, TheRoofItselfIsInTheSun)
 	EXPECT_NEAR(chart.texels[0].x, 1.1f, 1e-3f);
 }
 
+TEST(LevelLight, ModelsInTheOpenGetTheOpenGroundsCube)
+{
+	auto level = RoofedLevel();
+	ASSERT_TRUE(level);
+	auto sky = Overhead();
+	std::vector<gmx::math::Vector3d> points{{-6000.0, -6000.0, -50.0}, {256.0, 256.0, 50.0}};
+	auto cubes = gmx::level::AmbientCubes(*level, sky, nullptr, points, 2);
+	ASSERT_EQ(cubes.size(), 2u);
+	auto open = gmx::world::OpenGroundAmbient(sky, gmx::level::GroundReflectivity);
+	for (std::size_t face = 0; face < 6; ++face)
+		EXPECT_NEAR(cubes[0].faces[face].x, open[face].x, 1e-3) << "face " << face;
+	// under the roof: less sky from above, and the shaded ground under it reflects less
+	EXPECT_LT(cubes[1].faces[4].x, open[4].x * 0.9);
+	EXPECT_LT(cubes[1].faces[5].x, open[5].x * 0.5);
+}
+
 TEST(LevelLight, SurfacesSeeTheSkyByWhichWayTheyFace)
 {
 	auto sky = Overhead();

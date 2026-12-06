@@ -724,4 +724,78 @@ namespace gmx::level
 			worker.join();
 		return light;
 	}
+
+	world::LightCube AmbientCubeOf(const world::SkyLight& sky, const std::array<double, 5>& skyVisible, double sunVisible)
+	{
+		auto above = sky.ambient * (1.0 / 255.0);
+		double sunFacingUp = std::max(0.0, -math::Normalized(sky.direction).z);
+		auto below = (sky.sun * (sunFacingUp * sunVisible) + sky.ambient * skyVisible[4]) * (GroundReflectivity / 255.0);
+		world::LightCube cube;
+		for (std::size_t side = 0; side < 4; ++side)
+			cube.faces[side] = ((above * skyVisible[side] + below) * 0.5).ToFloat();
+		cube.faces[4] = (above * skyVisible[4]).ToFloat();
+		cube.faces[5] = below.ToFloat();
+		return cube;
+	}
+
+	std::vector<world::LightCube> AmbientCubes(const Level& level, const world::SkyLight& sky, const CasterShapeFn& shapes,
+		std::span<const math::Vector3d> points, int threads)
+	{
+		std::vector<world::LightCube> cubes(points.size());
+		if (points.empty())
+			return cubes;
+		auto basis = BasisOf(sky.direction);
+		bool sunLit = math::LengthSqr(sky.sun) > 0.0;
+		Casters casters(level, basis);
+
+		// the points by tile across x and y, each tile's lit together
+		std::unordered_map<std::uint64_t, std::vector<std::size_t>> byTile;
+		for (std::size_t i = 0; i < points.size(); ++i)
+		{
+			auto x = static_cast<std::uint32_t>(level.TileIndexOf(points[i].x));
+			auto y = static_cast<std::uint32_t>(level.TileIndexOf(points[i].y));
+			byTile[(static_cast<std::uint64_t>(x) << 32) | y].push_back(i);
+		}
+		std::vector<const std::vector<std::size_t>*> work;
+		for (const auto& [key, indices] : byTile)
+			work.push_back(&indices);
+
+		const std::array<math::Vector3d, 5> faces{math::Vector3d{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}};
+		std::atomic<std::size_t> next = 0;
+		auto run = [&] {
+			for (std::size_t w; (w = next++) < work.size();)
+			{
+				const auto& indices = *work[w];
+				partition::Bounds lit{{1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
+				for (auto i : indices)
+				{
+					for (std::size_t axis = 0; axis < 3; ++axis)
+					{
+						lit.min[axis] = std::min(lit.min[axis], points[i][axis] - 16.0);
+						lit.max[axis] = std::max(lit.max[axis], points[i][axis] + 16.0);
+					}
+				}
+				auto skyMaps = SkyMapsAround(level, casters, shapes, lit);
+				std::optional<DepthMap> sunMap;
+				if (sunLit)
+					sunMap.emplace(MapAround(level, casters, basis, shapes, lit, GroundTexel * 0.5));
+				for (auto i : indices)
+				{
+					const auto& point = points[i];
+					double sunVisible = sunMap ? sunMap->Visible(point, sunMap->Texel() * 1.5 + 1.0) : 0.0;
+					std::array<double, 5> skyVisible{};
+					for (std::size_t f = 0; f < faces.size(); ++f)
+						skyVisible[f] = SkyVisible(skyMaps, point, faces[f]);
+					cubes[i] = AmbientCubeOf(sky, skyVisible, sunVisible);
+				}
+			}
+		};
+		std::vector<std::thread> workers;
+		for (int t = 1; t < std::max(threads, 1); ++t)
+			workers.emplace_back(run);
+		run();
+		for (auto& worker : workers)
+			worker.join();
+		return cubes;
+	}
 }

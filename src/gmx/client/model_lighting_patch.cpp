@@ -1,10 +1,14 @@
 #include "gmx/client/model_lighting_patch.h"
 
 #include "gmx/client/bsp_insert_renderer.h"
+#include "gmx/client/level_renderer.h"
 #include "gmx/engine/chunk_streaming.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/engine/bsp_insert_collision.h"
+#include "gmx/engine/trace_patch.h"
 #include "gmx/hooking/detour.h"
+#include "gmx/level/level_light.h"
+#include "gmx/level/level_trace.h"
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
 #include "gmx/partition/spatial_grid.h"
@@ -13,8 +17,11 @@
 #include "gmx/world/sky_light.h"
 #include "gmx/world/world.h"
 
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
+#include <numbers>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -92,6 +99,10 @@ namespace gmx::client
 			std::vector<Placement> placements;
 			/// On the world's own ground
 			std::optional<world::LightCube> open;
+			/// A GMX map, its sun and sky, and its sun as the engine's light
+			std::shared_ptr<const level::Level> level;
+			world::SkyLight levelSky;
+			EngineLight levelSun{};
 		};
 
 		/// What grass reflects, near enough for any ground
@@ -103,6 +114,7 @@ namespace gmx::client
 		struct State
 		{
 			std::optional<Detour> detour;
+			std::optional<Detour> addWorldLightDetour;
 			ComputeStaticFn original = nullptr;
 			AddWorldLightFn addWorldLight = nullptr;
 			InitCacheFn initCache = nullptr;
@@ -116,6 +128,8 @@ namespace gmx::client
 			std::uint64_t keyVersion = 0;
 			std::optional<math::Vector3d> frame;
 			std::optional<world::SkyLight> sky;
+			std::shared_ptr<const level::Level> keyLevel;
+			std::optional<world::SkyLight> levelSky;
 			std::deque<std::pair<std::shared_ptr<const Snapshot>, int>> retired;
 			/// The engine's own sun and sky lights as the map had them, while gmx.sky's are written over them, and that map
 			std::vector<std::pair<EngineLight*, EngineLight>> replaced;
@@ -205,11 +219,103 @@ namespace gmx::client
 			};
 		}
 
+		/// Sets the cache entry's static lighting state to just the cube, light styles off, and gives the state
+		std::byte* SetAmbient(std::byte* cache, const world::LightCube& cube, bool staticProp)
+		{
+			auto* lightingState = cache + CacheStaticState;
+			static_assert(sizeof(cube.faces) == StateLightCount);
+			std::memcpy(lightingState, cube.faces.data(), sizeof(cube.faces));
+			std::int32_t none = 0;
+			std::memcpy(lightingState + StateLightCount, &none, sizeof(none));
+			cache[CacheHasSkylight] = std::byte{0};
+			if (!staticProp)
+			{
+				std::uint32_t flags;
+				std::memcpy(&flags, cache + CacheLightingFlags, sizeof(flags));
+				flags &= ~LightStyleFlags;
+				std::memcpy(cache + CacheLightingFlags, &flags, sizeof(flags));
+				std::memset(cache + CacheLightStyles, 0, LightStyleBytes);
+			}
+			return lightingState;
+		}
+
+		/// MASK_OPAQUE
+		constexpr std::uint32_t MaskOpaque = 0x4081;
+		/// How far a model on a GMX map looks for what hides the sky or the sun from it
+		constexpr double SkyTraceLength = 16384.0;
+		constexpr int SkyTraceCount = 12;
+
+		/// Spread evenly over the sky, toward it: a golden angle apart around, even steps of height
+		const std::array<math::Vector3d, SkyTraceCount>& SkyTraces()
+		{
+			static const auto directions = [] {
+				std::array<math::Vector3d, SkyTraceCount> out;
+				const double golden = std::numbers::pi * (3.0 - std::sqrt(5.0));
+				for (int k = 0; k < SkyTraceCount; ++k)
+				{
+					double z = 1.0 - (k + 0.5) / SkyTraceCount;
+					double r = std::sqrt(1.0 - z * z);
+					out[static_cast<std::size_t>(k)] = {r * std::cos(golden * k), r * std::sin(golden * k), z};
+				}
+				return out;
+			}();
+			return directions;
+		}
+
+		/// A model on a GMX map: the sky it sees each way from a trace toward each of SkyTraces, the ground's reflection
+		/// darker out of the sun, and the map's sun through the engine, which looks for the sky past the model
+		const std::byte* LightOnLevel(State& state, const Snapshot& snapshot, std::byte* cache, const float* origin, const std::byte* vis,
+			bool staticProp)
+		{
+			const auto& level = *snapshot.level;
+			auto at = math::Vector3d{origin[0], origin[1], origin[2]} + snapshot.frame;
+			const std::array<math::Vector3d, 5> faces{math::Vector3d{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}};
+			std::array<double, 5> facing{}, seen{};
+			for (const auto& direction : SkyTraces())
+			{
+				bool open = level::Trace(level, at, direction * SkyTraceLength, {}, MaskOpaque).fraction >= 1.0;
+				for (std::size_t f = 0; f < faces.size(); ++f)
+				{
+					double weight = math::Dot(faces[f], direction);
+					if (weight <= 0.0)
+						continue;
+					facing[f] += weight;
+					seen[f] += open ? weight : 0.0;
+				}
+			}
+			std::array<double, 5> skyVisible{};
+			for (std::size_t f = 0; f < faces.size(); ++f)
+				skyVisible[f] = facing[f] > 0.0 ? seen[f] / facing[f] : 0.0;
+			auto toSun = -math::Normalized(snapshot.levelSky.direction);
+			double sunVisible = level::Trace(level, at, toSun * SkyTraceLength, {}, MaskOpaque).fraction >= 1.0 ? 1.0 : 0.0;
+			auto* lightingState = SetAmbient(cache, level::AmbientCubeOf(snapshot.levelSky, skyVisible, sunVisible), staticProp);
+			// the engine's own original, past AddWorldLightHook
+			engine::SkyOnMiss sky;
+			state.addWorldLight(const_cast<EngineLight*>(&snapshot.levelSun), nullptr, lightingState, cache, origin, vis, false, true, false);
+			return vis;
+		}
+
+		/// On a GMX map the sun's test for the sky past a model finds it where nothing's in the way, in the static lighting
+		/// and the dynamic lighting the engine works out again each frame for a moving model
+		const std::byte* AddWorldLightHook(void* light, void* zBuffer, std::byte* lightingState, std::byte* info, const float* origin,
+			const std::byte* vis, bool dynamic, bool ignoreVis, bool ignoreVisTest)
+		{
+			auto& state = Current();
+			if (static_cast<const EngineLight*>(light)->type == world::EmitSkylight && level::CurrentLevel())
+			{
+				engine::SkyOnMiss sky;
+				return state.addWorldLight(light, zBuffer, lightingState, info, origin, vis, dynamic, ignoreVis, ignoreVisTest);
+			}
+			return state.addWorldLight(light, zBuffer, lightingState, info, origin, vis, dynamic, ignoreVis, ignoreVisTest);
+		}
+
 		const std::byte* ComputeStaticHook(std::byte* cache, const float* origin, int leaf, bool staticProp)
 		{
 			auto& state = Current();
 			const auto* vis = state.original(cache, origin, leaf, staticProp);
 			auto snapshot = state.snapshot.load();
+			if (snapshot && snapshot->level)
+				return LightOnLevel(state, *snapshot, cache, origin, vis, staticProp);
 			if (!snapshot || (snapshot->placements.empty() && !snapshot->open))
 				return vis;
 			auto at = math::Vector3d{origin[0], origin[1], origin[2]} + snapshot->frame;
@@ -238,20 +344,7 @@ namespace gmx::client
 			}
 			else
 				turned = *snapshot->open;
-			auto* lightingState = cache + CacheStaticState;
-			static_assert(sizeof(turned.faces) == StateLightCount);
-			std::memcpy(lightingState, turned.faces.data(), sizeof(turned.faces));
-			std::int32_t none = 0;
-			std::memcpy(lightingState + StateLightCount, &none, sizeof(none));
-			cache[CacheHasSkylight] = std::byte{0};
-			if (!staticProp)
-			{
-				std::uint32_t flags;
-				std::memcpy(&flags, cache + CacheLightingFlags, sizeof(flags));
-				flags &= ~LightStyleFlags;
-				std::memcpy(cache + CacheLightingFlags, &flags, sizeof(flags));
-				std::memset(cache + CacheLightStyles, 0, LightStyleBytes);
-			}
+			auto* lightingState = SetAmbient(cache, turned, staticProp);
 
 			// the BSP-insert's own lights, but its sun: the world's is used
 			int cluster = placement ? placement->lighting->ClusterOf(bspInsertLeaf) : -1;
@@ -300,7 +393,13 @@ namespace gmx::client
 		if (!worldBrush)
 			return std::unexpected("host_state.worldbrush: " + worldBrush.error());
 
-		state.addWorldLight = reinterpret_cast<AddWorldLightFn>(code + *addWorldLight);
+		auto addWorldLightDetour = Detour::Create(reinterpret_cast<void*>(code + *addWorldLight), reinterpret_cast<void*>(&AddWorldLightHook));
+		if (!addWorldLightDetour)
+			return std::unexpected(addWorldLightDetour.error());
+		state.addWorldLight = addWorldLightDetour->Original<AddWorldLightFn>();
+		if (auto enabled = addWorldLightDetour->Enable(); !enabled)
+			return enabled;
+		state.addWorldLightDetour = std::move(*addWorldLightDetour);
 		state.initCache = reinterpret_cast<InitCacheFn>(code + *initCache - InitCacheStart);
 		state.worldBrush = RelativeTarget(code + *worldBrush + 3);
 		auto detour = Detour::Create(reinterpret_cast<void*>(code + *computeStatic), reinterpret_cast<void*>(&ComputeStaticHook));
@@ -330,8 +429,12 @@ namespace gmx::client
 			return a.has_value() == b.has_value() && (!a || (a->sun == b->sun && a->ambient == b->ambient && a->direction == b->direction));
 		};
 		auto version = BspInsertLightingVersion();
+		auto level = level::CurrentLevel();
+		auto levelSky = level ? LevelSky() : std::nullopt;
+		bool sameLevel = level == state.keyLevel && sameSky(levelSky, state.levelSky);
 		// nothing that goes into the key changed
-		if (state.keyChunks && chunks == state.keyChunks && version == state.keyVersion && state.frame == frame && sameSky(sky, state.sky))
+		if (state.keyChunks && chunks == state.keyChunks && version == state.keyVersion && state.frame == frame && sameSky(sky, state.sky) &&
+			sameLevel)
 			return;
 		state.keyChunks = chunks;
 		state.keyVersion = version;
@@ -351,7 +454,7 @@ namespace gmx::client
 				bspInserts.emplace_back(bspInsert, std::move(lighting));
 			}
 		}
-		if (key == state.key && state.frame == frame && sameSky(sky, state.sky))
+		if (key == state.key && state.frame == frame && sameSky(sky, state.sky) && sameLevel)
 			return;
 		if (!sameSky(sky, state.sky))
 			SetEngineSky(state, sky, SkyOverridden());
@@ -366,6 +469,22 @@ namespace gmx::client
 				cube.faces[i] = {static_cast<float>(faces[i].x), static_cast<float>(faces[i].y), static_cast<float>(faces[i].z)};
 			snapshot->open = cube;
 		}
+		if (level && levelSky)
+		{
+			snapshot->level = level;
+			snapshot->levelSky = *levelSky;
+			auto& sun = snapshot->levelSun;
+			sun.type = world::EmitSkylight;
+			sun.cluster = -1;
+			// the lights hold a luxel's linear value, the sky 255 times that
+			sun.intensity[0] = static_cast<float>(levelSky->sun.x / 255.0);
+			sun.intensity[1] = static_cast<float>(levelSky->sun.y / 255.0);
+			sun.intensity[2] = static_cast<float>(levelSky->sun.z / 255.0);
+			auto direction = math::Normalized(levelSky->direction);
+			sun.normal[0] = static_cast<float>(direction.x);
+			sun.normal[1] = static_cast<float>(direction.y);
+			sun.normal[2] = static_cast<float>(direction.z);
+		}
 		for (auto& [bspInsert, lighting] : bspInserts)
 		{
 			Placement placement{bspInsert->Bounds(), bspInsert->Origin(), bspInsert->QuarterTurns(), lighting, {}};
@@ -379,6 +498,8 @@ namespace gmx::client
 		state.key = std::move(key);
 		state.frame = frame;
 		state.sky = sky;
+		state.keyLevel = level;
+		state.levelSky = levelSky;
 		// its entries are keyed by frame-relative position, and hold the old lights
 		state.initCache();
 	}

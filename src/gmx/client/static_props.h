@@ -53,6 +53,9 @@ namespace gmx::client
 	/// Where each prop's light is worked out, the middle of its bounds, in the order Relit takes them
 	std::vector<math::Vector3d> LightingPoints(const StaticProps& props);
 
+	/// Each prop's highest point, in the same order
+	std::vector<double> PropTops(const StaticProps& props);
+
 	/// The same props in another light, a state for each of LightingPoints
 	std::shared_ptr<const StaticProps> Relit(const StaticProps& props, std::span<const world::ModelLightState> states);
 

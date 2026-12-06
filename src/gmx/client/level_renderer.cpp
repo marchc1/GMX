@@ -282,6 +282,8 @@ namespace gmx::client
 			std::shared_ptr<const level::Level> level;
 			std::unique_ptr<Graphics> graphics;
 			int uploads = 0;
+			/// The level's, as it was lit
+			std::optional<world::SkyLight> sky;
 		};
 
 		State& Current()
@@ -991,6 +993,7 @@ namespace gmx::client
 			int hdrType = HdrType(state);
 			auto entities = world::ParseKeyValueBlocks(level.entities);
 			auto sky = world::SkyLightOf(entities, hdrType != 0).value_or(world::SkyLight{});
+			state.sky = sky;
 			auto graphics = std::make_unique<Graphics>();
 
 			// the light, worked out on every core
@@ -1115,7 +1118,7 @@ namespace gmx::client
 			// the instances, a set of static props per tile at its corner
 			auto sun = SunOf(sky);
 			world::LightCube cube;
-			auto ambient = world::OpenGroundAmbient(sky, 0.25);
+			auto ambient = world::OpenGroundAmbient(sky, level::GroundReflectivity);
 			for (std::size_t face = 0; face < 6; ++face)
 				cube.faces[face] = ambient[face].ToFloat();
 			auto lighting = world::ModelLighting::OpenSky(cube);
@@ -1149,6 +1152,34 @@ namespace gmx::client
 					graphics->propBounds.push_back(level.BoundsOf(tile));
 				}
 			}
+
+			// each prop's ambient from just over its top, where its own shape doesn't hide the sky
+			std::vector<math::Vector3d> probes;
+			for (const auto& placement : graphics->props)
+			{
+				auto points = LightingPoints(*placement.props);
+				auto tops = PropTops(*placement.props);
+				for (std::size_t i = 0; i < points.size() && i < tops.size(); ++i)
+					probes.push_back(placement.origin + math::Vector3d{points[i].x, points[i].y, tops[i] + 8.0});
+			}
+			auto probesStarted = std::chrono::steady_clock::now();
+			auto cubes = level::AmbientCubes(level, sky, [&](std::uint32_t model) -> const std::vector<math::Vector3f>* {
+				return shapes[model] && !shapes[model]->empty() ? &*shapes[model] : nullptr;
+			}, probes, threads);
+			std::size_t nextCube = 0;
+			for (auto& placement : graphics->props)
+			{
+				auto points = LightingPoints(*placement.props);
+				std::vector<world::ModelLightState> states;
+				for (const auto& point : points)
+				{
+					auto open = world::ModelLighting::OpenSky(nextCube < cubes.size() ? cubes[nextCube++] : cube);
+					states.push_back(world::LightModel(open, point, sun, [](int, const math::Vector3d&) { return true; }));
+				}
+				placement.props = Relit(*placement.props, states);
+			}
+			Log::Info("map {}: {} props' ambient light in {:.0f} ms", level.name, probes.size(),
+				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probesStarted).count());
 
 			Log::Info("map {}: {} meshes, {} ground nodes ({} drawn from the start), {} lightmap pages and {} prop sets made in {:.0f} ms",
 				level.name, graphics->drawn.size(), ground.nodes.size(), ground.meshes, graphics->pages.size(), graphics->props.size(),
@@ -1409,8 +1440,14 @@ namespace gmx::client
 		}
 		Release(state);
 		state.level = level;
+		state.sky.reset();
 		if (level)
 			Build(state, *level);
 		state.firstDraw = state.graphics != nullptr;
+	}
+
+	std::optional<world::SkyLight> LevelSky()
+	{
+		return Current().sky;
 	}
 }

@@ -88,6 +88,10 @@ namespace gmx::engine
 		constexpr std::uint8_t PlaneZ = 2;
 		constexpr int ContentsSolid = 1;
 		constexpr unsigned ContentsHitbox = 0x40000000;
+		constexpr std::uint16_t SurfSky = 0x4;
+
+		/// SkyOnMiss scopes alive on this thread
+		thread_local int skyOnMiss = 0;
 
 		// MAX_COORD_INTEGER: anything inside is a trace vanilla can make, and keeps its stock result
 		constexpr double StockWorldExtent = 16384.0;
@@ -412,7 +416,10 @@ namespace gmx::engine
 				state.clearTrace(trace);
 				PutTrace(trace, start + DoubleAt(ray, RayStartOffset), delta, 0.0);
 				TraceLevel(*level, ray, mask, trace, start, delta);
-				return TraceInstances(*level, ray, mask, trace, start, delta, swept);
+				TraceInstances(*level, ray, mask, trace, start, delta, swept);
+				if (skyOnMiss > 0 && Get<float>(trace, TraceFraction) >= 1.0f && !Get<bool>(trace, TraceStartSolid))
+					Put(trace, TraceSurfaceFlags, SurfSky);
+				return;
 			}
 			if (state.client && !FrameOrigin())
 			{
@@ -500,6 +507,16 @@ namespace gmx::engine
 		auto& state = Current();
 		state.back = back;
 		state.toOrigin = toOrigin;
+	}
+
+	SkyOnMiss::SkyOnMiss()
+	{
+		++skyOnMiss;
+	}
+
+	SkyOnMiss::~SkyOnMiss()
+	{
+		--skyOnMiss;
 	}
 
 	std::expected<TraceSites, std::string> TraceSites::Locate(const ModuleImage& image)

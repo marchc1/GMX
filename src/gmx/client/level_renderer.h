@@ -1,6 +1,9 @@
 #pragma once
 
+#include "gmx/world/sky_light.h"
+
 #include <expected>
+#include <optional>
 #include <string>
 
 // The world of a GMX map (level/level.h) drawn by GMX after the map's own world lists: each tile's meshes as static meshes
@@ -10,8 +13,8 @@
 // least recently drawn let go past a budget. Tiles and nodes outside the view's frustum are skipped.
 // Light is the map's light_environment's, worked out when the map loads (level/level_light.h): the columns' light
 // textures and the meshes' charts, packed into lightmap pages. A mesh without a chart is lit as if nothing were in the
-// way, from a page of a luxel per surface direction. Instances are lit by the sun and by the sky's ambient light over
-// open ground, unshadowed
+// way, from a page of a luxel per surface direction. Instances are lit by the sun and by an ambient cube from just over
+// each one's top (level::AmbientCubes)
 
 namespace gmx::client
 {
@@ -19,4 +22,7 @@ namespace gmx::client
 
 	/// Main thread, once a frame: makes the current map's graphics when it changes
 	void UpdateLevelRenderer();
+
+	/// The current GMX map's sun and sky, as its light was worked out with. Nothing without one. Main thread
+	std::optional<world::SkyLight> LevelSky();
 }

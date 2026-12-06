@@ -186,6 +186,8 @@ namespace gmx::client
 			std::vector<math::Vector3d> lightAt;
 			/// Each instance's bounds as a sphere: lightAt and a radius
 			std::vector<float> radii;
+			/// Each instance's highest point, in the insert
+			std::vector<double> tops;
 			std::vector<Fade> fades;
 			/// Each instance's local lights: indices into the props' lights, world::SunLight or NoLight
 			std::vector<std::array<int, world::MaxLocalLights>> locals;
@@ -1268,6 +1270,15 @@ float4 PsDepth(DepthOut i) : COLOR
 				at[r] += rotation[r][0] * middle.x + rotation[r][1] * middle.y + rotation[r][2] * middle.z;
 			group.lightAt.push_back(at);
 			group.radii.push_back(static_cast<float>(math::Length(bounds.max - bounds.min) * 0.5 * scale));
+			double top = -1e300;
+			for (int corner = 0; corner < 8; ++corner)
+			{
+				math::Vector3d point{corner & 1 ? bounds.max.x : bounds.min.x, corner & 2 ? bounds.max.y : bounds.min.y,
+					corner & 4 ? bounds.max.z : bounds.min.z};
+				point = point * scale;
+				top = std::max(top, origin.z + rotation[2][0] * point.x + rotation[2][1] * point.y + rotation[2][2] * point.z);
+			}
+			group.tops.push_back(top);
 			group.fades.push_back(fade);
 			group.locals.emplace_back();
 		};
@@ -1321,6 +1332,14 @@ float4 PsDepth(DepthOut i) : COLOR
 		for (const auto& group : props.groups)
 			points.insert(points.end(), group.lightAt.begin(), group.lightAt.end());
 		return points;
+	}
+
+	std::vector<double> PropTops(const StaticProps& props)
+	{
+		std::vector<double> tops;
+		for (const auto& group : props.groups)
+			tops.insert(tops.end(), group.tops.begin(), group.tops.end());
+		return tops;
 	}
 
 	std::shared_ptr<const StaticProps> Relit(const StaticProps& props, std::span<const world::ModelLightState> states)
