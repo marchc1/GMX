@@ -305,6 +305,8 @@ namespace gmx::client
 			std::optional<world::SkyLight> sky;
 			/// Its lamps as the engine would load them from vrad's world lights
 			std::vector<world::ModelLight> worldLights;
+			/// The light bounced onto models, as it was lit
+			std::shared_ptr<const level::BounceProbes> bounce;
 		};
 
 		State& Current()
@@ -1140,6 +1142,7 @@ namespace gmx::client
 			auto light = level::LightLevel(level, sky, lamps, [&](std::uint32_t model) -> const std::vector<math::Vector3f>* {
 				return shapes[model] && !shapes[model]->empty() ? &*shapes[model] : nullptr;
 			}, threads);
+			state.bounce = std::make_shared<const level::BounceProbes>(std::move(light.probes));
 			Log::Info("map {}: lit with {} lamps in {:.0f} ms on {} threads", level.name, lamps.size(),
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lightStarted).count(), threads);
 
@@ -1297,6 +1300,8 @@ namespace gmx::client
 			auto cubes = level::AmbientCubes(level, sky, [&](std::uint32_t model) -> const std::vector<math::Vector3f>* {
 				return shapes[model] && !shapes[model]->empty() ? &*shapes[model] : nullptr;
 			}, probes, threads);
+			for (std::size_t i = 0; i < cubes.size(); ++i)
+				state.bounce->AddTo(probes[i], cubes[i]);
 			std::size_t nextCube = 0;
 			for (std::size_t p = 0; p < graphics->props.size(); ++p)
 			{
@@ -1606,6 +1611,7 @@ namespace gmx::client
 		Release(state);
 		state.level = level;
 		state.sky.reset();
+		state.bounce.reset();
 		if (level)
 			Build(state, *level);
 		state.firstDraw = state.graphics != nullptr;
@@ -1669,5 +1675,10 @@ namespace gmx::client
 	std::vector<world::ModelLight> LevelWorldLights()
 	{
 		return Current().worldLights;
+	}
+
+	std::shared_ptr<const level::BounceProbes> LevelBounce()
+	{
+		return Current().bounce;
 	}
 }

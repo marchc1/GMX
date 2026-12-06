@@ -10,12 +10,15 @@
 // mean of what it sees: the light on each surface seen times that surface's reflectivity, and nothing where its line
 // leaves the map or meets the back of a face. Worked out BounceCount times over, that's light bounced that many times.
 // The meshes' charts take part, and the ground's texels near them. Instances don't, as static props don't in vrad's
-// bounce. Overlays get no bounced light
+// bounce. Overlays get no bounced light.
+// Models take it from points on a grid over the meshes (bounce_probes.h), each looking both ways along its line in every
+// bundle
 
 namespace gmx::level
 {
 	inline constexpr int BounceCount = 4;
 
-	/// Adds bounced light to light's charts, and to its ground texels near them. light holds the direct light
+	/// Adds bounced light to light's charts, and to its ground texels near them, and sets light's probes. light holds the
+	/// direct light
 	void AddBouncedLight(const Level& level, LevelLight& light, int threads);
 }

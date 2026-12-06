@@ -7,9 +7,11 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <numbers>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -32,8 +34,15 @@ namespace gmx::level
 		/// Hits on a line this close, facing the same way, are one surface: triangles sharing an edge both take a line
 		/// through it
 		constexpr float SameSurface = 0.5f;
-		/// A sighting of nothing: the line left the map, or met the back of a face
-		constexpr std::uint32_t Nothing = std::numeric_limits<std::uint32_t>::max();
+		/// A sighting of nothing: the line left the map
+		constexpr std::uint32_t Open = std::numeric_limits<std::uint32_t>::max();
+		/// A sighting of the back of a face, as from inside something solid. No light either
+		constexpr std::uint32_t Back = Open - 1;
+		/// Models' grid points are this far apart, further when there'd be more than MaxProbes
+		constexpr double ProbeSpacing = 256.0;
+		constexpr std::size_t MaxProbes = 1 << 18;
+		/// A grid point seeing more backs of faces than this share of its sightings is inside something solid
+		constexpr double SolidShare = 0.25;
 
 		/// A triangle of a surface that takes part: its corners in the world and in its light texture (texel k's centre at
 		/// k + 0.5), and which way it faces
@@ -64,6 +73,10 @@ namespace gmx::level
 			std::vector<Facet> facets;
 			std::uint32_t texels = 0;
 			double finest = std::numeric_limits<double>::infinity();
+			/// The meshes' tiles
+			partition::Bounds meshes{{std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
+				std::numeric_limits<double>::infinity()}, {-std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+				-std::numeric_limits<double>::infinity()}};
 
 			/// Its first texel's number
 			std::uint32_t Add(LightTexture& texture, const math::Vector3d& reflectivity)
@@ -194,11 +207,9 @@ namespace gmx::level
 		Surfaces SurfacesOf(const Level& level, LevelLight& light)
 		{
 			Surfaces surfaces;
-			constexpr double Far = std::numeric_limits<double>::infinity();
-			partition::Bounds around{{Far, Far, Far}, {-Far, -Far, -Far}};
-			AddMeshes(level, light, surfaces, around);
+			AddMeshes(level, light, surfaces, surfaces.meshes);
 			if (!surfaces.facets.empty())
-				AddGround(level, light, surfaces, around);
+				AddGround(level, light, surfaces, surfaces.meshes);
 			return surfaces;
 		}
 
@@ -274,6 +285,18 @@ namespace gmx::level
 				height_ = static_cast<std::uint64_t>(std::ceil((v1 - v0_) / spacing_)) + 1;
 			}
 
+			/// The line nearest point, and point's depth along it. False off the bundle
+			bool LineAt(const math::Vector3d& point, std::uint64_t& line, float& depth) const
+			{
+				double x = (math::Dot(point, basis_.u) - u0_) / spacing_;
+				double y = (math::Dot(point, basis_.v) - v0_) / spacing_;
+				if (x < 0.0 || y < 0.0 || x >= static_cast<double>(width_) || y >= static_cast<double>(height_))
+					return false;
+				line = static_cast<std::uint64_t>(y) * width_ + static_cast<std::uint64_t>(x);
+				depth = static_cast<float>(std::max(0.0, math::Dot(point, basis_.along) - nearest_));
+				return true;
+			}
+
 			/// The lines through the facet, each a hit
 			void Draw(const Facet& facet, std::vector<Hit>& hits) const
 			{
@@ -335,7 +358,7 @@ namespace gmx::level
 		using Sighting = std::pair<std::uint32_t, std::uint32_t>;
 
 		/// What the surface hit at i sees on its line, from start to end in it: the next surface the way it faces, if that
-		/// faces back
+		/// faces back, Back if it doesn't, Open past the last
 		std::uint32_t Seen(const std::vector<Hit>& hits, std::size_t start, std::size_t end, std::size_t i)
 		{
 			const auto& hit = hits[i];
@@ -345,9 +368,9 @@ namespace gmx::level
 				const auto& other = hits[static_cast<std::size_t>(j)];
 				if (other.forward == hit.forward && std::abs(other.depth - hit.depth) < SameSurface)
 					continue;
-				return other.forward != hit.forward ? other.texel : Nothing;
+				return other.forward != hit.forward ? other.texel : Back;
 			}
-			return Nothing;
+			return Open;
 		}
 
 		/// Each kept hit's texel, and the texel it sees
@@ -366,6 +389,28 @@ namespace gmx::level
 						sightings.emplace_back(hits[i].texel, Seen(hits, start, end, i));
 				}
 				start = end;
+			}
+		}
+
+		/// What a grid point sees both ways along its line in the bundle, from hits sorted by Sight: seen[0] along the
+		/// lines, seen[1] back along them
+		void SightFrom(const Bundle& bundle, const std::vector<Hit>& hits, const math::Vector3d& point, std::uint32_t* seen)
+		{
+			seen[0] = seen[1] = Open;
+			std::uint64_t line = 0;
+			float depth = 0.0f;
+			if (!bundle.LineAt(point, line, depth))
+				return;
+			auto byKey = [](const Hit& hit, std::uint64_t key) { return hit.key < key; };
+			auto start = std::lower_bound(hits.begin(), hits.end(), line << 32, byKey);
+			auto end = std::lower_bound(start, hits.end(), (line + 1) << 32, byKey);
+			auto next = std::lower_bound(start, end, (line << 32) | std::bit_cast<std::uint32_t>(depth), byKey);
+			if (next != end)
+				seen[0] = next->forward ? Back : next->texel;
+			if (next != start)
+			{
+				const auto& before = *std::prev(next);
+				seen[1] = before.forward ? before.texel : Back;
 			}
 		}
 
@@ -392,8 +437,11 @@ namespace gmx::level
 				worker.join();
 		}
 
-		Sightings Look(const Surfaces& surfaces, int threads)
+		/// What the texels see, and what each probe point sees both ways along every bundle: probe p's sightings are
+		/// probeSeen[p * 2 * LineDirections] on, two a bundle
+		Sightings Look(const Surfaces& surfaces, const std::vector<math::Vector3d>& probes, std::vector<std::uint32_t>& probeSeen, int threads)
 		{
+			probeSeen.assign(probes.size() * 2 * LineDirections, Open);
 			double spacing = std::clamp(surfaces.finest, MinLineSpacing, MaxLineSpacing);
 			std::vector<std::vector<Sighting>> found(static_cast<std::size_t>(threads));
 			std::atomic<int> next = 0;
@@ -406,6 +454,8 @@ namespace gmx::level
 					for (const auto& facet : surfaces.facets)
 						bundle.Draw(facet, hits);
 					Sight(hits, out);
+					for (std::size_t p = 0; p < probes.size(); ++p)
+						SightFrom(bundle, hits, probes[p], &probeSeen[(p * LineDirections + static_cast<std::size_t>(k)) * 2]);
 				}
 			};
 			std::vector<std::thread> workers;
@@ -435,9 +485,8 @@ namespace gmx::level
 			return {a.x * b.x, a.y * b.y, a.z * b.z};
 		}
 
-		/// The light falling on each texel from what it sees: the mean of what's seen's light times its reflectivity
-		std::vector<math::Vector3d> Gather(const Surfaces& surfaces, const Sightings& sightings, const std::vector<math::Vector3d>& direct,
-			const std::vector<math::Vector3d>& bounced, int threads)
+		/// What each texel gives off: its light times its reflectivity
+		std::vector<math::Vector3d> Given(const Surfaces& surfaces, const std::vector<math::Vector3d>& direct, const std::vector<math::Vector3d>& bounced)
 		{
 			std::vector<math::Vector3d> given(surfaces.texels);
 			for (const auto& part : surfaces.parts)
@@ -446,6 +495,14 @@ namespace gmx::level
 				for (auto t = part.first; t < part.first + count; ++t)
 					given[t] = Times(part.reflectivity, direct[t] + bounced[t]);
 			}
+			return given;
+		}
+
+		/// The light falling on each texel from what it sees: the mean of what the seen texels give off
+		std::vector<math::Vector3d> Gather(const Surfaces& surfaces, const Sightings& sightings, const std::vector<math::Vector3d>& direct,
+			const std::vector<math::Vector3d>& bounced, int threads)
+		{
+			auto given = Given(surfaces, direct, bounced);
 			std::vector<math::Vector3d> gathered(surfaces.texels);
 			InParallel(surfaces.texels, threads, [&](std::size_t begin, std::size_t end) {
 				for (auto t = begin; t < end; ++t)
@@ -456,13 +513,67 @@ namespace gmx::level
 					math::Vector3d sum{};
 					for (auto s = from; s < to; ++s)
 					{
-						if (sightings.seen[s] != Nothing)
+						if (sightings.seen[s] < Back)
 							sum += given[sightings.seen[s]];
 					}
 					gathered[t] = sum * (1.0 / (to - from));
 				}
 			});
 			return gathered;
+		}
+
+		/// Points over the meshes' tiles and a point past them on every side, ProbeSpacing apart, or further when there'd be
+		/// more than MaxProbes
+		BounceProbes ProbeGrid(const partition::Bounds& meshes)
+		{
+			for (double spacing = ProbeSpacing;; spacing *= 2.0)
+			{
+				math::Vector3d origin;
+				std::array<int, 3> count{};
+				std::size_t total = 1;
+				for (std::size_t axis = 0; axis < 3; ++axis)
+				{
+					origin[axis] = std::floor(meshes.min[axis] / spacing - 1.0) * spacing;
+					count[axis] = static_cast<int>(std::floor((meshes.max[axis] - origin[axis]) / spacing)) + 2;
+					total *= static_cast<std::size_t>(count[axis]);
+				}
+				if (total <= MaxProbes)
+					return BounceProbes(origin, spacing, count);
+			}
+		}
+
+		/// A grid point's cube from its sightings: what each texel seen gives off, onto the faces turned toward it. Nullopt
+		/// inside something solid
+		std::optional<world::LightCube> CubeOf(const std::uint32_t* seen, const std::vector<math::Vector3d>& given)
+		{
+			static const std::array<math::Vector3d, 6> axes{math::Vector3d{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+			std::array<math::Vector3d, 6> faces{};
+			int backs = 0;
+			for (int k = 0; k < LineDirections; ++k)
+			{
+				for (int side = 0; side < 2; ++side)
+				{
+					auto texel = seen[k * 2 + side];
+					if (texel == Back)
+						++backs;
+					if (texel >= Back)
+						continue;
+					auto looking = SphereDirections()[static_cast<std::size_t>(k)] * (side == 0 ? 1.0 : -1.0);
+					for (std::size_t face = 0; face < 6; ++face)
+					{
+						double facing = math::Dot(axes[face], looking);
+						if (facing > 0.0)
+							faces[face] += given[texel] * facing;
+					}
+				}
+			}
+			if (backs > SolidShare * 2 * LineDirections)
+				return std::nullopt;
+			// each of the 2 * LineDirections ways looked is that share of the sphere, and a texel gives its light off over pi
+			world::LightCube cube;
+			for (std::size_t face = 0; face < 6; ++face)
+				cube.faces[face] = (faces[face] * (2.0 / LineDirections)).ToFloat();
+			return cube;
 		}
 
 		/// Bounced light evened out over each texel and its neighbours that have sightings, which is all that texels
@@ -506,7 +617,12 @@ namespace gmx::level
 		if (surfaces.facets.empty())
 			return;
 		threads = std::max(threads, 1);
-		auto sightings = Look(surfaces, threads);
+		auto probes = ProbeGrid(surfaces.meshes);
+		std::vector<math::Vector3d> points(probes.Count());
+		for (std::size_t p = 0; p < points.size(); ++p)
+			points[p] = probes.Point(p);
+		std::vector<std::uint32_t> probeSeen;
+		auto sightings = Look(surfaces, points, probeSeen, threads);
 
 		std::vector<math::Vector3d> direct(surfaces.texels);
 		for (const auto& part : surfaces.parts)
@@ -520,6 +636,13 @@ namespace gmx::level
 			bounced = Gather(surfaces, sightings, direct, bounced, threads);
 			Smooth(surfaces, sightings, bounced);
 		}
+		auto given = Given(surfaces, direct, bounced);
+		for (std::size_t p = 0; p < points.size(); ++p)
+		{
+			if (auto cube = CubeOf(&probeSeen[p * 2 * LineDirections], given))
+				probes.Set(p, *cube);
+		}
+		light.probes = std::move(probes);
 		for (const auto& part : surfaces.parts)
 		{
 			for (std::size_t t = 0; t < part.texture->texels.size(); ++t)

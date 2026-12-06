@@ -1,11 +1,13 @@
 #pragma once
 
 #include "gmx/client/bsp_insert_renderer.h"
+#include "gmx/level/bounce_probes.h"
 #include "gmx/math/vector.h"
 #include "gmx/world/model_lighting.h"
 #include "gmx/world/sky_light.h"
 
 #include <expected>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -19,7 +21,8 @@
 // Light is the map's light_environment's, worked out when the map loads (level/level_light.h): the columns' light
 // textures and the meshes' charts, packed into lightmap pages. A mesh without a chart is lit as if nothing were in the
 // way, from a page of a luxel per surface direction. Instances are lit by the sun, by an ambient cube from just over
-// each one's top (level::AmbientCubes) and by the lamps that reach them, chosen as the engine chooses a model's lights
+// each one's top (level::AmbientCubes) with the light bounced there (level::BounceProbes), and by the lamps that reach
+// them, chosen as the engine chooses a model's lights
 
 namespace gmx::client
 {
@@ -33,6 +36,9 @@ namespace gmx::client
 
 	/// The current GMX map's lamps as the engine would load them from vrad's world lights, origins in the world. Main thread
 	std::vector<world::ModelLight> LevelWorldLights();
+
+	/// The current GMX map's light bounced onto models, as its light was worked out. Null without one. Main thread
+	std::shared_ptr<const level::BounceProbes> LevelBounce();
 
 	/// The GMX map's seas as the view's water (client/bsp_insert_water.h), from this id up
 	inline constexpr int SeaWaterIds = 1 << 20;

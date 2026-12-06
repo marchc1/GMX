@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gmx/level/bounce_probes.h"
 #include "gmx/level/level.h"
 #include "gmx/math/vector.h"
 #include "gmx/world/lamps.h"
@@ -50,6 +51,8 @@ namespace gmx::level
 		std::vector<LightTexture> columns;
 		/// By MESHES record, its chart's size. Empty for a mesh without a chart
 		std::vector<LightTexture> meshes;
+		/// The bounced light models take around the meshes
+		BounceProbes probes;
 	};
 
 	/// What an instance's model casts, as triangles in its own coordinates, three points each. Null for nothing

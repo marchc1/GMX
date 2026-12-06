@@ -43,6 +43,7 @@ add_library(gmx STATIC
 	gmx/fatal.cpp
 	gmx/log.cpp
 	gmx/level/level.cpp
+	gmx/level/bounce_probes.cpp
 	gmx/level/level_bounce.cpp
 	gmx/level/level_light.cpp
 	gmx/level/level_trace.cpp

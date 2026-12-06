@@ -105,6 +105,8 @@ namespace gmx::client
 			EngineLight levelSun{};
 			/// Its lamps as the engine's lights, in the frame
 			std::vector<EngineLight> levelLamps;
+			/// Its light bounced onto models
+			std::shared_ptr<const level::BounceProbes> levelBounce;
 		};
 
 		/// What grass reflects, near enough for any ground
@@ -131,6 +133,7 @@ namespace gmx::client
 			std::optional<math::Vector3d> frame;
 			std::optional<world::SkyLight> sky;
 			std::shared_ptr<const level::Level> keyLevel;
+			std::shared_ptr<const level::BounceProbes> keyBounce;
 			std::optional<world::SkyLight> levelSky;
 			std::deque<std::pair<std::shared_ptr<const Snapshot>, int>> retired;
 			/// The engine's own sun and sky lights as the map had them, while gmx.sky's are written over them, and that map
@@ -290,7 +293,10 @@ namespace gmx::client
 				skyVisible[f] = facing[f] > 0.0 ? seen[f] / facing[f] : 0.0;
 			auto toSun = -math::Normalized(snapshot.levelSky.direction);
 			double sunVisible = level::Trace(level, at, toSun * SkyTraceLength, {}, MaskOpaque).fraction >= 1.0 ? 1.0 : 0.0;
-			auto* lightingState = SetAmbient(cache, level::AmbientCubeOf(snapshot.levelSky, skyVisible, sunVisible), staticProp);
+			auto cube = level::AmbientCubeOf(snapshot.levelSky, skyVisible, sunVisible);
+			if (snapshot.levelBounce)
+				snapshot.levelBounce->AddTo(at, cube);
+			auto* lightingState = SetAmbient(cache, cube, staticProp);
 			// the engine's own original, past AddWorldLightHook
 			{
 				engine::SkyOnMiss sky;
@@ -446,7 +452,8 @@ namespace gmx::client
 		auto version = BspInsertLightingVersion();
 		auto level = level::CurrentLevel();
 		auto levelSky = level ? LevelSky() : std::nullopt;
-		bool sameLevel = level == state.keyLevel && sameSky(levelSky, state.levelSky);
+		auto levelBounce = level ? LevelBounce() : nullptr;
+		bool sameLevel = level == state.keyLevel && sameSky(levelSky, state.levelSky) && levelBounce == state.keyBounce;
 		// nothing that goes into the key changed
 		if (state.keyChunks && chunks == state.keyChunks && version == state.keyVersion && state.frame == frame && sameSky(sky, state.sky) &&
 			sameLevel)
@@ -488,6 +495,7 @@ namespace gmx::client
 		{
 			snapshot->level = level;
 			snapshot->levelSky = *levelSky;
+			snapshot->levelBounce = levelBounce;
 			auto& sun = snapshot->levelSun;
 			sun.type = world::EmitSkylight;
 			sun.cluster = -1;
@@ -517,6 +525,7 @@ namespace gmx::client
 		state.sky = sky;
 		state.keyLevel = level;
 		state.levelSky = levelSky;
+		state.keyBounce = levelBounce;
 		// its entries are keyed by frame-relative position, and hold the old lights
 		state.initCache();
 	}

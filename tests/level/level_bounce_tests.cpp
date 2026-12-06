@@ -71,6 +71,36 @@ TEST(LevelBounce, LightInAClosedBoxBouncesAsTheSeriesOfReflectivity)
 	}
 }
 
+TEST(LevelBounce, AModelInTheBoxTakesWhatTheWallsGiveOff)
+{
+	auto level = BoxLevel(0.5f);
+	ASSERT_TRUE(level);
+	auto light = Lit(*level, 1.0f);
+	gmx::level::AddBouncedLight(*level, light, 4);
+	double walls = 0.0, term = 1.0;
+	for (int bounce = 0; bounce <= gmx::level::BounceCount; ++bounce, term *= 0.5)
+		walls += term;
+	gmx::world::LightCube cube;
+	light.probes.AddTo({256.0, 256.0, 256.0}, cube);
+	for (std::size_t face = 0; face < 6; ++face)
+		EXPECT_NEAR(cube.faces[face].x, 0.5 * walls, 0.5 * walls * 0.05) << "face " << face;
+}
+
+TEST(LevelBounce, AModelOnARoofTakesItsLightFromBelowOnly)
+{
+	auto level = gmx::level::test::MakeLevel();
+	ASSERT_TRUE(level);
+	std::fill(std::begin(level->materials[0].reflectivity), std::end(level->materials[0].reflectivity), 0.5f);
+	AddQuad(*level, {{{0, 0, 200}, {512, 0, 200}, {512, 512, 200}, {0, 512, 200}}}, {0, 0, 1}, {1, 0, 0}, {0, 1, 0}, 33, 33);
+	auto light = Lit(*level, 1.0f);
+	gmx::level::AddBouncedLight(*level, light, 2);
+	gmx::world::LightCube cube;
+	light.probes.AddTo({256.0, 256.0, 260.0}, cube);
+	// faces 4 and 5 are up and down
+	EXPECT_GT(cube.faces[5].x, 0.2f);
+	EXPECT_FLOAT_EQ(cube.faces[4].x, 0.0f);
+}
+
 TEST(LevelBounce, ARoofUnderOpenSkyGetsNothingBack)
 {
 	auto level = gmx::level::test::MakeLevel();
