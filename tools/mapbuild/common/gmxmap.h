@@ -55,6 +55,15 @@ namespace gmxmap
 		PvsLump = 17,
 		BrushModelsLump = 18,
 		MaterialsLump = 19,
+		/// The light vrad bakes, LDR and HDR as stock keeps both
+		LightmapsLump = 20,
+		LightmapsHdrLump = 21,
+		InstanceLightLump = 22,
+		InstanceLightHdrLump = 23,
+		AmbientLump = 24,
+		AmbientHdrLump = 25,
+		WorldLightsLump = 26,
+		WorldLightsHdrLump = 27,
 	};
 
 	/// The stock lump_t of version 20
@@ -133,9 +142,37 @@ namespace gmxmap
 		std::uint32_t seaCount;
 		/// World units per texel of the ground's material
 		float groundTexelSize;
-		std::uint32_t reserved[5];
+		/// LightingMode
+		std::uint32_t lighting;
+		/// WorldGeneration
+		std::uint32_t worldGeneration;
+		/// World units between the ground's luxels: a power of two that divides tileSize. 0 for DefaultGroundLuxelSize
+		float groundLuxelSize;
+		/// LightCompression
+		std::uint32_t lightCompression;
+		std::uint32_t reserved;
 	};
 	static_assert(sizeof(World) == 96);
+
+	enum LightingMode : std::uint32_t
+	{
+		/// Light baked by vrad into the lighting lumps
+		Lightmapped = 0,
+	};
+
+	enum WorldGeneration : std::uint32_t
+	{
+		/// vbsp's brushwork and gmx_map's keys, through gmxc
+		VbspGeneration = 0,
+	};
+
+	enum LightCompression : std::uint32_t
+	{
+		/// The lighting lumps LZMA compressed, exact
+		LzmaLight = 0,
+	};
+
+	inline constexpr double DefaultGroundLuxelSize = 32.0;
 
 	/// TILES, sorted by z, then y, then x
 	struct Tile
@@ -346,6 +383,94 @@ namespace gmxmap
 		std::uint32_t reserved;
 	};
 	static_assert(sizeof(Material) == 32);
+
+	/// Light as stock lightmaps hold it: r, g and b times 2^exponent, over 255
+	struct ColorRGBExp32
+	{
+		std::uint8_t r, g, b;
+		std::int8_t exponent;
+	};
+	static_assert(sizeof(ColorRGBExp32) == 4);
+
+	/// A light style that isn't there
+	inline constexpr std::uint8_t NoStyle = 255;
+
+	/// LIGHTMAPS and LIGHTMAPS_HDR: this, then an entry per column (COLUMNS' order), then one per MESHES record, then the
+	/// luxels. A column's lightmap is a luxel every groundLuxelSize units with one on each edge, rows south to north, each
+	/// west to east, its edges the same luxels as its neighbours'. A mesh's is its chart
+	struct LightmapsHeader
+	{
+		std::uint32_t columnCount;
+		std::uint32_t meshCount;
+	};
+	static_assert(sizeof(LightmapsHeader) == 8);
+
+	struct LightmapEntry
+	{
+		/// From the start of the lump, NoOffset for no light. Per style, a map, or four with LightmapBumped (the flat one,
+		/// then the three bump directions as the engine orders them), each width * height luxels
+		std::uint64_t dataOffset;
+		std::uint16_t width, height;
+		/// As a face's: up to four, the first 0 for the normal light, NoStyle past the last
+		std::uint8_t styles[4];
+		std::uint32_t flags;
+		std::uint32_t reserved;
+	};
+	static_assert(sizeof(LightmapEntry) == 24);
+
+	inline constexpr std::uint64_t NoOffset = ~0ull;
+
+	/// LightmapEntry::flags
+	inline constexpr std::uint32_t LightmapBumped = 1u << 0;
+
+	/// INSTANCE_LIGHT and INSTANCE_LIGHT_HDR: an instance count, an entry per instance, then the colours. A studio model's
+	/// vertices are its .vvd's, each body part's models' in order, which every LOD draws a share of. An embedded model's
+	/// are its MODEL_MESHES' vertices, then its LODs'
+	struct InstanceLightEntry
+	{
+		/// From the start of the lump, NoOffset for none
+		std::uint64_t dataOffset;
+		std::uint32_t vertexCount;
+		std::uint32_t reserved;
+	};
+	static_assert(sizeof(InstanceLightEntry) == 16);
+
+	/// AMBIENT and AMBIENT_HDR: a cell count, the cells sorted by z, then y, then x, then the samples. A cell is a tile's
+	/// space, whether the map has a tile there or not. Models are lit from the samples around them, as from the engine's
+	/// leaf ambient samples
+	struct AmbientCell
+	{
+		/// Its corner is index times the tile size
+		std::int32_t index[3];
+		std::uint32_t sampleFirst, sampleCount;
+	};
+	static_assert(sizeof(AmbientCell) == 20);
+
+	struct AmbientSample
+	{
+		/// From its cell's corner, in tileSize / 65536 steps
+		std::uint16_t position[3];
+		std::uint16_t reserved;
+		/// Light arriving from +x, -x, +y, -y, +z and -z
+		ColorRGBExp32 cube[6];
+	};
+	static_assert(sizeof(AmbientSample) == 32);
+
+	/// WORLD_LIGHTS and WORLD_LIGHTS_HDR: the lights the engine lights models with, as stock dworldlight_t
+	struct WorldLight
+	{
+		double origin[3];
+		float intensity[3];
+		/// The way a spot or the sun points
+		float normal[3];
+		/// emittype_t
+		std::int32_t type;
+		std::int32_t style;
+		float stopdot, stopdot2, exponent, radius;
+		float constantAttn, linearAttn, quadraticAttn;
+		std::uint32_t flags;
+	};
+	static_assert(sizeof(WorldLight) == 88);
 
 	/// Material::flags
 	inline constexpr std::uint32_t MaterialTranslucent = 1u << 0;

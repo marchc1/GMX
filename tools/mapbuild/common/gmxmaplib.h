@@ -1,7 +1,7 @@
 #pragma once
 
 // GMX maps in memory (gmxmap.h): finding the GMX directory in a stock BSP, reading its lumps, and putting GMX lumps
-// into a stock BSP that vbsp wrote
+// into a stock BSP that vbsp wrote, or into a GMX map in place of its own
 
 #include "gmxmap.h"
 
@@ -20,6 +20,8 @@ namespace gmxmap
 	{
 		Bytes data;
 		std::uint32_t version = 1;
+		/// Written LZMA compressed where that's smaller and the program has the encoder (the game doesn't)
+		bool compress = false;
 	};
 
 	struct Map
@@ -41,6 +43,9 @@ namespace gmxmap
 	/// stock with the lumps added: its game lump gets the directory, the GMX lumps' data goes before the pakfile, which
 	/// stays last. Empty lumps aren't written
 	bool Attach(const Bytes& stock, const std::array<Lump, LumpCount>& lumps, Bytes& out, std::string* error);
+
+	/// A GMX map with all its lumps replaced by lumps, as Attach writes them
+	bool Rewrite(const Bytes& map, const std::array<Lump, LumpCount>& lumps, Bytes& out, std::string* error);
 
 	/// Records as a lump's bytes and back
 	template <class T>
@@ -95,6 +100,44 @@ namespace gmxmap
 		std::vector<std::uint8_t> blend;
 		std::vector<std::uint8_t> holes;
 	};
+
+	/// One column's or mesh's light in LIGHTMAPS
+	struct Lightmap
+	{
+		std::uint16_t width = 0;
+		std::uint16_t height = 0;
+		std::array<std::uint8_t, 4> styles{NoStyle, NoStyle, NoStyle, NoStyle};
+		bool bumped = false;
+		/// Per style, per map, width * height. Empty for no light
+		std::vector<ColorRGBExp32> luxels;
+
+		int StyleCount() const;
+		int MapCount() const { return bumped ? 4 : 1; }
+	};
+
+	struct Lightmaps
+	{
+		std::vector<Lightmap> columns;
+		std::vector<Lightmap> meshes;
+	};
+
+	Bytes WriteLightmaps(const Lightmaps& lightmaps);
+	bool ReadLightmaps(const Bytes& lump, Lightmaps& lightmaps, std::string* error);
+
+	/// INSTANCE_LIGHT: by instance, a colour per vertex, empty for none
+	using InstanceLight = std::vector<std::vector<ColorRGBExp32>>;
+
+	Bytes WriteInstanceLight(const InstanceLight& light);
+	bool ReadInstanceLight(const Bytes& lump, InstanceLight& light, std::string* error);
+
+	struct Ambient
+	{
+		std::vector<AmbientCell> cells;
+		std::vector<AmbientSample> samples;
+	};
+
+	Bytes WriteAmbient(const Ambient& ambient);
+	bool ReadAmbient(const Bytes& lump, Ambient& ambient, std::string* error);
 
 	std::size_t ColumnDataSize(std::uint32_t samplesPerColumn);
 	/// Appends one column's data to lump

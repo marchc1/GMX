@@ -182,6 +182,11 @@ namespace
 		std::map<TileKey, TileBuild> tiles;
 		Ground ground;
 		Sea sea;
+		/// gmx_map's lighting, worldgen, ground_luxel_size and light_compression
+		gmxmap::LightingMode lighting = gmxmap::Lightmapped;
+		gmxmap::WorldGeneration worldGeneration = gmxmap::VbspGeneration;
+		double groundLuxelSize = gmxmap::DefaultGroundLuxelSize;
+		gmxmap::LightCompression lightCompression = gmxmap::LzmaLight;
 		/// gmx_map's import: a compiled map brought in, moved by importOrigin
 		std::string importMap;
 		DVector importOrigin = DVector( 0, 0, 0 );
@@ -1160,6 +1165,23 @@ namespace
 			}
 		}
 
+		const char *lighting = ValueForKey( settings, "lighting" );
+		if ( *lighting && stricmp( lighting, "lightmapped" ) )
+			Error( "gmxc: gmx_map's lighting is %s, not lightmapped\n", lighting );
+		const char *worldGeneration = ValueForKey( settings, "worldgen" );
+		if ( *worldGeneration && stricmp( worldGeneration, "vbsp" ) )
+			Error( "gmxc: gmx_map's worldgen is %s, not vbsp\n", worldGeneration );
+		const char *luxelSize = ValueForKey( settings, "ground_luxel_size" );
+		if ( *luxelSize )
+		{
+			builder.groundLuxelSize = atof( luxelSize );
+			if ( !IsPowerOfTwo( builder.groundLuxelSize ) || builder.groundLuxelSize > builder.tileSize )
+				Error( "gmxc: gmx_map's ground_luxel_size %s isn't a power of two up to the tile size\n", luxelSize );
+		}
+		const char *compression = ValueForKey( settings, "light_compression" );
+		if ( *compression && stricmp( compression, "lzma" ) )
+			Error( "gmxc: gmx_map's light_compression is %s, not lzma\n", compression );
+
 		builder.importMap = ValueForKey( settings, "import" );
 		GetDVectorForKey( settings, "import_origin", builder.importOrigin );
 
@@ -1851,6 +1873,10 @@ void GmxcWrite()
 
 	gmxmap::World world{};
 	world.tileSize = builder.tileSize;
+	world.lighting = builder.lighting;
+	world.worldGeneration = builder.worldGeneration;
+	world.groundLuxelSize = (float)builder.groundLuxelSize;
+	world.lightCompression = builder.lightCompression;
 	std::vector<gmxmap::Column> columns;
 	gmxmap::Bytes columnData;
 	WriteGround( world, columns, columnData );

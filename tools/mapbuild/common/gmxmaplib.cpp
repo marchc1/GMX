@@ -7,6 +7,7 @@
 
 // Valve's LZMA glue, as the stock lumps use it
 bool LZMA_Uncompress(unsigned char* pInBuffer, unsigned char** ppOutBuffer, unsigned int* pOutSize);
+unsigned char* LZMA_Compress(unsigned char* pInput, unsigned int inputSize, unsigned int* pOutputSize);
 
 namespace gmxmap
 {
@@ -160,99 +161,132 @@ namespace gmxmap
 		return true;
 	}
 
+	namespace
+	{
+		/// replace: a directory the stub has is dropped instead of refused
+		bool Write(const Bytes& stock, const std::array<Lump, LumpCount>& lumps, bool replace, Bytes& out, std::string* error)
+		{
+			StockHeader header;
+			if (!StockHeaderOf(stock.data(), stock.size(), header))
+				return Fail(error, "the stub isn't a BSP of version 19 to 21");
+			std::vector<GameLumpEntry> entries;
+			if (!GameLumpEntries(stock.data(), stock.size(), header, entries))
+				return Fail(error, "the stub's game lump is cut short");
+			if (replace)
+				entries.erase(std::remove_if(entries.begin(), entries.end(), [](const GameLumpEntry& entry) { return entry.id == DirectoryId; }),
+					entries.end());
+			for (const auto& entry : entries)
+			{
+				if (entry.id == DirectoryId)
+					return Fail(error, "the stub has a GMX directory already");
+				if (entry.flags & 1)
+					return Fail(error, "the stub's game lump is compressed");
+				if (entry.offset < 0 || entry.length < 0 || static_cast<std::size_t>(entry.offset) + static_cast<std::size_t>(entry.length) > stock.size())
+					return Fail(error, "a game lump entry of the stub is cut short");
+			}
+			for (int i = 0; i < StockLumpCount; ++i)
+			{
+				const auto& lump = header.lumps[i];
+				if (lump.length > 0 && (lump.offset < 0 || static_cast<std::size_t>(lump.offset) + static_cast<std::size_t>(lump.length) > stock.size()))
+					return Fail(error, "the stub's lump %d is cut short", i);
+			}
+
+			StockHeader written = header;
+			out.clear();
+			out.resize(sizeof(StockHeader));
+			auto copyLump = [&](int i) {
+				auto& lump = written.lumps[i];
+				if (header.lumps[i].length <= 0)
+				{
+					lump.offset = 0;
+					lump.length = 0;
+					return;
+				}
+				Align(out, 4);
+				lump.offset = static_cast<std::int32_t>(out.size());
+				out.insert(out.end(), stock.begin() + header.lumps[i].offset, stock.begin() + header.lumps[i].offset + header.lumps[i].length);
+			};
+			for (int i = 0; i < StockLumpCount; ++i)
+			{
+				if (i != StockGameLump && i != StockPakfileLump)
+					copyLump(i);
+			}
+
+			// the game lump: the stub's entries and the directory, their data after the list
+			Align(out, 4);
+			auto gameStart = out.size();
+			auto count = static_cast<std::int32_t>(entries.size() + 1);
+			Append(out, count);
+			auto listAt = out.size();
+			out.resize(listAt + static_cast<std::size_t>(count) * sizeof(GameLumpEntry));
+			std::vector<GameLumpEntry> moved = entries;
+			for (std::size_t i = 0; i < entries.size(); ++i)
+			{
+				Align(out, 4);
+				moved[i].offset = static_cast<std::int32_t>(out.size());
+				out.insert(out.end(), stock.begin() + entries[i].offset, stock.begin() + entries[i].offset + entries[i].length);
+			}
+			Align(out, 16);
+			GameLumpEntry directoryEntry{DirectoryId, 0, DirectoryGameLumpVersion, static_cast<std::int32_t>(out.size()),
+				static_cast<std::int32_t>(sizeof(Directory))};
+			moved.push_back(directoryEntry);
+			auto directoryAt = out.size();
+			out.resize(directoryAt + sizeof(Directory));
+			std::memcpy(out.data() + listAt, moved.data(), moved.size() * sizeof(GameLumpEntry));
+			written.lumps[StockGameLump].offset = static_cast<std::int32_t>(gameStart);
+			written.lumps[StockGameLump].length = static_cast<std::int32_t>(out.size() - gameStart);
+			written.lumps[StockGameLump].version = header.lumps[StockGameLump].version;
+
+			// the GMX lumps, then the pakfile last
+			Directory directory{};
+			directory.magic = DirectoryMagic;
+			directory.version = DirectoryVersion;
+			directory.lumpCount = LumpCount;
+			for (int i = 0; i < LumpCount; ++i)
+			{
+				auto& entry = directory.lumps[i];
+				entry.version = lumps[i].version;
+				if (lumps[i].data.empty())
+					continue;
+				Align(out, 16);
+				entry.offset = out.size();
+				entry.fullLength = lumps[i].data.size();
+				unsigned int packedSize = 0;
+				unsigned char* packed = nullptr;
+				if (lumps[i].compress && lumps[i].data.size() <= 0xFFFFFFFFu)
+					packed = LZMA_Compress(const_cast<unsigned char*>(lumps[i].data.data()), static_cast<unsigned int>(lumps[i].data.size()), &packedSize);
+				if (packed && packedSize < lumps[i].data.size())
+				{
+					entry.length = packedSize;
+					entry.flags |= LumpCompressed;
+					out.insert(out.end(), packed, packed + packedSize);
+				}
+				else
+				{
+					entry.length = lumps[i].data.size();
+					out.insert(out.end(), lumps[i].data.begin(), lumps[i].data.end());
+				}
+				free(packed);
+			}
+			std::memcpy(out.data() + directoryAt, &directory, sizeof(Directory));
+			copyLump(StockPakfileLump);
+			if (out.size() > 0x7FFFFFFFu)
+				return Fail(error, "the map is %zu bytes, past the 2 GB the engine's lump offsets reach", out.size());
+			std::memcpy(out.data(), &written, sizeof(StockHeader));
+			return true;
+		}
+	}
+
 	bool Attach(const Bytes& stock, const std::array<Lump, LumpCount>& lumps, Bytes& out, std::string* error)
 	{
-		StockHeader header;
-		if (!StockHeaderOf(stock.data(), stock.size(), header))
-			return Fail(error, "the stub isn't a BSP of version 19 to 21");
-		std::vector<GameLumpEntry> entries;
-		if (!GameLumpEntries(stock.data(), stock.size(), header, entries))
-			return Fail(error, "the stub's game lump is cut short");
-		for (const auto& entry : entries)
-		{
-			if (entry.id == DirectoryId)
-				return Fail(error, "the stub has a GMX directory already");
-			if (entry.flags & 1)
-				return Fail(error, "the stub's game lump is compressed");
-			if (entry.offset < 0 || entry.length < 0 || static_cast<std::size_t>(entry.offset) + static_cast<std::size_t>(entry.length) > stock.size())
-				return Fail(error, "a game lump entry of the stub is cut short");
-		}
-		for (int i = 0; i < StockLumpCount; ++i)
-		{
-			const auto& lump = header.lumps[i];
-			if (lump.length > 0 && (lump.offset < 0 || static_cast<std::size_t>(lump.offset) + static_cast<std::size_t>(lump.length) > stock.size()))
-				return Fail(error, "the stub's lump %d is cut short", i);
-		}
+		return Write(stock, lumps, false, out, error);
+	}
 
-		StockHeader written = header;
-		out.clear();
-		out.resize(sizeof(StockHeader));
-		auto copyLump = [&](int i) {
-			auto& lump = written.lumps[i];
-			if (header.lumps[i].length <= 0)
-			{
-				lump.offset = 0;
-				lump.length = 0;
-				return;
-			}
-			Align(out, 4);
-			lump.offset = static_cast<std::int32_t>(out.size());
-			out.insert(out.end(), stock.begin() + header.lumps[i].offset, stock.begin() + header.lumps[i].offset + header.lumps[i].length);
-		};
-		for (int i = 0; i < StockLumpCount; ++i)
-		{
-			if (i != StockGameLump && i != StockPakfileLump)
-				copyLump(i);
-		}
-
-		// the game lump: the stub's entries and the directory, their data after the list
-		Align(out, 4);
-		auto gameStart = out.size();
-		auto count = static_cast<std::int32_t>(entries.size() + 1);
-		Append(out, count);
-		auto listAt = out.size();
-		out.resize(listAt + static_cast<std::size_t>(count) * sizeof(GameLumpEntry));
-		std::vector<GameLumpEntry> moved = entries;
-		for (std::size_t i = 0; i < entries.size(); ++i)
-		{
-			Align(out, 4);
-			moved[i].offset = static_cast<std::int32_t>(out.size());
-			out.insert(out.end(), stock.begin() + entries[i].offset, stock.begin() + entries[i].offset + entries[i].length);
-		}
-		Align(out, 16);
-		GameLumpEntry directoryEntry{DirectoryId, 0, DirectoryGameLumpVersion, static_cast<std::int32_t>(out.size()),
-			static_cast<std::int32_t>(sizeof(Directory))};
-		moved.push_back(directoryEntry);
-		auto directoryAt = out.size();
-		out.resize(directoryAt + sizeof(Directory));
-		std::memcpy(out.data() + listAt, moved.data(), moved.size() * sizeof(GameLumpEntry));
-		written.lumps[StockGameLump].offset = static_cast<std::int32_t>(gameStart);
-		written.lumps[StockGameLump].length = static_cast<std::int32_t>(out.size() - gameStart);
-		written.lumps[StockGameLump].version = header.lumps[StockGameLump].version;
-
-		// the GMX lumps, then the pakfile last
-		Directory directory{};
-		directory.magic = DirectoryMagic;
-		directory.version = DirectoryVersion;
-		directory.lumpCount = LumpCount;
-		for (int i = 0; i < LumpCount; ++i)
-		{
-			auto& entry = directory.lumps[i];
-			entry.version = lumps[i].version;
-			if (lumps[i].data.empty())
-				continue;
-			Align(out, 16);
-			entry.offset = out.size();
-			entry.length = lumps[i].data.size();
-			entry.fullLength = lumps[i].data.size();
-			out.insert(out.end(), lumps[i].data.begin(), lumps[i].data.end());
-		}
-		std::memcpy(out.data() + directoryAt, &directory, sizeof(Directory));
-		copyLump(StockPakfileLump);
-		if (out.size() > 0x7FFFFFFFu)
-			return Fail(error, "the map is %zu bytes, past the 2 GB the engine's lump offsets reach", out.size());
-		std::memcpy(out.data(), &written, sizeof(StockHeader));
-		return true;
+	bool Rewrite(const Bytes& map, const std::array<Lump, LumpCount>& lumps, Bytes& out, std::string* error)
+	{
+		if (!HasDirectory(map.data(), map.size()))
+			return Fail(error, "the map has no GMX directory");
+		return Write(map, lumps, true, out, error);
 	}
 
 	std::uint32_t StringTable::Add(const std::string& text)
@@ -340,6 +374,164 @@ namespace gmxmap
 		data.planes.resize(planeCount);
 		if (planeCount)
 			std::memcpy(data.planes.data(), lump.data() + at + 4, planeCount * sizeof(HullPlane));
+		return true;
+	}
+
+	int Lightmap::StyleCount() const
+	{
+		int count = 0;
+		while (count < 4 && styles[static_cast<std::size_t>(count)] != NoStyle)
+			++count;
+		return count;
+	}
+
+	Bytes WriteLightmaps(const Lightmaps& lightmaps)
+	{
+		Bytes out;
+		LightmapsHeader header{static_cast<std::uint32_t>(lightmaps.columns.size()), static_cast<std::uint32_t>(lightmaps.meshes.size())};
+		Append(out, header);
+		auto entriesAt = out.size();
+		std::size_t count = lightmaps.columns.size() + lightmaps.meshes.size();
+		out.resize(entriesAt + count * sizeof(LightmapEntry));
+		for (std::size_t i = 0; i < count; ++i)
+		{
+			const auto& lightmap = i < lightmaps.columns.size() ? lightmaps.columns[i] : lightmaps.meshes[i - lightmaps.columns.size()];
+			LightmapEntry entry{};
+			entry.dataOffset = NoOffset;
+			std::memcpy(entry.styles, lightmap.styles.data(), 4);
+			if (!lightmap.luxels.empty())
+			{
+				Align(out, 4);
+				entry.dataOffset = out.size();
+				entry.width = lightmap.width;
+				entry.height = lightmap.height;
+				entry.flags = lightmap.bumped ? LightmapBumped : 0u;
+				auto at = out.size();
+				out.resize(at + lightmap.luxels.size() * sizeof(ColorRGBExp32));
+				std::memcpy(out.data() + at, lightmap.luxels.data(), lightmap.luxels.size() * sizeof(ColorRGBExp32));
+			}
+			else
+				std::fill(std::begin(entry.styles), std::end(entry.styles), NoStyle);
+			std::memcpy(out.data() + entriesAt + i * sizeof(LightmapEntry), &entry, sizeof(entry));
+		}
+		return out;
+	}
+
+	bool ReadLightmaps(const Bytes& lump, Lightmaps& lightmaps, std::string* error)
+	{
+		lightmaps.columns.clear();
+		lightmaps.meshes.clear();
+		if (lump.empty())
+			return true;
+		LightmapsHeader header{};
+		if (!ReadAt(lump.data(), lump.size(), 0, header))
+			return Fail(error, "LIGHTMAPS: its header is cut short");
+		std::size_t count = static_cast<std::size_t>(header.columnCount) + header.meshCount;
+		if (count > (lump.size() - sizeof(header)) / sizeof(LightmapEntry))
+			return Fail(error, "LIGHTMAPS: its entries are cut short");
+		for (std::size_t i = 0; i < count; ++i)
+		{
+			LightmapEntry entry{};
+			ReadAt(lump.data(), lump.size(), sizeof(header) + i * sizeof(LightmapEntry), entry);
+			Lightmap lightmap;
+			if (entry.dataOffset != NoOffset)
+			{
+				lightmap.width = entry.width;
+				lightmap.height = entry.height;
+				std::memcpy(lightmap.styles.data(), entry.styles, 4);
+				lightmap.bumped = (entry.flags & LightmapBumped) != 0;
+				std::size_t luxels = static_cast<std::size_t>(lightmap.StyleCount()) * lightmap.MapCount() * lightmap.width * lightmap.height;
+				if (entry.dataOffset > lump.size() || (lump.size() - entry.dataOffset) / sizeof(ColorRGBExp32) < luxels)
+					return Fail(error, "LIGHTMAPS: lightmap %zu is cut short", i);
+				lightmap.luxels.resize(luxels);
+				if (luxels)
+					std::memcpy(lightmap.luxels.data(), lump.data() + entry.dataOffset, luxels * sizeof(ColorRGBExp32));
+			}
+			(i < header.columnCount ? lightmaps.columns : lightmaps.meshes).push_back(std::move(lightmap));
+		}
+		return true;
+	}
+
+	Bytes WriteInstanceLight(const InstanceLight& light)
+	{
+		Bytes out;
+		Append(out, static_cast<std::uint32_t>(light.size()));
+		auto entriesAt = out.size();
+		out.resize(entriesAt + light.size() * sizeof(InstanceLightEntry));
+		for (std::size_t i = 0; i < light.size(); ++i)
+		{
+			InstanceLightEntry entry{NoOffset, 0, 0};
+			if (!light[i].empty())
+			{
+				entry.dataOffset = out.size();
+				entry.vertexCount = static_cast<std::uint32_t>(light[i].size());
+				auto at = out.size();
+				out.resize(at + light[i].size() * sizeof(ColorRGBExp32));
+				std::memcpy(out.data() + at, light[i].data(), light[i].size() * sizeof(ColorRGBExp32));
+			}
+			std::memcpy(out.data() + entriesAt + i * sizeof(InstanceLightEntry), &entry, sizeof(entry));
+		}
+		return out;
+	}
+
+	bool ReadInstanceLight(const Bytes& lump, InstanceLight& light, std::string* error)
+	{
+		light.clear();
+		if (lump.empty())
+			return true;
+		std::uint32_t count = 0;
+		if (!ReadAt(lump.data(), lump.size(), 0, count) || count > (lump.size() - 4) / sizeof(InstanceLightEntry))
+			return Fail(error, "INSTANCE_LIGHT: its entries are cut short");
+		light.resize(count);
+		for (std::uint32_t i = 0; i < count; ++i)
+		{
+			InstanceLightEntry entry{};
+			ReadAt(lump.data(), lump.size(), 4 + static_cast<std::size_t>(i) * sizeof(InstanceLightEntry), entry);
+			if (entry.dataOffset == NoOffset)
+				continue;
+			if (entry.dataOffset > lump.size() || (lump.size() - entry.dataOffset) / sizeof(ColorRGBExp32) < entry.vertexCount)
+				return Fail(error, "INSTANCE_LIGHT: instance %u's colours are cut short", i);
+			light[i].resize(entry.vertexCount);
+			if (entry.vertexCount)
+				std::memcpy(light[i].data(), lump.data() + entry.dataOffset, entry.vertexCount * sizeof(ColorRGBExp32));
+		}
+		return true;
+	}
+
+	Bytes WriteAmbient(const Ambient& ambient)
+	{
+		Bytes out;
+		Append(out, static_cast<std::uint32_t>(ambient.cells.size()));
+		auto cells = BytesOf(ambient.cells);
+		out.insert(out.end(), cells.begin(), cells.end());
+		auto samples = BytesOf(ambient.samples);
+		out.insert(out.end(), samples.begin(), samples.end());
+		return out;
+	}
+
+	bool ReadAmbient(const Bytes& lump, Ambient& ambient, std::string* error)
+	{
+		ambient.cells.clear();
+		ambient.samples.clear();
+		if (lump.empty())
+			return true;
+		std::uint32_t count = 0;
+		if (!ReadAt(lump.data(), lump.size(), 0, count) || count > (lump.size() - 4) / sizeof(AmbientCell))
+			return Fail(error, "AMBIENT: its cells are cut short");
+		ambient.cells.resize(count);
+		if (count)
+			std::memcpy(ambient.cells.data(), lump.data() + 4, count * sizeof(AmbientCell));
+		std::size_t at = 4 + count * sizeof(AmbientCell);
+		if ((lump.size() - at) % sizeof(AmbientSample) != 0)
+			return Fail(error, "AMBIENT: its samples are cut short");
+		ambient.samples.resize((lump.size() - at) / sizeof(AmbientSample));
+		if (!ambient.samples.empty())
+			std::memcpy(ambient.samples.data(), lump.data() + at, ambient.samples.size() * sizeof(AmbientSample));
+		for (const auto& cell : ambient.cells)
+		{
+			if (cell.sampleFirst > ambient.samples.size() || ambient.samples.size() - cell.sampleFirst < cell.sampleCount)
+				return Fail(error, "AMBIENT: a cell's samples are past the end");
+		}
 		return true;
 	}
 
