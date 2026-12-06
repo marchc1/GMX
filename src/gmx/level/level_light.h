@@ -36,6 +36,8 @@ namespace gmx::level
 		int width = 0;
 		int height = 0;
 		std::vector<math::Vector3f> texels;
+		/// The part of texels that bounces, where some of the light has a light style. Empty when all of it bounces
+		std::vector<math::Vector3f> bouncing;
 	};
 
 	/// Whether a mesh is drawn opaque and isn't an overlay: it casts shadows and bounces light

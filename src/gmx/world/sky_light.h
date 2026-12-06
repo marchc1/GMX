@@ -21,6 +21,9 @@ namespace gmx::world
 		math::Vector3d ambient{};
 		/// The sine of SunSpreadAngle: how far rays to the sun spread, for its soft shadows
 		double sunSpread = 0.0;
+		/// Whether the sun's light bounces. vrad bounces only light without a light style, and vbsp gives one to a
+		/// light_environment with a name. The sky's light always bounces
+		bool sunBounces = true;
 	};
 
 	std::optional<SkyLight> SkyLightOf(std::span<const KeyValues> entities, bool hdr);

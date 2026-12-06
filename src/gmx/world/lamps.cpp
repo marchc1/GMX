@@ -205,6 +205,7 @@ namespace gmx::world
 				}
 			}
 			Falloff(e, *lamp);
+			lamp->bounces = e.Number("style").value_or(0.0) == 0.0;
 			lamps.push_back(*lamp);
 		}
 		return lamps;

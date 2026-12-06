@@ -19,6 +19,6 @@ namespace gmx::level
 	inline constexpr int BounceCount = 4;
 
 	/// Adds bounced light to light's charts, and to its ground texels near them, and sets light's probes. light holds the
-	/// direct light
+	/// direct light, and only the textures' bouncing part of it bounces where they have one
 	void AddBouncedLight(const Level& level, LevelLight& light, int threads);
 }

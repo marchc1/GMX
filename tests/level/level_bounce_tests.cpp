@@ -117,6 +117,21 @@ TEST(LevelBounce, ARoofUnderOpenSkyGetsNothingBack)
 			EXPECT_FLOAT_EQ(texel.x, 0.0f);
 }
 
+TEST(LevelBounce, OnlyTheBouncingPartBounces)
+{
+	auto level = BoxLevel(0.5f);
+	ASSERT_TRUE(level);
+	auto light = Lit(*level, 1.0f);
+	for (auto& texture : light.meshes)
+		texture.bouncing.assign(texture.texels.size(), {0.25f, 0.25f, 0.25f});
+	gmx::level::AddBouncedLight(*level, light, 4);
+	double bounced = 0.0, term = 0.5;
+	for (int bounce = 1; bounce <= gmx::level::BounceCount; ++bounce, term *= 0.5)
+		bounced += term;
+	for (std::size_t m = 0; m < level->meshes.size(); ++m)
+		EXPECT_NEAR(Mean(light.meshes[m]), 1.0 + 0.25 * bounced, 0.25 * bounced * 0.05) << "face " << m;
+}
+
 TEST(LevelBounce, ALitFloorLightsTheCeiling)
 {
 	auto level = BoxLevel(0.5f);

@@ -627,8 +627,9 @@ namespace gmx::level
 		std::vector<math::Vector3d> direct(surfaces.texels);
 		for (const auto& part : surfaces.parts)
 		{
-			for (std::size_t t = 0; t < part.texture->texels.size(); ++t)
-				direct[part.first + t] = math::Vector3d(part.texture->texels[t]);
+			const auto& bouncing = part.texture->bouncing.empty() ? part.texture->texels : part.texture->bouncing;
+			for (std::size_t t = 0; t < bouncing.size(); ++t)
+				direct[part.first + t] = math::Vector3d(bouncing[t]);
 		}
 		std::vector<math::Vector3d> bounced(surfaces.texels);
 		for (int bounce = 0; bounce < BounceCount; ++bounce)
@@ -646,7 +647,7 @@ namespace gmx::level
 		for (const auto& part : surfaces.parts)
 		{
 			for (std::size_t t = 0; t < part.texture->texels.size(); ++t)
-				part.texture->texels[t] = (direct[part.first + t] + bounced[part.first + t]).ToFloat();
+				part.texture->texels[t] = (math::Vector3d(part.texture->texels[t]) + bounced[part.first + t]).ToFloat();
 		}
 	}
 }

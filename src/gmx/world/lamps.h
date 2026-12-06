@@ -37,6 +37,8 @@ namespace gmx::world
 		double endFade = -1.0;
 		/// _distance: how far the engine lights models with it. 0 to work it out
 		double radius = 0.0;
+		/// Whether its light bounces. vrad bounces only light without a light style, and vbsp gives one to a named lamp
+		bool bounces = true;
 	};
 
 	std::vector<Lamp> LampsOf(std::span<const KeyValues> entities, bool hdr);

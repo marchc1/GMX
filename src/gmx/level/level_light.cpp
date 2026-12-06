@@ -610,11 +610,18 @@ namespace gmx::level
 			return found;
 		}
 
+		/// A texel's light, and the part of it that bounces
+		struct TexelLight
+		{
+			math::Vector3d all;
+			math::Vector3d bouncing;
+		};
+
 		/// The lamps' light on a point as a texel holds it: GatherSampleStandardLightSSE's falloff and facing, and as much of
 		/// each as the point sees
-		math::Vector3d LampLight(const std::vector<const LitLamp*>& lamps, const math::Vector3d& point, const math::Vector3d& normal)
+		TexelLight LampLight(const std::vector<const LitLamp*>& lamps, const math::Vector3d& point, const math::Vector3d& normal)
 		{
-			math::Vector3d light{};
+			TexelLight light;
 			for (const auto* lit : lamps)
 			{
 				auto delta = lit->lamp.origin - point;
@@ -629,9 +636,32 @@ namespace gmx::level
 				if (falloff <= 0.0)
 					continue;
 				double visible = lit->map ? lit->map->Visible(point, normal) : 1.0;
-				light += lit->lamp.intensity * (falloff * facing * visible);
+				auto lamp = lit->lamp.intensity * (falloff * facing * visible / 255.0);
+				light.all += lamp;
+				if (lit->lamp.bounces)
+					light.bouncing += lamp;
 			}
-			return light * (1.0 / 255.0);
+			return light;
+		}
+
+		/// The sun, the sky and the lamps on a point
+		TexelLight LightOn(const world::SkyLight& sky, const std::vector<const LitLamp*>& lamps, const math::Vector3d& point,
+			const math::Vector3d& normal, double sunVisible, double skyVisible)
+		{
+			auto light = LampLight(lamps, point, normal);
+			math::Vector3d sun(SurfaceLight(sky, normal, sunVisible, 0.0)), skyLight(SurfaceLight(sky, normal, 0.0, skyVisible));
+			light.all += sun + skyLight;
+			light.bouncing += skyLight;
+			if (sky.sunBounces)
+				light.bouncing += sun;
+			return light;
+		}
+
+		void Store(LightTexture& texture, std::size_t at, const TexelLight& light)
+		{
+			texture.texels[at] = light.all.ToFloat();
+			if (!texture.bouncing.empty())
+				texture.bouncing[at] = light.bouncing.ToFloat();
 		}
 
 		math::Vector3d GroundNormal(const Level& level, double x, double y, double h)
@@ -643,14 +673,23 @@ namespace gmx::level
 			return math::Normalized(math::Vector3d{-dx, -dy, 1.0});
 		}
 
+		/// A texture of that size, with room for the part that bounces when split
+		LightTexture Unlit(int width, int height, bool split)
+		{
+			LightTexture texture{width, height, std::vector<math::Vector3f>(static_cast<std::size_t>(width) * height)};
+			if (split)
+				texture.bouncing.resize(texture.texels.size());
+			return texture;
+		}
+
 		LightTexture LightColumn(const Level& level, const Casters& casters, const ViewBasis& basis, const world::SkyLight& sky,
-			const CasterShapeFn& shapes, const std::vector<LitLamp>& allLamps, const Column& column, bool sunLit)
+			const CasterShapeFn& shapes, const std::vector<LitLamp>& allLamps, const Column& column, bool sunLit, bool split)
 		{
 			const auto& world = level.world;
 			bool submerged = Submerged(level, column, SubmergedDepth);
 			double spacing = submerged ? world.heightSpacing : GroundTexel;
 			int n = static_cast<int>(std::lround(world.tileSize / spacing)) + 1;
-			LightTexture texture{n, n, std::vector<math::Vector3f>(static_cast<std::size_t>(n) * n)};
+			auto texture = Unlit(n, n, split);
 			std::optional<DepthMap> map;
 			if (sunLit && !submerged)
 				map.emplace(MapAround(level, casters, basis, shapes, ColumnBounds(level, column), GroundTexel * 0.5));
@@ -711,8 +750,7 @@ namespace gmx::level
 					math::Vector3d normal;
 					auto point = pointAt(i, j, normal);
 					double visible = map ? map->SurfaceVisible(point, normal) : (submerged ? 1.0 : 0.0);
-					texture.texels[static_cast<std::size_t>(j) * n + i] =
-						(math::Vector3d(SurfaceLight(sky, normal, visible, skyBetween(i, j))) + LampLight(lamps, point, normal)).ToFloat();
+					Store(texture, static_cast<std::size_t>(j) * n + i, LightOn(sky, lamps, point, normal, visible, skyBetween(i, j)));
 				}
 			}
 			return texture;
@@ -731,7 +769,7 @@ namespace gmx::level
 						auto at = static_cast<std::size_t>(y) * texture.width + x;
 						if (covered[at])
 							continue;
-						math::Vector3d sum{};
+						math::Vector3d sum{}, bouncing{};
 						int count = 0;
 						for (int dy = -1; dy <= 1; ++dy)
 						{
@@ -744,12 +782,16 @@ namespace gmx::level
 								if (!covered[from])
 									continue;
 								sum += math::Vector3d(texture.texels[from]);
+								if (!texture.bouncing.empty())
+									bouncing += math::Vector3d(texture.bouncing[from]);
 								++count;
 							}
 						}
 						if (count)
 						{
 							texture.texels[at] = (sum / count).ToFloat();
+							if (!texture.bouncing.empty())
+								texture.bouncing[at] = (bouncing / count).ToFloat();
 							next[at] = true;
 						}
 					}
@@ -760,10 +802,9 @@ namespace gmx::level
 
 		LightTexture LightChart(const Level& level, const world::SkyLight& sky, const DepthMap* map,
 			const std::vector<DepthMap>& skyMaps, const std::vector<const LitLamp*>& lamps, const gmxmap::Mesh& mesh,
-			const math::Vector3d& corner)
+			const math::Vector3d& corner, bool split)
 		{
-			LightTexture texture{mesh.chartWidth, mesh.chartHeight,
-				std::vector<math::Vector3f>(static_cast<std::size_t>(mesh.chartWidth) * mesh.chartHeight)};
+			auto texture = Unlit(mesh.chartWidth, mesh.chartHeight, split);
 			std::vector<bool> covered(texture.texels.size());
 			for (std::uint32_t t = 0; t + 2 < mesh.indexCount; t += 3)
 			{
@@ -828,7 +869,7 @@ namespace gmx::level
 						auto point = p[0] * w0 + p[1] * w1 + p[2] * w2;
 						double visible = map ? map->SurfaceVisible(point, normal) : 0.0;
 						double skyVisible = skyMaps.empty() ? 1.0 : SkyVisible(skyMaps, point, normal);
-						texture.texels[at] = (math::Vector3d(SurfaceLight(sky, normal, visible, skyVisible)) + LampLight(lamps, point, normal)).ToFloat();
+						Store(texture, at, LightOn(sky, lamps, point, normal, visible, skyVisible));
 						covered[at] = true;
 					}
 				}
@@ -876,6 +917,7 @@ namespace gmx::level
 		light.meshes.resize(level.meshes.size());
 		auto basis = BasisAlong(sky.direction);
 		bool sunLit = math::LengthSqr(sky.sun) > 0.0;
+		bool split = (sunLit && !sky.sunBounces) || std::any_of(lampList.begin(), lampList.end(), [](const auto& lamp) { return !lamp.bounces; });
 		Casters casters(level, basis);
 
 		// the lamps' shadows first, each lamp's on a core of its own
@@ -929,7 +971,7 @@ namespace gmx::level
 				auto [isColumn, index] = work[i];
 				if (isColumn)
 				{
-					light.columns[index] = LightColumn(level, casters, basis, sky, shapes, lamps, level.columns[index], sunLit);
+					light.columns[index] = LightColumn(level, casters, basis, sky, shapes, lamps, level.columns[index], sunLit, split);
 					continue;
 				}
 				const auto& tile = level.tiles[index];
@@ -950,7 +992,7 @@ namespace gmx::level
 				{
 					const auto& mesh = level.meshes[tile.meshFirst + m];
 					if (mesh.chartWidth && mesh.chartHeight)
-						light.meshes[tile.meshFirst + m] = LightChart(level, sky, map ? &*map : nullptr, skyMaps, tileLamps, mesh, corner);
+						light.meshes[tile.meshFirst + m] = LightChart(level, sky, map ? &*map : nullptr, skyMaps, tileLamps, mesh, corner, split);
 				}
 			}
 		};
@@ -961,6 +1003,11 @@ namespace gmx::level
 		for (auto& worker : workers)
 			worker.join();
 		AddBouncedLight(level, light, threads);
+		for (auto* textures : {&light.columns, &light.meshes})
+		{
+			for (auto& texture : *textures)
+				texture.bouncing = {};
+		}
 		return light;
 	}
 
