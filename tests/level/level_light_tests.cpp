@@ -6,10 +6,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <optional>
+#include <string>
 
 namespace
 {
@@ -44,6 +47,59 @@ namespace
 		AddQuad(*level, {{{-16, 528, 0}, {528, 528, 0}, {528, 528, 216}, {-16, 528, 216}}}, {0, 1, 0});
 		AddQuad(*level, {{{-16, -16, 216}, {528, -16, 216}, {528, 528, 216}, {-16, 528, 216}}}, {0, 0, 1});
 		return level;
+	}
+
+	/// The chart light where a ray first meets the front of a mesh with a chart
+	std::optional<gmx::math::Vector3f> ChartLightAlong(const gmx::level::Level& level, const gmx::level::LevelLight& light,
+		const gmx::math::Vector3d& origin, const gmx::math::Vector3d& direction)
+	{
+		using gmx::math::Vector3d;
+		double nearest = 1e300;
+		std::optional<gmx::math::Vector3f> found;
+		for (const auto& tile : level.tiles)
+		{
+			auto corner = level.Corner(tile);
+			for (std::uint32_t m = tile.meshFirst; m < tile.meshFirst + tile.meshCount; ++m)
+			{
+				const auto& mesh = level.meshes[m];
+				const auto& chart = light.meshes[m];
+				if (chart.texels.empty())
+					continue;
+				for (std::uint32_t t = 0; t + 2 < mesh.indexCount; t += 3)
+				{
+					const gmxmap::Vertex* v[3];
+					Vector3d p[3];
+					for (int k = 0; k < 3; ++k)
+					{
+						v[k] = &level.vertices[mesh.vertexFirst + level.indices[mesh.indexFirst + t + k]];
+						p[k] = corner + Vector3d{v[k]->position[0], v[k]->position[1], v[k]->position[2]};
+					}
+					float nx = 0, ny = 0, nz = 0;
+					gmxmap::UnpackNormal(v[0]->normal, nx, ny, nz);
+					if (gmx::math::Dot(Vector3d{nx, ny, nz}, direction) >= 0.0)
+						continue;
+					// Moller-Trumbore
+					auto e1 = p[1] - p[0], e2 = p[2] - p[0];
+					auto h = gmx::math::Cross(direction, e2);
+					double a = gmx::math::Dot(e1, h);
+					if (std::abs(a) < 1e-12)
+						continue;
+					auto s = origin - p[0];
+					double u = gmx::math::Dot(s, h) / a;
+					auto q = gmx::math::Cross(s, e1);
+					double w = gmx::math::Dot(direction, q) / a;
+					double distance = gmx::math::Dot(e2, q) / a;
+					if (u < 0.0 || w < 0.0 || u + w > 1.0 || distance <= 0.01 || distance >= nearest)
+						continue;
+					nearest = distance;
+					double lx = v[0]->luxel[0] * (1 - u - w) + v[1]->luxel[0] * u + v[2]->luxel[0] * w;
+					double ly = v[0]->luxel[1] * (1 - u - w) + v[1]->luxel[1] * u + v[2]->luxel[1] * w;
+					int cx = std::clamp(static_cast<int>(lx), 0, chart.width - 1), cy = std::clamp(static_cast<int>(ly), 0, chart.height - 1);
+					found = chart.texels[static_cast<std::size_t>(cy) * chart.width + cx];
+				}
+			}
+		}
+		return found;
 	}
 
 	gmx::world::SkyLight Overhead()
@@ -167,11 +223,33 @@ TEST(LevelLight, CompiledMapPrintsItsLight)
 	ASSERT_TRUE(gmxmap::Load(data.data(), data.size(), map, &error)) << error;
 	auto level = gmx::level::Level::Load("test", map);
 	ASSERT_TRUE(level.has_value()) << level.error();
-	auto sky = gmx::world::SkyLightOf(gmx::world::ParseKeyValueBlocks((*level)->entities), false);
+	// as the game lights it, with HDR
+	auto sky = gmx::world::SkyLightOf(gmx::world::ParseKeyValueBlocks((*level)->entities), true);
 	ASSERT_TRUE(sky);
 	std::printf("sun travels %.3f %.3f %.3f, sun %.0f ambient %.0f\n", sky->direction.x, sky->direction.y, sky->direction.z, sky->sun.x,
 		sky->ambient.x);
-	auto light = gmx::level::LightLevel(**level, *sky, gmx::world::LampsOf(gmx::world::ParseKeyValueBlocks((*level)->entities), false), nullptr, 4);
+	auto light = gmx::level::LightLevel(**level, *sky, gmx::world::LampsOf(gmx::world::ParseKeyValueBlocks((*level)->entities), true), nullptr, 16);
+	// GMX_LEVEL_LIGHT_RAYS: "x y z dx dy dz" rays split by ';', the light where each meets a mesh
+	char* rays = nullptr;
+	if (_dupenv_s(&rays, &size, "GMX_LEVEL_LIGHT_RAYS") == 0 && rays)
+	{
+		std::string list(rays);
+		std::free(rays);
+		for (std::size_t start = 0; start < list.size();)
+		{
+			auto end = std::min(list.find(';', start), list.size());
+			double x = 0, y = 0, z = 0, dx = 0, dy = 0, dz = 0;
+			if (sscanf_s(list.substr(start, end - start).c_str(), "%lf %lf %lf %lf %lf %lf", &x, &y, &z, &dx, &dy, &dz) == 6)
+			{
+				auto texel = ChartLightAlong(**level, light, {x, y, z}, gmx::math::Normalized(gmx::math::Vector3d{dx, dy, dz}));
+				if (texel)
+					std::printf("ray %.0f %.0f %.0f %.2f %.2f %.2f: light %.4f %.4f %.4f\n", x, y, z, dx, dy, dz, texel->x, texel->y, texel->z);
+				else
+					std::printf("ray %.0f %.0f %.0f %.2f %.2f %.2f: no mesh\n", x, y, z, dx, dy, dz);
+			}
+			start = end + 1;
+		}
+	}
 	for (std::size_t m = 0; m < (*level)->meshes.size(); ++m)
 	{
 		const auto& mesh = (*level)->meshes[m];
@@ -188,7 +266,12 @@ TEST(LevelLight, CompiledMapPrintsItsLight)
 	for (double y : {700.0, 400.0, 0.0, -600.0})
 	{
 		for (double x : {-1000.0, -300.0, 300.0, 1000.0})
-			std::printf("%7.3f", GroundTexel(**level, light, x, y).x);
+		{
+			if ((*level)->ColumnAt((*level)->TileIndexOf(x), (*level)->TileIndexOf(y)))
+				std::printf("%7.3f", GroundTexel(**level, light, x, y).x);
+			else
+				std::printf("      -");
+		}
 		std::printf("   ground at y %.0f\n", y);
 	}
 }
