@@ -13,28 +13,15 @@
 
 namespace
 {
+	using gmx::level::test::AddQuad;
+
 	/// The test level with a 512 unit square roof at height 200 over x and y from 0 to 512
 	std::shared_ptr<gmx::level::Level> RoofedLevel()
 	{
 		auto level = gmx::level::test::MakeLevel();
 		if (!level)
 			return nullptr;
-		auto normal = gmxmap::PackNormal(0.0f, 0.0f, 1.0f);
-		for (auto [x, y] : {std::pair{0.0f, 0.0f}, {512.0f, 0.0f}, {512.0f, 512.0f}, {0.0f, 512.0f}})
-			level->vertices.push_back({{x, y, 200.0f}, normal, {x, y}, {x / 16.0f + 0.5f, y / 16.0f + 0.5f}, 0xffffffffu, 0u});
-		level->indices = {0, 2, 1, 0, 3, 2};
-		gmxmap::Mesh roof{};
-		roof.vertexCount = 4;
-		roof.indexCount = 6;
-		roof.chartWidth = 33;
-		roof.chartHeight = 33;
-		roof.luxelSize = 16.0f;
-		roof.flags = gmxmap::MeshLightmapped;
-		level->meshes.push_back(roof);
-		auto& tile = level->tiles[0];
-		tile.meshCount = 1;
-		tile.boundsMax[0] = tile.boundsMax[1] = 512.0f;
-		tile.boundsMax[2] = 200.0f;
+		AddQuad(*level, {{{0, 0, 200}, {512, 0, 200}, {512, 512, 200}, {0, 512, 200}}}, {0, 0, 1}, {1, 0, 0}, {0, 1, 0}, 33, 33);
 		return level;
 	}
 
@@ -45,44 +32,17 @@ namespace
 		auto level = gmx::level::test::MakeLevel();
 		if (!level)
 			return nullptr;
-		auto quad = [&](std::array<gmx::math::Vector3f, 4> corners, gmx::math::Vector3f normal, bool charted) {
-			auto first = static_cast<std::uint32_t>(level->vertices.size());
-			auto packed = gmxmap::PackNormal(normal.x, normal.y, normal.z);
-			for (const auto& c : corners)
-				level->vertices.push_back({{c.x, c.y, c.z}, packed, {c.y, c.z}, {c.y / 16.0f + 0.5f, c.z / 16.0f + 0.5f}, 0xffffffffu, 0u});
-			auto indexFirst = static_cast<std::uint32_t>(level->indices.size());
-			for (std::uint32_t i : {0u, 1u, 2u, 0u, 2u, 3u})
-				level->indices.push_back(i);
-			gmxmap::Mesh mesh{};
-			mesh.vertexFirst = first;
-			mesh.vertexCount = 4;
-			mesh.indexFirst = indexFirst;
-			mesh.indexCount = 6;
-			mesh.flags = gmxmap::MeshLightmapped;
-			if (charted)
-			{
-				mesh.chartWidth = 33;
-				mesh.chartHeight = 14;
-				mesh.luxelSize = 16.0f;
-			}
-			level->meshes.push_back(mesh);
-		};
-		quad({{{0, 0, 0}, {0, 512, 0}, {0, 512, 200}, {0, 0, 200}}}, {1, 0, 0}, true);
-		quad({{{512, 0, 0}, {512, 512, 0}, {512, 512, 200}, {512, 0, 200}}}, {-1, 0, 0}, false);
-		quad({{{0, 0, 0}, {512, 0, 0}, {512, 0, 200}, {0, 0, 200}}}, {0, 1, 0}, false);
-		quad({{{0, 512, 0}, {512, 512, 0}, {512, 512, 200}, {0, 512, 200}}}, {0, -1, 0}, false);
-		quad({{{0, 0, 200}, {512, 0, 200}, {512, 512, 200}, {0, 512, 200}}}, {0, 0, -1}, false);
+		AddQuad(*level, {{{0, 0, 0}, {0, 512, 0}, {0, 512, 200}, {0, 0, 200}}}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, 33, 14);
+		AddQuad(*level, {{{512, 0, 0}, {512, 512, 0}, {512, 512, 200}, {512, 0, 200}}}, {-1, 0, 0});
+		AddQuad(*level, {{{0, 0, 0}, {512, 0, 0}, {512, 0, 200}, {0, 0, 200}}}, {0, 1, 0});
+		AddQuad(*level, {{{0, 512, 0}, {512, 512, 0}, {512, 512, 200}, {0, 512, 200}}}, {0, -1, 0});
+		AddQuad(*level, {{{0, 0, 200}, {512, 0, 200}, {512, 512, 200}, {0, 512, 200}}}, {0, 0, -1});
 		// the walls and roof are 16 thick, as brushes are
-		quad({{{-16, -16, 0}, {-16, 528, 0}, {-16, 528, 216}, {-16, -16, 216}}}, {-1, 0, 0}, false);
-		quad({{{528, -16, 0}, {528, 528, 0}, {528, 528, 216}, {528, -16, 216}}}, {1, 0, 0}, false);
-		quad({{{-16, -16, 0}, {528, -16, 0}, {528, -16, 216}, {-16, -16, 216}}}, {0, -1, 0}, false);
-		quad({{{-16, 528, 0}, {528, 528, 0}, {528, 528, 216}, {-16, 528, 216}}}, {0, 1, 0}, false);
-		quad({{{-16, -16, 216}, {528, -16, 216}, {528, 528, 216}, {-16, 528, 216}}}, {0, 0, 1}, false);
-		auto& tile = level->tiles[0];
-		tile.meshCount = static_cast<std::uint32_t>(level->meshes.size());
-		tile.boundsMin[0] = tile.boundsMin[1] = -16.0f;
-		tile.boundsMax[0] = tile.boundsMax[1] = 528.0f;
-		tile.boundsMax[2] = 216.0f;
+		AddQuad(*level, {{{-16, -16, 0}, {-16, 528, 0}, {-16, 528, 216}, {-16, -16, 216}}}, {-1, 0, 0});
+		AddQuad(*level, {{{528, -16, 0}, {528, 528, 0}, {528, 528, 216}, {528, -16, 216}}}, {1, 0, 0});
+		AddQuad(*level, {{{-16, -16, 0}, {528, -16, 0}, {528, -16, 216}, {-16, -16, 216}}}, {0, -1, 0});
+		AddQuad(*level, {{{-16, 528, 0}, {528, 528, 0}, {528, 528, 216}, {-16, 528, 216}}}, {0, 1, 0});
+		AddQuad(*level, {{{-16, -16, 216}, {528, -16, 216}, {528, 528, 216}, {-16, 528, 216}}}, {0, 0, 1});
 		return level;
 	}
 

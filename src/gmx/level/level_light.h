@@ -37,6 +37,9 @@ namespace gmx::level
 		std::vector<math::Vector3f> texels;
 	};
 
+	/// Whether a mesh is drawn opaque and isn't an overlay: it casts shadows and bounces light
+	bool BlocksLight(const Level& level, const gmxmap::Mesh& mesh);
+
 	/// Whether a column is all under a sea, deeper than depth
 	bool Submerged(const Level& level, const Column& column, double depth);
 
@@ -52,7 +55,8 @@ namespace gmx::level
 	/// What an instance's model casts, as triangles in its own coordinates, three points each. Null for nothing
 	using CasterShapeFn = std::function<const std::vector<math::Vector3f>*(std::uint32_t model)>;
 
-	/// The sun, the sky and the lamps (world::LampsOf) on the map's columns and charts
+	/// The sun, the sky and the lamps (world::LampsOf) on the map's columns and charts, and their light bounced between
+	/// them (level_bounce.h)
 	LevelLight LightLevel(const Level& level, const world::SkyLight& sky, std::span<const world::Lamp> lamps, const CasterShapeFn& shapes,
 		int threads);
 

@@ -1,5 +1,8 @@
 #include "gmx/level/level_light.h"
 
+#include "gmx/level/level_bounce.h"
+#include "gmx/level/view_basis.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -59,31 +62,13 @@ namespace gmx::level
 			return directions;
 		}
 
-		struct SunBasis
-		{
-			/// The way the light travels
-			math::Vector3d along;
-			math::Vector3d u;
-			math::Vector3d v;
-		};
-
-		SunBasis BasisOf(const math::Vector3d& direction)
-		{
-			SunBasis basis;
-			basis.along = math::Normalized(direction);
-			math::Vector3d helper = std::abs(basis.along.z) < 0.9 ? math::Vector3d{0.0, 0.0, 1.0} : math::Vector3d{1.0, 0.0, 0.0};
-			basis.u = math::Normalized(math::Cross(helper, basis.along));
-			basis.v = math::Cross(basis.along, basis.u);
-			return basis;
-		}
-
 		/// A box's corners seen from the sun: across and along
 		struct Footprint
 		{
 			double u0 = 1e300, v0 = 1e300, u1 = -1e300, v1 = -1e300;
 			double near = 1e300, far = -1e300;
 
-			void Add(const SunBasis& basis, const math::Vector3d& p)
+			void Add(const ViewBasis& basis, const math::Vector3d& p)
 			{
 				double u = math::Dot(p, basis.u), v = math::Dot(p, basis.v), d = math::Dot(p, basis.along);
 				u0 = std::min(u0, u);
@@ -94,7 +79,7 @@ namespace gmx::level
 				far = std::max(far, d);
 			}
 
-			static Footprint Of(const SunBasis& basis, const partition::Bounds& bounds)
+			static Footprint Of(const ViewBasis& basis, const partition::Bounds& bounds)
 			{
 				Footprint footprint;
 				for (int corner = 0; corner < 8; ++corner)
@@ -113,7 +98,7 @@ namespace gmx::level
 		class DepthMap
 		{
 		public:
-			DepthMap(const SunBasis& basis, const Footprint& area, double texel)
+			DepthMap(const ViewBasis& basis, const Footprint& area, double texel)
 				: basis_(basis), u0_(area.u0), v0_(area.v0), reference_(area.near), texel_(texel)
 			{
 				width_ = std::max(1, static_cast<int>(std::ceil((area.u1 - area.u0) / texel)));
@@ -191,7 +176,7 @@ namespace gmx::level
 			double Texel() const { return texel_; }
 
 		private:
-			SunBasis basis_;
+			ViewBasis basis_;
 			double u0_, v0_, reference_, texel_;
 			int width_ = 0, height_ = 0;
 			std::vector<float> depth_;
@@ -212,14 +197,6 @@ namespace gmx::level
 			Footprint footprint;
 			partition::Bounds bounds;
 		};
-
-		bool Casts(const Level& level, const gmxmap::Mesh& mesh)
-		{
-			if (mesh.flags & (gmxmap::MeshTranslucent | gmxmap::MeshNoShadow))
-				return false;
-			const auto& material = level.materials[mesh.material];
-			return !(material.flags & (gmxmap::MaterialTranslucent | gmxmap::MaterialWater | gmxmap::MaterialNoDraw));
-		}
 
 		partition::Bounds ColumnBounds(const Level& level, const Column& column)
 		{
@@ -244,7 +221,7 @@ namespace gmx::level
 		class Casters
 		{
 		public:
-			Casters(const Level& level, const SunBasis& basis) : level_(level), basis_(basis)
+			Casters(const Level& level, const ViewBasis& basis) : level_(level), basis_(basis)
 			{
 				for (std::uint32_t t = 0; t < level.tiles.size(); ++t)
 				{
@@ -253,7 +230,7 @@ namespace gmx::level
 					auto footprint = Footprint::Of(basis, bounds);
 					bool opaque = false;
 					for (std::uint32_t m = 0; m < tile.meshCount && !opaque; ++m)
-						opaque = Casts(level, level.meshes[tile.meshFirst + m]);
+						opaque = BlocksLight(level, level.meshes[tile.meshFirst + m]);
 					if (opaque)
 						Add({CasterKind::Meshes, t, footprint, bounds});
 					if (tile.instanceCount)
@@ -338,7 +315,7 @@ namespace gmx::level
 			}
 
 			const Level& level_;
-			SunBasis basis_;
+			ViewBasis basis_;
 			std::vector<Caster> casters_;
 			/// By cell across the sun's view
 			std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> cells_;
@@ -358,7 +335,7 @@ namespace gmx::level
 				for (std::uint32_t m = 0; m < tile.meshCount; ++m)
 				{
 					const auto& mesh = level.meshes[tile.meshFirst + m];
-					if (!Casts(level, mesh))
+					if (!BlocksLight(level, mesh))
 						continue;
 					auto point = [&](std::uint32_t i) {
 						const auto& p = level.vertices[mesh.vertexFirst + level.indices[mesh.indexFirst + i]].position;
@@ -413,7 +390,7 @@ namespace gmx::level
 		}
 
 		/// A depth map around a lit area, at texel units (coarser if the area is too large), with all that casts into it
-		DepthMap MapAround(const Level& level, const Casters& casters, const SunBasis& basis, const CasterShapeFn& shapes,
+		DepthMap MapAround(const Level& level, const Casters& casters, const ViewBasis& basis, const CasterShapeFn& shapes,
 			const partition::Bounds& lit, double texel)
 		{
 			auto area = Footprint::Of(basis, lit);
@@ -441,7 +418,7 @@ namespace gmx::level
 			maps.reserve(SkyDirectionCount);
 			for (const auto& direction : SkyDirections())
 			{
-				auto basis = BasisOf(-direction);
+				auto basis = BasisAlong(-direction);
 				auto area = Footprint::Of(basis, lit);
 				double spacing = std::max(texel, std::max(area.u1 - area.u0, area.v1 - area.v0) / (MaxDepthTexels - 4));
 				area.u0 -= 2.0 * spacing;
@@ -666,7 +643,7 @@ namespace gmx::level
 			return math::Normalized(math::Vector3d{-dx, -dy, 1.0});
 		}
 
-		LightTexture LightColumn(const Level& level, const Casters& casters, const SunBasis& basis, const world::SkyLight& sky,
+		LightTexture LightColumn(const Level& level, const Casters& casters, const ViewBasis& basis, const world::SkyLight& sky,
 			const CasterShapeFn& shapes, const std::vector<LitLamp>& allLamps, const Column& column, bool sunLit)
 		{
 			const auto& world = level.world;
@@ -861,6 +838,14 @@ namespace gmx::level
 		}
 	}
 
+	bool BlocksLight(const Level& level, const gmxmap::Mesh& mesh)
+	{
+		if (mesh.flags & (gmxmap::MeshTranslucent | gmxmap::MeshNoShadow))
+			return false;
+		const auto& material = level.materials[mesh.material];
+		return !(material.flags & (gmxmap::MaterialTranslucent | gmxmap::MaterialWater | gmxmap::MaterialNoDraw));
+	}
+
 	bool Submerged(const Level& level, const Column& column, double depth)
 	{
 		const auto& world = level.world;
@@ -889,7 +874,7 @@ namespace gmx::level
 		LevelLight light;
 		light.columns.resize(level.columns.size());
 		light.meshes.resize(level.meshes.size());
-		auto basis = BasisOf(sky.direction);
+		auto basis = BasisAlong(sky.direction);
 		bool sunLit = math::LengthSqr(sky.sun) > 0.0;
 		Casters casters(level, basis);
 
@@ -975,6 +960,7 @@ namespace gmx::level
 		run();
 		for (auto& worker : workers)
 			worker.join();
+		AddBouncedLight(level, light, threads);
 		return light;
 	}
 
@@ -997,7 +983,7 @@ namespace gmx::level
 		std::vector<world::LightCube> cubes(points.size());
 		if (points.empty())
 			return cubes;
-		auto basis = BasisOf(sky.direction);
+		auto basis = BasisAlong(sky.direction);
 		bool sunLit = math::LengthSqr(sky.sun) > 0.0;
 		Casters casters(level, basis);
 

@@ -17,6 +17,7 @@ add_executable(gmx_tests
 	detour_tests.cpp
 	patch_registry_tests.cpp
 	signature_tests.cpp
+	level/level_bounce_tests.cpp
 	level/level_light_tests.cpp
 	level/level_trace_tests.cpp
 	lua/addon_fixes_tests.cpp
