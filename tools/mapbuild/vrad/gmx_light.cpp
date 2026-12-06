@@ -33,6 +33,8 @@ namespace
 	// rays a luxel gathers bounced light with
 	const int BounceRays = 64;
 	const unsigned MaxBounces = 8;
+	// bouncing stops once a bounce changes the bounced light by less than this share of it
+	const double BounceSettled = 0.005;
 	// ambient samples: every 512 units over the ground, every 256 through a tile's content
 	const double GroundAmbientSpacing = 512.0;
 	const double TileAmbientSpacing = 256.0;
@@ -1198,6 +1200,7 @@ void GmxLightAndWrite()
 	RunThreadsOnIndividual( (int)world.surfaces.size(), true, ThreadDirect );
 	Msg( "GMX: direct light in %.1f s\n", Plat_FloatTime() - start );
 
+	double last = 0.0;
 	for ( int bounce = 0; bounce < world.bounces; bounce++ )
 	{
 		start = Plat_FloatTime();
@@ -1210,7 +1213,12 @@ void GmxLightAndWrite()
 			for ( const auto &light : surface.bounced )
 				total += light;
 		}
-		Msg( "GMX: bounce %d in %.1f s, %.0f bounced in all\n", bounce + 1, Plat_FloatTime() - start, total.x + total.y + total.z );
+		double sum = total.x + total.y + total.z;
+		Msg( "GMX: bounce %d in %.1f s, %.0f bounced in all\n", bounce + 1, Plat_FloatTime() - start, sum );
+		// another bounce would add next to nothing
+		if ( fabs( sum - last ) <= BounceSettled * sum )
+			break;
+		last = sum;
 	}
 
 	start = Plat_FloatTime();
