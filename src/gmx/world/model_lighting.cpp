@@ -1,6 +1,5 @@
 #include "gmx/world/model_lighting.h"
 
-#include "gmx/world/bsp_insert_generators.h"
 
 #include "gmxbsplib.h"
 
@@ -37,19 +36,6 @@ namespace gmx::world
 		{
 			float scale = std::ldexp(1.0f, static_cast<std::int8_t>(rgbe[3]));
 			return {rgbe[0] * scale, rgbe[1] * scale, rgbe[2] * scale};
-		}
-
-		int FaceOf(const math::Vector3d& direction)
-		{
-			if (direction.x > 0.5)
-				return 0;
-			if (direction.x < -0.5)
-				return 1;
-			if (direction.y > 0.5)
-				return 2;
-			if (direction.y < -0.5)
-				return 3;
-			return direction.z > 0.0 ? 4 : 5;
 		}
 
 		void AddScaled(math::Vector3f& to, const math::Vector3f& v, float scale)
@@ -121,14 +107,6 @@ namespace gmx::world
 				out += vis[offset++];
 			}
 		}
-	}
-
-	LightCube QuarterTurned(const LightCube& cube, int quarterTurns)
-	{
-		LightCube turned;
-		for (int face = 0; face < 6; ++face)
-			turned.faces[face] = cube.faces[FaceOf(QuarterTurned(FaceDirections[face], -quarterTurns))];
-		return turned;
 	}
 
 	std::vector<std::uint8_t> OldAmbientLighting(const std::filesystem::path& bsp, bool hdr)

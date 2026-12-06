@@ -15,7 +15,6 @@
 #include "gmx/engine/map_files_patch.h"
 #include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/engine/partition_patch.h"
-#include "gmx/engine/sky_light_patch.h"
 #include "gmx/engine/pvs_patch.h"
 #include "gmx/engine/trace_patch.h"
 #include "gmx/lua/addon_fixes.h"
@@ -68,7 +67,6 @@ namespace gmx
 			// before the trace patch, which hooks what this one checks
 			registry.Add(std::make_unique<engine::ClientViewPatch>());
 			registry.Add(std::make_unique<engine::TracePatch>(true));
-			registry.Add(std::make_unique<engine::SkyLightPatch>());
 			registry.Add(std::make_unique<client::ModelLightingPatch>());
 			registry.Add(std::make_unique<client::ClientFramePatch>());
 			registry.Add(std::make_unique<client::ClientShiftPatch>());

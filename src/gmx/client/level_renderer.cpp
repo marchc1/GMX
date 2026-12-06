@@ -19,8 +19,6 @@
 #include "gmx/world/sky_light.h"
 #include "gmx/world/studio_model.h"
 
-#include "gmxbsplib.h"
-
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -1256,7 +1254,6 @@ namespace gmx::client
 			for (std::size_t face = 0; face < 6; ++face)
 				cube.faces[face] = ambient[face].ToFloat();
 			auto lighting = world::ModelLighting::OpenSky(cube);
-			gmxbsp::Map none;
 			std::vector<world::Prop> props;
 			for (const auto& tile : level.tiles)
 			{
@@ -1280,7 +1277,7 @@ namespace gmx::client
 					prop.fadeMax = instance.fadeMax;
 					props.push_back(std::move(prop));
 				}
-				if (auto made = StaticPropsOf(none, props, lighting, sun))
+				if (auto made = StaticPropsOf(props, lighting, sun))
 				{
 					graphics->props.push_back({made, corner, 0});
 					graphics->propBounds.push_back(level.BoundsOf(tile));
@@ -1615,6 +1612,14 @@ namespace gmx::client
 		if (level)
 			Build(state, *level);
 		state.firstDraw = state.graphics != nullptr;
+	}
+
+	int CurrentHdrType()
+	{
+		auto& state = Current();
+		if (!state.hardware)
+			state.hardware = Interface("materialsystem.dll", HardwareConfigVersion);
+		return HdrType(state);
 	}
 
 	std::optional<world::SkyLight> LevelSky()

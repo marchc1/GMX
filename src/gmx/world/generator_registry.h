@@ -15,20 +15,9 @@
 
 namespace gmx::world
 {
-	/// Where BSP-inserts' maps are, for their sizes
-	class BspInsertCatalog
-	{
-	public:
-		virtual ~BspInsertCatalog() = default;
-
-		/// The map's world model bounds, unturned
-		virtual std::expected<partition::Bounds, std::string> BoundsOf(std::string_view map) const = 0;
-	};
-
 	/// What a generator can look things up in while it's made from its settings
 	struct GeneratorContext
 	{
-		const BspInsertCatalog* bspInserts = nullptr;
 		/// Of the layers it reads, in order
 		std::vector<const Generator*> reads;
 		/// A file in the map's pakfile, by its name there. Unset where there's no map
@@ -55,6 +44,6 @@ namespace gmx::world
 
 	void AddBuiltInGenerators(GeneratorRegistry& registry);
 
-	/// flat, noise, heightmap, sea, paths, footprints, scatter, island and island_grid
+	/// flat, noise, heightmap, sea, paths, footprints and scatter
 	const GeneratorRegistry& BuiltInGenerators();
 }

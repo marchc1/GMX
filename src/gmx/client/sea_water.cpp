@@ -1,6 +1,5 @@
-#include "gmx/client/bsp_insert_water.h"
+#include "gmx/client/sea_water.h"
 
-#include "gmx/client/bsp_insert_renderer.h"
 #include "gmx/client/game_files.h"
 #include "gmx/client/level_renderer.h"
 #include "gmx/engine/client_view_patch.h"
@@ -102,29 +101,9 @@ namespace gmx::client
 			return Material(top.bottom, "Other textures");
 		}
 
-		/// An insert's water or a sea, the one the eye is in, else the nearer
-		std::optional<SeenWater> AnySeenFrom(const math::Vector3d& eye)
-		{
-			auto water = WaterSeenFrom(eye);
-			auto sea = SeaSeenFrom(eye);
-			if (!water || (sea && (sea->eyeIn > water->eyeIn || (sea->eyeIn == water->eyeIn && sea->distance < water->distance))))
-				return sea;
-			return water;
-		}
-
-		std::optional<SeenWater> AnyById(int id)
-		{
-			return id >= SeaWaterIds ? SeaById(id) : WaterById(id);
-		}
-
-		bool BoxInAny(int id, const math::Vector3d& mins, const math::Vector3d& maxs)
-		{
-			return id >= SeaWaterIds ? BoxInSea(id, mins, maxs) : BoxInWater(id, mins, maxs);
-		}
-
 		bool SeenFrom(const math::Vector3d& eye, engine::ViewWater& out)
 		{
-			auto water = AnySeenFrom(eye);
+			auto water = SeaSeenFrom(eye);
 			if (!water)
 				return false;
 			const auto& material = Seen(water->material, water->eyeIn);
@@ -137,7 +116,7 @@ namespace gmx::client
 		void SetFog(int id, bool eyeAbove)
 		{
 			auto& state = Current();
-			auto water = AnyById(id);
+			auto water = SeaById(id);
 			auto* context = Virtual<void* (*)(void*)>(state.materials, GetRenderContextSlot)(state.materials);
 			if (!context)
 				return;
@@ -158,7 +137,7 @@ namespace gmx::client
 		}
 	}
 
-	std::expected<void, std::string> InstallBspInsertWater()
+	std::expected<void, std::string> InstallSeaWater()
 	{
 		auto& state = Current();
 		auto* module = GetModuleHandleA("materialsystem.dll");
@@ -167,7 +146,7 @@ namespace gmx::client
 		state.materials = create ? create(MaterialSystemVersion, nullptr) : nullptr;
 		if (!state.materials)
 			return std::unexpected("no material system");
-		engine::SetWaterQueries({&SeenFrom, &SetFog, &BoxInAny});
+		engine::SetWaterQueries({&SeenFrom, &SetFog, &BoxInSea});
 		return {};
 	}
 }

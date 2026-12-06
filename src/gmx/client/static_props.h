@@ -10,21 +10,16 @@
 #include <span>
 #include <vector>
 
-namespace gmxbsp
-{
-	struct Map;
-}
-
 namespace gmx::world
 {
 	struct Prop;
 }
 
-// BSP-inserts' static props, drawn instanced with GMX's own shaders on the game's device (render_thread.h): in each insert
-// placement, a draw for each mesh of each model at each level of detail, with its props in view at that LOD. A prop's LOD
-// is the engine's, from its origin's size on screen and the model's switch points. Those in a 3D skybox aren't drawn.
-// Lit as the engine lights a prop (world::LightModel): the insert's ambient light at it, with up to 4 of the insert's
-// lights and the world's sun that reach it lighting each vertex. Bumped ones are lit a pixel at a time by the cube and the
+// A GMX map's instances, drawn instanced with GMX's own shaders on the game's device (render_thread.h): in each placement,
+// a draw for each mesh of each model at each level of detail, with its props in view at that LOD. A prop's LOD
+// is the engine's, from its origin's size on screen and the model's switch points.
+// Lit as the engine lights a prop (world::LightModel): the ambient light at it, with up to 4 of the map's lights and its
+// sun that reach it lighting each vertex. Bumped ones are lit a pixel at a time by the cube and the
 // sun, as a bumped VertexLitGeneric is; their other lights come from one direction per vertex, the sum of theirs.
 // The sun's light on them is shadowed a pixel at a time from the sun's tiles (client/sun_shadows.h) once the world's
 // shaders have bound them in the frame, and they're drawn into the tiles, alpha tested ones cut out.
@@ -37,16 +32,16 @@ namespace gmx::world
 
 namespace gmx::client
 {
-	/// An insert map's props, and the light at each
+	/// Props, and the light at each
 	class StaticProps;
 
 	/// The world's sun as a light for models
 	world::Sun SunOf(const world::SkyLight& sky);
 
-	/// The map's own and more, in its coordinates, lit as world::LightModel lights them with nothing blocking the lights.
+	/// Props placed in a tile, in its coordinates, lit as world::LightModel lights them with nothing blocking the lights.
 	/// Null when there are none. Main thread
-	std::shared_ptr<const StaticProps> StaticPropsOf(const gmxbsp::Map& map, std::span<const world::Prop> more,
-		const world::ModelLighting& lighting, const std::optional<world::Sun>& sun);
+	std::shared_ptr<const StaticProps> StaticPropsOf(std::span<const world::Prop> placed, const world::ModelLighting& lighting,
+		const std::optional<world::Sun>& sun);
 
 	std::size_t PropCount(const StaticProps& props);
 

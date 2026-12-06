@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-// The game's files, through its own file system's search paths: VPKs, mounted content and BSP-inserts' pakfiles
+// The game's files, through its own file system's search paths: VPKs, mounted content and the map's pakfile
 
 namespace gmx::client
 {

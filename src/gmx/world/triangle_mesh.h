@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-// Triangles in a BSP-insert beside its brushes, in its coordinates. Each has a material, and the material's
+// Triangles beside a map's brushes, in its coordinates. Each has a material, and the material's
 // $surfaceprop says what it's made of. Wound clockwise seen from the front, as Source's faces are.
 // In a file they're the mesh lump, gmxbsp::MeshesLump
 
@@ -26,10 +26,6 @@ namespace gmx::world
 		double texture[2] = {};
 		/// How much of each of a four-way blend material's textures shows, 0 to 255. Other materials don't use it
 		std::array<std::uint8_t, 4> blend{255, 0, 0, 0};
-		/// How far its height moves to be on the next coarser detail's ground, in far cells. Not in the mesh lump
-		double morph = 0.0;
-		/// How much of the sun gets past the ground around it, in far cells. Not in the mesh lump
-		float sun = 1.0f;
 	};
 
 	struct MeshTriangle

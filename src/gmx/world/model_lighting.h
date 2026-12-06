@@ -16,8 +16,7 @@ namespace gmxbsp
 }
 
 // What the engine lights a model with from a map: the leaf it's in, that leaf's ambient samples, and the map's world
-// lights, with the PVS between their clusters. Read from a BSP-insert's BSP, so a model on a BSP-insert is lit from the
-// BSP-insert's map instead of the main one. In the BSP-insert's own coordinates
+// lights, with the PVS between their clusters. In the map's own coordinates
 
 namespace gmx::world
 {
@@ -27,10 +26,7 @@ namespace gmx::world
 		std::array<math::Vector3f, 6> faces{};
 	};
 
-	/// The cube of a BSP-insert turned by quarterTurns, in world axes
-	LightCube QuarterTurned(const LightCube& cube, int quarterTurns);
-
-	/// A world light as the map has it, origin in the BSP-insert's coordinates
+	/// A world light as the map has it, origin in the map's coordinates
 	struct ModelLight
 	{
 		math::Vector3d origin;
@@ -167,7 +163,7 @@ namespace gmx::world
 	using LightReaches = std::function<bool(int light, const math::Vector3d& point)>;
 
 	/// What the engine lights a model at point with, the middle of its bounds (ComputeStaticLightingForCacheEntry and
-	/// AddStaticLighting, as the model lighting patch runs them on a BSP-insert): the leaf's ambient, then each light
+	/// AddStaticLighting): the leaf's ambient, then each light
 	/// without a light style the leaf's cluster sees, then the sun, through AddWorldLightToLightingState. The map's own
 	/// sun and sky lights aren't used
 	ModelLightState LightModel(const ModelLighting& lighting, const math::Vector3d& point, const std::optional<Sun>& sun,

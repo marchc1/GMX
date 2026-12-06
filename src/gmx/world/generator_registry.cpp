@@ -7,7 +7,6 @@
 #include "gmx/world/paths.h"
 #include "gmx/world/scatter.h"
 #include "gmx/world/sea.h"
-#include "gmx/world/bsp_insert_generators.h"
 
 #include <format>
 
@@ -63,8 +62,6 @@ namespace gmx::world
 		registry.Add("paths", &MakePathsGenerator);
 		registry.Add("footprints", &MakeFootprintsGenerator);
 		registry.Add("scatter", &MakeScatterGenerator);
-		registry.Add("island", &MakeBspInsertGenerator);
-		registry.Add("island_grid", &MakeBspInsertGridGenerator);
 	}
 
 	const GeneratorRegistry& BuiltInGenerators()

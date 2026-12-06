@@ -3,7 +3,6 @@
 #include "gmx/engine/map_files_patch.h"
 #include "gmx/level/level.h"
 #include "gmx/log.h"
-#include "gmx/world/world.h"
 
 #include <atomic>
 #include <mutex>
@@ -41,10 +40,6 @@ namespace gmx::engine
 			state.map = bounds;
 		}
 		++state.loads;
-		auto world = LastOpenedWorld();
-		world::SetCurrentWorld(world);
-		if (world)
-			Log::Info("map {}: GMX world on", world->map);
 		auto level = LastOpenedLevel();
 		level::SetCurrentLevel(level);
 		if (level)
@@ -56,7 +51,6 @@ namespace gmx::engine
 		auto& state = Current();
 		std::scoped_lock lock(state.mutex);
 		state.map.reset();
-		world::SetCurrentWorld(nullptr);
 		level::SetCurrentLevel(nullptr);
 	}
 
@@ -73,6 +67,6 @@ namespace gmx::engine
 
 	bool InOpenSpace(const math::Vector3d& point)
 	{
-		return OutsideMap({point, point}) || world::CurrentWorld() != nullptr || level::CurrentLevel() != nullptr;
+		return OutsideMap({point, point}) || level::CurrentLevel() != nullptr;
 	}
 }

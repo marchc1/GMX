@@ -10,7 +10,6 @@
 #include "gmx/memory/signature.h"
 #include "gmx/mirror/mirror.h"
 #include "gmx/platform/rtti.h"
-#include "gmx/world/world.h"
 
 #include <algorithm>
 #include <array>
@@ -257,7 +256,7 @@ namespace gmx::engine
 			if (!map)
 				return -1;
 			QueryFrame world(math::Vector3d{});
-			// the stub's own leaves: on a GMX world every point is out in the open, which is what's being found
+			// the map's own leaves
 			stockLeaves = true;
 			struct Restore
 			{
@@ -347,8 +346,7 @@ namespace gmx::engine
 			bool more = true;
 			if (partition::Overlaps(world, *map))
 				more = original(*frame);
-			// a GMX world's own BSP is a stub sealed by sky walls: all of it is open space
-			if (more && (world::CurrentWorld() || !FullyInside(world, *map)))
+			if (more && !FullyInside(world, *map))
 				more = EnumerateOpenLeaf(enumerator, context);
 			return more;
 		}
@@ -484,9 +482,8 @@ namespace gmx::engine
 			int count = Get<int>(info, InfoLeafCount);
 			auto* leaves = Get<const std::uint16_t*>(info, InfoLeaves);
 			auto* fog = Get<const std::int16_t*>(info, InfoLeafFog);
-			// from inside a stock map it's stock, the 3D skybox's view included: that one is always inside.
-			// A GMX world's BSP-insert is open all around, so what's out there is in view from inside it too
-			if (!moved && !outside && !world::CurrentWorld())
+			// from inside a stock map it's stock, the 3D skybox's view included: that one is always inside
+			if (!moved && !outside)
 				return;
 			if (std::find(leaves, leaves + count, static_cast<std::uint16_t>(open)) != leaves + count)
 				return;

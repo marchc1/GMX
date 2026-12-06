@@ -1,7 +1,7 @@
 #include "gmx/client/static_props.h"
 
-#include "gmx/client/bsp_insert_renderer.h"
 #include "gmx/client/game_files.h"
+#include "gmx/client/level_renderer.h"
 #include "gmx/client/render_space.h"
 #include "gmx/client/render_thread.h"
 #include "gmx/client/sun_shadows.h"
@@ -9,15 +9,12 @@
 #include "gmx/log.h"
 #include "gmx/platform/process.h"
 #include "gmx/shaders/embedded_sources.h"
-#include "gmx/world/bsp_insert_mesh.h"
 #include "gmx/world/generator.h"
 #include "gmx/world/model_lighting.h"
 #include "gmx/world/sky_light.h"
 #include "gmx/world/studio_model.h"
 #include "gmx/world/vmt.h"
 #include "gmx/world/vtf.h"
-
-#include "gmxbsplib.h"
 
 #include <windows.h>
 #include <d3d9.h>
@@ -129,7 +126,7 @@ namespace gmx::client
 			}
 		};
 
-		/// A prop's place in the insert and the light it's in: 3 rows of a 3x4 matrix, then the light from +x, -x, +y,
+		/// A prop's place in its tile and the light it's in: 3 rows of a 3x4 matrix, then the light from +x, -x, +y,
 		/// -y, +z and -z, then how faded in it is in the view, 1 solid, then its local lights as the shader finds them in
 		/// the batch's table: from 1, 0 the sun, -1 none
 		struct Instance
@@ -151,9 +148,6 @@ namespace gmx::client
 			float maxSq = -1.0f;
 			float falloff = 0.0f;
 		};
-
-		/// STATIC_PROP_FLAG_FADES
-		constexpr std::uint32_t StaticPropFades = 0x1;
 
 		Fade FadeOf(bool fades, float min, float max)
 		{
@@ -182,11 +176,11 @@ namespace gmx::client
 			std::shared_ptr<Model> model;
 			int skin = 0;
 			std::vector<Instance> instances;
-			/// Where each instance's light is looked up, in the insert: the middle of its bounds
+			/// Where each instance's light is looked up, in its tile: the middle of its bounds
 			std::vector<math::Vector3d> lightAt;
 			/// Each instance's bounds as a sphere: lightAt and a radius
 			std::vector<float> radii;
-			/// Each instance's highest point, in the insert
+			/// Each instance's highest point, in its tile
 			std::vector<double> tops;
 			std::vector<Fade> fades;
 			/// Each instance's local lights: indices into the props' lights, world::SunLight or NoLight
@@ -372,7 +366,7 @@ namespace gmx::client
 
 		constexpr const char* ShaderSource = R"(
 float4 viewProjection[4] : register(c0);
-// the placement: the insert's coordinates to the view's frame
+// the placement: the tile's coordinates to the view's frame
 float4 placement[3] : register(c4);
 float4 sunDirection : register(c7);
 float4 sunColour : register(c8);
@@ -410,7 +404,7 @@ struct VsOut
 	// the light, or with a bump map the lamps' light; w the fade
 	float4 light : TEXCOORD1;
 #ifdef BUMP
-	// in the insert's axes; normal.w 1 when the sun reaches it, tangent.w the side the binormal is on
+	// in the tile's axes; normal.w 1 when the sun reaches it, tangent.w the side the binormal is on
 	float4 normal : TEXCOORD2;
 	float4 tangent : TEXCOORD3;
 	// where the lamps' light comes from, in the view's axes
@@ -556,7 +550,7 @@ float4 eyeAndScale : register(c4);
 float4 selfIllum : register(c5);
 float4 psSunDirection : register(c6);
 float4 psSunColour : register(c7);
-// the placement's first two rows, turning the insert's axes into the view's
+// the placement's first two rows, turning the tile's axes into the view's
 float4 psPlacement[2] : register(c8);
 // in the view's frame
 float4 psEye : register(c10);
@@ -740,10 +734,10 @@ float4 PsDepth(DepthOut i) : COLOR
 			return gpu;
 		}
 
-		/// With -gmx_island_stats, on the render thread: draws, instances and meshes left out, logged every few seconds
+		/// With -gmx_prop_stats, on the render thread: draws, instances and meshes left out, logged every few seconds
 		struct Stats
 		{
-			bool on = platform::HasLaunchOption("-gmx_island_stats");
+			bool on = platform::HasLaunchOption("-gmx_prop_stats");
 			std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
 			long long passes = 0;
 			long long draws = 0;
@@ -1018,13 +1012,13 @@ float4 PsDepth(DepthOut i) : COLOR
 	{
 	public:
 		std::vector<Group> groups;
-		/// The insert's lights, which the groups' locals index
+		/// The map's lights, which the groups' locals index
 		std::vector<world::ModelLight> lights;
 	};
 
 	namespace
 	{
-		/// An insert placement's props, and the move from its coordinates to the view's frame as 3 rows
+		/// A placement's props, and the move from its coordinates to the view's frame as 3 rows
 		struct Placed
 		{
 			std::shared_ptr<const StaticProps> props;
@@ -1233,11 +1227,10 @@ float4 PsDepth(DepthOut i) : COLOR
 			{static_cast<float>(sky.sun.x / 255.0), static_cast<float>(sky.sun.y / 255.0), static_cast<float>(sky.sun.z / 255.0)}};
 	}
 
-	std::shared_ptr<const StaticProps> StaticPropsOf(const gmxbsp::Map& map, std::span<const world::Prop> more,
-		const world::ModelLighting& lighting, const std::optional<world::Sun>& sun)
+	std::shared_ptr<const StaticProps> StaticPropsOf(std::span<const world::Prop> placed, const world::ModelLighting& lighting,
+		const std::optional<world::Sun>& sun)
 	{
-		const auto& data = map.staticProps;
-		if (data.props.empty() && more.empty())
+		if (placed.empty())
 			return nullptr;
 		auto props = std::make_shared<StaticProps>();
 		std::map<std::pair<std::string, int>, std::size_t, std::less<>> groupOf;
@@ -1282,24 +1275,7 @@ float4 PsDepth(DepthOut i) : COLOR
 			group.fades.push_back(fade);
 			group.locals.emplace_back();
 		};
-		// the 3D skybox's aren't drawn, as its faces aren't
-		auto skybox = world::SkyboxArea(map);
-		for (const auto& prop : data.props)
-		{
-			if (prop.propType >= data.names.size())
-				continue;
-			math::Vector3d origin{prop.origin[0], prop.origin[1], prop.origin[2]};
-			if (skybox >= 0)
-			{
-				auto leaf = world::LeafAt(map, origin);
-				if (leaf >= 0 && static_cast<std::size_t>(leaf) < map.leafs.size() && map.leafs[static_cast<std::size_t>(leaf)].area == skybox)
-					continue;
-			}
-			const auto& name = data.names[prop.propType];
-			add(std::string_view(name.data(), strnlen(name.data(), name.size())), prop.skin, origin, prop.angles,
-				prop.uniformScale > 0.0f ? prop.uniformScale : 1.0, FadeOf((prop.flags & StaticPropFades) != 0, prop.fadeMinDist, prop.fadeMaxDist));
-		}
-		for (const auto& prop : more)
+		for (const auto& prop : placed)
 		{
 			const float angles[3] = {prop.angles.x, prop.angles.y, prop.angles.z};
 			// as vbsp turns prop_static's keys into the lump's
@@ -1474,12 +1450,6 @@ float4 PsDepth(DepthOut i) : COLOR
 		auto placed = PlacedOf(placements);
 		std::array<float, 4> sunDirection{0.0f, 0.0f, -1.0f, 0.0f};
 		std::array<float, 4> sunColour{};
-		if (auto sky = WorldSky())
-		{
-			auto sun = SunOf(*sky);
-			sunDirection = {sun.direction.x, sun.direction.y, sun.direction.z, 0.0f};
-			sunColour = {sun.intensity.x, sun.intensity.y, sun.intensity.z, 0.0f};
-		}
 		auto fog = FogConstants();
 		auto eye = CurrentEye().value_or(std::array<float, 3>{});
 		OnRenderThread([placed = std::move(placed), viewProjection = *viewProjection, sunDirection, sunColour, fog, eye, mirrored](IDirect3DDevice9& device) {

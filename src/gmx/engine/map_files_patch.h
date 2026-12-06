@@ -2,7 +2,6 @@
 
 #include "gmx/level/level.h"
 #include "gmx/patching/patch.h"
-#include "gmx/world/world.h"
 
 #include <filesystem>
 #include <memory>
@@ -30,14 +29,6 @@ namespace gmx::engine
 
 	/// CacheFolder of the game's file system, once it's loaded
 	std::optional<std::filesystem::path> GameCacheFolder();
-
-	/// Searches the BSP-insert map's pakfile, unpacked into the cache, after everything else in GAME. Once per map.
-	/// NOTE: the file system keeps one .bsp's pakfile mounted at a time. filesystem_stdio.dll 0x180015eb0 in 2026.09.17 drops
-	/// the others before mounting a new one
-	void MountBspInsertPakfile(const std::string& map, const std::filesystem::path& file);
-
-	/// The world of the GMX map the engine opened last, or null when that was a stock map
-	std::shared_ptr<const world::World> LastOpenedWorld();
 
 	/// The GMX map (gmxmap.h) the engine opened last, or null when that was another map. The engine reads it as the stock
 	/// map it is, and GMX reads its world when it's opened

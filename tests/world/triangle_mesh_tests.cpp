@@ -1,6 +1,4 @@
 #include "gmx/world/bsp_insert_mesh.h"
-#include "gmx/world/chunk_compiler.h"
-#include "gmx/world/chunks.h"
 #include "gmx/world/flat_ground.h"
 #include "gmx/world/footprints.h"
 #include "gmx/world/generator_registry.h"
@@ -8,16 +6,14 @@
 #include "gmx/world/heightmap_ground.h"
 #include "gmx/world/mesh_trace.h"
 #include "gmx/world/noise_ground.h"
-#include "gmx/world/relight.h"
 #include "gmx/world/scatter.h"
 #include "gmx/world/triangle_mesh.h"
-#include "gmx/world/world.h"
 
 #include "gmxbsplib.h"
 
 #include <gtest/gtest.h>
 
-#include <atomic>
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <set>
@@ -57,15 +53,6 @@ namespace
 		request.key = key;
 		request.bounds = {{key.x * 8192.0, key.y * 8192.0, key.z * 8192.0}, {(key.x + 1) * 8192.0, (key.y + 1) * 8192.0, (key.z + 1) * 8192.0}};
 		return request;
-	}
-
-	SkyLight Noon()
-	{
-		SkyLight sky;
-		sky.direction = math::Normalized({0.3, 0.2, -1.0});
-		sky.sun = {200.0, 200.0, 200.0};
-		sky.ambient = {50.0, 60.0, 80.0};
-		return sky;
 	}
 }
 
@@ -671,87 +658,6 @@ TEST(MeshTrace, SlidesAlongASlope)
 	EXPECT_GT(hit->normal.z, 0.8);
 }
 
-TEST(ChunkCompiler, AMeshChunkKeepsItsMeshBeside)
-{
-	// all in one chunk's height
-	auto hills = Hills(4096.0);
-	LayerReads reads;
-	ChunkKey key{3, -2, 0};
-	ChunkContent content;
-	for (key.z = -2; key.z < 2 && content.mesh.Empty(); ++key.z)
-		hills.Generate(RequestFor(key), {}, reads, content);
-	--key.z;
-	ASSERT_FALSE(content.mesh.Empty());
-	auto origin = RequestFor(key).bounds.min;
-	auto sky = Noon();
-	auto compiled = CompileChunk(content, origin, &sky);
-	ASSERT_TRUE(compiled) << compiled.error();
-	// in the chunk's coordinates
-	auto bounds = BoundsOf(compiled->mesh);
-	ASSERT_TRUE(bounds);
-	EXPECT_EQ(bounds->min.x, 0.0);
-	EXPECT_EQ(bounds->max.x, 8192.0);
-	EXPECT_NEAR(compiled->bounds.min.z, bounds->min.z, 0.01);
-
-	gmxbsp::Map map;
-	std::string error;
-	ASSERT_TRUE(gmxbsp::LoadMemory(compiled->bsp.data(), compiled->bsp.size(), map, &error)) << error;
-	EXPECT_TRUE(map.faces.empty());
-	// the mesh's material and the placeholder brush's nodraw
-	ASSERT_EQ(map.texinfo.size(), 2u);
-	EXPECT_NEAR(map.models[0].maxs[2], bounds->max.z, 0.01);
-
-	auto mesh = BuildBspInsertMesh(map, {.mesh = &compiled->mesh});
-	ASSERT_TRUE(mesh) << mesh.error();
-	ASSERT_FALSE(mesh->charts.empty());
-	std::size_t charted = 0;
-	for (const auto& chart : mesh->charts)
-		charted += chart.triangles.size();
-	EXPECT_EQ(charted, compiled->mesh.triangles.size());
-	std::size_t indices = 0;
-	for (const auto& batch : mesh->batches)
-		indices += batch.indices.size();
-	EXPECT_EQ(indices, compiled->mesh.triangles.size() * 3);
-
-	BspInsertRelighter relighter(map, *mesh, false, &compiled->mesh);
-	EXPECT_GT(relighter.Luxels(), 0u);
-	std::atomic<bool> stop{false};
-	auto lit = relighter.Light(sky, CoarseRelight, 2, stop);
-	ASSERT_TRUE(lit);
-	// the middle of the biggest chart is lit
-	const auto* biggest = &mesh->charts.front();
-	for (const auto& chart : mesh->charts)
-	{
-		if (chart.triangles.size() > biggest->triangles.size())
-			biggest = &chart;
-	}
-	const auto& page = lit->pages[static_cast<std::size_t>(biggest->page)];
-	const auto& texel = page.texels[static_cast<std::size_t>(biggest->y + biggest->height / 2) * static_cast<std::size_t>(page.width) +
-		static_cast<std::size_t>(biggest->x + biggest->width / 2)];
-	EXPECT_GT(texel.x, 0.05f);
-}
-
-TEST(NoiseGround, SurroundingsAreTheNeighboursInTheChunksCoordinates)
-{
-	gmxbsp::Map map;
-	std::string lump = "{\n\"classname\" \"gmx_world\"\n}\n{\n\"classname\" \"gmx_layer\"\n\"generator\" \"noise\"\n"
-					   "\"material\" \"gm_construct/flatgrass\"\n\"height\" \"4096\"\n\"amplitude\" \"512\"\n}\n";
-	map.gmxLumps[gmxbsp::WorldLump].data.assign(lump.begin(), lump.end());
-	map.gmxLumps[gmxbsp::WorldLump].data.push_back(0);
-	map.stock[0].data = {'\0'};
-	auto world = WorldOf("gmx_test", map, nullptr);
-	ASSERT_TRUE(world) << world.error();
-	ChunkKey key{5, -3, 0};
-	auto origin = ChunkBounds(key, (*world)->chunkSize).min;
-	auto around = SurroundingsOf(**world, key, origin);
-	// the eight columns around it, each 64 by 64 cells
-	EXPECT_EQ(around.triangles.size(), 8u * 64u * 64u * 2u);
-	auto bounds = BoundsOf(around);
-	ASSERT_TRUE(bounds);
-	EXPECT_EQ(bounds->min.x, -8192.0);
-	EXPECT_EQ(bounds->max.y, 16384.0);
-}
-
 TEST(TriangleMesh, NeighboursSmoothTheEdgeNormals)
 {
 	// two squares meeting at x = 10, the second tipped up
@@ -879,67 +785,6 @@ TEST(Scatter, FollowsABlendTexturesShare)
 	EXPECT_GT(content.props.size(), 100u);
 	for (const auto& prop : content.props)
 		EXPECT_LE(prop.origin.x, 2048.0 + 1e-6);
-}
-
-TEST(Scatter, PropsOnTheGroundItReads)
-{
-	auto worldWith = [](std::string_view scatter) {
-		gmxbsp::Map map;
-		std::string lump = "{\n\"classname\" \"gmx_world\"\n}\n{\n\"classname\" \"gmx_layer\"\n\"name\" \"hills\"\n\"generator\" \"noise\"\n"
-						   "\"material\" \"gm_construct/flatgrass\"\n\"height\" \"4096\"\n\"amplitude\" \"512\"\n}\n"
-						   "{\n\"classname\" \"gmx_layer\"\n\"generator\" \"scatter\"\n\"reads\" \"hills\"\n" +
-			std::string(scatter) + "}\n";
-		map.gmxLumps[gmxbsp::WorldLump].data.assign(lump.begin(), lump.end());
-		map.gmxLumps[gmxbsp::WorldLump].data.push_back(0);
-		map.stock[0].data = {'\0'};
-		return WorldOf("gmx_test", map, nullptr);
-	};
-	auto world = worldWith("\"models\" \"models/a.mdl;models/b.mdl:3\"\n\"density\" \"20\"\n\"scale\" \"0.5 2\"\n\"skin\" \"1\"\n\"fademaxdist\" \"3000\"\n\"seed\" \"5\"\n");
-	ASSERT_TRUE(world) << world.error();
-	ChunkKey key{2, -1, 0};
-	auto chunk = GenerateChunk(**world, key);
-	ASSERT_EQ(chunk.layers.size(), 2u);
-	const auto& props = chunk.layers[1].props;
-	// about 20 a million square units over 8192 squared: 1342
-	EXPECT_GT(props.size(), 1100u);
-	EXPECT_LT(props.size(), 1600u);
-	std::size_t b = 0;
-	for (const auto& prop : props)
-	{
-		EXPECT_GE(prop.origin.x, 2 * 8192.0);
-		EXPECT_LE(prop.origin.x, 3 * 8192.0);
-		EXPECT_GE(prop.scale, 0.5f);
-		EXPECT_LE(prop.scale, 2.0f);
-		EXPECT_EQ(prop.skin, 1);
-		EXPECT_EQ(prop.fadeMin, -1.0f);
-		EXPECT_EQ(prop.fadeMax, 3000.0f);
-		b += prop.model == "models/b.mdl" ? 1 : 0;
-	}
-	EXPECT_GT(b * 10, props.size() * 6);
-	// the same again
-	auto again = GenerateChunk(**world, key);
-	ASSERT_EQ(again.layers[1].props.size(), props.size());
-	EXPECT_EQ(again.layers[1].props[10].origin, props[10].origin);
-	// nothing coarser, and nothing high above the ground
-	EXPECT_TRUE(GenerateChunk(**world, ChunkKey{1, -1, 0}, 1).layers[1].props.empty());
-	EXPECT_EQ(OccupancyOf(**world, ChunkBounds({2, -1, 3}, 8192.0)), Occupancy::Empty);
-
-	auto steep = worldWith("\"models\" \"models/a.mdl\"\n\"density\" \"20\"\n\"maxslope\" \"2\"\n");
-	ASSERT_TRUE(steep) << steep.error();
-	EXPECT_LT(GenerateChunk(**steep, key).layers[1].props.size(), props.size());
-
-	// as shadows around the chunk: a triangle each, standing where it stands
-	TriangleMesh shape;
-	auto material = shape.Material("prop");
-	shape.vertices = {{{0.0, 0.0, 0.0}, {0.0, 0.0}}, {{10.0, 0.0, 0.0}, {0.0, 0.0}}, {{0.0, 0.0, 10.0}, {0.0, 0.0}}};
-	shape.triangles.push_back({{0, 1, 2}, material});
-	auto shapes = [&](std::string_view model) { return model == "models/b.mdl" ? &shape : nullptr; };
-	TriangleMesh shadows;
-	auto around = SurroundingsOf(**world, key, ChunkBounds(key, 8192.0).min, 0, shapes, &shadows);
-	EXPECT_TRUE(around.triangles.empty());
-	EXPECT_EQ(shadows.triangles.size(), b);
-	auto without = SurroundingsOf(**world, key, ChunkBounds(key, 8192.0).min, 0);
-	EXPECT_TRUE(without.triangles.empty());
 }
 
 TEST(Scatter, FarDetailsKeepSomeOfTheNearPlaces)

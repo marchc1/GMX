@@ -1,6 +1,5 @@
 #pragma once
 
-#include "gmx/client/bsp_insert_renderer.h"
 #include "gmx/level/bounce_probes.h"
 #include "gmx/math/vector.h"
 #include "gmx/world/model_lighting.h"
@@ -31,6 +30,9 @@ namespace gmx::client
 	/// Main thread, once a frame: makes the current map's graphics when it changes
 	void UpdateLevelRenderer();
 
+	/// HDRType_t: 0 none, 1 integer, 2 float. Main thread
+	int CurrentHdrType();
+
 	/// The current GMX map's sun and sky, as its light was worked out with. Nothing without one. Main thread
 	std::optional<world::SkyLight> LevelSky();
 
@@ -40,8 +42,22 @@ namespace gmx::client
 	/// The current GMX map's light bounced onto models, as its light was worked out. Null without one. Main thread
 	std::shared_ptr<const level::BounceProbes> LevelBounce();
 
-	/// The GMX map's seas as the view's water (client/bsp_insert_water.h), from this id up
+	/// The GMX map's seas as the view's water (client/sea_water.h), from this id up
 	inline constexpr int SeaWaterIds = 1 << 20;
+
+	/// A sea as a view sees it
+	struct SeenWater
+	{
+		/// Which, as SeaById takes it
+		int id = -1;
+		bool eyeIn = false;
+		/// From the eye to its surface
+		double distance = 0.0;
+		/// Its surface's height, in the frame
+		double height = 0.0;
+		/// Its surface's material
+		std::string material;
+	};
 
 	/// The sea an eye in the frame is in, else the nearest. Main thread
 	std::optional<SeenWater> SeaSeenFrom(const math::Vector3d& eye);

@@ -32,12 +32,9 @@ add_executable(gmx_tests
 	vphysics/constraint_frames_tests.cpp
 	vphysics/fast_impact_tests.cpp
 	world/brush_faces_tests.cpp
-	world/chunk_table_tests.cpp
-	world/far_cells_tests.cpp
 	world/generator_tests.cpp
 	world/lamps_tests.cpp
 	world/bsp_insert_mesh_tests.cpp
-	world/chunk_compiler_tests.cpp
 	world/model_lighting_tests.cpp
 	world/pakfile_tests.cpp
 	world/ray_scene_tests.cpp
@@ -48,7 +45,6 @@ add_executable(gmx_tests
 	shaders/shader_cache_tests.cpp
 	shaders/shader_compiler_tests.cpp
 	world/triangle_mesh_tests.cpp
-	world/world_tests.cpp
 )
 
 if(WIN32)
@@ -61,7 +57,6 @@ if(WIN32)
 		platform/windows/watchpoint_tests.cpp
 		client/client_binary_tests.cpp
 		client/sun_tiles_tests.cpp
-		engine/bsp_insert_shell_tests.cpp
 		engine/partition_binary_tests.cpp
 		lua/userdata_binary_tests.cpp
 		lua/vector_library_tests.cpp

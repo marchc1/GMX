@@ -1,12 +1,9 @@
 #include "gmx/client/client_frame_patch.h"
 
 #include "gmx/client/client_binary.h"
-#include "gmx/client/bsp_insert_renderer.h"
 #include "gmx/client/level_renderer.h"
-#include "gmx/client/bsp_insert_water.h"
+#include "gmx/client/sea_water.h"
 #include "gmx/client/model_lighting_patch.h"
-#include "gmx/engine/chunk_streaming.h"
-#include "gmx/vphysics/bsp_insert_physics.h"
 #include "gmx/vphysics/level_physics.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/engine/map_bounds.h"
@@ -394,10 +391,7 @@ namespace gmx::client
 					Log::Info("client frame: off");
 				}
 				// a stock server: what a GMX world left behind, its drawing and physics, goes
-				engine::UpdateChunks();
-				vphysics::UpdateBspInsertPhysics();
 				vphysics::UpdateLevelPhysics();
-				UpdateBspInsertRenderer(math::Vector3d{});
 				UpdateLevelRenderer();
 				UpdateModelLighting();
 				return;
@@ -418,11 +412,7 @@ namespace gmx::client
 			auto* abs = Virtual<GetAbsOriginFn>(player, GetAbsOriginSlot)(player);
 			auto position = math::Vector3d(*abs) + *frame;
 			state.player = position;
-			engine::SetViewer(nullptr, position);
-			engine::UpdateChunks();
-			vphysics::UpdateBspInsertPhysics();
 			vphysics::UpdateLevelPhysics();
-			UpdateBspInsertRenderer(position);
 			UpdateLevelRenderer();
 			UpdateModelLighting();
 			std::optional<std::pair<math::Vector3d, math::Vector3d>> map;
@@ -510,11 +500,9 @@ namespace gmx::client
 			return std::unexpected(binary.error());
 		auto& state = Current();
 		state.binary = *binary;
-		if (auto renderer = InstallBspInsertRenderer(); !renderer)
-			return renderer;
 		if (auto renderer = InstallLevelRenderer(); !renderer)
 			return renderer;
-		if (auto water = InstallBspInsertWater(); !water)
+		if (auto water = InstallSeaWater(); !water)
 			return water;
 		state.image = image;
 		Log::Info("client frame: m_vecOrigin +{:#x}, m_vecAbsOrigin +{:#x}, move parent +{:#x}", binary->localOrigin,

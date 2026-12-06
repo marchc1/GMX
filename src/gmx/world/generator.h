@@ -84,19 +84,6 @@ namespace gmx::world
 		float fadeMax = 0.0f;
 	};
 
-	/// A stock BSP placed in the world
-	struct BspInsertPlacement
-	{
-		/// The same in every chunk the BSP-insert overlaps
-		std::string id;
-		std::string map;
-		math::Vector3d origin;
-		/// Counter-clockwise about z, seen from above
-		int quarterTurns = 0;
-		/// In the world, turned
-		partition::Bounds bounds;
-	};
-
 	/// A region a layer claims before any layer makes content
 	struct Stamp
 	{
@@ -122,7 +109,6 @@ namespace gmx::world
 		/// In the world's coordinates
 		TriangleMesh mesh;
 		std::vector<Prop> props;
-		std::vector<BspInsertPlacement> bspInserts;
 	};
 
 	/// The content of the layers a generator reads, in the chunk it's making

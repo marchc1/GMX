@@ -9,7 +9,7 @@ namespace gmx::engine
 {
 	/// The world's bounds, as the engine gave them to the partition at map load
 	std::optional<partition::Bounds> MapBounds();
-	/// At map load. The map's GMX world, if it has one, becomes the current world
+	/// At map load. The map's GMX level, if it's a GMX map, becomes the current one
 	void SetMapBounds(const partition::Bounds& bounds);
 	void ForgetMapBounds();
 
@@ -19,6 +19,6 @@ namespace gmx::engine
 	/// Outside the map's bounds, where there's no world
 	bool OutsideMap(const partition::Bounds& box);
 
-	/// Outside the map, or anywhere on a GMX world: its own BSP is only a stub
+	/// Outside the map, or anywhere on a GMX map: its own BSP is only a stub
 	bool InOpenSpace(const math::Vector3d& point);
 }

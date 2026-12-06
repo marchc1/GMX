@@ -11,7 +11,6 @@ add_library(gmx STATIC
 	gmx/client/far_entities.cpp
 	gmx/client/far_plane_patch.cpp
 	gmx/client/frame_step_shift.cpp
-	gmx/client/bsp_insert_renderer.cpp
 	gmx/client/level_renderer.cpp
 	gmx/client/model_lighting_patch.cpp
 	gmx/client/render_space.cpp
@@ -25,19 +24,14 @@ add_library(gmx STATIC
 	gmx/shaders/combo_spec.cpp
 	gmx/client/showpos_patch.cpp
 	gmx/engine/partition_binary.cpp
-	gmx/engine/chunk_streaming.cpp
 	gmx/engine/client_view_patch.cpp
-	gmx/engine/collision_binary.cpp
 	gmx/engine/double_queries.cpp
 	gmx/engine/handshake_patch.cpp
-	gmx/engine/bsp_insert_collision.cpp
-	gmx/engine/bsp_insert_shell.cpp
 	gmx/engine/level_switch_patch.cpp
 	gmx/engine/map_bounds.cpp
 	gmx/engine/map_files_patch.cpp
 	gmx/engine/origin_encoding_patch.cpp
 	gmx/engine/partition_patch.cpp
-	gmx/engine/sky_light_patch.cpp
 	gmx/engine/pvs_patch.cpp
 	gmx/engine/trace_patch.cpp
 	gmx/fatal.cpp
@@ -52,8 +46,7 @@ add_library(gmx STATIC
 	gmx/lua/addon_fixes.cpp
 	gmx/lua/chunk_loader.cpp
 	gmx/lua/coordinate_enums_patch.cpp
-	gmx/lua/bsp_insert_library.cpp
-	gmx/lua/sky_library.cpp
+	gmx/lua/gmx_table.cpp
 	gmx/lua/lua_calls_patch.cpp
 	gmx/lua/matrix_library.cpp
 	gmx/lua/menu_status_patch.cpp
@@ -78,7 +71,6 @@ add_library(gmx STATIC
 	gmx/server/entities_patch.cpp
 	gmx/server/entity_frame.cpp
 	gmx/server/frame_arguments.cpp
-	gmx/server/collider_chunks.cpp
 	gmx/server/lua_doubles_patch.cpp
 	gmx/server/lua_entity_functions.cpp
 	gmx/server/lua_frame_functions.cpp
@@ -103,7 +95,6 @@ add_library(gmx STATIC
 	gmx/vphysics/fast_impact.cpp
 	gmx/vphysics/hull_patch.cpp
 	gmx/vphysics/impact_patch.cpp
-	gmx/vphysics/bsp_insert_physics.cpp
 	gmx/vphysics/level_physics.cpp
 	gmx/vphysics/physics_object_double.cpp
 	gmx/vphysics/constraint_solver_patch.cpp
@@ -118,16 +109,12 @@ add_library(gmx STATIC
 	gmx/vphysics/vphysics_patch.cpp
 	gmx/world/boxes.cpp
 	gmx/world/brush_faces.cpp
-	gmx/world/chunk_table.cpp
-	gmx/world/chunks.cpp
 	gmx/world/displacement_grid.cpp
 	gmx/gpu/bvh.cpp
-	gmx/world/face_mesh.cpp
-	gmx/world/far_cells.cpp
 	gmx/world/flat_ground.cpp
 	gmx/client/render_thread.cpp
 	gmx/client/dxvk_check.cpp
-	gmx/client/bsp_insert_water.cpp
+	gmx/client/sea_water.cpp
 	gmx/client/game_files.cpp
 	gmx/client/static_props.cpp
 	gmx/world/mesh_trace.cpp
@@ -139,10 +126,7 @@ add_library(gmx STATIC
 	gmx/world/paths.cpp
 	gmx/world/footprints.cpp
 	gmx/world/generator_registry.cpp
-	gmx/world/bsp_insert_catalog.cpp
-	gmx/world/bsp_insert_generators.cpp
 	gmx/world/bsp_insert_mesh.cpp
-	gmx/world/chunk_compiler.cpp
 	gmx/world/keyvalue_text.cpp
 	gmx/world/model_lighting.cpp
 	gmx/world/pakfile.cpp
@@ -155,7 +139,6 @@ add_library(gmx STATIC
 	gmx/world/triangle_mesh.cpp
 	gmx/world/vmt.cpp
 	gmx/world/vtf.cpp
-	gmx/world/world.cpp
 )
 
 if(WIN32)

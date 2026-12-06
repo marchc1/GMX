@@ -1,15 +1,12 @@
 #include "gmx/engine/map_files_patch.h"
 
 #include "gmx/engine/bsp_header.h"
-#include "gmx/engine/chunk_streaming.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/level/level.h"
 #include "gmx/log.h"
 #include "gmx/platform/module.h"
 #include "gmx/platform/rtti.h"
 #include "gmx/vphysics/static_objects.h"
-#include "gmx/world/bsp_insert_catalog.h"
-#include "gmx/world/pakfile.h"
 
 #include "gmxbsplib.h"
 #include "gmxmaplib.h"
@@ -23,7 +20,6 @@
 #include <map>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -35,7 +31,6 @@ namespace gmx::engine
 		// IFileSystem
 		constexpr const char* FileSystemVersion = "VFileSystem022";
 		constexpr int AddSearchPathSlot = 7;
-		constexpr int AddToTail = 1;
 		constexpr int GetSearchPathSlot = 13;
 		constexpr int OpenExSlot = 69;
 		// IBaseFileSystem, the second base, 8 bytes into the object
@@ -46,9 +41,6 @@ namespace gmx::engine
 		/// Seek(file, position, FILESYSTEM_SEEK_HEAD)
 		constexpr int SeekSlot = 4;
 		constexpr int SeekHead = 0;
-
-		constexpr int LightingLump = 8;
-		constexpr int LightingHdrLump = 53;
 
 		using OpenExFn = void* (*)(void* self, const char* name, const char* options, unsigned flags, const char* pathId, char** resolved);
 		using OpenFn = void* (*)(void* self, const char* name, const char* options, const char* pathId);
@@ -63,7 +55,6 @@ namespace gmx::engine
 			std::uint64_t size = 0;
 			std::uint64_t hash = 0;
 			std::string stockPath;
-			std::shared_ptr<const world::World> world;
 		};
 
 		/// A GMX map read when it was opened, kept while its file looks the same
@@ -83,7 +74,6 @@ namespace gmx::engine
 			AddSearchPathFn addSearchPath = nullptr;
 			std::mutex mutex;
 			std::map<std::string, Converted> converted;
-			std::shared_ptr<const world::World> lastOpened;
 			std::map<std::string, OpenedLevel> levels;
 			std::shared_ptr<const level::Level> lastOpenedLevel;
 		};
@@ -334,29 +324,6 @@ namespace gmx::engine
 			return path.string();
 		}
 
-		/// The map's brushwork lump as a stock map in the cache, known as <map>.brushwork. Nothing when it has none
-		std::expected<void, std::string> WriteBrushwork(void* fileSystem, const std::string& name, const gmxbsp::Bytes& lump)
-		{
-			if (lump.empty())
-				return {};
-			gmxbsp::Map map;
-			std::string error;
-			if (!gmxbsp::LoadMemory(lump.data(), lump.size(), map, &error))
-				return std::unexpected(std::format("not a GMX BSP GMX can read: {}", error));
-			for (auto& part : map.stock)
-				part.compressed = false;
-			gmxbsp::Bytes stock;
-			if (!gmxbsp::NarrowToStock(map, false, stock, &error))
-				return std::unexpected(std::format("doesn't fit the engine's stock layouts: {}", error));
-			auto brushwork = world::BrushworkMapName(name);
-			auto path = WriteStock(fileSystem, brushwork, Hash(lump), stock);
-			if (!path)
-				return std::unexpected(path.error());
-			world::RegisterMapFile(brushwork, *path);
-			Log::Info("map {}: brushwork is {}", name, *path);
-			return {};
-		}
-
 		std::optional<Converted> Convert(void* fileSystem, const std::string& name, const std::vector<std::uint8_t>& data,
 			std::uint64_t hash)
 		{
@@ -369,11 +336,6 @@ namespace gmx::engine
 			}
 			for (auto& lump : map.stock)
 				lump.compressed = false;
-			// a map without lighting data is drawn fullbright, models and all (the engine sets mat_fullbright when
-			// worldbrushdata_t::lightdata is null, engine.dll 0x1801112a4 in 2026.09.17). A world's lit faces can all be its
-			// BSP-inserts' and its ground's, which GMX lights
-			if (map.stock[LightingLump].data.empty() && map.stock[LightingHdrLump].data.empty())
-				map.stock[LightingLump].data.assign(4, 0);
 			gmxbsp::Bytes stock;
 			if (!gmxbsp::NarrowToStock(map, false, stock, &error))
 			{
@@ -386,21 +348,8 @@ namespace gmx::engine
 				Log::Error("map {}: {}", name, path.error());
 				return std::nullopt;
 			}
-			if (auto brushwork = WriteBrushwork(fileSystem, name, map.gmxLumps[gmxbsp::BrushworkLump].data); !brushwork)
-				Log::Error("map {}: brushwork: {}", name, brushwork.error());
-
-			Converted converted{data.size(), hash, *path, nullptr};
-			std::vector<std::filesystem::path> mapFolders;
-			for (const auto& folder : ModFolders(fileSystem))
-				mapFolders.push_back(folder / "maps");
-			SetMapFolders(mapFolders);
-			world::MapFolderCatalog bspInserts(std::move(mapFolders));
-			if (auto world = world::WorldOf(name, map, &bspInserts))
-				converted.world = std::move(*world);
-			else
-				Log::Warning("map {}: no world: {}", name, world.error());
-			Log::Info("map {}: GMX map, the engine reads its stock copy {}", name, *path);
-			return converted;
+			Log::Info("map {}: GMX BSP, the engine reads its stock copy {}", name, *path);
+			return Converted{data.size(), hash, *path};
 		}
 
 		/// Where the engine should open a map file instead, if it's a GMX map
@@ -409,15 +358,12 @@ namespace gmx::engine
 			auto name = MapNameOf(path);
 			if (!name || raw > 0)
 				return std::nullopt;
-			if (auto file = world::RegisteredMapFile(*name))
-				return file->string();
 			auto& state = Current();
 			// a GMX map is a stock map the engine reads as it is
 			if (auto level = OpenLevel(fileSystem, *name, path, pathId))
 			{
 				std::scoped_lock lock(state.mutex);
 				state.lastOpenedLevel = std::move(*level);
-				state.lastOpened.reset();
 				return std::nullopt;
 			}
 			auto data = ReadIfGmx(fileSystem, path, pathId);
@@ -425,10 +371,7 @@ namespace gmx::engine
 			{
 				std::scoped_lock lock(state.mutex);
 				if (data)
-				{
-					state.lastOpened.reset();
 					state.lastOpenedLevel.reset();
-				}
 				return std::nullopt;
 			}
 
@@ -442,7 +385,6 @@ namespace gmx::engine
 					return std::nullopt;
 				known = state.converted.insert_or_assign(*name, std::move(*converted)).first;
 			}
-			state.lastOpened = known->second.world;
 			state.lastOpenedLevel.reset();
 			return known->second.stockPath;
 		}
@@ -501,38 +443,6 @@ namespace gmx::engine
 		return CacheFolder(fileSystem);
 	}
 
-	void MountBspInsertPakfile(const std::string& map, const std::filesystem::path& file)
-	{
-		static std::mutex mutex;
-		static std::set<std::string, std::less<>> mounted;
-		std::scoped_lock lock(mutex);
-		if (!mounted.insert(map).second)
-			return;
-
-		auto* fileSystem = GameFileSystem();
-		if (!fileSystem)
-		{
-			Log::Warning("insert {}: no file system for its pakfile", map);
-			return;
-		}
-		auto lump = world::StockMapPakfileOf(file);
-		if (!lump)
-		{
-			Log::Warning("insert {}: pakfile not read: {}", map, lump.error());
-			return;
-		}
-		if (lump->empty())
-			return;
-		auto folder = world::UnpackPakfile(map, *lump, CacheFolder(fileSystem) / "inserts");
-		if (!folder)
-		{
-			Log::Warning("insert {}: pakfile not unpacked: {}", map, folder.error());
-			return;
-		}
-		Slot<AddSearchPathFn>(fileSystem, AddSearchPathSlot)(fileSystem, folder->string().c_str(), "GAME", AddToTail);
-		Log::Info("insert {}: pakfile searched in {}", map, folder->string());
-	}
-
 	RawMapFiles::RawMapFiles()
 	{
 		++raw;
@@ -541,13 +451,6 @@ namespace gmx::engine
 	RawMapFiles::~RawMapFiles()
 	{
 		--raw;
-	}
-
-	std::shared_ptr<const world::World> LastOpenedWorld()
-	{
-		auto& state = Current();
-		std::scoped_lock lock(state.mutex);
-		return state.lastOpened;
 	}
 
 	std::shared_ptr<const level::Level> LastOpenedLevel()
