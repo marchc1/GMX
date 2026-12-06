@@ -1,6 +1,7 @@
 #include "gmx/client/far_plane_patch.h"
 
 #include "gmx/hooking/detour.h"
+#include "gmx/level/level.h"
 #include "gmx/memory/signature.h"
 #include "gmx/platform/rtti.h"
 #include "gmx/world/world.h"
@@ -42,6 +43,8 @@ namespace gmx::client
 			// far cells reach a cell past the far range
 			if (auto world = world::CurrentWorld())
 				return std::max(WorldFar, static_cast<float>(world->farRange * 2.0));
+			if (level::CurrentLevel())
+				return WorldFar;
 			return far;
 		}
 	}
