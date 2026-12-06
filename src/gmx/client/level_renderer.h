@@ -12,8 +12,11 @@
 // are made as they're needed, a few a frame, and the least recently drawn let go past a budget. A sea is a water quad over
 // each drawn node that dips under it, facing up or down by which side the eye is on, drawn in the view's water surface
 // pass. Tiles and nodes outside the view's frustum are skipped.
-// The map holds no light, so it's drawn as the engine draws an unlit map: every surface with the white lightmap page,
-// bumped ones with the white bump page, and the instances fullbright
+// Light is what vrad baked into the map (level::Light), in the range the material system draws: the columns' lightmaps
+// and the meshes' charts packed into lightmap pages, a bumped one's four maps side by side as the engine lays them out,
+// and coarser ground nodes a luxel per vertex taken from the columns'. Light styles are added up, each as if it's on.
+// Instances take the baked ambient light at the middle of their bounds. A map without baked light is drawn as the engine
+// draws an unlit map: the white lightmap pages, and the instances fullbright
 
 namespace gmx::client
 {

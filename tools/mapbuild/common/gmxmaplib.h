@@ -38,7 +38,8 @@ namespace gmxmap
 	/// Where the game lump's entries end, for reading just enough of a file for HasDirectory. 0 when it isn't a BSP
 	std::size_t DirectoryProbeSize(const std::uint8_t* header, std::size_t size);
 
-	bool Load(const std::uint8_t* data, std::size_t size, Map& map, std::string* error);
+	/// skip: lumps left empty, unread
+	bool Load(const std::uint8_t* data, std::size_t size, Map& map, std::string* error, const std::array<bool, LumpCount>* skip = nullptr);
 
 	/// stock with the lumps added: its game lump gets the directory, the GMX lumps' data goes before the pakfile, which
 	/// stays last. Empty lumps aren't written

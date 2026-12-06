@@ -1117,15 +1117,9 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 			gpu.instances->Unlock();
 			return true;
 		}
-
-		/// Lights reach everything
-		bool Unblocked(int, const math::Vector3d&)
-		{
-			return true;
-		}
 	}
 
-	std::shared_ptr<const StaticProps> StaticPropsOf(std::span<const world::Prop> placed, const world::ModelLighting& lighting)
+	std::shared_ptr<const StaticProps> StaticPropsOf(std::span<const world::Prop> placed, const AmbientFn& ambientAt)
 	{
 		if (placed.empty())
 			return nullptr;
@@ -1172,11 +1166,14 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 		}
 		if (props->groups.empty())
 			return nullptr;
-		props->lights = lighting.Lights();
 		for (auto& group : props->groups)
 		{
 			for (std::size_t i = 0; i < group.instances.size(); ++i)
-				Light(group, i, world::LightModel(lighting, group.lightAt[i], std::nullopt, Unblocked));
+			{
+				world::ModelLightState state;
+				state.cube = ambientAt(group.lightAt[i]);
+				Light(group, i, state);
+			}
 		}
 		return props;
 	}

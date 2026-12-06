@@ -6,6 +6,7 @@
 #include "gmxmaplib.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -32,9 +33,39 @@ namespace gmx::level
 		std::vector<std::uint8_t> holes;
 	};
 
+	/// Which of a map's two lights a load reads: none, or vrad's LDR or HDR one
+	enum class LightRange
+	{
+		None,
+		Ldr,
+		Hdr,
+	};
+
+	/// What decides the light range when a map loads: the client's renderer, by its HDR mode. Without one, none
+	void SetLightRangeSource(LightRange (*source)());
+	LightRange CurrentLightRange();
+
+	/// The lighting lumps a load in that range leaves unread
+	std::array<bool, gmxmap::LumpCount> UnreadLightLumps(LightRange range);
+
+	/// The light vrad baked into a map, in one range
+	struct Light
+	{
+		LightRange range = LightRange::None;
+		gmxmap::Lightmaps lightmaps;
+		gmxmap::InstanceLight instances;
+		gmxmap::Ambient ambient;
+		std::vector<gmxmap::WorldLight> worldLights;
+
+		/// Whether the map has any: lightmaps for its columns and meshes
+		bool Baked() const { return !lightmaps.columns.empty() || !lightmaps.meshes.empty(); }
+	};
+
 	struct Level
 	{
-		static std::expected<std::shared_ptr<Level>, std::string> Load(std::string name, const gmxmap::Map& map);
+		/// range: the light it reads
+		static std::expected<std::shared_ptr<Level>, std::string> Load(std::string name, const gmxmap::Map& map,
+			LightRange range = LightRange::None);
 
 		std::string name;
 		/// The stub's entity lump
@@ -54,6 +85,7 @@ namespace gmx::level
 		std::vector<gmxmap::Piece> pieces;
 		std::vector<gmxmap::Instance> instances;
 		std::vector<gmxmap::Sea> seas;
+		Light light;
 		/// Each hull's bounds, in its own coordinates
 		std::vector<partition::Bounds> hullBounds;
 		/// By MESHES record, its vertices' bounds in its tile
@@ -130,6 +162,13 @@ namespace gmx::level
 		/// What the map uses in memory
 		std::size_t Bytes() const;
 
+		/// Light arriving from +x, -x, +y, -y, +z and -z, linear
+		using Cube = std::array<math::Vector3f, 6>;
+
+		/// The baked ambient light at a point, as the engine takes a leaf's ambient samples: those near it, weighed by the
+		/// inverse square of their distance. Nullopt with none near
+		std::optional<Cube> AmbientAt(const math::Vector3d& point) const;
+
 	private:
 		struct Key
 		{
@@ -149,6 +188,13 @@ namespace gmx::level
 
 		std::unordered_map<Key, std::uint32_t, KeyHash> tileIndex_;
 		std::unordered_map<Key, std::uint32_t, KeyHash> columnIndex_;
+		/// World units an ambient lookup's grid cells are across: a lookup sees the samples in the 27 around its point
+		static constexpr double AmbientGrid = 512.0;
+		static Key AmbientKey(const math::Vector3d& point);
+
+		/// The ambient samples' positions in the world, and by AmbientGrid cell, the samples in it
+		std::vector<math::Vector3d> ambientPositions_;
+		std::unordered_map<Key, std::vector<std::uint32_t>, KeyHash> ambientIndex_;
 		/// How many tiles past its own a tile's content can reach
 		std::int32_t overhang_ = 0;
 	};

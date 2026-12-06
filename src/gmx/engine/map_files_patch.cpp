@@ -257,9 +257,11 @@ namespace gmx::engine
 			std::shared_ptr<level::Level> loaded;
 			gmxmap::Map map;
 			std::string error;
-			if (!gmxmap::Load(data.data(), data.size(), map, &error))
+			auto range = level::CurrentLightRange();
+			auto unread = level::UnreadLightLumps(range);
+			if (!gmxmap::Load(data.data(), data.size(), map, &error, &unread))
 				Log::Error("map {}: not a GMX map GMX can read: {}", name, error);
-			else if (auto made = level::Level::Load(name, map); !made)
+			else if (auto made = level::Level::Load(name, map, range); !made)
 				Log::Error("map {}: not a GMX map GMX can read: {}", name, made.error());
 			else
 			{
@@ -270,8 +272,10 @@ namespace gmx::engine
 						return vphysics::Virtual<vphysics::GetSurfaceIndexFn>(props, vphysics::GetSurfaceIndexSlot)(props, surface);
 					});
 				}
-				Log::Info("map {}: GMX map, {} tiles, {} columns, {} instances, {:.1f} MB, read in {:.2f} s", name, loaded->tiles.size(),
-					loaded->columns.size(), loaded->instances.size(), loaded->Bytes() / 1048576.0,
+				const char* light = range == level::LightRange::None ? "no light read" : !loaded->light.Baked() ? "no light baked"
+					: range == level::LightRange::Hdr ? "HDR light" : "LDR light";
+				Log::Info("map {}: GMX map, {} tiles, {} columns, {} instances, {}, {:.1f} MB, read in {:.2f} s", name, loaded->tiles.size(),
+					loaded->columns.size(), loaded->instances.size(), light, loaded->Bytes() / 1048576.0,
 					std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
 			}
 			std::scoped_lock lock(state.mutex);

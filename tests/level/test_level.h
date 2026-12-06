@@ -16,7 +16,7 @@ namespace gmx::level::test
 	/// A cube from (0, 0, 0) to (64, 64, 64) in tile (0, 0, 0), flat ground at height -100 over the columns from -1 to 0 on
 	/// x and y, and a sea up to -50. With ramp, a colliding mesh too: a square from x and y 1000 to 1200, rising from 0 at
 	/// y 1000 to 100 at y 1200
-	inline std::shared_ptr<gmx::level::Level> MakeLevel(bool ramp = false)
+	inline gmxmap::Map MakeMap(bool ramp = false)
 	{
 		gmxmap::Map map;
 		gmxmap::StringTable strings;
@@ -102,8 +102,13 @@ namespace gmx::level::test
 		sea.contents = gmxmap::ContentsWater;
 		map.lumps[gmxmap::SeasLump].data = gmxmap::BytesOf(std::vector<gmxmap::Sea>{sea});
 		map.lumps[gmxmap::StringsLump].data = strings.Write();
+		return map;
+	}
 
-		auto level = gmx::level::Level::Load("test", map);
+	/// MakeMap's map, loaded
+	inline std::shared_ptr<gmx::level::Level> MakeLevel(bool ramp = false)
+	{
+		auto level = gmx::level::Level::Load("test", MakeMap(ramp));
 		EXPECT_TRUE(level.has_value()) << (level ? "" : level.error());
 		return level ? *level : nullptr;
 	}

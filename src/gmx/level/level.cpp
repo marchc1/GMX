@@ -28,9 +28,62 @@ namespace gmx::level
 			static std::atomic<std::shared_ptr<const Level>> level;
 			return level;
 		}
+
+		std::atomic<LightRange (*)()> lightRangeSource = nullptr;
+
+		/// The light's lumps in the range, and whether their counts fit the level's
+		std::expected<void, std::string> ReadLight(const gmxmap::Map& map, LightRange range, Level& level)
+		{
+			auto& light = level.light;
+			light.range = range;
+			if (range == LightRange::None)
+				return {};
+			bool hdr = range == LightRange::Hdr;
+			std::string error;
+			if (!gmxmap::ReadLightmaps(map.lumps[hdr ? gmxmap::LightmapsHdrLump : gmxmap::LightmapsLump].data, light.lightmaps, &error) ||
+				!gmxmap::ReadInstanceLight(map.lumps[hdr ? gmxmap::InstanceLightHdrLump : gmxmap::InstanceLightLump].data, light.instances, &error) ||
+				!gmxmap::ReadAmbient(map.lumps[hdr ? gmxmap::AmbientHdrLump : gmxmap::AmbientLump].data, light.ambient, &error) ||
+				!Read(map, hdr ? gmxmap::WorldLightsHdrLump : gmxmap::WorldLightsLump, light.worldLights, error))
+				return std::unexpected(error);
+			if (light.Baked() && (light.lightmaps.columns.size() != level.columns.size() || light.lightmaps.meshes.size() != level.meshes.size()))
+				return std::unexpected("its lightmaps don't match its columns and meshes");
+			if (!light.instances.empty() && light.instances.size() != level.instances.size())
+				return std::unexpected("its instance light doesn't match its instances");
+			for (std::size_t m = 0; m < light.lightmaps.meshes.size(); ++m)
+			{
+				const auto& lightmap = light.lightmaps.meshes[m];
+				const auto& mesh = level.meshes[m];
+				if (!lightmap.luxels.empty() && (lightmap.width != mesh.chartWidth || lightmap.height != mesh.chartHeight))
+					return std::unexpected("a mesh's lightmap isn't its chart's size");
+			}
+			return {};
+		}
 	}
 
-	std::expected<std::shared_ptr<Level>, std::string> Level::Load(std::string name, const gmxmap::Map& map)
+	void SetLightRangeSource(LightRange (*source)())
+	{
+		lightRangeSource = source;
+	}
+
+	LightRange CurrentLightRange()
+	{
+		auto* source = lightRangeSource.load();
+		return source ? source() : LightRange::None;
+	}
+
+	std::array<bool, gmxmap::LumpCount> UnreadLightLumps(LightRange range)
+	{
+		std::array<bool, gmxmap::LumpCount> unread{};
+		for (int lump = gmxmap::LightmapsLump; lump <= gmxmap::WorldLightsHdrLump; ++lump)
+		{
+			bool hdrLump = (lump - gmxmap::LightmapsLump) % 2 == 1;
+			bool wanted = (range == LightRange::Ldr && !hdrLump) || (range == LightRange::Hdr && hdrLump);
+			unread[static_cast<std::size_t>(lump)] = !wanted;
+		}
+		return unread;
+	}
+
+	std::expected<std::shared_ptr<Level>, std::string> Level::Load(std::string name, const gmxmap::Map& map, LightRange range)
 	{
 		auto level = std::make_shared<Level>();
 		level->name = std::move(name);
@@ -184,7 +237,64 @@ namespace gmx::level
 			column.holes = std::move(samples.holes);
 			level->columnIndex_.emplace(Key{column.record.index[0], column.record.index[1], 0}, i);
 		}
+
+		if (auto light = ReadLight(map, range, *level); !light)
+			return std::unexpected(light.error());
+		const auto& ambient = level->light.ambient;
+		level->ambientPositions_.resize(ambient.samples.size());
+		for (const auto& cell : ambient.cells)
+		{
+			for (std::uint32_t s = cell.sampleFirst; s < cell.sampleFirst + cell.sampleCount; ++s)
+			{
+				auto& at = level->ambientPositions_[s];
+				for (std::size_t axis = 0; axis < 3; ++axis)
+					at[axis] = (cell.index[axis] + ambient.samples[s].position[axis] / 65536.0) * world.tileSize;
+				level->ambientIndex_[AmbientKey(at)].push_back(s);
+			}
+		}
 		return level;
+	}
+
+	Level::Key Level::AmbientKey(const math::Vector3d& point)
+	{
+		return {static_cast<std::int32_t>(std::floor(point.x / AmbientGrid)), static_cast<std::int32_t>(std::floor(point.y / AmbientGrid)),
+			static_cast<std::int32_t>(std::floor(point.z / AmbientGrid))};
+	}
+
+	std::optional<Level::Cube> Level::AmbientAt(const math::Vector3d& point) const
+	{
+		if (ambientPositions_.empty())
+			return std::nullopt;
+		auto key = AmbientKey(point);
+		Cube cube{};
+		double total = 0.0;
+		for (int dz = -1; dz <= 1; ++dz)
+			for (int dy = -1; dy <= 1; ++dy)
+				for (int dx = -1; dx <= 1; ++dx)
+				{
+					auto found = ambientIndex_.find(Key{key.x + dx, key.y + dy, key.z + dz});
+					if (found == ambientIndex_.end())
+						continue;
+					for (auto s : found->second)
+					{
+						auto delta = ambientPositions_[s] - point;
+						double weight = 1.0 / (math::Dot(delta, delta) + 1.0);
+						total += weight;
+						for (std::size_t face = 0; face < 6; ++face)
+						{
+							const auto& c = light.ambient.samples[s].cube[face];
+							float scale = static_cast<float>(weight) * std::ldexp(1.0f / 255.0f, c.exponent);
+							cube[face].x += c.r * scale;
+							cube[face].y += c.g * scale;
+							cube[face].z += c.b * scale;
+						}
+					}
+				}
+		if (total <= 0.0)
+			return std::nullopt;
+		for (auto& face : cube)
+			face = (math::Vector3d(face) * (1.0 / total)).ToFloat();
+		return cube;
 	}
 
 	math::Vector3d Level::Corner(const gmxmap::Tile& tile) const
@@ -304,6 +414,15 @@ namespace gmx::level
 			bytes += text.size() + sizeof(std::string);
 		for (const auto& column : columns)
 			bytes += sizeof(Column) + column.heights.size() * 2 + column.blend.size() + column.holes.size();
+		for (const auto* lightmaps : {&light.lightmaps.columns, &light.lightmaps.meshes})
+		{
+			for (const auto& lightmap : *lightmaps)
+				bytes += sizeof(lightmap) + lightmap.luxels.size() * sizeof(gmxmap::ColorRGBExp32);
+		}
+		for (const auto& colours : light.instances)
+			bytes += colours.size() * sizeof(gmxmap::ColorRGBExp32);
+		bytes += light.ambient.cells.size() * sizeof(gmxmap::AmbientCell) + light.ambient.samples.size() * sizeof(gmxmap::AmbientSample) +
+			light.worldLights.size() * sizeof(gmxmap::WorldLight);
 		return bytes;
 	}
 

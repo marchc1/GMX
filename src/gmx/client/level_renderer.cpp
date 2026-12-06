@@ -7,17 +7,22 @@
 #include "gmx/level/level.h"
 #include "gmx/level/level_trace.h"
 #include "gmx/log.h"
+#include "gmx/memory/code.h"
+#include "gmx/platform/module.h"
 #include "gmx/world/generator.h"
 #include "gmx/world/model_lighting.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include <windows.h>
@@ -32,6 +37,8 @@ namespace gmx::client
 		constexpr const char* MaterialSystemVersion = "VMaterialSystem080";
 		constexpr int FindMaterialSlot = 71;
 		constexpr int GetRenderContextSlot = 98;
+		/// CreateNamedTextureFromBitsEx(name, group, width, height, mips, format, size, bits, flags), which copies the bits
+		constexpr int CreateTextureFromBitsSlot = 127;
 		// IMaterialSystemHardwareConfig
 		constexpr const char* HardwareConfigVersion = "MaterialSystemHardwareConfig012";
 		constexpr int GetHdrTypeSlot = 54;
@@ -46,6 +53,8 @@ namespace gmx::client
 		constexpr int TranslateSlot = 34;
 		constexpr int CreateStaticMeshSlot = 52;
 		constexpr int DestroyStaticMeshSlot = 53;
+		/// Binds the texture as lightmap page -3, the user's
+		constexpr int BindLightmapTextureSlot = 108;
 		// IMesh
 		constexpr int DrawSlot = 13;
 		constexpr int LockMeshSlot = 18;
@@ -63,6 +72,9 @@ namespace gmx::client
 		/// MATERIAL_SYSTEM_LIGHTMAP_PAGE_WHITE and _WHITE_BUMP, the pages the engine draws an unlit map with
 		constexpr int WhitePage = -1;
 		constexpr int WhiteBumpPage = -2;
+		// ITexture
+		constexpr int TextureAddRefSlot = 10;
+		constexpr int TextureReleaseSlot = 11;
 
 		constexpr int MaterialModel = 10;
 		/// VERTEX_FORMAT_COMPRESSED, which WorldStaticMeshCreate clears
@@ -74,6 +86,15 @@ namespace gmx::client
 		/// DRAWWORLDLISTS_DRAW_WATERSURFACE and DRAWWORLDLISTS_DRAW_REFRACTION
 		constexpr unsigned long WaterSurfacePass = 0x8;
 		constexpr unsigned long RefractionPass = 0x80;
+		// ImageFormat
+		constexpr int Rgba8888 = 0;
+		constexpr int Rgba16161616F = 24;
+		constexpr int Rgba16161616 = 25;
+		// TEXTUREFLAGS: clamped, no mips or LOD, and sRGB for LDR as the engine's own pages
+		constexpr int TextureFlags = 0x4 | 0x8 | 0x100 | 0x200;
+		constexpr int SrgbFlag = 0x40;
+		/// Lightmap pages' size, or a lightmap's when it's bigger
+		constexpr int PageSize = 2048;
 
 		// MeshDesc_t: per attribute a stride, then pointers; IndexDesc_t after
 		constexpr std::ptrdiff_t DescPositionSize = 0x00;
@@ -151,15 +172,29 @@ namespace gmx::client
 			/// In texels: divided by the material's mapping size when drawn
 			float base[2] = {};
 			float lightmap[2] = {};
+			/// A bumped lightmap's: one of its four maps' width on its page, as the engine's third texture coordinate
+			float lightmapOffset = 0.0f;
 			std::uint32_t color = 0xffffffff;
 			/// The engine's vertex specular: a four-way blend material's weights
 			std::uint32_t specular = 0;
+		};
+
+		/// No page: drawn with the engine's white page
+		constexpr int NoPage = -1;
+
+		/// Linear light, as luxels hold it: r, g and b times 2^exponent, over 255
+		struct Page
+		{
+			int width = 0;
+			int height = 0;
+			std::vector<math::Vector3f> texels;
 		};
 
 		struct Drawn
 		{
 			void* mesh = nullptr;
 			void* material = nullptr;
+			int page = NoPage;
 			bool translucent = false;
 			math::Vector3d corner;
 			/// In the world
@@ -187,6 +222,12 @@ namespace gmx::client
 			/// MATERIALS: its first column's
 			std::uint32_t material = 0;
 			std::array<std::int32_t, 4> children{-1, -1, -1, -1};
+			/// Its light block's page and place on it, the world units between its luxels, and a bumped block's map width
+			int lightPage = NoPage;
+			double lightX = 0.0;
+			double lightY = 0.0;
+			double lightSpacing = 1.0;
+			int mapWidth = 0;
 			void* mesh = nullptr;
 			void* drawnMaterial = nullptr;
 			/// The surfaces of the seas its ground dips under, made and let go with its mesh
@@ -212,18 +253,29 @@ namespace gmx::client
 
 		struct Graphics
 		{
+			std::vector<void*> pages;
+			std::vector<std::pair<int, int>> pageSizes;
 			std::vector<Drawn> drawn;
 			std::vector<PropPlacement> props;
 			std::vector<partition::Bounds> propBounds;
 			Ground ground;
 		};
 
+		/// ConVar::SetValue(int)
+		using SetIntValueFn = void (*)(void* convar, int value);
+
 		struct State
 		{
+			/// mat_fullbright and its SetValue(int), as the engine sets it for an unlit level
+			void* fullbright = nullptr;
+			SetIntValueFn setFullbright = nullptr;
+			/// A level with baked light hasn't been drawn yet
+			bool firstDraw = false;
 			void* materials = nullptr;
 			void* hardware = nullptr;
 			std::shared_ptr<const level::Level> level;
 			std::unique_ptr<Graphics> graphics;
+			int uploads = 0;
 		};
 
 		State& Current()
@@ -235,6 +287,87 @@ namespace gmx::client
 		int HdrType(const State& state)
 		{
 			return state.hardware ? Virtual<int (*)(void*)>(state.hardware, GetHdrTypeSlot)(state.hardware) : 0;
+		}
+
+		std::uint16_t Half(float value)
+		{
+			auto bits = std::bit_cast<std::uint32_t>(value);
+			std::uint32_t sign = (bits >> 16) & 0x8000;
+			int exponent = static_cast<int>((bits >> 23) & 0xff) - 127 + 15;
+			std::uint32_t mantissa = bits & 0x7fffff;
+			if (exponent <= 0)
+				return static_cast<std::uint16_t>(sign);
+			if (exponent >= 31)
+				return static_cast<std::uint16_t>(sign | 0x7bff);
+			return static_cast<std::uint16_t>(sign | (exponent << 10) | (mantissa >> 13));
+		}
+
+		/// lineartovertex as a lightmap byte: linear light to gamma 2.2, halved for overbright 2, at most 1 (BuildGammaTable).
+		/// A table of the engine's 4096 steps
+		std::byte LinearToLightmapByte(double linear)
+		{
+			static const auto table = [] {
+				std::array<std::byte, 4096> bytes{};
+				for (int index = 0; index < 4096; ++index)
+				{
+					float value = std::min(std::pow(index / 1024.0f, 1.0f / 2.2f) * 0.5f, 1.0f);
+					bytes[static_cast<std::size_t>(index)] = static_cast<std::byte>(std::clamp(static_cast<int>(std::lround(value * 255.0f)), 0, 255));
+				}
+				return bytes;
+			}();
+			double scaled = linear * 1024.0;
+			auto index = scaled > 0.0 ? static_cast<std::size_t>(std::min(scaled, 4095.0) + 0.5) : std::size_t{0};
+			return table[index];
+		}
+
+		/// The page as the engine fills its own: LDR through lineartolightmap, HDR integer scaled by 1/16, HDR float as it is
+		std::vector<std::byte> PageBits(const Page& page, int hdrType, int& format)
+		{
+			std::vector<std::byte> bits;
+			if (hdrType == 0)
+			{
+				format = Rgba8888;
+				bits.resize(page.texels.size() * 4);
+				for (std::size_t i = 0; i < page.texels.size(); ++i)
+				{
+					bits[i * 4 + 0] = LinearToLightmapByte(page.texels[i].x);
+					bits[i * 4 + 1] = LinearToLightmapByte(page.texels[i].y);
+					bits[i * 4 + 2] = LinearToLightmapByte(page.texels[i].z);
+					bits[i * 4 + 3] = std::byte{255};
+				}
+				return bits;
+			}
+			bits.resize(page.texels.size() * 8);
+			auto* out = reinterpret_cast<std::uint16_t*>(bits.data());
+			for (std::size_t i = 0; i < page.texels.size(); ++i)
+			{
+				const auto& texel = page.texels[i];
+				const float channels[3] = {texel.x, texel.y, texel.z};
+				for (std::size_t c = 0; c < 3; ++c)
+				{
+					auto linear = channels[c];
+					out[i * 4 + c] = hdrType == 1 ? static_cast<std::uint16_t>(std::clamp(linear * 4096.0f, 0.0f, 65535.0f)) : Half(linear);
+				}
+				out[i * 4 + 3] = hdrType == 1 ? std::uint16_t{65535} : Half(1.0f);
+			}
+			format = hdrType == 1 ? Rgba16161616 : Rgba16161616F;
+			return bits;
+		}
+
+		/// A lightmap page texture made through the material system, with a reference held. Null if it can't be
+		void* MakePage(State& state, const Page& page, int hdrType)
+		{
+			int format = Rgba8888;
+			auto bits = PageBits(page, hdrType, format);
+			// every page its own name: one of the same name is found instead of made
+			auto name = std::format("gmx/level_lightmaps/{}", state.uploads++);
+			int flags = TextureFlags | (hdrType == 0 ? SrgbFlag : 0);
+			auto* texture = Virtual<void* (*)(void*, const char*, const char*, int, int, int, int, int, std::byte*, int)>(state.materials,
+				CreateTextureFromBitsSlot)(state.materials, name.c_str(), "Lightmaps", page.width, page.height, 1, format,
+				static_cast<int>(bits.size()), bits.data(), flags);
+			if (texture)
+				Virtual<void (*)(void*)>(texture, TextureAddRefSlot)(texture);
+			return texture;
 		}
 
 		/// A material a mesh is drawn with, without a reference held. Null for none
@@ -324,7 +457,7 @@ namespace gmx::client
 				if (auto* at = attribute(DescSpecularSize, DescSpecular, v))
 					std::memcpy(at, &vertex.specular, sizeof(vertex.specular));
 				float base[2] = {vertex.base[0] / width, vertex.base[1] / height};
-				float bump[2] = {0.0f, 0.0f};
+				float bump[2] = {vertex.lightmapOffset, 0.0f};
 				const float* coords[3] = {base, vertex.lightmap, bump};
 				for (int i = 0; i < 3; ++i)
 				{
@@ -386,11 +519,13 @@ namespace gmx::client
 					Virtual<void (*)(void*)>(node.drawnMaterial, MaterialReleaseSlot)(node.drawnMaterial);
 				ReleaseWaters(context ? *context : nullptr, node);
 			}
+			for (auto* page : state.graphics->pages)
+				Virtual<void (*)(void*)>(page, TextureReleaseSlot)(page);
 			state.graphics.reset();
 		}
 
 		void Add(State& state, Graphics& graphics, void* context, const std::string& materialName, std::vector<Vertex>& vertices,
-			const std::vector<std::uint16_t>& indices, const math::Vector3d& corner)
+			const std::vector<std::uint16_t>& indices, int page, const math::Vector3d& corner)
 		{
 			auto* material = WorldMaterial(state, materialName);
 			if (!material || vertices.empty() || indices.empty())
@@ -400,10 +535,90 @@ namespace gmx::client
 			if (!mesh)
 				return;
 			Virtual<void (*)(void*)>(material, MaterialAddRefSlot)(material);
-			Drawn drawn{mesh, material, Virtual<bool (*)(void*)>(material, IsTranslucentSlot)(material), corner, Empty};
+			Drawn drawn{mesh, material, page, Virtual<bool (*)(void*)>(material, IsTranslucentSlot)(material), corner, Empty};
 			for (const auto& vertex : vertices)
 				Grow(drawn.bounds, corner + math::Vector3d(vertex.position));
 			graphics.drawn.push_back(drawn);
+		}
+
+		/// Light textures laid out in rows on pages, each copied where it's placed
+		class Pages
+		{
+		public:
+			std::vector<Page> pages;
+
+			struct Place
+			{
+				std::size_t page = 0;
+				int x = 0;
+				int y = 0;
+			};
+
+			Place Add(const Page& texture)
+			{
+				if (pages.empty() || x_ + texture.width > pages.back().width)
+				{
+					x_ = 0;
+					y_ += rowHeight_;
+					rowHeight_ = 0;
+				}
+				if (pages.empty() || y_ + texture.height > pages.back().height)
+				{
+					auto& page = pages.emplace_back();
+					page.width = std::max(PageSize, texture.width);
+					page.height = std::max(PageSize, texture.height);
+					page.texels.assign(static_cast<std::size_t>(page.width) * page.height, math::Vector3f{});
+					x_ = y_ = rowHeight_ = 0;
+				}
+				auto& page = pages.back();
+				for (int row = 0; row < texture.height; ++row)
+				{
+					for (int column = 0; column < texture.width; ++column)
+						page.texels[static_cast<std::size_t>(y_ + row) * page.width + static_cast<std::size_t>(x_ + column)] =
+							texture.texels[static_cast<std::size_t>(row) * texture.width + column];
+				}
+				Place place{pages.size() - 1, x_, y_};
+				x_ += texture.width;
+				rowHeight_ = std::max(rowHeight_, texture.height);
+				return place;
+			}
+
+		private:
+			int x_ = 0;
+			int y_ = 0;
+			int rowHeight_ = 0;
+		};
+
+		/// A lightmap's light as a block of a page: its styles added up, each as the engine draws it while it's on, and a
+		/// bumped one's four maps side by side
+		Page BlockOf(const gmxmap::Lightmap& lightmap)
+		{
+			Page block;
+			int maps = lightmap.MapCount();
+			block.width = lightmap.width * maps;
+			block.height = lightmap.height;
+			block.texels.assign(static_cast<std::size_t>(block.width) * block.height, math::Vector3f{});
+			std::size_t luxels = static_cast<std::size_t>(lightmap.width) * lightmap.height;
+			for (int style = 0; style < lightmap.StyleCount(); ++style)
+			{
+				for (int map = 0; map < maps; ++map)
+				{
+					const auto* in = lightmap.luxels.data() + (static_cast<std::size_t>(style) * maps + map) * luxels;
+					for (int y = 0; y < lightmap.height; ++y)
+					{
+						for (int x = 0; x < lightmap.width; ++x)
+						{
+							const auto& c = in[static_cast<std::size_t>(y) * lightmap.width + x];
+							float scale = std::ldexp(1.0f / 255.0f, c.exponent);
+							auto& out = block.texels[static_cast<std::size_t>(y) * block.width + static_cast<std::size_t>(map * lightmap.width + x)];
+							out.x += c.r * scale;
+							out.y += c.g * scale;
+							out.z += c.b * scale;
+						}
+					}
+				}
+			}
+			return block;
 		}
 
 		/// How far from the eye, in its own sizes, a node gives way to its children
@@ -468,16 +683,71 @@ namespace gmx::client
 			return {};
 		}
 
-		/// The columns as the quadtree's leaves, and the nodes above them up to one root
-		void BuildGround(const level::Level& level, Ground& ground)
+		/// World units between the ground's luxels
+		double GroundLuxelSize(const level::Level& level)
+		{
+			return level.world.groundLuxelSize > 0.0f ? level.world.groundLuxelSize : gmxmap::DefaultGroundLuxelSize;
+		}
+
+		/// A column's baked light at a point in the world, between its luxels, in one of its maps
+		math::Vector3f ColumnLightAt(const level::Level& level, const std::vector<Page>& columnLight, double x, double y, int map)
+		{
+			const auto* column = level.ColumnAt(level.TileIndexOf(x), level.TileIndexOf(y));
+			if (!column)
+				column = level.ColumnAt(level.TileIndexOf(x - 1.0), level.TileIndexOf(y - 1.0));
+			if (!column)
+				return {};
+			const auto& lightmap = level.light.lightmaps.columns[static_cast<std::size_t>(column - level.columns.data())];
+			const auto& block = columnLight[static_cast<std::size_t>(column - level.columns.data())];
+			if (block.texels.empty())
+				return {};
+			int width = lightmap.width;
+			double spacing = GroundLuxelSize(level);
+			double u = std::clamp((x - column->record.index[0] * level.TileSize()) / spacing, 0.0, width - 1.0);
+			double v = std::clamp((y - column->record.index[1] * level.TileSize()) / spacing, 0.0, lightmap.height - 1.0);
+			int i = std::max(std::min(static_cast<int>(u), width - 2), 0), j = std::max(std::min(static_cast<int>(v), lightmap.height - 2), 0);
+			double fu = std::clamp(u - i, 0.0, 1.0), fv = std::clamp(v - j, 0.0, 1.0);
+			map = std::min(map, lightmap.MapCount() - 1);
+			auto at = [&](int a, int b) {
+				return math::Vector3d(block.texels[static_cast<std::size_t>(std::min(b, lightmap.height - 1)) * block.width +
+					static_cast<std::size_t>(map * width + std::min(a, width - 1))]);
+			};
+			auto bottom = at(i, j) * (1.0 - fu) + at(i + 1, j) * fu;
+			auto top = at(i, j + 1) * (1.0 - fu) + at(i + 1, j + 1) * fu;
+			return (bottom * (1.0 - fv) + top * fv).ToFloat();
+		}
+
+		/// The columns as the quadtree's leaves, and the nodes above them up to one root. With baked light, each node gets a
+		/// light block on a page: a column its own lightmap, a coarser node a luxel per vertex taken from the columns' light
+		void BuildGround(const level::Level& level, Pages& packed, Ground& ground)
 		{
 			const auto& world = level.world;
 			if (level.columns.empty())
 				return;
-			std::unordered_map<std::uint64_t, std::int32_t> index;
-			for (const auto& column : level.columns)
+			bool baked = level.light.Baked();
+			std::vector<Page> columnLight(level.columns.size());
+			if (baked)
 			{
+				for (std::size_t c = 0; c < level.columns.size(); ++c)
+				{
+					if (!level.light.lightmaps.columns[c].luxels.empty())
+						columnLight[c] = BlockOf(level.light.lightmaps.columns[c]);
+				}
+			}
+			std::unordered_map<std::uint64_t, std::int32_t> index;
+			for (std::size_t c = 0; c < level.columns.size(); ++c)
+			{
+				const auto& column = level.columns[c];
 				GroundNode node;
+				if (!columnLight[c].texels.empty())
+				{
+					auto place = packed.Add(columnLight[c]);
+					node.lightPage = static_cast<int>(place.page);
+					node.lightX = place.x;
+					node.lightY = place.y;
+					node.lightSpacing = GroundLuxelSize(level);
+					node.mapWidth = level.light.lightmaps.columns[c].bumped ? level.light.lightmaps.columns[c].width : 0;
+				}
 				node.x = column.record.index[0];
 				node.y = column.record.index[1];
 				node.material = column.record.material;
@@ -530,13 +800,38 @@ namespace gmx::client
 						parent.bounds.max[axis] = std::max(parent.bounds.max[axis], child.bounds.max[axis]);
 					}
 				}
+				if (baked)
+				{
+					auto cells = static_cast<int>(world.samplesPerColumn - 1);
+					for (auto n = levelEnd; n < ground.nodes.size(); ++n)
+					{
+						auto& node = ground.nodes[n];
+						double size = world.tileSize * static_cast<double>(1ll << node.level);
+						double cell = size / cells;
+						bool bumped = node.material < level.materials.size() && (level.materials[node.material].flags & gmxmap::MaterialBumped);
+						int maps = bumped ? 4 : 1;
+						Page block{(cells + 1) * maps, cells + 1, {}};
+						block.texels.resize(static_cast<std::size_t>(block.width) * block.height);
+						for (int map = 0; map < maps; ++map)
+							for (int j = 0; j <= cells; ++j)
+								for (int i = 0; i <= cells; ++i)
+									block.texels[static_cast<std::size_t>(j) * block.width + static_cast<std::size_t>(map * (cells + 1) + i)] =
+										ColumnLightAt(level, columnLight, node.x * size + i * cell, node.y * size + j * cell, map);
+						auto place = packed.Add(block);
+						node.lightPage = static_cast<int>(place.page);
+						node.lightX = place.x;
+						node.lightY = place.y;
+						node.lightSpacing = cell;
+						node.mapWidth = bumped ? cells + 1 : 0;
+					}
+				}
 				levelStart = levelEnd;
 			}
 		}
 
 		/// A node's mesh: its cells from every 2^level-th sample, and skirts hanging from its edges that hide the cracks against
 		/// coarser neighbours
-		void MakeGroundMesh(State& state, void* context, const level::Level& level, GroundNode& node)
+		void MakeGroundMesh(State& state, void* context, const level::Level& level, const Graphics& graphics, GroundNode& node)
 		{
 			const auto& world = level.world;
 			auto cells = static_cast<std::int64_t>(world.samplesPerColumn - 1);
@@ -580,6 +875,13 @@ namespace gmx::client
 					out.normal = math::Normalized(math::Vector3d{-dx, -dy, 1.0}).ToFloat();
 					out.base[0] = static_cast<float>((corner.x + p.x) / texelSize - originU);
 					out.base[1] = static_cast<float>(-(corner.y + p.y) / texelSize - originV);
+					if (node.lightPage != NoPage)
+					{
+						auto [pageWidth, pageHeight] = graphics.pageSizes[static_cast<std::size_t>(node.lightPage)];
+						out.lightmap[0] = static_cast<float>((node.lightX + p.x / node.lightSpacing + 0.5) / pageWidth);
+						out.lightmap[1] = static_cast<float>((node.lightY + p.y / node.lightSpacing + 0.5) / pageHeight);
+						out.lightmapOffset = static_cast<float>(node.mapWidth) / static_cast<float>(pageWidth);
+					}
 					if (at.column)
 					{
 						auto b = (static_cast<std::size_t>(at.j) * world.samplesPerColumn + at.i) * 3;
@@ -720,6 +1022,8 @@ namespace gmx::client
 			if (!context)
 				return;
 			auto graphics = std::make_unique<Graphics>();
+			const auto& light = level.light;
+			Pages packed;
 
 			std::vector<Vertex> vertices;
 			std::vector<std::uint16_t> indices;
@@ -728,9 +1032,19 @@ namespace gmx::client
 				auto corner = level.Corner(tile);
 				for (std::uint32_t m = 0; m < tile.meshCount; ++m)
 				{
-					const auto& mesh = level.meshes[tile.meshFirst + m];
+					auto meshIndex = tile.meshFirst + m;
+					const auto& mesh = level.meshes[meshIndex];
 					vertices.clear();
 					indices.clear();
+					// its chart's lightmap, placed on a page
+					std::optional<Pages::Place> place;
+					int mapWidth = 0;
+					if (light.Baked() && !light.lightmaps.meshes[meshIndex].luxels.empty())
+					{
+						const auto& lightmap = light.lightmaps.meshes[meshIndex];
+						place = packed.Add(BlockOf(lightmap));
+						mapWidth = lightmap.bumped ? lightmap.width : 0;
+					}
 					for (std::uint32_t v = 0; v < mesh.vertexCount; ++v)
 					{
 						const auto& in = level.vertices[mesh.vertexFirst + v];
@@ -743,11 +1057,19 @@ namespace gmx::client
 						out.base[1] = in.uv[1];
 						out.color = in.colour;
 						out.specular = in.blend;
+						if (place)
+						{
+							const auto& page = packed.pages[place->page];
+							out.lightmap[0] = (static_cast<float>(place->x) + in.luxel[0]) / static_cast<float>(page.width);
+							out.lightmap[1] = (static_cast<float>(place->y) + in.luxel[1]) / static_cast<float>(page.height);
+							out.lightmapOffset = static_cast<float>(mapWidth) / static_cast<float>(page.width);
+						}
 						vertices.push_back(out);
 					}
 					for (std::uint32_t i = 0; i < mesh.indexCount; ++i)
 						indices.push_back(static_cast<std::uint16_t>(level.indices[mesh.indexFirst + i]));
-					Add(state, *graphics, *context, level.MaterialName(mesh.material), vertices, indices, corner);
+					Add(state, *graphics, *context, level.MaterialName(mesh.material), vertices, indices, place ? static_cast<int>(place->page) : NoPage,
+						corner);
 				}
 			}
 
@@ -755,7 +1077,23 @@ namespace gmx::client
 			if (!level.columns.empty() && GroundVertices(level.world.samplesPerColumn) > MeshVertexLimit)
 				Log::Error("map {}: its ground columns have {} samples a side, more than a mesh holds, so the ground isn't drawn", level.name,
 					level.world.samplesPerColumn);
-			BuildGround(level, graphics->ground);
+			BuildGround(level, packed, graphics->ground);
+
+			int hdrType = HdrType(state);
+			for (auto& page : packed.pages)
+			{
+				auto* texture = MakePage(state, page, hdrType);
+				if (!texture)
+				{
+					Log::Error("map {}: a lightmap page wasn't made, its world isn't drawn", level.name);
+					state.graphics = std::move(graphics);
+					Release(state);
+					return;
+				}
+				graphics->pages.push_back(texture);
+				graphics->pageSizes.emplace_back(page.width, page.height);
+				page.texels = {};
+			}
 
 			// the coarsest levels, made up front and kept
 			auto& ground = graphics->ground;
@@ -766,16 +1104,14 @@ namespace gmx::client
 			{
 				if (node.level < top - GroundLevelsKept)
 					continue;
-				MakeGroundMesh(state, *context, level, node);
+				MakeGroundMesh(state, *context, level, *graphics, node);
 				MakeSeaMeshes(state, *context, level, node);
 				node.kept = true;
 				ground.meshes += node.mesh ? 1 : 0;
 			}
 
-			// the instances, a set of static props per tile at its corner. Fullbright, as the engine draws models on an unlit map
-			world::LightCube white;
-			white.faces.fill({1.0f, 1.0f, 1.0f});
-			auto lighting = world::ModelLighting::OpenSky(white);
+			// the instances, a set of static props per tile at its corner, lit by the baked ambient light, or fullbright as the
+			// engine draws models on an unlit map
 			std::vector<world::Prop> props;
 			for (const auto& tile : level.tiles)
 			{
@@ -799,17 +1135,87 @@ namespace gmx::client
 					prop.fadeMax = instance.fadeMax;
 					props.push_back(std::move(prop));
 				}
-				if (auto made = StaticPropsOf(props, lighting))
+				auto ambientAt = [&](const math::Vector3d& point) {
+					world::LightCube cube;
+					cube.faces.fill({1.0f, 1.0f, 1.0f});
+					if (auto baked = light.Baked() ? level.AmbientAt(point + corner) : std::nullopt)
+						std::copy(baked->begin(), baked->end(), cube.faces.begin());
+					return cube;
+				};
+				if (auto made = StaticPropsOf(props, ambientAt))
 				{
 					graphics->props.push_back({made, corner, 0});
 					graphics->propBounds.push_back(level.BoundsOf(tile));
 				}
 			}
 
-			Log::Info("map {}: {} meshes, {} ground nodes ({} drawn from the start) and {} prop sets made in {:.0f} ms", level.name,
-				graphics->drawn.size(), ground.nodes.size(), ground.meshes, graphics->props.size(),
+			Log::Info("map {}: {} meshes, {} ground nodes ({} drawn from the start), {} lightmap pages and {} prop sets made in {:.0f} ms",
+				level.name, graphics->drawn.size(), ground.nodes.size(), ground.meshes, graphics->pages.size(), graphics->props.size(),
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
 			state.graphics = std::move(graphics);
+		}
+
+		/// Where the engine sets mat_fullbright 1 for a map without lighting data: after printing "Level unlit", lea rcx,
+		/// mat_fullbright then call ConVar::SetValue(int) (engine.dll 0x1800f05b2 in 2026.12.03). A GMX map's stub is such a
+		/// map, though its world can have light
+		void FindFullbright(State& state)
+		{
+			auto engine = platform::FindLoadedModule("engine.dll");
+			if (!engine)
+				return;
+			constexpr std::string_view Message = "Level unlit, setting 'mat_fullbright 1'\n";
+			auto image = engine->image;
+			auto text = std::search(image.begin(), image.end(), reinterpret_cast<const std::byte*>(Message.data()),
+				reinterpret_cast<const std::byte*>(Message.data() + Message.size()));
+			if (text == image.end())
+			{
+				Log::Warning("level renderer: engine.dll has no \"Level unlit\" message, mat_fullbright stays as the engine sets it");
+				return;
+			}
+			auto message = engine->base + static_cast<std::uintptr_t>(text - image.begin());
+			auto code = reinterpret_cast<std::uintptr_t>(engine->code.data());
+			for (std::size_t i = 0; i + 7 <= engine->code.size(); ++i)
+			{
+				auto at = code + i;
+				// lea rcx, [rip + message]
+				if (ReadAt<std::uint8_t>(at) != 0x48 || ReadAt<std::uint8_t>(at + 1) != 0x8D || ReadAt<std::uint8_t>(at + 2) != 0x0D ||
+					RelativeTarget(at + 3) != message)
+					continue;
+				for (std::uintptr_t next = at + 7; next < at + 0x40; ++next)
+				{
+					if (ReadAt<std::uint8_t>(next) == 0x48 && ReadAt<std::uint8_t>(next + 1) == 0x8D && ReadAt<std::uint8_t>(next + 2) == 0x0D)
+					{
+						auto call = CallTarget(next + 7);
+						if (!call)
+							break;
+						state.fullbright = reinterpret_cast<void*>(RelativeTarget(next + 3));
+						state.setFullbright = reinterpret_cast<SetIntValueFn>(*call);
+						return;
+					}
+				}
+				break;
+			}
+			Log::Warning("level renderer: mat_fullbright not found after the \"Level unlit\" message, it stays as the engine sets it");
+		}
+
+		/// The light a map load reads: the one the material system draws with
+		level::LightRange LightRangeNow()
+		{
+			auto& state = Current();
+			if (!state.hardware)
+				state.hardware = Interface("materialsystem.dll", HardwareConfigVersion);
+			if (!state.hardware)
+				return level::LightRange::None;
+			return HdrType(state) != 0 ? level::LightRange::Hdr : level::LightRange::Ldr;
+		}
+
+		/// Binds a draw's lightmap: its page, or the engine's white one
+		void BindLight(const State& state, void* c, void* material, int page)
+		{
+			if (page != NoPage)
+				Virtual<void (*)(void*, void*)>(c, BindLightmapTextureSlot)(c, state.graphics->pages[static_cast<std::size_t>(page)]);
+			else
+				Virtual<void (*)(void*, int)>(c, BindLightmapPageSlot)(c, WhitePageOf(material));
 		}
 
 		/// Whether any of the box is inside every plane
@@ -883,7 +1289,7 @@ namespace gmx::client
 				if (!node.waters.empty())
 					ground.watered.push_back(n);
 				Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, node.drawnMaterial, nullptr);
-				Virtual<void (*)(void*, int)>(c, BindLightmapPageSlot)(c, WhitePageOf(node.drawnMaterial));
+				BindLight(state, c, node.drawnMaterial, node.lightPage);
 				auto offset = math::Vector3d{node.x * size, node.y * size, 0.0} - frame;
 				Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
 				Virtual<void (*)(void*, float, float, float)>(c, TranslateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
@@ -916,7 +1322,7 @@ namespace gmx::client
 					continue;
 				if (made++ >= GroundMeshesPerFrame)
 					break;
-				MakeGroundMesh(state, *context, *state.level, node);
+				MakeGroundMesh(state, *context, *state.level, *state.graphics, node);
 				MakeSeaMeshes(state, *context, *state.level, node);
 				if (node.mesh)
 					++ground.meshes;
@@ -952,6 +1358,12 @@ namespace gmx::client
 			auto& state = Current();
 			if ((flags & ShadowDepthPass) || !state.graphics || !state.materials)
 				return;
+			if (state.firstDraw)
+			{
+				state.firstDraw = false;
+				if (state.setFullbright)
+					state.setFullbright(state.fullbright, 0);
+			}
 			RenderContext context(state.materials);
 			if (!context)
 				return;
@@ -965,7 +1377,7 @@ namespace gmx::client
 			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
 			auto draw = [&](const Drawn& drawn) {
 				Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, drawn.material, nullptr);
-				Virtual<void (*)(void*, int)>(c, BindLightmapPageSlot)(c, WhitePageOf(drawn.material));
+				BindLight(state, c, drawn.material, drawn.page);
 				auto offset = drawn.corner - frame;
 				Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
 				Virtual<void (*)(void*, float, float, float)>(c, TranslateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
@@ -1000,6 +1412,8 @@ namespace gmx::client
 
 	std::expected<void, std::string> InstallLevelRenderer()
 	{
+		FindFullbright(Current());
+		level::SetLightRangeSource(&LightRangeNow);
 		engine::OnWorldListsDrawn(&Draw);
 		return {};
 	}
@@ -1021,6 +1435,8 @@ namespace gmx::client
 		state.level = level;
 		if (level)
 			Build(state, *level);
+		// the engine set mat_fullbright for the unlit stub, a world with light turns it off
+		state.firstDraw = state.graphics && level->light.Baked();
 	}
 
 	int CurrentHdrType()

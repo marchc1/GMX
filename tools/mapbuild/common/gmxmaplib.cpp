@@ -98,7 +98,7 @@ namespace gmxmap
 		return std::any_of(entries.begin(), entries.end(), [](const GameLumpEntry& entry) { return entry.id == DirectoryId; });
 	}
 
-	bool Load(const std::uint8_t* data, std::size_t size, Map& map, std::string* error)
+	bool Load(const std::uint8_t* data, std::size_t size, Map& map, std::string* error, const std::array<bool, LumpCount>* skip)
 	{
 		StockHeader header;
 		if (!StockHeaderOf(data, size, header))
@@ -137,7 +137,7 @@ namespace gmxmap
 			auto& lump = map.lumps[i];
 			lump.version = entry.version;
 			lump.data.clear();
-			if (entry.length == 0)
+			if (entry.length == 0 || (skip && (*skip)[i]))
 				continue;
 			if (entry.offset > size || size - entry.offset < entry.length)
 				return Fail(error, "GMX lump %d is cut short", i);
