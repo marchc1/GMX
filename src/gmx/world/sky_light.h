@@ -25,6 +25,13 @@ namespace gmx::world
 
 	std::optional<SkyLight> SkyLightOf(std::span<const KeyValues> entities, bool hdr);
 
+	/// A light's colour key as vrad's LightForKey reads it: "r g b [brightness]", or LDR then HDR, to linear in vrad's
+	/// units. Nullopt without the key, or with a negative value (an HDR key left at -1)
+	std::optional<math::Vector3d> LightKey(const KeyValues& e, std::string_view key, bool hdr);
+
+	/// The way a light points as SetupLightNormalFromProps works it out from angles, angle and pitch
+	math::Vector3d LightDirectionOf(const KeyValues& e);
+
 	/// A light_environment's keys as Hammer shows them: the way it points (pitch below the horizon is negative), its
 	/// colours 0 to 255 and brightnesses. LDR ones: an HDR light falls back to them
 	struct SkyKeys

@@ -42,46 +42,45 @@ namespace gmx::world
 				light = light * (v[3] / 255.0);
 			return light;
 		}
+	}
 
-		std::optional<math::Vector3d> LightKey(const KeyValues& e, std::string_view key, bool hdr)
-		{
-			auto text = e.Get(key);
-			return text ? LightOf(*text, hdr) : std::nullopt;
-		}
+	std::optional<math::Vector3d> LightKey(const KeyValues& e, std::string_view key, bool hdr)
+	{
+		auto text = e.Get(key);
+		return text ? LightOf(*text, hdr) : std::nullopt;
+	}
 
-		/// SetupLightNormalFromProps
-		math::Vector3d DirectionOf(const KeyValues& e)
+	math::Vector3d LightDirectionOf(const KeyValues& e)
+	{
+		double pitchKey = e.Number("pitch").value_or(0.0);
+		double angle = e.Number("angle").value_or(0.0);
+		double anglesPitch = 0.0;
+		double anglesYaw = 0.0;
+		if (auto angles = e.Get("angles"))
 		{
-			double pitchKey = e.Number("pitch").value_or(0.0);
-			double angle = e.Number("angle").value_or(0.0);
-			double anglesPitch = 0.0;
-			double anglesYaw = 0.0;
-			if (auto angles = e.Get("angles"))
+			auto numbers = NumbersIn(*angles);
+			if (numbers.size() >= 2)
 			{
-				auto numbers = NumbersIn(*angles);
-				if (numbers.size() >= 2)
-				{
-					anglesPitch = numbers[0];
-					anglesYaw = numbers[1];
-				}
+				anglesPitch = numbers[0];
+				anglesYaw = numbers[1];
 			}
-			math::Vector3d direction{};
-			if (angle == AngleUp)
-				direction = {0.0, 0.0, 1.0};
-			else if (angle == AngleDown)
-				direction = {0.0, 0.0, -1.0};
-			else
-			{
-				if (angle == 0.0)
-					angle = anglesYaw;
-				direction = {std::cos(Radians(angle)), std::sin(Radians(angle)), 0.0};
-			}
-			double pitch = pitchKey != 0.0 ? pitchKey : anglesPitch;
-			direction.z = std::sin(Radians(pitch));
-			direction.x *= std::cos(Radians(pitch));
-			direction.y *= std::cos(Radians(pitch));
-			return direction;
 		}
+		math::Vector3d direction{};
+		if (angle == AngleUp)
+			direction = {0.0, 0.0, 1.0};
+		else if (angle == AngleDown)
+			direction = {0.0, 0.0, -1.0};
+		else
+		{
+			if (angle == 0.0)
+				angle = anglesYaw;
+			direction = {std::cos(Radians(angle)), std::sin(Radians(angle)), 0.0};
+		}
+		double pitch = pitchKey != 0.0 ? pitchKey : anglesPitch;
+		direction.z = std::sin(Radians(pitch));
+		direction.x *= std::cos(Radians(pitch));
+		direction.y *= std::cos(Radians(pitch));
+		return direction;
 	}
 
 	// ParseLightGeneric and ParseLightEnvironment
@@ -92,7 +91,7 @@ namespace gmx::world
 			if (e.Get("classname") != "light_environment")
 				continue;
 			SkyLight sky;
-			sky.direction = DirectionOf(e);
+			sky.direction = LightDirectionOf(e);
 			auto sun = hdr ? LightKey(e, "_lightHDR", hdr) : std::nullopt;
 			sky.sun = sun ? *sun : LightKey(e, "_light", hdr).value_or(math::Vector3d{});
 			if (hdr)
@@ -117,7 +116,7 @@ namespace gmx::world
 			if (e.Get("classname") != "light_environment")
 				continue;
 			SkyKeys keys;
-			auto direction = DirectionOf(e);
+			auto direction = LightDirectionOf(e);
 			keys.pitch = std::asin(std::clamp(direction.z, -1.0, 1.0)) * 180.0 / std::numbers::pi;
 			keys.yaw = std::atan2(direction.y, direction.x) * 180.0 / std::numbers::pi;
 			auto colour = [&](std::string_view key, math::Vector3d& colour, double& brightness) {

@@ -34,6 +34,7 @@ add_executable(gmx_tests
 	world/chunk_table_tests.cpp
 	world/far_cells_tests.cpp
 	world/generator_tests.cpp
+	world/lamps_tests.cpp
 	world/bsp_insert_mesh_tests.cpp
 	world/chunk_compiler_tests.cpp
 	world/model_lighting_tests.cpp

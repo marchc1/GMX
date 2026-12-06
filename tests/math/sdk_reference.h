@@ -30,4 +30,5 @@ namespace sdk
 	Vector3f VectorRotate(const Vector3f& v, const Matrix3x4f& m);
 	Vector3f VectorIRotate(const Vector3f& v, const Matrix3x4f& m);
 	float VectorNormalize(Vector3f& v);
+	bool SolveInverseQuadraticMonotonic(float x1, float y1, float x2, float y2, float x3, float y3, float& a, float& b, float& c);
 }

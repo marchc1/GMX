@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <numbers>
 #include <optional>
 #include <thread>
@@ -29,6 +30,15 @@ namespace gmx::level
 		constexpr double SkyReach = 16384.0;
 		/// The sky is looked for from every this many ground texels. The texels between take it from those around
 		constexpr int SkyStep = 2;
+
+		/// A lamp's light under this much of a luxel's value times 255 isn't worth working out
+		constexpr double LampLimit = 0.5;
+		/// A lamp's shadow map is a texel per this many units of its reach on a side, within these
+		constexpr double LampTexelAtReach = 8.0;
+		constexpr int MinLampTexels = 32;
+		constexpr int MaxLampTexels = 512;
+		/// Nothing nearer a lamp than this is in its shadow maps
+		constexpr double LampNear = 1.0;
 
 		/// Spread evenly over the sky, toward it: a golden angle apart around, even steps of height
 		const std::array<math::Vector3d, SkyDirectionCount>& SkyDirections()
@@ -323,7 +333,8 @@ namespace gmx::level
 			std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> worldCells_;
 		};
 
-		void DrawCaster(const Level& level, const Caster& caster, const CasterShapeFn& shapes, DepthMap& map)
+		template <class Map>
+		void DrawCaster(const Level& level, const Caster& caster, const CasterShapeFn& shapes, Map& map)
 		{
 			switch (caster.kind)
 			{
@@ -459,6 +470,188 @@ namespace gmx::level
 			return facing > 0.0 ? seen / facing : 0.0;
 		}
 
+		/// What a lamp sees: a cube of six depth maps around it, each texel the nearest depth along its face's axis
+		class LampMap
+		{
+		public:
+			LampMap(const math::Vector3d& origin, double reach) : origin_(origin)
+			{
+				size_ = std::clamp(static_cast<int>(reach / LampTexelAtReach), MinLampTexels, MaxLampTexels);
+				for (auto& face : faces_)
+					face.assign(static_cast<std::size_t>(size_) * size_, std::numeric_limits<float>::infinity());
+			}
+
+			void Triangle(const math::Vector3d& a, const math::Vector3d& b, const math::Vector3d& c)
+			{
+				const std::array<math::Vector3d, 3> local{a - origin_, b - origin_, c - origin_};
+				for (int face = 0; face < 6; ++face)
+					DrawOnFace(face, local);
+			}
+
+			/// How much of the lamp a point sees, 0 to 1, the soft edge's share of texels around it
+			double Visible(const math::Vector3d& point, const math::Vector3d& normal) const
+			{
+				auto local = point - origin_;
+				int face = FaceOf(local);
+				auto [u, v, depth] = OnFace(face, local);
+				if (!(depth > 0.0))
+					return 1.0;
+				double x = (u + 1.0) * 0.5 * size_, y = (v + 1.0) * 0.5 * size_;
+				// a texel's width where the point is, against the surface's slope to the lamp
+				double texel = 2.0 * depth / size_;
+				double facing = std::max(-math::Dot(normal, math::Normalized(local)), 0.05);
+				double tangent = std::min(std::sqrt(std::max(0.0, 1.0 - facing * facing)) / facing, 10.0);
+				double compared = depth - (texel * (1.5 + 2.0 * tangent) + 1.0);
+				const auto& texels = faces_[static_cast<std::size_t>(face)];
+				int cx = static_cast<int>(std::floor(x)), cy = static_cast<int>(std::floor(y));
+				int lit = 0, total = 0;
+				for (int dy = -Soften; dy <= Soften; ++dy)
+				{
+					for (int dx = -Soften; dx <= Soften; ++dx)
+					{
+						int px = cx + dx, py = cy + dy;
+						++total;
+						if (px < 0 || py < 0 || px >= size_ || py >= size_ || compared <= texels[static_cast<std::size_t>(py) * size_ + px])
+							++lit;
+					}
+				}
+				return static_cast<double>(lit) / total;
+			}
+
+		private:
+			struct Projected
+			{
+				double u, v, depth;
+			};
+
+			/// The face a direction from the lamp goes through: +x, -x, +y, -y, +z, -z
+			static int FaceOf(const math::Vector3d& local)
+			{
+				double ax = std::abs(local.x), ay = std::abs(local.y), az = std::abs(local.z);
+				if (ax >= ay && ax >= az)
+					return local.x >= 0.0 ? 0 : 1;
+				if (ay >= az)
+					return local.y >= 0.0 ? 2 : 3;
+				return local.z >= 0.0 ? 4 : 5;
+			}
+
+			/// A point in a face's frame: across it, and its depth along the face's axis
+			static Projected OnFace(int face, const math::Vector3d& local)
+			{
+				int axis = face / 2;
+				double sign = face % 2 ? -1.0 : 1.0;
+				double depth = sign * local[static_cast<std::size_t>(axis)];
+				double a = local[static_cast<std::size_t>((axis + 1) % 3)], b = local[static_cast<std::size_t>((axis + 2) % 3)];
+				return {a / depth, b / depth, depth};
+			}
+
+			void DrawOnFace(int face, const std::array<math::Vector3d, 3>& local)
+			{
+				int axis = face / 2;
+				double sign = face % 2 ? -1.0 : 1.0;
+				auto depthOf = [&](const math::Vector3d& p) { return sign * p[static_cast<std::size_t>(axis)]; };
+				// the triangle cut to what's in front of the face
+				std::array<math::Vector3d, 4> kept;
+				int count = 0;
+				for (int i = 0; i < 3; ++i)
+				{
+					const auto& p = local[static_cast<std::size_t>(i)];
+					const auto& q = local[static_cast<std::size_t>((i + 1) % 3)];
+					double dp = depthOf(p) - LampNear, dq = depthOf(q) - LampNear;
+					if (dp >= 0.0)
+						kept[static_cast<std::size_t>(count++)] = p;
+					if ((dp >= 0.0) != (dq >= 0.0))
+						kept[static_cast<std::size_t>(count++)] = p + (q - p) * (dp / (dp - dq));
+				}
+				for (int i = 1; i + 1 < count; ++i)
+					DrawProjected(face, OnFace(face, kept[0]), OnFace(face, kept[static_cast<std::size_t>(i)]),
+						OnFace(face, kept[static_cast<std::size_t>(i + 1)]));
+			}
+
+			/// The inverse depth goes straight across a face: it's what's interpolated
+			void DrawProjected(int face, const Projected& a, const Projected& b, const Projected& c)
+			{
+				double half = 0.5 * size_;
+				double x[3] = {(a.u + 1.0) * half, (b.u + 1.0) * half, (c.u + 1.0) * half};
+				double y[3] = {(a.v + 1.0) * half, (b.v + 1.0) * half, (c.v + 1.0) * half};
+				double w[3] = {1.0 / a.depth, 1.0 / b.depth, 1.0 / c.depth};
+				double area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+				if (std::abs(area) < 1e-12)
+					return;
+				int minX = std::max(0, static_cast<int>(std::floor(std::min({x[0], x[1], x[2]}))));
+				int maxX = std::min(size_ - 1, static_cast<int>(std::floor(std::max({x[0], x[1], x[2]}))));
+				int minY = std::max(0, static_cast<int>(std::floor(std::min({y[0], y[1], y[2]}))));
+				int maxY = std::min(size_ - 1, static_cast<int>(std::floor(std::max({y[0], y[1], y[2]}))));
+				auto& texels = faces_[static_cast<std::size_t>(face)];
+				for (int py = minY; py <= maxY; ++py)
+				{
+					for (int px = minX; px <= maxX; ++px)
+					{
+						double cx = px + 0.5, cy = py + 0.5;
+						double w0 = ((x[1] - cx) * (y[2] - cy) - (x[2] - cx) * (y[1] - cy)) / area;
+						double w1 = ((x[2] - cx) * (y[0] - cy) - (x[0] - cx) * (y[2] - cy)) / area;
+						double w2 = 1.0 - w0 - w1;
+						if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0)
+							continue;
+						double inverse = w0 * w[0] + w1 * w[1] + w2 * w[2];
+						if (!(inverse > 0.0))
+							continue;
+						auto& at = texels[static_cast<std::size_t>(py) * size_ + px];
+						at = std::min(at, static_cast<float>(1.0 / inverse));
+					}
+				}
+			}
+
+			math::Vector3d origin_;
+			int size_ = 0;
+			std::array<std::vector<float>, 6> faces_;
+		};
+
+		/// A lamp, how far it lights, and its shadows
+		struct LitLamp
+		{
+			world::Lamp lamp;
+			double reach = 0.0;
+			partition::Bounds bounds;
+			std::unique_ptr<LampMap> map;
+		};
+
+		/// Those whose light reaches into a box
+		std::vector<const LitLamp*> LampsInto(const std::vector<LitLamp>& lamps, const partition::Bounds& box)
+		{
+			std::vector<const LitLamp*> found;
+			for (const auto& lamp : lamps)
+			{
+				if (partition::Overlaps(lamp.bounds, box))
+					found.push_back(&lamp);
+			}
+			return found;
+		}
+
+		/// The lamps' light on a point as a texel holds it: GatherSampleStandardLightSSE's falloff and facing, and as much of
+		/// each as the point sees
+		math::Vector3d LampLight(const std::vector<const LitLamp*>& lamps, const math::Vector3d& point, const math::Vector3d& normal)
+		{
+			math::Vector3d light{};
+			for (const auto* lit : lamps)
+			{
+				auto delta = lit->lamp.origin - point;
+				double distance = math::Length(delta);
+				if (!(distance > 0.0) || distance > lit->reach)
+					continue;
+				auto toLamp = delta / distance;
+				double facing = math::Dot(normal, toLamp);
+				if (facing <= 0.0)
+					continue;
+				double falloff = world::LampFalloff(lit->lamp, distance, toLamp);
+				if (falloff <= 0.0)
+					continue;
+				double visible = lit->map ? lit->map->Visible(point, normal) : 1.0;
+				light += lit->lamp.intensity * (falloff * facing * visible);
+			}
+			return light * (1.0 / 255.0);
+		}
+
 		math::Vector3d GroundNormal(const Level& level, double x, double y, double h)
 		{
 			auto at = [&](double px, double py) { return level.GroundHeight(px, py).value_or(h); };
@@ -469,7 +662,7 @@ namespace gmx::level
 		}
 
 		LightTexture LightColumn(const Level& level, const Casters& casters, const SunBasis& basis, const world::SkyLight& sky,
-			const CasterShapeFn& shapes, const Column& column, bool sunLit)
+			const CasterShapeFn& shapes, const std::vector<LitLamp>& allLamps, const Column& column, bool sunLit)
 		{
 			const auto& world = level.world;
 			bool submerged = Submerged(level, column, SubmergedDepth);
@@ -482,6 +675,7 @@ namespace gmx::level
 			std::vector<DepthMap> skyMaps;
 			if (!submerged)
 				skyMaps = SkyMapsAround(level, casters, shapes, ColumnBounds(level, column));
+			auto lamps = LampsInto(allLamps, ColumnBounds(level, column));
 			double cornerX = column.record.index[0] * world.tileSize, cornerY = column.record.index[1] * world.tileSize;
 			auto edge = static_cast<std::uint32_t>(world.samplesPerColumn - 1);
 			auto pointAt = [&](int i, int j, math::Vector3d& normal) {
@@ -535,7 +729,8 @@ namespace gmx::level
 					math::Vector3d normal;
 					auto point = pointAt(i, j, normal);
 					double visible = map ? map->Visible(point, Bias(basis, normal, map->Texel())) : (submerged ? 1.0 : 0.0);
-					texture.texels[static_cast<std::size_t>(j) * n + i] = SurfaceLight(sky, normal, visible, skyBetween(i, j));
+					texture.texels[static_cast<std::size_t>(j) * n + i] =
+						(math::Vector3d(SurfaceLight(sky, normal, visible, skyBetween(i, j))) + LampLight(lamps, point, normal)).ToFloat();
 				}
 			}
 			return texture;
@@ -582,7 +777,8 @@ namespace gmx::level
 		}
 
 		LightTexture LightChart(const Level& level, const SunBasis& basis, const world::SkyLight& sky, const DepthMap* map,
-			const std::vector<DepthMap>& skyMaps, const gmxmap::Mesh& mesh, const math::Vector3d& corner)
+			const std::vector<DepthMap>& skyMaps, const std::vector<const LitLamp*>& lamps, const gmxmap::Mesh& mesh,
+			const math::Vector3d& corner)
 		{
 			LightTexture texture{mesh.chartWidth, mesh.chartHeight,
 				std::vector<math::Vector3f>(static_cast<std::size_t>(mesh.chartWidth) * mesh.chartHeight)};
@@ -628,7 +824,7 @@ namespace gmx::level
 						auto point = (p[0] * w0 + p[1] * w1 + p[2] * w2) / sum;
 						double visible = map ? map->Visible(point, Bias(basis, normal, map->Texel())) : 0.0;
 						double skyVisible = skyMaps.empty() ? 1.0 : SkyVisible(skyMaps, point, normal);
-						texture.texels[at] = SurfaceLight(sky, normal, visible, skyVisible);
+						texture.texels[at] = (math::Vector3d(SurfaceLight(sky, normal, visible, skyVisible)) + LampLight(lamps, point, normal)).ToFloat();
 						covered[at] = true;
 					}
 				}
@@ -660,7 +856,8 @@ namespace gmx::level
 		return ((sky.sun * (facing * sunVisible) + sky.ambient * (skyShare * skyVisible)) * (1.0 / 255.0)).ToFloat();
 	}
 
-	LevelLight LightLevel(const Level& level, const world::SkyLight& sky, const CasterShapeFn& shapes, int threads)
+	LevelLight LightLevel(const Level& level, const world::SkyLight& sky, std::span<const world::Lamp> lampList, const CasterShapeFn& shapes,
+		int threads)
 	{
 		LevelLight light;
 		light.columns.resize(level.columns.size());
@@ -668,6 +865,34 @@ namespace gmx::level
 		auto basis = BasisOf(sky.direction);
 		bool sunLit = math::LengthSqr(sky.sun) > 0.0;
 		Casters casters(level, basis);
+
+		// the lamps' shadows first, each lamp's on a core of its own
+		std::vector<LitLamp> lamps(lampList.size());
+		{
+			std::atomic<std::size_t> nextLamp = 0;
+			auto shade = [&] {
+				for (std::size_t i; (i = nextLamp++) < lamps.size();)
+				{
+					auto& lit = lamps[i];
+					lit.lamp = lampList[i];
+					lit.reach = world::LampReach(lit.lamp, LampLimit);
+					math::Vector3d reach{lit.reach, lit.reach, lit.reach};
+					lit.bounds = {lit.lamp.origin - reach, lit.lamp.origin + reach};
+					lit.map = std::make_unique<LampMap>(lit.lamp.origin, lit.reach);
+					for (const auto* caster : casters.Near(lit.bounds))
+					{
+						if (caster->bounds.min.z <= lit.bounds.max.z)
+							DrawCaster(level, *caster, shapes, *lit.map);
+					}
+				}
+			};
+			std::vector<std::thread> shaders;
+			for (int t = 1; t < std::min<int>(std::max(threads, 1), static_cast<int>(lamps.size())); ++t)
+				shaders.emplace_back(shade);
+			shade();
+			for (auto& shader : shaders)
+				shader.join();
+		}
 
 		// a unit of work: a column, or a tile's meshes
 		std::vector<std::pair<bool, std::uint32_t>> work;
@@ -692,7 +917,7 @@ namespace gmx::level
 				auto [isColumn, index] = work[i];
 				if (isColumn)
 				{
-					light.columns[index] = LightColumn(level, casters, basis, sky, shapes, level.columns[index], sunLit);
+					light.columns[index] = LightColumn(level, casters, basis, sky, shapes, lamps, level.columns[index], sunLit);
 					continue;
 				}
 				const auto& tile = level.tiles[index];
@@ -708,11 +933,12 @@ namespace gmx::level
 				if (sunLit)
 					map.emplace(MapAround(level, casters, basis, shapes, level.BoundsOf(tile), std::min(finest, GroundTexel)));
 				auto skyMaps = SkyMapsAround(level, casters, shapes, level.BoundsOf(tile));
+				auto tileLamps = LampsInto(lamps, level.BoundsOf(tile));
 				for (std::uint32_t m = 0; m < tile.meshCount; ++m)
 				{
 					const auto& mesh = level.meshes[tile.meshFirst + m];
 					if (mesh.chartWidth && mesh.chartHeight)
-						light.meshes[tile.meshFirst + m] = LightChart(level, basis, sky, map ? &*map : nullptr, skyMaps, mesh, corner);
+						light.meshes[tile.meshFirst + m] = LightChart(level, basis, sky, map ? &*map : nullptr, skyMaps, tileLamps, mesh, corner);
 				}
 			}
 		};

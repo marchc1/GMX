@@ -62,7 +62,7 @@ TEST(LevelLight, TheRoofShadesTheGroundUnderIt)
 {
 	auto level = RoofedLevel();
 	ASSERT_TRUE(level);
-	auto light = gmx::level::LightLevel(*level, Overhead(), nullptr, 2);
+	auto light = gmx::level::LightLevel(*level, Overhead(), {}, nullptr, 2);
 	ASSERT_EQ(light.columns.size(), level->columns.size());
 	// under the roof the sky its sides let in, beside it the sun and all of the sky
 	auto under = GroundTexel(*level, light, 256, 256).x;
@@ -78,7 +78,7 @@ TEST(LevelLight, GroundFarFromTheRoofSeesAllOfTheSky)
 	ASSERT_TRUE(level);
 	auto sky = Overhead();
 	sky.sun = {};
-	auto light = gmx::level::LightLevel(*level, sky, nullptr, 2);
+	auto light = gmx::level::LightLevel(*level, sky, {}, nullptr, 2);
 	EXPECT_NEAR(GroundTexel(*level, light, -6000, -6000).x, 0.1f, 5e-4f);
 	EXPECT_NEAR(GroundTexel(*level, light, 6000, -6000).x, 0.1f, 5e-4f);
 }
@@ -87,7 +87,7 @@ TEST(LevelLight, TheRoofItselfIsInTheSun)
 {
 	auto level = RoofedLevel();
 	ASSERT_TRUE(level);
-	auto light = gmx::level::LightLevel(*level, Overhead(), nullptr, 1);
+	auto light = gmx::level::LightLevel(*level, Overhead(), {}, nullptr, 1);
 	const auto& chart = light.meshes[0];
 	ASSERT_EQ(chart.width, 33);
 	ASSERT_EQ(chart.height, 33);
@@ -139,7 +139,7 @@ TEST(LevelLight, CompiledMapPrintsItsLight)
 	ASSERT_TRUE(sky);
 	std::printf("sun travels %.3f %.3f %.3f, sun %.0f ambient %.0f\n", sky->direction.x, sky->direction.y, sky->direction.z, sky->sun.x,
 		sky->ambient.x);
-	auto light = gmx::level::LightLevel(**level, *sky, nullptr, 4);
+	auto light = gmx::level::LightLevel(**level, *sky, gmx::world::LampsOf(gmx::world::ParseKeyValueBlocks((*level)->entities), false), nullptr, 4);
 	for (std::size_t m = 0; m < (*level)->meshes.size(); ++m)
 	{
 		const auto& mesh = (*level)->meshes[m];

@@ -1122,10 +1122,11 @@ namespace gmx::client
 			}
 			auto lightStarted = std::chrono::steady_clock::now();
 			auto threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
-			auto light = level::LightLevel(level, sky, [&](std::uint32_t model) -> const std::vector<math::Vector3f>* {
+			auto lamps = world::LampsOf(entities, hdrType != 0);
+			auto light = level::LightLevel(level, sky, lamps, [&](std::uint32_t model) -> const std::vector<math::Vector3f>* {
 				return shapes[model] && !shapes[model]->empty() ? &*shapes[model] : nullptr;
 			}, threads);
-			Log::Info("map {}: lit in {:.0f} ms on {} threads", level.name,
+			Log::Info("map {}: lit with {} lamps in {:.0f} ms on {} threads", level.name, lamps.size(),
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lightStarted).count(), threads);
 
 			Pages packed;

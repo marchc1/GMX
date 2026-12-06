@@ -2,6 +2,7 @@
 
 #include "gmx/level/level.h"
 #include "gmx/math/vector.h"
+#include "gmx/world/lamps.h"
 #include "gmx/world/model_lighting.h"
 #include "gmx/world/sky_light.h"
 
@@ -15,7 +16,8 @@
 // map of the world drawn from the sun around each part of the map that's lit, with what casts into it (the tiles'
 // opaque meshes, the heightfield and the instances' shapes). A point is in sunlight where it isn't behind that depth,
 // softened over the texels around it. The sky lights a surface by how much of the sky it faces and sees: a depth map
-// toward each of a few dozen directions over the sky, with what's near.
+// toward each of a few dozen directions over the sky, with what's near. A lamp lights as vrad's falloff has it, shadowed
+// by a cube of six depth maps drawn from it with what's within its reach.
 // The heightfield has a light texture per column, a texel every GroundTexel units with one on each edge, so a column's
 // edge texels are where its neighbours' are. A column under a sea has a texel per height sample instead, and no
 // shadows. The tiles' meshes have a texel per luxel of their charts (gmxmap.h)
@@ -48,7 +50,9 @@ namespace gmx::level
 	/// What an instance's model casts, as triangles in its own coordinates, three points each. Null for nothing
 	using CasterShapeFn = std::function<const std::vector<math::Vector3f>*(std::uint32_t model)>;
 
-	LevelLight LightLevel(const Level& level, const world::SkyLight& sky, const CasterShapeFn& shapes, int threads);
+	/// The sun, the sky and the lamps (world::LampsOf) on the map's columns and charts
+	LevelLight LightLevel(const Level& level, const world::SkyLight& sky, std::span<const world::Lamp> lamps, const CasterShapeFn& shapes,
+		int threads);
 
 	/// What the lit ground reflects into a model's cube from below, near enough for any ground
 	inline constexpr double GroundReflectivity = 0.25;
