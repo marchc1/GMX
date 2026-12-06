@@ -907,6 +907,32 @@ namespace
 			FloatForKey( entity, "fademaxdist" ) );
 	}
 
+	/// The stub's faces as having no lightmaps: no styles and no samples. vbsp leaves each face four style 0 lightmaps at
+	/// offset 0, which the engine reads out of the stub's 4 bytes of lighting, and moves about in them when it drops styles
+	/// that are all dark (its face lighting setup, the memmove at engine.dll 0x180119763 in 2026.12.03), writing over the heap
+	void UnlightStubFaces( std::vector<std::uint8_t> &stub )
+	{
+		dheader_t header;
+		if ( stub.size() < sizeof( header ) )
+			Error( "gmxc: the stub is too short to be a map\n" );
+		memcpy( &header, stub.data(), sizeof( header ) );
+		for ( int lump : { LUMP_FACES, LUMP_ORIGINALFACES, LUMP_FACES_HDR } )
+		{
+			const lump_t &l = header.lumps[lump];
+			if ( l.filelen <= 0 )
+				continue;
+			if ( l.uncompressedSize != 0 || l.fileofs < 0 || (size_t)l.fileofs + l.filelen > stub.size() )
+				Error( "gmxc: the stub's lump %d isn't plain face records\n", lump );
+			for ( int at = 0; at + (int)sizeof( dface_t ) <= l.filelen; at += sizeof( dface_t ) )
+			{
+				std::uint8_t *face = stub.data() + l.fileofs + at;
+				memset( face + offsetof( dface_t, styles ), 255, MAXLIGHTMAPS );
+				const int none = -1;
+				memcpy( face + offsetof( dface_t, lightofs ), &none, sizeof( none ) );
+			}
+		}
+	}
+
 	/// The world's brushes give way to one small one, out of the way, which keeps the stub a map the engine loads. The engine
 	/// wants it to have faces, and lighting data: a map without any is drawn fullbright, models and all
 	void MakeStubBrush( entity_t *world )
@@ -1964,6 +1990,7 @@ void GmxcWrite()
 	std::vector<std::uint8_t> stub;
 	if ( !ReadWholeFile( fileName, stub ) )
 		Error( "gmxc: can't read back %s\n", fileName );
+	UnlightStubFaces( stub );
 	gmxmap::Bytes out;
 	std::string error;
 	if ( !gmxmap::Attach( stub, lumps, out, &error ) )
