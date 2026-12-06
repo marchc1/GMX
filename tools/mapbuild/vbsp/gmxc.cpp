@@ -1,7 +1,7 @@
 // gmxc: vbsp's .vmf handling, then the world as GMX lumps instead of a BSP tree (gmxmap.h).
-// The world's brushes become convex pieces and their faces meshes, prop_static entities become instances and gmx_map's
-// ground a heightfield. vbsp then writes a stub map with the entities, the brush entities and one small brush, and the
-// GMX lumps are added to it
+// The world's brushes become convex pieces and their faces meshes, displacements and overlays meshes of their own,
+// prop_static entities become instances and gmx_map's ground a heightfield. vbsp then writes a stub map with the
+// entities, the brush entities and one small brush, and the GMX lumps are added to it
 
 #include "vbsp.h"
 #include "disp_vbsp.h"
@@ -55,6 +55,8 @@ namespace
 	const int MaxFaceLuxels = 256;
 	/// A tile's meshes are by material, this bit on for the displacements' colliding meshes
 	const std::uint32_t DisplacementMesh = 0x80000000u;
+	/// And this one for overlays' meshes, drawn over faces and casting no shadow
+	const std::uint32_t OverlayMesh = 0x40000000u;
 	/// Faces' lightmaps are laid out in rows this wide in a mesh's chart
 	const int ChartWidth = 512;
 
@@ -157,7 +159,10 @@ namespace
 		Ground ground;
 		Sea sea;
 		int displacements = 0;
+		int overlays = 0;
 		int removedOverlays = 0;
+		/// The world's drawn faces by side id, for overlays
+		std::map<int, const side_t *> drawnSides;
 	};
 
 	Builder *g_Builder = nullptr;
@@ -271,6 +276,75 @@ namespace
 		}
 	}
 
+	/// Where a face's luxels are in its mesh's chart
+	struct LuxelPlace
+	{
+		DVector axisU, axisV;
+		double luxelSize = 16.0;
+		double lowU = 0.0, lowV = 0.0;
+		int chartX = 0, chartY = 0;
+
+		void Set( gmxmap::Vertex &vertex, const DVector &p ) const
+		{
+			vertex.luxel[0] = (float)( DotProduct( p, axisU ) / luxelSize - lowU + 0.5 + chartX );
+			vertex.luxel[1] = (float)( DotProduct( p, axisV ) / luxelSize - lowV + 0.5 + chartY );
+		}
+	};
+
+	/// A face's lightmap as vbsp sizes one, placed in the mesh's chart: the texture's axes in luxels, from the luxel below
+	/// its lowest point
+	LuxelPlace PlaceLuxels( MeshBuild &mesh, const brush_texture_t &texture, const DVector *points, int count )
+	{
+		LuxelPlace place;
+		place.axisU = texture.UAxis;
+		place.axisV = texture.VAxis;
+		VectorNormalize( place.axisU );
+		VectorNormalize( place.axisV );
+		place.luxelSize = texture.lightmapWorldUnitsPerLuxel > 0.0f ? texture.lightmapWorldUnitsPerLuxel : 16.0;
+		double low[2], high[2];
+		auto extents = [&]() {
+			low[0] = low[1] = 1e300;
+			high[0] = high[1] = -1e300;
+			for ( int i = 0; i < count; ++i )
+			{
+				double at[2] = { DotProduct( points[i], place.axisU ) / place.luxelSize, DotProduct( points[i], place.axisV ) / place.luxelSize };
+				for ( int k = 0; k < 2; ++k )
+				{
+					low[k] = std::min( low[k], at[k] );
+					high[k] = std::max( high[k], at[k] );
+				}
+			}
+		};
+		extents();
+		double widest = std::max( ceil( high[0] ) - floor( low[0] ), ceil( high[1] ) - floor( low[1] ) ) + 1.0;
+		if ( widest > MaxFaceLuxels )
+		{
+			place.luxelSize *= widest / ( MaxFaceLuxels - 1 );
+			extents();
+		}
+		place.lowU = floor( low[0] );
+		place.lowV = floor( low[1] );
+		int luxelsU = (int)( ceil( high[0] ) - place.lowU ) + 1;
+		int luxelsV = (int)( ceil( high[1] ) - place.lowV ) + 1;
+		mesh.Place( luxelsU, luxelsV, place.chartX, place.chartY );
+		mesh.luxelSize = mesh.luxelSize > 0.0f ? std::min( mesh.luxelSize, (float)place.luxelSize ) : (float)place.luxelSize;
+		return place;
+	}
+
+	/// A convex polygon's fan, clockwise seen from the front as Source's
+	void AddFan( MeshBuild &mesh, std::uint32_t first, const DVector *points, int count, const DVector &front )
+	{
+		for ( int i = 1; i + 1 < count; ++i )
+		{
+			std::uint32_t a = first, b = first + i, c = first + i + 1;
+			if ( DotProduct( CrossProduct( points[i] - points[0], points[i + 1] - points[0] ), front ) > 0.0 )
+				std::swap( b, c );
+			mesh.indices.push_back( a );
+			mesh.indices.push_back( b );
+			mesh.indices.push_back( c );
+		}
+	}
+
 	/// A side's face as triangles in its tile's mesh of its material, clockwise seen from the front as Source's
 	void AddFace( TileBuild &tile, const side_t &side, const brush_texture_t &texture, const plane_t &plane )
 	{
@@ -286,38 +360,7 @@ namespace
 		double originU = TextureOrigin( DotProduct( tile.corner, texture.UAxis ) / scaleU + texture.shift[0], material.width );
 		double originV = TextureOrigin( DotProduct( tile.corner, texture.VAxis ) / scaleV + texture.shift[1], material.height );
 		auto normal = gmxmap::PackNormal( (float)plane.normal.x, (float)plane.normal.y, (float)plane.normal.z );
-
-		// its lightmap as vbsp sizes one: the texture's axes in luxels, from the luxel below its lowest point
-		DVector axisU = texture.UAxis, axisV = texture.VAxis;
-		VectorNormalize( axisU );
-		VectorNormalize( axisV );
-		double luxelSize = texture.lightmapWorldUnitsPerLuxel > 0.0f ? texture.lightmapWorldUnitsPerLuxel : 16.0;
-		double low[2], high[2];
-		auto extents = [&]() {
-			low[0] = low[1] = 1e300;
-			high[0] = high[1] = -1e300;
-			for ( int i = 0; i < w->numpoints; ++i )
-			{
-				double at[2] = { DotProduct( w->p[i], axisU ) / luxelSize, DotProduct( w->p[i], axisV ) / luxelSize };
-				for ( int k = 0; k < 2; ++k )
-				{
-					low[k] = std::min( low[k], at[k] );
-					high[k] = std::max( high[k], at[k] );
-				}
-			}
-		};
-		extents();
-		double widest = std::max( ceil( high[0] ) - floor( low[0] ), ceil( high[1] ) - floor( low[1] ) ) + 1.0;
-		if ( widest > MaxFaceLuxels )
-		{
-			luxelSize *= widest / ( MaxFaceLuxels - 1 );
-			extents();
-		}
-		int luxelsU = (int)( ceil( high[0] ) - floor( low[0] ) ) + 1;
-		int luxelsV = (int)( ceil( high[1] ) - floor( low[1] ) ) + 1;
-		int chartX = 0, chartY = 0;
-		mesh.Place( luxelsU, luxelsV, chartX, chartY );
-		mesh.luxelSize = mesh.luxelSize > 0.0f ? std::min( mesh.luxelSize, (float)luxelSize ) : (float)luxelSize;
+		auto luxels = PlaceLuxels( mesh, texture, w->p, w->numpoints );
 
 		for ( int i = 0; i < w->numpoints; ++i )
 		{
@@ -328,23 +371,12 @@ namespace
 			vertex.normal = normal;
 			vertex.uv[0] = (float)( DotProduct( p, texture.UAxis ) / scaleU + texture.shift[0] - originU );
 			vertex.uv[1] = (float)( DotProduct( p, texture.VAxis ) / scaleV + texture.shift[1] - originV );
-			vertex.luxel[0] = (float)( DotProduct( p, axisU ) / luxelSize - floor( low[0] ) + 0.5 + chartX );
-			vertex.luxel[1] = (float)( DotProduct( p, axisV ) / luxelSize - floor( low[1] ) + 0.5 + chartY );
+			luxels.Set( vertex, p );
 			vertex.colour = 0xFFFFFFFFu;
 			mesh.vertices.push_back( vertex );
 			tile.Add( p );
 		}
-		for ( int i = 1; i + 1 < w->numpoints; ++i )
-		{
-			std::uint32_t a = first, b = first + i, c = first + i + 1;
-			DVector ab = w->p[i] - w->p[0];
-			DVector ac = w->p[i + 1] - w->p[0];
-			if ( DotProduct( CrossProduct( ab, ac ), plane.normal ) > 0.0 )
-				std::swap( b, c );
-			mesh.indices.push_back( a );
-			mesh.indices.push_back( b );
-			mesh.indices.push_back( c );
-		}
+		AddFan( mesh, first, w->p, w->numpoints, plane.normal );
 	}
 
 	void CollectBrush( mapbrush_t *b )
@@ -399,7 +431,10 @@ namespace
 			}
 			tile.Add( side.winding->p[0] );
 			if ( !( side.surf & UndrawnSurfaces ) && texture.name[0] )
+			{
 				AddFace( tile, side, texture, plane );
+				builder.drawnSides[side.id] = &side;
+			}
 		}
 		hull.vertexCount = (std::uint32_t)builder.hullData.vertices.size() - hull.vertexFirst;
 		hull.planeCount = (std::uint32_t)builder.hullData.planes.size() - hull.planeFirst;
@@ -510,6 +545,145 @@ namespace
 		if ( contents & CONTENTS_SOLID )
 			tile.solid = true;
 		++g_Builder->displacements;
+	}
+
+	struct Point2
+	{
+		double a = 0.0, b = 0.0;
+	};
+
+	double Cross2( const Point2 &from, const Point2 &to, const Point2 &p )
+	{
+		return ( to.a - from.a ) * ( p.b - from.b ) - ( to.b - from.b ) * ( p.a - from.a );
+	}
+
+	/// The polygon's part on the inside of the line from one point to another, inside being sign's side
+	std::vector<Point2> ClipToLine( const std::vector<Point2> &polygon, const Point2 &from, const Point2 &to, double sign )
+	{
+		std::vector<Point2> out;
+		for ( size_t i = 0; i < polygon.size(); ++i )
+		{
+			const auto &p = polygon[i];
+			const auto &q = polygon[( i + 1 ) % polygon.size()];
+			double dp = Cross2( from, to, p ) * sign;
+			double dq = Cross2( from, to, q ) * sign;
+			if ( dp >= 0.0 )
+				out.push_back( p );
+			if ( ( dp >= 0.0 ) != ( dq >= 0.0 ) )
+			{
+				double f = dp / ( dp - dq );
+				out.push_back( { p.a + ( q.a - p.a ) * f, p.b + ( q.b - p.b ) * f } );
+			}
+		}
+		return out;
+	}
+
+	/// s and t of a point in the quad, where corner 0 is 0, 0, corner 1 is 0, 1, corner 2 is 1, 1 and corner 3 is 1, 0:
+	/// the bilinear map's inverse, by Newton's method
+	void QuadCoords( const Point2 *quad, const Point2 &p, double &s, double &t )
+	{
+		Point2 alongS{ quad[3].a - quad[0].a, quad[3].b - quad[0].b };
+		Point2 alongT{ quad[1].a - quad[0].a, quad[1].b - quad[0].b };
+		Point2 twist{ quad[0].a - quad[1].a + quad[2].a - quad[3].a, quad[0].b - quad[1].b + quad[2].b - quad[3].b };
+		s = t = 0.5;
+		for ( int i = 0; i < 16; ++i )
+		{
+			double fa = quad[0].a + s * alongS.a + t * alongT.a + s * t * twist.a - p.a;
+			double fb = quad[0].b + s * alongS.b + t * alongT.b + s * t * twist.b - p.b;
+			double dsa = alongS.a + t * twist.a, dsb = alongS.b + t * twist.b;
+			double dta = alongT.a + s * twist.a, dtb = alongT.b + s * twist.b;
+			double det = dsa * dtb - dsb * dta;
+			if ( fabs( det ) < 1e-12 )
+				return;
+			s -= ( fa * dtb - fb * dta ) / det;
+			t -= ( dsa * fb - dsb * fa ) / det;
+		}
+	}
+
+	/// An info_overlay as its pieces on the world faces it lists, in their tiles' overlay meshes of its material. Each face
+	/// goes into the overlay's basis, is clipped to the overlay's quad there and goes back onto the face along the basis
+	/// normal. The quad's corners take StartU StartV, StartU EndV, EndU EndV and EndU StartV, as the engine's do.
+	/// Its render order and fade distances aren't kept. False when none of its faces is a drawn world face
+	bool CollectOverlay( const mapoverlay_t &overlay )
+	{
+		auto &builder = *g_Builder;
+		CMapFile *map = g_MainMap;
+		if ( !overlay.szMaterialName[0] )
+			return false;
+		const DVector &origin = overlay.vecOrigin;
+		Point2 quad[4];
+		for ( int i = 0; i < 4; ++i )
+			quad[i] = { overlay.vecUVPoints[i].x, overlay.vecUVPoints[i].y };
+		double startU = overlay.flU[0], endU = overlay.flU[1];
+		double startV = overlay.flV[0], endV = overlay.flV[1];
+		const Vector *basis = overlay.vecBasis;
+		DVector u( basis[0].x, basis[0].y, basis[0].z ), v( basis[1].x, basis[1].y, basis[1].z ), n( basis[2].x, basis[2].y, basis[2].z );
+		double area = 0.0;
+		for ( int i = 0; i < 4; ++i )
+			area += quad[i].a * quad[( i + 1 ) % 4].b - quad[( i + 1 ) % 4].a * quad[i].b;
+		if ( fabs( area ) < 1e-6 )
+			return false;
+		const auto &material = MaterialOf( overlay.szMaterialName );
+
+		bool placed = false;
+		for ( int i = 0; i < overlay.aSideList.Count(); ++i )
+		{
+			int id = overlay.aSideList[i];
+			auto found = builder.drawnSides.find( id );
+			if ( found == builder.drawnSides.end() )
+				continue;
+			const side_t &side = *found->second;
+			const plane_t &plane = map->mapplanes[side.planenum];
+			double facing = DotProduct( plane.normal, n );
+			if ( facing < 0.01 )
+				continue;
+			const winding_t *w = side.winding;
+			std::vector<Point2> polygon;
+			for ( int i = 0; i < w->numpoints; ++i )
+			{
+				DVector d = w->p[i] - origin;
+				polygon.push_back( { DotProduct( d, u ), DotProduct( d, v ) } );
+			}
+			for ( int k = 0; k < 4 && polygon.size() >= 3; ++k )
+				polygon = ClipToLine( polygon, quad[k], quad[( k + 1 ) % 4], area > 0.0 ? 1.0 : -1.0 );
+			if ( polygon.size() < 3 )
+				continue;
+
+			std::vector<DVector> points;
+			for ( const auto &p : polygon )
+			{
+				DVector start = origin + u * p.a + v * p.b;
+				points.push_back( start + n * ( ( plane.dist - DotProduct( plane.normal, start ) ) / facing ) );
+			}
+			DVector center( 0, 0, 0 );
+			for ( const auto &p : points )
+				center += p;
+			center *= 1.0 / points.size();
+			auto &tile = TileAt( center );
+			auto &mesh = tile.meshes[material.index | OverlayMesh];
+			const auto &texture = map->side_brushtextures[&side - map->brushsides];
+			auto luxels = PlaceLuxels( mesh, texture, points.data(), (int)points.size() );
+			auto normal = gmxmap::PackNormal( (float)plane.normal.x, (float)plane.normal.y, (float)plane.normal.z );
+			auto first = (std::uint32_t)mesh.vertices.size();
+			for ( size_t i = 0; i < points.size(); ++i )
+			{
+				double s = 0.0, t = 0.0;
+				QuadCoords( quad, polygon[i], s, t );
+				gmxmap::Vertex vertex{};
+				for ( int axis = 0; axis < 3; ++axis )
+					vertex.position[axis] = (float)( points[i][axis] - tile.corner[axis] );
+				vertex.normal = normal;
+				vertex.uv[0] = (float)( ( startU + s * ( endU - startU ) ) * material.width );
+				vertex.uv[1] = (float)( ( startV + t * ( endV - startV ) ) * material.height );
+				luxels.Set( vertex, points[i] );
+				vertex.colour = 0xFFFFFFFFu;
+				mesh.vertices.push_back( vertex );
+				tile.Add( points[i] );
+			}
+			AddFan( mesh, first, points.data(), (int)points.size(), plane.normal );
+			placed = true;
+		}
+		return placed;
 	}
 
 	/// A game model in the library, once
@@ -982,6 +1156,12 @@ void GmxcCollect()
 	}
 	// they're the GMX map's: the stub keeps none
 	nummapdispinfo = 0;
+	for ( int i = 0; i < g_aMapOverlays.Count(); ++i )
+		++( CollectOverlay( g_aMapOverlays[i] ) ? builder.overlays : builder.removedOverlays );
+	g_aMapOverlays.Purge();
+	// overlays on water's edges
+	builder.removedOverlays += g_aMapWaterOverlays.Count();
+	g_aMapWaterOverlays.Purge();
 
 	int props = 0;
 	for ( int i = 0; i < num_entities; ++i )
@@ -994,11 +1174,9 @@ void GmxcCollect()
 			entity->epairs = NULL;
 			++props;
 		}
-		else if ( !strcmp( className, "info_overlay" ) || !strcmp( className, "info_overlay_transition" ) )
-		{
+		// named overlays' handles, to overlays the stub doesn't have
+		else if ( !strcmp( className, "info_overlay_accessor" ) )
 			entity->epairs = NULL;
-			++builder.removedOverlays;
-		}
 	}
 	MakeStubBrush( world );
 	g_MainMap->entities[0] = *world;
@@ -1016,8 +1194,8 @@ void GmxcCollect()
 		SetKeyValue( guard, "Code", GuardCode );
 	}
 
-	Msg( "gmxc: %d pieces, %d displacements, %d props in %d tiles of %g units\n", (int)builder.hulls.size(), builder.displacements,
-		props, (int)builder.tiles.size(), builder.tileSize );
+	Msg( "gmxc: %d pieces, %d displacements, %d overlays, %d props in %d tiles of %g units\n", (int)builder.hulls.size(),
+		builder.displacements, builder.overlays, props, (int)builder.tiles.size(), builder.tileSize );
 	if ( builder.removedOverlays )
 		Warning( "gmxc: %d overlays left out\n", builder.removedOverlays );
 }
@@ -1063,13 +1241,15 @@ void GmxcWrite()
 			while ( triangle * 3 < mesh.indices.size() )
 			{
 				gmxmap::Mesh record{};
-				record.material = meshEntry.first & ~DisplacementMesh;
+				record.material = meshEntry.first & ~( DisplacementMesh | OverlayMesh );
 				record.vertexFirst = (std::uint32_t)vertices.size();
 				record.indexFirst = (std::uint32_t)indices.size();
 				const auto &info = builder.materials[record.material];
 				record.flags = gmxmap::MeshLightmapped;
 				if ( meshEntry.first & DisplacementMesh )
 					record.flags |= gmxmap::MeshCollides;
+				if ( meshEntry.first & OverlayMesh )
+					record.flags |= gmxmap::MeshNoShadow;
 				record.chartWidth = (std::uint16_t)std::min( mesh.chartWidth, 65535 );
 				record.chartHeight = (std::uint16_t)std::min( mesh.ChartHeight(), 65535 );
 				record.luxelSize = mesh.luxelSize;

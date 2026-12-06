@@ -85,6 +85,8 @@ namespace gmx::client
 		constexpr int HasProxySlot = 21;
 		constexpr int SetVarFlagSlot = 29;
 		constexpr int GetVarFlagSlot = 30;
+		/// MATERIAL_VAR_DECAL
+		constexpr int DecalFlag = 1 << 16;
 		constexpr int ShaderParamCountSlot = 40;
 		constexpr int ShaderParamsSlot = 41;
 		constexpr int ShaderNameSlot = 49;
@@ -410,7 +412,7 @@ namespace gmx::client
 		}
 
 		/// The material a mesh is drawn with: a copy on GMX_World of one whose shader it draws, made the first time, else the
-		/// material itself. Null for none
+		/// material itself. Overlays' decal materials are drawn as themselves, as the engine draws them. Null for none
 		void* WorldMaterial(State& state, const std::string& name)
 		{
 			auto* material = Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(state.materials, FindMaterialSlot)(
@@ -427,7 +429,8 @@ namespace gmx::client
 			bool drawn = SameName(shader, "LightmappedGeneric") || SameName(shader, "WorldVertexTransition") ||
 				SameName(shader, "Lightmapped_4WayBlend");
 			void* copy = nullptr;
-			if (drawn && !Virtual<bool (*)(void*)>(material, HasProxySlot)(material))
+			bool decal = Virtual<bool (*)(void*, int)>(material, GetVarFlagSlot)(material, DecalFlag);
+			if (drawn && !decal && !Virtual<bool (*)(void*)>(material, HasProxySlot)(material))
 			{
 				// its vars as a VMT would give them, but for its flags and matrices
 				auto* vmt = keyValues.make();

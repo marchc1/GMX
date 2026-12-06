@@ -200,9 +200,9 @@ namespace gmx::level
 			partition::Bounds bounds;
 		};
 
-		bool Opaque(const Level& level, const gmxmap::Mesh& mesh)
+		bool Casts(const Level& level, const gmxmap::Mesh& mesh)
 		{
-			if (mesh.flags & gmxmap::MeshTranslucent)
+			if (mesh.flags & (gmxmap::MeshTranslucent | gmxmap::MeshNoShadow))
 				return false;
 			const auto& material = level.materials[mesh.material];
 			return !(material.flags & (gmxmap::MaterialTranslucent | gmxmap::MaterialWater | gmxmap::MaterialNoDraw));
@@ -240,7 +240,7 @@ namespace gmx::level
 					auto footprint = Footprint::Of(basis, bounds);
 					bool opaque = false;
 					for (std::uint32_t m = 0; m < tile.meshCount && !opaque; ++m)
-						opaque = Opaque(level, level.meshes[tile.meshFirst + m]);
+						opaque = Casts(level, level.meshes[tile.meshFirst + m]);
 					if (opaque)
 						Add({CasterKind::Meshes, t, footprint, bounds});
 					if (tile.instanceCount)
@@ -345,7 +345,7 @@ namespace gmx::level
 				for (std::uint32_t m = 0; m < tile.meshCount; ++m)
 				{
 					const auto& mesh = level.meshes[tile.meshFirst + m];
-					if (!Opaque(level, mesh))
+					if (!Casts(level, mesh))
 						continue;
 					auto point = [&](std::uint32_t i) {
 						const auto& p = level.vertices[mesh.vertexFirst + level.indices[mesh.indexFirst + i]].position;
