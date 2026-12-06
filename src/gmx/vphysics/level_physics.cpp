@@ -10,13 +10,17 @@
 #include "gmx/vphysics/static_objects.h"
 #include "gmx/vphysics/vphysics_patch.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <chrono>
+#include <cmath>
+#include <format>
 #include <map>
 #include <mutex>
 #include <string_view>
 #include <memory>
+#include <optional>
 #include <tuple>
 #include <vector>
 
@@ -47,6 +51,17 @@ namespace gmx::vphysics
 		constexpr double SmallestTriangle = 1e-3;
 		/// How far under a sea a column's top is when its physics is coarse
 		constexpr double DeepSeaFloor = 512.0;
+		// IVPhysicsKeyParser
+		constexpr int BlockNameSlot = 1;
+		constexpr int FinishedSlot = 2;
+		constexpr int ParseFluidSlot = 4;
+		constexpr int SkipBlockSlot = 9;
+		/// fluid_t: index, surfaceprop[512], then fluidparams_t from its surface plane on, 8-byte aligned
+		constexpr std::size_t FluidSize = 0x400;
+		constexpr std::ptrdiff_t FluidParams = 0x208;
+		/// A sea's physics is cut into boxes this wide at most, a stock map's extent
+		constexpr double SeaPiece = 32768.0;
+		constexpr int MaxSeaBoxes = 65536;
 
 		using GetCallbackFlagsFn = unsigned short (*)(void* object);
 		using SetCallbackFlagsFn = void (*)(void* object, unsigned short flags);
@@ -77,6 +92,8 @@ namespace gmx::vphysics
 			std::shared_ptr<const InstanceShapes> shapes;
 			std::vector<Body> bodies;
 			std::vector<Retired> retired;
+			/// The seas' fluid controllers, destroyed before their objects
+			std::vector<void*> fluids;
 		};
 
 		State& Current()
@@ -158,7 +175,8 @@ namespace gmx::vphysics
 			return collide;
 		}
 
-		void* MakeObject(State& state, void* collide, int surface, unsigned contents, const math::Vector3d& corner, const char* name,
+		/// A static object of the world entity's. Without contents it keeps vphysics' own, as the engine leaves a world fluid's
+		void* MakeObject(State& state, void* collide, int surface, std::optional<unsigned> contents, const math::Vector3d& corner, const char* name,
 			const math::Vector3f& turned = {}, bool owned = true)
 		{
 			auto* environment = state.environment;
@@ -166,7 +184,11 @@ namespace gmx::vphysics
 			auto origin = corner - engine::ClientFrame().value_or(math::Vector3d{});
 			Vector3f position{static_cast<float>(origin.x), static_cast<float>(origin.y), static_cast<float>(origin.z)};
 			Vector3f angles{turned.x, turned.y, turned.z};
+			// as PhysCreateWorld_Shared makes the world's, from g_PhysDefaultObjectParams
 			ObjectParams params;
+			params.damping = 0.1f;
+			params.rotDamping = 0.1f;
+			params.rotInertiaLimit = 0.05f;
 			params.name = name;
 			params.gameData = state.worldEntity;
 			auto* object = Virtual<CreatePolyObjectFn>(environment, CreatePolyObjectStaticSlot)(environment, collide, surface, &position,
@@ -175,12 +197,131 @@ namespace gmx::vphysics
 				return nullptr;
 			auto flags = Virtual<GetCallbackFlagsFn>(object, GetCallbackFlagsSlot)(object);
 			Virtual<SetCallbackFlagsFn>(object, SetCallbackFlagsSlot)(object, static_cast<unsigned short>(flags | FluidTouchCallback));
-			Virtual<SetContentsFn>(object, SetContentsSlot)(object, contents);
+			if (contents)
+				Virtual<SetContentsFn>(object, SetContentsSlot)(object, *contents);
 			// made through float metres: far out it goes where the double says
 			if (DoublePhysicsObjects() && IsFar(origin))
 				DoublePhysicsObjects()->SetPosition(static_cast<GamePhysicsObject*>(object), origin, {turned.x, turned.y, turned.z}, true);
 			state.bodies.push_back({object, collide, owned});
 			return object;
+		}
+
+		/// A sea's fluid as vbsp writes a water volume's (water surface, damping 0.01, no current), filled in by vphysics' own
+		/// parser. False if it won't parse
+		bool SeaFluid(void* collision, const gmxmap::Sea& sea, double surface, std::byte* fluid)
+		{
+			auto text = std::format("fluid\n{{\n\"index\" \"1\"\n\"surfaceprop\" \"water\"\n\"damping\" \"0.01\"\n\"contents\" \"{}\"\n"
+				"\"surfaceplane\" \"0 0 1 {}\"\n\"currentvelocity\" \"0 0 0\"\n}}\n", sea.contents, surface);
+			auto* parser = Virtual<void* (*)(void*, const char*)>(collision, KeyParserCreateSlot)(collision, text.c_str());
+			if (!parser)
+				return false;
+			bool parsed = false;
+			while (!Virtual<bool (*)(void*)>(parser, FinishedSlot)(parser))
+			{
+				std::string_view block = Virtual<const char* (*)(void*)>(parser, BlockNameSlot)(parser);
+				if (block == "fluid" && !parsed)
+				{
+					Virtual<void (*)(void*, void*, void*)>(parser, ParseFluidSlot)(parser, fluid, nullptr);
+					parsed = true;
+				}
+				else
+					Virtual<void (*)(void*)>(parser, SkipBlockSlot)(parser);
+			}
+			Virtual<void (*)(void*, void*)>(collision, KeyParserDestroySlot)(collision, parser);
+			return parsed;
+		}
+
+		/// Each sea as boxes of water from its bottom to its surface, over the parts of its rectangle the ground dips under,
+		/// floating what's in them. The number of boxes
+		int MakeSeas(State& state, const level::Level& level)
+		{
+			const auto& interfaces = PhysicsInterfaces();
+			auto* collision = interfaces.collision;
+			int water = interfaces.surfaceProps ? Virtual<GetSurfaceIndexFn>(interfaces.surfaceProps, GetSurfaceIndexSlot)(interfaces.surfaceProps, "water") : 0;
+			int made = 0;
+			// whether water's over the ground anywhere in a square: a column there dips under the surface, or there's none
+			auto wet = [&](const gmxmap::Sea& sea, double x0, double y0, double x1, double y1) {
+				for (auto cy = level.TileIndexOf(y0); cy <= level.TileIndexOf(std::nextafter(y1, y0)); ++cy)
+				{
+					for (auto cx = level.TileIndexOf(x0); cx <= level.TileIndexOf(std::nextafter(x1, x0)); ++cx)
+					{
+						const auto* column = level.ColumnAt(cx, cy);
+						if (!column || column->record.heightMin * level.world.heightScale + level.world.heightOffset < sea.surface)
+							return true;
+					}
+				}
+				return false;
+			};
+			// a sea can reach far past the map, and is only made around what the map has, a box further at most
+			double extentMin[2] = {1e300, 1e300}, extentMax[2] = {-1e300, -1e300};
+			auto grow = [&](double x0, double y0, double x1, double y1) {
+				extentMin[0] = std::min(extentMin[0], x0);
+				extentMin[1] = std::min(extentMin[1], y0);
+				extentMax[0] = std::max(extentMax[0], x1);
+				extentMax[1] = std::max(extentMax[1], y1);
+			};
+			for (const auto& column : level.columns)
+			{
+				double x = column.record.index[0] * level.world.tileSize, y = column.record.index[1] * level.world.tileSize;
+				grow(x, y, x + level.world.tileSize, y + level.world.tileSize);
+			}
+			for (const auto& tile : level.tiles)
+			{
+				auto bounds = level.BoundsOf(tile);
+				grow(bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y);
+			}
+			for (const auto& found : level.seas)
+			{
+				auto sea = found;
+				sea.areaMin[0] = std::max(sea.areaMin[0], extentMin[0] - SeaPiece);
+				sea.areaMin[1] = std::max(sea.areaMin[1], extentMin[1] - SeaPiece);
+				sea.areaMax[0] = std::min(sea.areaMax[0], extentMax[0] + SeaPiece);
+				sea.areaMax[1] = std::min(sea.areaMax[1], extentMax[1] + SeaPiece);
+				if (!(sea.areaMax[0] > sea.areaMin[0] && sea.areaMax[1] > sea.areaMin[1] && sea.surface > sea.bottom))
+					continue;
+				double surface = sea.surface - engine::ClientFrame().value_or(math::Vector3d{}).z;
+				alignas(16) std::byte fluid[FluidSize]{};
+				if (!SeaFluid(collision, sea, surface, fluid))
+					continue;
+				// in pieces a stock map's size at most, over the squares where it's over the ground
+				for (double y = std::floor(sea.areaMin[1] / SeaPiece) * SeaPiece; y < sea.areaMax[1]; y += SeaPiece)
+				{
+					for (double x = std::floor(sea.areaMin[0] / SeaPiece) * SeaPiece; x < sea.areaMax[0]; x += SeaPiece)
+					{
+						double x0 = std::max(x, sea.areaMin[0]), x1 = std::min(x + SeaPiece, sea.areaMax[0]);
+						double y0 = std::max(y, sea.areaMin[1]), y1 = std::min(y + SeaPiece, sea.areaMax[1]);
+						if (x1 <= x0 || y1 <= y0 || !wet(sea, x0, y0, x1, y1))
+							continue;
+						if (made >= MaxSeaBoxes)
+						{
+							Log::Warning("map {}: its seas need more than {} boxes, the rest has no water physics", level.name, MaxSeaBoxes);
+							return made;
+						}
+						double halfX = (x1 - x0) * 0.5, halfY = (y1 - y0) * 0.5;
+						Vector3f mins{static_cast<float>(-halfX), static_cast<float>(-halfY), 0.0f};
+						Vector3f maxs{static_cast<float>(halfX), static_cast<float>(halfY), static_cast<float>(sea.surface - sea.bottom)};
+						auto* collide = Virtual<void* (*)(void*, const Vector3f*, const Vector3f*)>(collision, BBoxToCollideSlot)(collision, &mins, &maxs);
+						if (!collide)
+							continue;
+						auto* object = MakeObject(state, collide, std::max(water, 0), std::nullopt, {x0 + halfX, y0 + halfY, sea.bottom}, "gmx sea");
+						if (!object)
+						{
+							Virtual<void (*)(void*, void*)>(collision, DestroyCollideSlot)(collision, collide);
+							continue;
+						}
+						// the controller takes its plane as the physics has it: on a client, in its frame
+						alignas(16) std::byte params[FluidSize];
+						std::memcpy(params, fluid, FluidSize);
+						if (auto* controller = Virtual<void* (*)(void*, void*, void*)>(state.environment, CreateFluidControllerSlot)(state.environment,
+								object, params + FluidParams))
+						{
+							state.fluids.push_back(controller);
+							++made;
+						}
+					}
+				}
+			}
+			return made;
 		}
 
 		void Make(State& state, const level::Level& level)
@@ -238,8 +379,9 @@ namespace gmx::vphysics
 						++instances;
 				}
 			}
-			Log::Info("map {}: {} hulls, {} ground columns and {} instances in {} static objects, in {:.0f} ms", level.name, hullCount,
-				columns, instances, state.bodies.size(),
+			int seas = MakeSeas(state, level);
+			Log::Info("map {}: {} hulls, {} ground columns, {} instances and {} sea boxes in {} static objects, in {:.0f} ms", level.name, hullCount,
+				columns, instances, seas, state.bodies.size(),
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
 		}
 	}
@@ -254,6 +396,7 @@ namespace gmx::vphysics
 		if (environment != state.environment)
 		{
 			// a gone environment took its objects with it
+			state.fluids.clear();
 			state.bodies.clear();
 			state.retired.clear();
 			state.level.reset();
@@ -275,6 +418,9 @@ namespace gmx::vphysics
 		auto level = level::CurrentLevel();
 		if (level == state.level)
 			return;
+		for (auto* fluid : state.fluids)
+			Virtual<void (*)(void*, void*)>(environment, DestroyFluidControllerSlot)(environment, fluid);
+		state.fluids.clear();
 		for (auto& body : state.bodies)
 		{
 			Virtual<DestroyObjectFn>(environment, DestroyObjectSlot)(environment, body.object);

@@ -13,7 +13,9 @@
 // floats.
 // Its solid instances are static objects of their models' first collision solid (the .phy's), as the engine makes a
 // static prop's, and traces meet them through vphysics as they meet stock static props.
-// Seas have no fluid
+// A sea is static boxes from its bottom to its surface, a stock map's extent across at most, over the parts of its rectangle
+// where the ground dips under it and around what the map has. Each is a fluid as vbsp writes a water volume's (surfaceprop
+// water, damping 0.01, the sea's contents), floating what's in it
 
 namespace gmx::vphysics
 {
