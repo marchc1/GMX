@@ -1,13 +1,17 @@
 // gmxc: vbsp's .vmf handling, then the world as GMX lumps instead of a BSP tree (gmxmap.h).
 // The world's brushes become convex pieces and their faces meshes, displacements and overlays meshes of their own,
-// prop_static entities become instances and gmx_map's ground a heightfield. vbsp then writes a stub map with the
-// entities, the brush entities and one small brush, and the GMX lumps are added to it
+// prop_static entities become instances and gmx_map's ground a heightfield. gmx_map's import brings a compiled map's
+// world in the same way. vbsp then writes a stub map with the entities, the brush entities and one small brush, and the
+// GMX lumps are added to it
 
 #include "vbsp.h"
 #include "disp_vbsp.h"
 #include "builddisp.h"
 #include "utilmatlib.h"
 #include "gmxmaplib.h"
+#include "gmxbsplib.h"
+#include "gamebspfile.h"
+#include "zip_utils.h"
 #include "studio.h"
 #include "filesystem.h"
 #include "tier1/utlbuffer.h"
@@ -145,6 +149,26 @@ namespace
 		std::string underside;
 	};
 
+	/// How a face is textured and lightmapped: its texels are a point's dot with u and v plus the shifts, as texinfo_t's
+	/// texture vectors, and its luxels go along luxelU and luxelV, luxelSize units apart
+	struct FaceTexture
+	{
+		std::string name;
+		DVector u, v;
+		double shiftU = 0.0, shiftV = 0.0;
+		DVector luxelU, luxelV;
+		double luxelSize = 16.0;
+	};
+
+	/// A drawn face, for overlays to go on
+	struct FaceTarget
+	{
+		std::vector<DVector> points;
+		DVector normal;
+		double dist = 0.0;
+		FaceTexture texture;
+	};
+
 	struct Builder
 	{
 		double tileSize = gmxmap::DefaultTileSize;
@@ -158,11 +182,14 @@ namespace
 		std::map<TileKey, TileBuild> tiles;
 		Ground ground;
 		Sea sea;
+		/// gmx_map's import: a compiled map brought in, moved by importOrigin
+		std::string importMap;
+		DVector importOrigin = DVector( 0, 0, 0 );
 		int displacements = 0;
 		int overlays = 0;
 		int removedOverlays = 0;
 		/// The world's drawn faces by side id, for overlays
-		std::map<int, const side_t *> drawnSides;
+		std::map<int, FaceTarget> drawnSides;
 	};
 
 	Builder *g_Builder = nullptr;
@@ -276,6 +303,24 @@ namespace
 		}
 	}
 
+	FaceTexture TextureOf( const brush_texture_t &texture )
+	{
+		FaceTexture out;
+		out.name = texture.name;
+		double scaleU = texture.textureWorldUnitsPerTexel[0] ? texture.textureWorldUnitsPerTexel[0] : 1.0;
+		double scaleV = texture.textureWorldUnitsPerTexel[1] ? texture.textureWorldUnitsPerTexel[1] : 1.0;
+		out.u = texture.UAxis * ( 1.0 / scaleU );
+		out.v = texture.VAxis * ( 1.0 / scaleV );
+		out.shiftU = texture.shift[0];
+		out.shiftV = texture.shift[1];
+		out.luxelU = texture.UAxis;
+		out.luxelV = texture.VAxis;
+		VectorNormalize( out.luxelU );
+		VectorNormalize( out.luxelV );
+		out.luxelSize = texture.lightmapWorldUnitsPerLuxel > 0.0f ? texture.lightmapWorldUnitsPerLuxel : 16.0;
+		return out;
+	}
+
 	/// Where a face's luxels are in its mesh's chart
 	struct LuxelPlace
 	{
@@ -293,14 +338,12 @@ namespace
 
 	/// A face's lightmap as vbsp sizes one, placed in the mesh's chart: the texture's axes in luxels, from the luxel below
 	/// its lowest point
-	LuxelPlace PlaceLuxels( MeshBuild &mesh, const brush_texture_t &texture, const DVector *points, int count )
+	LuxelPlace PlaceLuxels( MeshBuild &mesh, const FaceTexture &texture, const DVector *points, int count )
 	{
 		LuxelPlace place;
-		place.axisU = texture.UAxis;
-		place.axisV = texture.VAxis;
-		VectorNormalize( place.axisU );
-		VectorNormalize( place.axisV );
-		place.luxelSize = texture.lightmapWorldUnitsPerLuxel > 0.0f ? texture.lightmapWorldUnitsPerLuxel : 16.0;
+		place.axisU = texture.luxelU;
+		place.axisV = texture.luxelV;
+		place.luxelSize = texture.luxelSize;
 		double low[2], high[2];
 		auto extents = [&]() {
 			low[0] = low[1] = 1e300;
@@ -345,81 +388,81 @@ namespace
 		}
 	}
 
-	/// A side's face as triangles in its tile's mesh of its material, clockwise seen from the front as Source's
-	void AddFace( TileBuild &tile, const side_t &side, const brush_texture_t &texture, const plane_t &plane )
+	/// A face as triangles in its tile's mesh of its material, clockwise seen from the front as Source's
+	void AddFace( TileBuild &tile, const DVector *points, int count, const DVector &front, const FaceTexture &texture )
 	{
-		const winding_t *w = side.winding;
-		if ( !w || w->numpoints < 3 )
+		if ( count < 3 )
 			return;
 		const auto &material = MaterialOf( texture.name );
 		auto &mesh = tile.meshes[material.index];
 		auto first = (std::uint32_t)mesh.vertices.size();
-
-		double scaleU = texture.textureWorldUnitsPerTexel[0] ? texture.textureWorldUnitsPerTexel[0] : 1.0;
-		double scaleV = texture.textureWorldUnitsPerTexel[1] ? texture.textureWorldUnitsPerTexel[1] : 1.0;
-		double originU = TextureOrigin( DotProduct( tile.corner, texture.UAxis ) / scaleU + texture.shift[0], material.width );
-		double originV = TextureOrigin( DotProduct( tile.corner, texture.VAxis ) / scaleV + texture.shift[1], material.height );
-		auto normal = gmxmap::PackNormal( (float)plane.normal.x, (float)plane.normal.y, (float)plane.normal.z );
-		auto luxels = PlaceLuxels( mesh, texture, w->p, w->numpoints );
-
-		for ( int i = 0; i < w->numpoints; ++i )
+		double originU = TextureOrigin( DotProduct( tile.corner, texture.u ) + texture.shiftU, material.width );
+		double originV = TextureOrigin( DotProduct( tile.corner, texture.v ) + texture.shiftV, material.height );
+		auto normal = gmxmap::PackNormal( (float)front.x, (float)front.y, (float)front.z );
+		auto luxels = PlaceLuxels( mesh, texture, points, count );
+		for ( int i = 0; i < count; ++i )
 		{
-			const DVector &p = w->p[i];
+			const DVector &p = points[i];
 			gmxmap::Vertex vertex{};
 			for ( int axis = 0; axis < 3; ++axis )
 				vertex.position[axis] = (float)( p[axis] - tile.corner[axis] );
 			vertex.normal = normal;
-			vertex.uv[0] = (float)( DotProduct( p, texture.UAxis ) / scaleU + texture.shift[0] - originU );
-			vertex.uv[1] = (float)( DotProduct( p, texture.VAxis ) / scaleV + texture.shift[1] - originV );
+			vertex.uv[0] = (float)( DotProduct( p, texture.u ) + texture.shiftU - originU );
+			vertex.uv[1] = (float)( DotProduct( p, texture.v ) + texture.shiftV - originV );
 			luxels.Set( vertex, p );
 			vertex.colour = 0xFFFFFFFFu;
 			mesh.vertices.push_back( vertex );
 			tile.Add( p );
 		}
-		AddFan( mesh, first, w->p, w->numpoints, plane.normal );
+		AddFan( mesh, first, points, count, front );
 	}
 
-	void CollectBrush( mapbrush_t *b )
+	/// A brush side: its plane and, unless it's a bevel, its face
+	struct SideInput
+	{
+		DVector normal;
+		double dist = 0.0;
+		bool bevel = false;
+		std::vector<DVector> points;
+		/// No name for none
+		FaceTexture texture;
+		bool drawn = false;
+	};
+
+	/// A brush as a convex piece of its tile, and its drawn sides as faces
+	void AddBrush( const std::vector<SideInput> &sides, int contents, const DVector &mins, const DVector &maxs )
 	{
 		auto &builder = *g_Builder;
-		if ( b->numsides <= 0 || !( b->contents & PieceContents ) )
-			return;
-		if ( b->mins[0] > b->maxs[0] )
-			return;
-		DVector center = ( b->mins + b->maxs ) * 0.5;
+		DVector center = ( mins + maxs ) * 0.5;
 		auto &tile = TileAt( center );
-		CMapFile *map = g_MainMap;
-
 		std::uint32_t brushMaterial = gmxmap::NoIndex;
-		for ( int i = 0; i < b->numsides && brushMaterial == gmxmap::NoIndex; ++i )
+		for ( const auto &side : sides )
 		{
-			const side_t &side = b->original_sides[i];
-			const auto &texture = map->side_brushtextures[&side - map->brushsides];
-			if ( !side.bevel && texture.name[0] )
-				brushMaterial = MaterialOf( texture.name ).index;
+			if ( !side.bevel && !side.texture.name.empty() )
+			{
+				brushMaterial = MaterialOf( side.texture.name ).index;
+				break;
+			}
 		}
 
 		gmxmap::Hull hull{};
-		hull.contents = (std::uint32_t)( b->contents & PieceContents );
+		hull.contents = (std::uint32_t)( contents & PieceContents );
 		hull.material = brushMaterial;
 		hull.vertexFirst = (std::uint32_t)builder.hullData.vertices.size();
 		hull.planeFirst = (std::uint32_t)builder.hullData.planes.size();
-		for ( int i = 0; i < b->numsides; ++i )
+		for ( const auto &side : sides )
 		{
-			const side_t &side = b->original_sides[i];
-			const plane_t &plane = map->mapplanes[side.planenum];
-			const auto &texture = map->side_brushtextures[&side - map->brushsides];
 			gmxmap::HullPlane out{};
 			for ( int axis = 0; axis < 3; ++axis )
-				out.normal[axis] = (float)plane.normal[axis];
-			out.distance = (float)( plane.dist - DotProduct( plane.normal, tile.corner ) );
-			out.material = !side.bevel && texture.name[0] ? MaterialOf( texture.name ).index : brushMaterial;
+				out.normal[axis] = (float)side.normal[axis];
+			out.distance = (float)( side.dist - DotProduct( side.normal, tile.corner ) );
+			out.material = !side.bevel && !side.texture.name.empty() ? MaterialOf( side.texture.name ).index : brushMaterial;
 			builder.hullData.planes.push_back( out );
-			if ( side.bevel || !side.winding )
+			if ( side.bevel || side.points.empty() )
 				continue;
-			for ( int k = 0; k < side.winding->numpoints; ++k )
+			for ( const auto &point : side.points )
 			{
-				DVector local = side.winding->p[k] - tile.corner;
+				DVector local = point - tile.corner;
 				bool known = false;
 				for ( std::uint32_t v = hull.vertexFirst; v < builder.hullData.vertices.size() && !known; ++v )
 				{
@@ -429,83 +472,111 @@ namespace
 				if ( !known )
 					builder.hullData.vertices.push_back( { { (float)local.x, (float)local.y, (float)local.z } } );
 			}
-			tile.Add( side.winding->p[0] );
-			if ( !( side.surf & UndrawnSurfaces ) && texture.name[0] )
-			{
-				AddFace( tile, side, texture, plane );
-				builder.drawnSides[side.id] = &side;
-			}
+			tile.Add( side.points[0] );
+			if ( side.drawn )
+				AddFace( tile, side.points.data(), (int)side.points.size(), side.normal, side.texture );
 		}
 		hull.vertexCount = (std::uint32_t)builder.hullData.vertices.size() - hull.vertexFirst;
 		hull.planeCount = (std::uint32_t)builder.hullData.planes.size() - hull.planeFirst;
 		tile.hulls.push_back( (std::uint32_t)builder.hulls.size() );
 		builder.hulls.push_back( hull );
-		tile.Add( b->mins );
-		tile.Add( b->maxs );
-		if ( b->contents & CONTENTS_SOLID )
+		tile.Add( mins );
+		tile.Add( maxs );
+		if ( contents & CONTENTS_SOLID )
 			tile.solid = true;
 	}
+
+	void CollectBrush( mapbrush_t *b )
+	{
+		auto &builder = *g_Builder;
+		if ( b->numsides <= 0 || !( b->contents & PieceContents ) )
+			return;
+		if ( b->mins[0] > b->maxs[0] )
+			return;
+		CMapFile *map = g_MainMap;
+		std::vector<SideInput> sides( b->numsides );
+		for ( int i = 0; i < b->numsides; ++i )
+		{
+			const side_t &side = b->original_sides[i];
+			const plane_t &plane = map->mapplanes[side.planenum];
+			const auto &texture = map->side_brushtextures[&side - map->brushsides];
+			auto &in = sides[i];
+			in.normal = plane.normal;
+			in.dist = plane.dist;
+			in.bevel = side.bevel != 0;
+			if ( texture.name[0] )
+				in.texture = TextureOf( texture );
+			if ( !side.bevel && side.winding )
+				in.points.assign( side.winding->p, side.winding->p + side.winding->numpoints );
+			in.drawn = !in.bevel && in.points.size() >= 3 && !( side.surf & UndrawnSurfaces ) && texture.name[0];
+			if ( in.drawn )
+				builder.drawnSides[side.id] = { in.points, in.normal, in.dist, in.texture };
+		}
+		AddBrush( sides, b->contents, b->mins, b->maxs );
+	}
+
+	/// A displacement's base face and what's stored at its vertices
+	struct DisplacementInput
+	{
+		DVector corners[4];
+		DVector start;
+		FaceTexture texture;
+		int contents = 0;
+		int power = 0;
+		int minTess = 0;
+		float smoothingAngle = 0.0f;
+		/// Each vertex's offset as a direction and a distance, and its blend alpha
+		const Vector *vectors = nullptr;
+		const float *dists = nullptr;
+		const float *alphas = nullptr;
+	};
 
 	/// A displacement as triangles in its tile's colliding mesh of its material: CCoreDispInfo built as
 	/// DispMapToCoreDispInfo builds it, its texture coordinates spread from its base face's corners as the engine's, and a
 	/// block of its mesh's chart for its luxels
-	void CollectDisplacement( mapdispinfo_t &disp )
+	void AddDisplacement( const DisplacementInput &disp )
 	{
-		const face_t &face = disp.face;
-		const side_t *side = face.originalface;
-		const winding_t *w = face.w ? face.w : ( side ? side->winding : NULL );
-		if ( !side || !w || w->numpoints != 4 || face.texinfo < 0 )
-			return;
-		CMapFile *map = g_MainMap;
-		const auto &texture = map->side_brushtextures[side - map->brushsides];
-		if ( !texture.name[0] || ( side->surf & UndrawnSurfaces ) )
-			return;
-		DVector center = ( w->p[0] + w->p[1] + w->p[2] + w->p[3] ) * 0.25;
+		DVector center = ( disp.corners[0] + disp.corners[1] + disp.corners[2] + disp.corners[3] ) * 0.25;
 		auto &tile = TileAt( center );
-		const auto &material = MaterialOf( texture.name );
+		const auto &material = MaterialOf( disp.texture.name );
 		auto &mesh = tile.meshes[material.index | DisplacementMesh];
-
-		double scaleU = texture.textureWorldUnitsPerTexel[0] ? texture.textureWorldUnitsPerTexel[0] : 1.0;
-		double scaleV = texture.textureWorldUnitsPerTexel[1] ? texture.textureWorldUnitsPerTexel[1] : 1.0;
-		double originU = TextureOrigin( DotProduct( tile.corner, texture.UAxis ) / scaleU + texture.shift[0], material.width );
-		double originV = TextureOrigin( DotProduct( tile.corner, texture.VAxis ) / scaleV + texture.shift[1], material.height );
+		const auto &texture = disp.texture;
+		double originU = TextureOrigin( DotProduct( tile.corner, texture.u ) + texture.shiftU, material.width );
+		double originV = TextureOrigin( DotProduct( tile.corner, texture.v ) + texture.shiftV, material.height );
 
 		CCoreDispInfo core;
 		CCoreDispSurface *surf = core.GetSurface();
-		int contents = face.contents;
+		int contents = disp.contents;
 		if ( !( contents & ( ALL_VISIBLE_CONTENTS | CONTENTS_PLAYERCLIP | CONTENTS_MONSTERCLIP ) ) )
 			contents |= CONTENTS_SOLID;
 		surf->SetContents( contents );
 		surf->SetPointCount( 4 );
 		for ( int i = 0; i < 4; ++i )
 		{
-			const DVector &p = w->p[i];
+			const DVector &p = disp.corners[i];
 			surf->SetPoint( i, ToVector( p - tile.corner ) );
-			surf->SetTexCoord( i, Vector2D( (float)( DotProduct( p, texture.UAxis ) / scaleU + texture.shift[0] - originU ),
-				(float)( DotProduct( p, texture.VAxis ) / scaleV + texture.shift[1] - originV ) ) );
+			surf->SetTexCoord( i, Vector2D( (float)( DotProduct( p, texture.u ) + texture.shiftU - originU ),
+				(float)( DotProduct( p, texture.v ) + texture.shiftV - originV ) ) );
 		}
-		surf->SetPointStart( ToVector( disp.startPositionD - tile.corner ) );
+		surf->SetPointStart( ToVector( disp.start - tile.corner ) );
 		surf->FindSurfPointStartIndex();
 		surf->AdjustSurfPointData();
-		const texinfo_t &info = texinfo[face.texinfo];
-		Vector luxelU( info.lightmapVecsLuxelsPerWorldUnits[0][0], info.lightmapVecsLuxelsPerWorldUnits[0][1], info.lightmapVecsLuxelsPerWorldUnits[0][2] );
-		Vector luxelV( info.lightmapVecsLuxelsPerWorldUnits[1][0], info.lightmapVecsLuxelsPerWorldUnits[1][1], info.lightmapVecsLuxelsPerWorldUnits[1][2] );
-		int luxelSize = luxelU.Length() > 0.0f ? (int)( 1.0f / luxelU.Length() ) : 16;
-		surf->CalcLuxelCoords( std::max( luxelSize, 1 ), false, luxelU, luxelV );
+		Vector luxelU = ToVector( texture.luxelU * ( 1.0 / texture.luxelSize ) );
+		Vector luxelV = ToVector( texture.luxelV * ( 1.0 / texture.luxelSize ) );
+		int luxelSize = std::max( (int)texture.luxelSize, 1 );
+		surf->CalcLuxelCoords( luxelSize, false, luxelU, luxelV );
 
 		int size = ( ( 1 << disp.power ) + 1 ) * ( ( 1 << disp.power ) + 1 );
-		static Vector vectorDisps[MAX_DISPVERTS];
-		static float dispDists[MAX_DISPVERTS];
+		static Vector vectors[MAX_DISPVERTS];
+		static float dists[MAX_DISPVERTS];
+		static float alphas[MAX_DISPVERTS];
 		for ( int j = 0; j < size; ++j )
 		{
-			Vector v;
-			VectorScale( disp.vectorDisps[j], disp.dispDists[j], v );
-			VectorAdd( v, disp.vectorOffsets[j], v );
-			dispDists[j] = VectorLength( v );
-			VectorNormalize( v );
-			vectorDisps[j] = v;
+			vectors[j] = disp.vectors[j];
+			dists[j] = disp.dists[j];
+			alphas[j] = disp.alphas[j];
 		}
-		core.InitDispInfo( disp.power, disp.minTess, disp.smoothingAngle, disp.alphaValues, vectorDisps, dispDists );
+		core.InitDispInfo( disp.power, disp.minTess, disp.smoothingAngle, alphas, vectors, dists );
 		core.Create();
 
 		int chartX = 0, chartY = 0;
@@ -545,6 +616,49 @@ namespace
 		if ( contents & CONTENTS_SOLID )
 			tile.solid = true;
 		++g_Builder->displacements;
+	}
+
+	void CollectDisplacement( mapdispinfo_t &disp )
+	{
+		const face_t &face = disp.face;
+		const side_t *side = face.originalface;
+		const winding_t *w = face.w ? face.w : ( side ? side->winding : NULL );
+		if ( !side || !w || w->numpoints != 4 || face.texinfo < 0 )
+			return;
+		CMapFile *map = g_MainMap;
+		const auto &texture = map->side_brushtextures[side - map->brushsides];
+		if ( !texture.name[0] || ( side->surf & UndrawnSurfaces ) )
+			return;
+		DisplacementInput in;
+		for ( int i = 0; i < 4; ++i )
+			in.corners[i] = w->p[i];
+		in.start = disp.startPositionD;
+		in.texture = TextureOf( texture );
+		// vbsp's texinfo: its luxels may be larger than the side asked for
+		const texinfo_t &info = texinfo[face.texinfo];
+		Vector luxelU( info.lightmapVecsLuxelsPerWorldUnits[0][0], info.lightmapVecsLuxelsPerWorldUnits[0][1], info.lightmapVecsLuxelsPerWorldUnits[0][2] );
+		if ( luxelU.Length() > 0.0f )
+			in.texture.luxelSize = (int)( 1.0f / luxelU.Length() );
+		in.contents = face.contents;
+		in.power = disp.power;
+		in.minTess = disp.minTess;
+		in.smoothingAngle = disp.smoothingAngle;
+		int size = ( ( 1 << disp.power ) + 1 ) * ( ( 1 << disp.power ) + 1 );
+		static Vector vectors[MAX_DISPVERTS];
+		static float dists[MAX_DISPVERTS];
+		for ( int j = 0; j < size; ++j )
+		{
+			Vector v;
+			VectorScale( disp.vectorDisps[j], disp.dispDists[j], v );
+			VectorAdd( v, disp.vectorOffsets[j], v );
+			dists[j] = VectorLength( v );
+			VectorNormalize( v );
+			vectors[j] = v;
+		}
+		in.vectors = vectors;
+		in.dists = dists;
+		in.alphas = disp.alphaValues;
+		AddDisplacement( in );
 	}
 
 	struct Point2
@@ -600,49 +714,42 @@ namespace
 		}
 	}
 
-	/// An info_overlay as its pieces on the world faces it lists, in their tiles' overlay meshes of its material. Each face
-	/// goes into the overlay's basis, is clipped to the overlay's quad there and goes back onto the face along the basis
-	/// normal. The quad's corners take StartU StartV, StartU EndV, EndU EndV and EndU StartV, as the engine's do.
-	/// Its render order and fade distances aren't kept. False when none of its faces is a drawn world face
-	bool CollectOverlay( const mapoverlay_t &overlay )
+	/// An overlay's quad: its corners in its basis from its origin, and the texture coordinates across it
+	struct OverlayShape
 	{
-		auto &builder = *g_Builder;
-		CMapFile *map = g_MainMap;
-		if ( !overlay.szMaterialName[0] )
-			return false;
-		const DVector &origin = overlay.vecOrigin;
+		std::string material;
+		DVector origin, u, v, normal;
 		Point2 quad[4];
-		for ( int i = 0; i < 4; ++i )
-			quad[i] = { overlay.vecUVPoints[i].x, overlay.vecUVPoints[i].y };
-		double startU = overlay.flU[0], endU = overlay.flU[1];
-		double startV = overlay.flV[0], endV = overlay.flV[1];
-		const Vector *basis = overlay.vecBasis;
-		DVector u( basis[0].x, basis[0].y, basis[0].z ), v( basis[1].x, basis[1].y, basis[1].z ), n( basis[2].x, basis[2].y, basis[2].z );
+		double startU = 0.0, endU = 1.0, startV = 0.0, endV = 1.0;
+	};
+
+	/// An overlay as its pieces on the faces it's on, in their tiles' overlay meshes of its material. Each face goes into
+	/// the overlay's basis, is clipped to the overlay's quad there and goes back onto the face along the basis normal.
+	/// The quad's corners take StartU StartV, StartU EndV, EndU EndV and EndU StartV, as the engine's do.
+	/// Its render order and fade distances aren't kept. False when it's on none of them
+	bool AddOverlay( const OverlayShape &overlay, const std::vector<const FaceTarget *> &faces )
+	{
+		if ( overlay.material.empty() )
+			return false;
+		const Point2 *quad = overlay.quad;
 		double area = 0.0;
 		for ( int i = 0; i < 4; ++i )
 			area += quad[i].a * quad[( i + 1 ) % 4].b - quad[( i + 1 ) % 4].a * quad[i].b;
 		if ( fabs( area ) < 1e-6 )
 			return false;
-		const auto &material = MaterialOf( overlay.szMaterialName );
-
+		const auto &material = MaterialOf( overlay.material );
+		const DVector &origin = overlay.origin;
 		bool placed = false;
-		for ( int i = 0; i < overlay.aSideList.Count(); ++i )
+		for ( const FaceTarget *face : faces )
 		{
-			int id = overlay.aSideList[i];
-			auto found = builder.drawnSides.find( id );
-			if ( found == builder.drawnSides.end() )
-				continue;
-			const side_t &side = *found->second;
-			const plane_t &plane = map->mapplanes[side.planenum];
-			double facing = DotProduct( plane.normal, n );
+			double facing = DotProduct( face->normal, overlay.normal );
 			if ( facing < 0.01 )
 				continue;
-			const winding_t *w = side.winding;
 			std::vector<Point2> polygon;
-			for ( int i = 0; i < w->numpoints; ++i )
+			for ( const auto &point : face->points )
 			{
-				DVector d = w->p[i] - origin;
-				polygon.push_back( { DotProduct( d, u ), DotProduct( d, v ) } );
+				DVector d = point - origin;
+				polygon.push_back( { DotProduct( d, overlay.u ), DotProduct( d, overlay.v ) } );
 			}
 			for ( int k = 0; k < 4 && polygon.size() >= 3; ++k )
 				polygon = ClipToLine( polygon, quad[k], quad[( k + 1 ) % 4], area > 0.0 ? 1.0 : -1.0 );
@@ -652,8 +759,8 @@ namespace
 			std::vector<DVector> points;
 			for ( const auto &p : polygon )
 			{
-				DVector start = origin + u * p.a + v * p.b;
-				points.push_back( start + n * ( ( plane.dist - DotProduct( plane.normal, start ) ) / facing ) );
+				DVector start = origin + overlay.u * p.a + overlay.v * p.b;
+				points.push_back( start + overlay.normal * ( ( face->dist - DotProduct( face->normal, start ) ) / facing ) );
 			}
 			DVector center( 0, 0, 0 );
 			for ( const auto &p : points )
@@ -661,9 +768,8 @@ namespace
 			center *= 1.0 / points.size();
 			auto &tile = TileAt( center );
 			auto &mesh = tile.meshes[material.index | OverlayMesh];
-			const auto &texture = map->side_brushtextures[&side - map->brushsides];
-			auto luxels = PlaceLuxels( mesh, texture, points.data(), (int)points.size() );
-			auto normal = gmxmap::PackNormal( (float)plane.normal.x, (float)plane.normal.y, (float)plane.normal.z );
+			auto luxels = PlaceLuxels( mesh, face->texture, points.data(), (int)points.size() );
+			auto normal = gmxmap::PackNormal( (float)face->normal.x, (float)face->normal.y, (float)face->normal.z );
 			auto first = (std::uint32_t)mesh.vertices.size();
 			for ( size_t i = 0; i < points.size(); ++i )
 			{
@@ -673,17 +779,44 @@ namespace
 				for ( int axis = 0; axis < 3; ++axis )
 					vertex.position[axis] = (float)( points[i][axis] - tile.corner[axis] );
 				vertex.normal = normal;
-				vertex.uv[0] = (float)( ( startU + s * ( endU - startU ) ) * material.width );
-				vertex.uv[1] = (float)( ( startV + t * ( endV - startV ) ) * material.height );
+				vertex.uv[0] = (float)( ( overlay.startU + s * ( overlay.endU - overlay.startU ) ) * material.width );
+				vertex.uv[1] = (float)( ( overlay.startV + t * ( overlay.endV - overlay.startV ) ) * material.height );
 				luxels.Set( vertex, points[i] );
 				vertex.colour = 0xFFFFFFFFu;
 				mesh.vertices.push_back( vertex );
 				tile.Add( points[i] );
 			}
-			AddFan( mesh, first, points.data(), (int)points.size(), plane.normal );
+			AddFan( mesh, first, points.data(), (int)points.size(), face->normal );
 			placed = true;
 		}
 		return placed;
+	}
+
+	/// An info_overlay on the world faces it lists
+	bool CollectOverlay( const mapoverlay_t &overlay )
+	{
+		auto &builder = *g_Builder;
+		OverlayShape shape;
+		shape.material = overlay.szMaterialName;
+		shape.origin = overlay.vecOrigin;
+		for ( int i = 0; i < 4; ++i )
+			shape.quad[i] = { overlay.vecUVPoints[i].x, overlay.vecUVPoints[i].y };
+		shape.startU = overlay.flU[0];
+		shape.endU = overlay.flU[1];
+		shape.startV = overlay.flV[0];
+		shape.endV = overlay.flV[1];
+		const Vector *basis = overlay.vecBasis;
+		shape.u = DVector( basis[0].x, basis[0].y, basis[0].z );
+		shape.v = DVector( basis[1].x, basis[1].y, basis[1].z );
+		shape.normal = DVector( basis[2].x, basis[2].y, basis[2].z );
+		std::vector<const FaceTarget *> faces;
+		for ( int i = 0; i < overlay.aSideList.Count(); ++i )
+		{
+			auto found = builder.drawnSides.find( overlay.aSideList[i] );
+			if ( found != builder.drawnSides.end() )
+				faces.push_back( &found->second );
+		}
+		return AddOverlay( shape, faces );
 	}
 
 	/// A game model in the library, once
@@ -723,17 +856,11 @@ namespace
 		return index;
 	}
 
-	void CollectStaticProp( entity_t *entity )
+	/// A static prop as an instance of its model in its tile
+	void AddInstance( const std::string &path, const DVector &origin, const QAngle &angles, float scale, int skin, bool solid,
+		bool castsShadows, float fadeMin, float fadeMax )
 	{
 		auto &builder = *g_Builder;
-		const char *modelName = ValueForKey( entity, "model" );
-		if ( !*modelName )
-			return;
-		auto path = NormalizedPath( modelName );
-		DVector origin;
-		GetDVectorForKey( entity, "origin", origin );
-		QAngle angles;
-		GetAnglesForKey( entity, "angles", angles );
 		Quaternion rotation;
 		AngleQuaternion( angles, rotation );
 
@@ -745,17 +872,15 @@ namespace
 		instance.rotation[1] = rotation.y;
 		instance.rotation[2] = rotation.z;
 		instance.rotation[3] = rotation.w;
-		instance.scale = FloatForKeyWithDefault( entity, "modelscale", 1.0f );
-		if ( instance.scale <= 0.0f )
-			instance.scale = 1.0f;
+		instance.scale = scale > 0.0f ? scale : 1.0f;
 		instance.model = StudioModelOf( path );
-		instance.skin = (std::uint32_t)std::max( 0, IntForKey( entity, "skin" ) );
-		if ( IntForKeyWithDefault( entity, "solid", 6 ) != 0 )
+		instance.skin = (std::uint32_t)std::max( 0, skin );
+		if ( solid )
 			instance.flags |= gmxmap::InstanceSolid;
-		if ( !IntForKey( entity, "disableshadows" ) )
+		if ( castsShadows )
 			instance.flags |= gmxmap::InstanceCastsShadows;
-		instance.fadeMin = std::max( 0.0f, FloatForKey( entity, "fademindist" ) );
-		instance.fadeMax = std::max( 0.0f, FloatForKey( entity, "fademaxdist" ) );
+		instance.fadeMin = std::max( 0.0f, fadeMin );
+		instance.fadeMax = std::max( 0.0f, fadeMax );
 
 		auto &tile = TileAt( origin );
 		tile.instances.push_back( instance );
@@ -766,6 +891,20 @@ namespace
 		radius *= instance.scale * sqrt( 3.0 );
 		tile.Add( origin - DVector( radius, radius, radius ) );
 		tile.Add( origin + DVector( radius, radius, radius ) );
+	}
+
+	void CollectStaticProp( entity_t *entity )
+	{
+		const char *modelName = ValueForKey( entity, "model" );
+		if ( !*modelName )
+			return;
+		DVector origin;
+		GetDVectorForKey( entity, "origin", origin );
+		QAngle angles;
+		GetAnglesForKey( entity, "angles", angles );
+		AddInstance( NormalizedPath( modelName ), origin, angles, FloatForKeyWithDefault( entity, "modelscale", 1.0f ), IntForKey( entity, "skin" ),
+			IntForKeyWithDefault( entity, "solid", 6 ) != 0, !IntForKey( entity, "disableshadows" ), FloatForKey( entity, "fademindist" ),
+			FloatForKey( entity, "fademaxdist" ) );
 	}
 
 	/// The world's brushes give way to one small one, out of the way, which keeps the stub a map the engine loads. The engine
@@ -995,6 +1134,9 @@ namespace
 			}
 		}
 
+		builder.importMap = ValueForKey( settings, "import" );
+		GetDVectorForKey( settings, "import_origin", builder.importOrigin );
+
 		auto &sea = builder.sea;
 		const char *seaMaterial = ValueForKey( settings, "sea_material" );
 		if ( *seaMaterial )
@@ -1095,6 +1237,480 @@ namespace
 		}
 		Msg( "gmxc: ground of %d columns, %u samples a side each, %g units apart\n", (int)columns.size(), n, ground.spacing );
 	}
+	/// Entity lump text as each entity's keys and values, in order
+	std::vector<std::vector<std::pair<std::string, std::string>>> ParseEntityText( const char *text, size_t length )
+	{
+		std::vector<std::vector<std::pair<std::string, std::string>>> out;
+		size_t at = 0;
+		auto skipSpace = [&]() {
+			while ( at < length && ( isspace( (unsigned char)text[at] ) || !text[at] ) )
+				++at;
+		};
+		auto quoted = [&]( std::string &value ) {
+			skipSpace();
+			if ( at >= length || text[at] != '"' )
+				return false;
+			size_t end = ++at;
+			while ( end < length && text[end] != '"' )
+				++end;
+			value.assign( text + at, end - at );
+			at = end + 1;
+			return true;
+		};
+		for ( ;; )
+		{
+			skipSpace();
+			if ( at >= length || text[at] != '{' )
+				break;
+			++at;
+			auto &entity = out.emplace_back();
+			for ( ;; )
+			{
+				skipSpace();
+				if ( at < length && text[at] == '}' )
+				{
+					++at;
+					break;
+				}
+				std::string key, value;
+				if ( !quoted( key ) || !quoted( value ) )
+					return out;
+				entity.emplace_back( std::move( key ), std::move( value ) );
+			}
+		}
+		return out;
+	}
+
+	/// Keeps a key the entity may have already, as outputs repeat theirs
+	void AddKey( entity_t *entity, const std::string &key, const std::string &value )
+	{
+		epair_t *pair = (epair_t *)malloc( sizeof( epair_t ) );
+		pair->key = copystring( key.c_str() );
+		pair->value = copystring( value.c_str() );
+		pair->next = entity->epairs;
+		entity->epairs = pair;
+	}
+
+	/// The compiled map a gmx_map's import names: a .bsp path, near the .vmf when relative, or a map in the game's maps
+	std::string ImportPath( const std::string &name )
+	{
+		if ( name.size() > 4 && !stricmp( name.c_str() + name.size() - 4, ".bsp" ) )
+			return NearSource( name.c_str() );
+		char full[MAX_PATH];
+		std::string relative = "maps/" + name + ".bsp";
+		if ( !g_pFullFileSystem->RelativePathToFullPath( relative.c_str(), "GAME", full, sizeof( full ) ) )
+			Error( "gmxc: gmx_map's import %s isn't a map the game has\n", name.c_str() );
+		return full;
+	}
+
+	/// The compiled map gmx_map's import names, moved by import_origin: its world brushes as pieces and faces, its
+	/// displacements, overlays and static props, and its point entities, as this map's own. Its 3D skybox and brush
+	/// entities are left out and its lighting is dropped. Its pakfile is searched for its materials and copied into this
+	/// map's
+	void ImportMap( entity_t *world )
+	{
+		auto &builder = *g_Builder;
+		const DVector &offset = builder.importOrigin;
+		auto path = ImportPath( builder.importMap );
+		gmxbsp::Map bsp;
+		std::string error;
+		gmxbsp::LoadOptions options;
+		options.skipUnwidened = true;
+		if ( !gmxbsp::Load( path.c_str(), bsp, &error, options ) )
+			Error( "gmxc: can't read %s: %s\n", path.c_str(), error.c_str() );
+		g_pFullFileSystem->AddSearchPath( path.c_str(), "GAME", PATH_ADD_TO_HEAD );
+
+		auto raw = [&]( int lump ) -> const gmxbsp::Bytes & { return bsp.stock[lump].data; };
+		auto read32 = [&]( int lump, size_t index, size_t stride, size_t at ) {
+			std::int32_t value = 0;
+			const auto &data = raw( lump );
+			if ( ( index + 1 ) * stride <= data.size() )
+				memcpy( &value, data.data() + index * stride + at, 4 );
+			return value;
+		};
+
+		gmxbsp::Bytes pak = raw( LUMP_PAKFILE );
+		int packed = 0;
+		if ( !pak.empty() )
+		{
+			IZip *zip = IZip::CreateZip();
+			zip->ParseFromBuffer( pak.data(), (int)pak.size() );
+			char name[MAX_PATH];
+			int size = 0;
+			for ( int id = zip->GetNextFilename( -1, name, sizeof( name ), size ); id != -1; id = zip->GetNextFilename( id, name, sizeof( name ), size ) )
+			{
+				CUtlBuffer buffer;
+				if ( zip->ReadFileFromZip( name, false, buffer ) )
+				{
+					AddBufferToPak( GetPakFile(), name, buffer.Base(), buffer.TellPut(), false );
+					++packed;
+				}
+			}
+			IZip::ReleaseZip( zip );
+		}
+
+		auto textureName = [&]( int texinfo ) -> std::string {
+			if ( texinfo < 0 || texinfo >= (int)bsp.texinfo.size() )
+				return {};
+			// dtexdata_t is 32 bytes, its name's string table index after the reflectivity
+			int id = read32( LUMP_TEXDATA, (size_t)bsp.texinfo[texinfo].texdata, 32, 12 );
+			int at = read32( LUMP_TEXDATA_STRING_TABLE, (size_t)id, 4, 0 );
+			const auto &chars = raw( LUMP_TEXDATA_STRING_DATA );
+			if ( at < 0 || (size_t)at >= chars.size() )
+				return {};
+			const char *start = (const char *)chars.data() + at;
+			return std::string( start, strnlen( start, chars.size() - at ) );
+		};
+		auto faceTexture = [&]( int texinfo ) {
+			FaceTexture out;
+			const auto &info = bsp.texinfo[texinfo];
+			out.name = textureName( texinfo );
+			out.u = DVector( info.textureVecs[0][0], info.textureVecs[0][1], info.textureVecs[0][2] );
+			out.v = DVector( info.textureVecs[1][0], info.textureVecs[1][1], info.textureVecs[1][2] );
+			// texels stay where they were on the moved faces
+			out.shiftU = info.textureVecs[0][3] - DotProduct( out.u, offset );
+			out.shiftV = info.textureVecs[1][3] - DotProduct( out.v, offset );
+			out.luxelU = DVector( info.lightmapVecs[0][0], info.lightmapVecs[0][1], info.lightmapVecs[0][2] );
+			out.luxelV = DVector( info.lightmapVecs[1][0], info.lightmapVecs[1][1], info.lightmapVecs[1][2] );
+			double perUnit = VectorLength( out.luxelU );
+			out.luxelSize = perUnit > 0.0 ? 1.0 / perUnit : 16.0;
+			VectorNormalize( out.luxelU );
+			VectorNormalize( out.luxelV );
+			return out;
+		};
+		auto drawn = [&]( int texinfo ) {
+			return texinfo >= 0 && texinfo < (int)bsp.texinfo.size() && !( bsp.texinfo[texinfo].flags & UndrawnSurfaces ) && !textureName( texinfo ).empty();
+		};
+		const auto &text = raw( LUMP_ENTITIES );
+		auto entities = ParseEntityText( (const char *)text.data(), text.size() );
+		auto keyOf = []( const std::vector<std::pair<std::string, std::string>> &keys, const char *name ) -> std::string {
+			for ( const auto &[key, value] : keys )
+			{
+				if ( key == name )
+					return value;
+			}
+			return {};
+		};
+
+		// its 3D skybox: the empty leaves of the area sky_camera is in, as a box. GMX maps have none, and lit at load from
+		// above it would shade the map under it
+		DVector skyMins( 1e300, 1e300, 1e300 ), skyMaxs( -1e300, -1e300, -1e300 );
+		for ( const auto &keys : entities )
+		{
+			double x = 0, y = 0, z = 0;
+			if ( keyOf( keys, "classname" ) != "sky_camera" || sscanf( keyOf( keys, "origin" ).c_str(), "%lf %lf %lf", &x, &y, &z ) != 3 ||
+				bsp.models.empty() )
+				continue;
+			int node = bsp.models[0].headnode;
+			while ( node >= 0 )
+			{
+				const auto &plane = bsp.planes[bsp.nodes[node].planenum];
+				double side = plane.normal[0] * x + plane.normal[1] * y + plane.normal[2] * z - plane.dist;
+				node = bsp.nodes[node].children[side >= 0.0 ? 0 : 1];
+			}
+			int area = bsp.leafs[-1 - node].area;
+			if ( area <= 0 )
+				continue;
+			for ( const auto &leaf : bsp.leafs )
+			{
+				if ( leaf.area != area || ( leaf.contents & CONTENTS_SOLID ) )
+					continue;
+				for ( int axis = 0; axis < 3; ++axis )
+				{
+					skyMins[axis] = std::min( skyMins[axis], leaf.mins[axis] );
+					skyMaxs[axis] = std::max( skyMaxs[axis], leaf.maxs[axis] );
+				}
+			}
+		}
+		// in the imported map's coordinates
+		auto inSky = [&]( const DVector &point ) {
+			for ( int axis = 0; axis < 3; ++axis )
+			{
+				if ( point[axis] < skyMins[axis] || point[axis] > skyMaxs[axis] )
+					return false;
+			}
+			return true;
+		};
+		int skyContent = 0;
+
+		auto facePoints = [&]( const gmxbsp::Face &face ) {
+			std::vector<DVector> points;
+			for ( int e = 0; e < face.numedges; ++e )
+			{
+				int edge = read32( LUMP_SURFEDGES, (size_t)( face.firstedge + e ), 4, 0 );
+				int vertex = edge < 0 ? bsp.edges[-edge].v[1] : bsp.edges[edge].v[0];
+				const double *p = bsp.vertexes[vertex].point;
+				points.push_back( DVector( p[0], p[1], p[2] ) + offset );
+			}
+			return points;
+		};
+
+		// the world's brushes are the ones in its model's leaves
+		const auto &brushLump = raw( LUMP_BRUSHES );
+		size_t brushCount = brushLump.size() / 12;
+		std::vector<char> inWorld( brushCount, 0 );
+		std::vector<int> stack{ bsp.models.empty() ? -1 : bsp.models[0].headnode };
+		while ( !stack.empty() && !bsp.models.empty() )
+		{
+			int node = stack.back();
+			stack.pop_back();
+			if ( node < 0 )
+			{
+				const auto &leaf = bsp.leafs[-1 - node];
+				for ( std::uint32_t k = 0; k < leaf.numleafbrushes; ++k )
+				{
+					auto brush = bsp.leafBrushes[leaf.firstleafbrush + k];
+					if ( brush < brushCount )
+						inWorld[brush] = 1;
+				}
+				continue;
+			}
+			stack.push_back( bsp.nodes[node].children[0] );
+			stack.push_back( bsp.nodes[node].children[1] );
+		}
+		int brushes = 0;
+		for ( size_t b = 0; b < brushCount; ++b )
+		{
+			int firstSide = read32( LUMP_BRUSHES, b, 12, 0 ), sideCount = read32( LUMP_BRUSHES, b, 12, 4 );
+			int contents = read32( LUMP_BRUSHES, b, 12, 8 );
+			if ( !inWorld[b] || !( contents & PieceContents ) || sideCount <= 0 )
+				continue;
+			std::vector<SideInput> sides( sideCount );
+			for ( int i = 0; i < sideCount; ++i )
+			{
+				const auto &side = bsp.brushSides[firstSide + i];
+				const auto &plane = bsp.planes[side.planenum];
+				auto &in = sides[i];
+				in.normal = DVector( plane.normal[0], plane.normal[1], plane.normal[2] );
+				in.dist = plane.dist + DotProduct( in.normal, offset );
+				in.bevel = side.bevel != 0;
+				if ( side.texinfo >= 0 && side.texinfo < (int)bsp.texinfo.size() )
+					in.texture = faceTexture( side.texinfo );
+				in.drawn = !in.bevel && drawn( side.texinfo );
+			}
+			DVector mins( 1e300, 1e300, 1e300 ), maxs( -1e300, -1e300, -1e300 );
+			for ( int i = 0; i < sideCount; ++i )
+			{
+				auto &in = sides[i];
+				if ( in.bevel )
+					continue;
+				winding_t *w = BaseWindingForPlane( in.normal, in.dist );
+				for ( int j = 0; j < sideCount && w; ++j )
+				{
+					if ( j != i && !sides[j].bevel )
+						ChopWindingInPlace( &w, sides[j].normal * -1.0, -sides[j].dist, 0 );
+				}
+				if ( !w )
+					continue;
+				in.points.assign( w->p, w->p + w->numpoints );
+				FreeWinding( w );
+				for ( const auto &p : in.points )
+				{
+					for ( int axis = 0; axis < 3; ++axis )
+					{
+						mins[axis] = std::min( mins[axis], p[axis] );
+						maxs[axis] = std::max( maxs[axis], p[axis] );
+					}
+				}
+				in.drawn = in.drawn && in.points.size() >= 3;
+			}
+			if ( mins.x > maxs.x )
+				continue;
+			if ( inSky( ( mins + maxs ) * 0.5 - offset ) )
+			{
+				++skyContent;
+				continue;
+			}
+			AddBrush( sides, contents, mins, maxs );
+			++brushes;
+		}
+
+		int displacements = builder.displacements;
+		const auto &dispVerts = raw( LUMP_DISP_VERTS );
+		static Vector vectors[MAX_DISPVERTS];
+		static float dists[MAX_DISPVERTS];
+		static float alphas[MAX_DISPVERTS];
+		const auto &model = bsp.models.empty() ? gmxbsp::Model{} : bsp.models[0];
+		for ( int f = model.firstface; f < model.firstface + model.numfaces; ++f )
+		{
+			const auto &face = bsp.faces[f];
+			if ( face.dispinfo < 0 || face.numedges != 4 || !drawn( face.texinfo ) )
+				continue;
+			const auto &d = bsp.dispInfo[face.dispinfo];
+			int size = ( ( 1 << d.power ) + 1 ) * ( ( 1 << d.power ) + 1 );
+			// CDispVert: a direction, a distance and an alpha
+			if ( d.dispVertStart < 0 || ( (size_t)d.dispVertStart + size ) * 20 > dispVerts.size() )
+				continue;
+			for ( int j = 0; j < size; ++j )
+			{
+				float vert[5];
+				memcpy( vert, dispVerts.data() + ( (size_t)d.dispVertStart + j ) * 20, sizeof( vert ) );
+				vectors[j].Init( vert[0], vert[1], vert[2] );
+				dists[j] = vert[3];
+				alphas[j] = vert[4];
+			}
+			auto points = facePoints( face );
+			if ( inSky( ( points[0] + points[1] + points[2] + points[3] ) * 0.25 - offset ) )
+			{
+				++skyContent;
+				continue;
+			}
+			DisplacementInput in;
+			for ( int i = 0; i < 4; ++i )
+				in.corners[i] = points[i];
+			in.start = DVector( d.startPosition[0], d.startPosition[1], d.startPosition[2] ) + offset;
+			in.texture = faceTexture( face.texinfo );
+			in.contents = d.contents;
+			in.power = d.power;
+			in.minTess = d.minTess;
+			in.smoothingAngle = d.smoothingAngle;
+			in.vectors = vectors;
+			in.dists = dists;
+			in.alphas = alphas;
+			AddDisplacement( in );
+		}
+		displacements = builder.displacements - displacements;
+
+		int overlays = 0, overlaysLeftOut = 0;
+		for ( const auto &overlay : bsp.overlays )
+		{
+			if ( inSky( DVector( overlay.origin[0], overlay.origin[1], overlay.origin[2] ) ) )
+			{
+				++skyContent;
+				continue;
+			}
+			OverlayShape shape;
+			shape.material = textureName( overlay.texInfo );
+			shape.origin = DVector( overlay.origin[0], overlay.origin[1], overlay.origin[2] ) + offset;
+			for ( int i = 0; i < 4; ++i )
+				shape.quad[i] = { overlay.uvPoints[i][0], overlay.uvPoints[i][1] };
+			shape.startU = overlay.u[0];
+			shape.endU = overlay.u[1];
+			shape.startV = overlay.v[0];
+			shape.endV = overlay.v[1];
+			// vbsp keeps the basis's u in the corners' unused z, and whether v is flipped in the last one's
+			shape.u = DVector( overlay.uvPoints[0][2], overlay.uvPoints[1][2], overlay.uvPoints[2][2] );
+			shape.normal = DVector( overlay.basisNormal[0], overlay.basisNormal[1], overlay.basisNormal[2] );
+			shape.v = CrossProduct( shape.normal, shape.u );
+			if ( overlay.uvPoints[3][2] == 1.0f )
+				shape.v = shape.v * -1.0;
+			std::vector<FaceTarget> targets;
+			int faceCount = (int)( overlay.faceCountAndRenderOrder & 0x3FFF );
+			for ( int i = 0; i < faceCount && i < 64; ++i )
+			{
+				int f = overlay.faces[i];
+				if ( f < 0 || f >= (int)bsp.faces.size() )
+					continue;
+				const auto &face = bsp.faces[f];
+				if ( face.dispinfo >= 0 || face.texinfo < 0 || face.texinfo >= (int)bsp.texinfo.size() )
+					continue;
+				FaceTarget target;
+				target.points = facePoints( face );
+				const auto &plane = bsp.planes[face.planenum];
+				target.normal = DVector( plane.normal[0], plane.normal[1], plane.normal[2] );
+				target.dist = plane.dist;
+				if ( face.side )
+				{
+					target.normal = target.normal * -1.0;
+					target.dist = -target.dist;
+				}
+				target.dist += DotProduct( target.normal, offset );
+				target.texture = faceTexture( face.texinfo );
+				targets.push_back( std::move( target ) );
+			}
+			std::vector<const FaceTarget *> faces;
+			for ( const auto &target : targets )
+				faces.push_back( &target );
+			++( AddOverlay( shape, faces ) ? overlays : overlaysLeftOut );
+		}
+		builder.overlays += overlays;
+		builder.removedOverlays += overlaysLeftOut + (int)bsp.waterOverlays.size();
+
+		const auto &props = bsp.staticProps;
+		int propCount = 0;
+		for ( const auto &prop : props.props )
+		{
+			if ( prop.propType >= props.names.size() )
+				continue;
+			if ( inSky( DVector( prop.origin[0], prop.origin[1], prop.origin[2] ) ) )
+			{
+				++skyContent;
+				continue;
+			}
+			const auto &name = props.names[prop.propType];
+			std::string path( name.data(), strnlen( name.data(), name.size() ) );
+			AddInstance( NormalizedPath( path.c_str() ), DVector( prop.origin[0], prop.origin[1], prop.origin[2] ) + offset,
+				QAngle( prop.angles[0], prop.angles[1], prop.angles[2] ), prop.uniformScale, prop.skin, prop.solid != 0,
+				!( prop.flags & STATIC_PROP_NO_SHADOW ), prop.fadeMinDist, prop.fadeMaxDist );
+			++propCount;
+		}
+
+		int entityCount = 0, brushEntities = 0;
+		for ( const auto &keys : entities )
+		{
+			std::string className, model;
+			for ( const auto &[key, value] : keys )
+			{
+				if ( key == "classname" )
+					className = value;
+				else if ( key == "model" )
+					model = value;
+			}
+			if ( className == "worldspawn" )
+			{
+				// the .vmf's own worldspawn keys win
+				for ( const auto &[key, value] : keys )
+				{
+					if ( !*ValueForKey( world, const_cast<char *>( key.c_str() ) ) )
+						SetKeyValue( world, key.c_str(), value.c_str() );
+				}
+				continue;
+			}
+			if ( className.empty() || className == "sky_camera" )
+				continue;
+			double x = 0, y = 0, z = 0;
+			// the skybox's room also holds the map's fog, sun, sky paint and logic, kept wherever they are. What's seen there
+			// and its lamps go
+			bool shown = !model.empty() || className == "light" || className == "light_spot" || className == "light_dynamic";
+			if ( shown && sscanf( keyOf( keys, "origin" ).c_str(), "%lf %lf %lf", &x, &y, &z ) == 3 && inSky( DVector( x, y, z ) ) )
+			{
+				++skyContent;
+				continue;
+			}
+			// a brush entity's model is one of the map's own, which this map doesn't have
+			if ( !model.empty() && model[0] == '*' )
+			{
+				++brushEntities;
+				continue;
+			}
+			entity_t *entity = AddEntity( className.c_str() );
+			for ( auto pair = keys.rbegin(); pair != keys.rend(); ++pair )
+			{
+				if ( pair->first == "classname" )
+					continue;
+				std::string value = pair->second;
+				if ( pair->first == "origin" )
+				{
+					double x = 0, y = 0, z = 0;
+					if ( sscanf( value.c_str(), "%lf %lf %lf", &x, &y, &z ) == 3 )
+					{
+						char moved[128];
+						sprintf( moved, "%.17g %.17g %.17g", x + offset.x, y + offset.y, z + offset.z );
+						value = moved;
+					}
+				}
+				AddKey( entity, pair->first, value );
+			}
+			++entityCount;
+		}
+
+		Msg( "gmxc: imported %s: %d brushes, %d displacements, %d overlays, %d props, %d entities, %d files\n", path.c_str(), brushes,
+			displacements, overlays, propCount, entityCount, packed );
+		if ( skyContent )
+			Warning( "gmxc: %s's 3D skybox left out: %d brushes, displacements, overlays, props and entities\n", path.c_str(), skyContent );
+		if ( brushEntities )
+			Warning( "gmxc: %d of %s's brush entities left out\n", brushEntities, path.c_str() );
+	}
 }
 
 void GmxcWorldBounds( DVector &mins, DVector &maxs )
@@ -1154,6 +1770,8 @@ void GmxcCollect()
 		if ( mapdispinfo[i].entitynum == 0 )
 			CollectDisplacement( mapdispinfo[i] );
 	}
+	if ( !builder.importMap.empty() )
+		ImportMap( world );
 	// they're the GMX map's: the stub keeps none
 	nummapdispinfo = 0;
 	for ( int i = 0; i < g_aMapOverlays.Count(); ++i )
