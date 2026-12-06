@@ -10,8 +10,9 @@
 // BSP-insert lights with a light style are left out. Off every BSP-insert, on a world's own ground, a model is lit as over open
 // ground by the world's sun and sky.
 // On a GMX map (level/level.h) a model gets the open ground's cube with each face's sky cut to what a few traces from it
-// find open that way (level::AmbientCubeOf), and the map's sun as the engine's sun light. The engine checks that sun
-// reaches the model by looking for the sky, and a trace through the map that hits nothing finds it (engine::SkyOnMiss)
+// find open that way (level::AmbientCubeOf), the map's sun as the engine's sun light, and its lamps as the engine's
+// lights (world::ExportedLight). The engine checks that sun reaches the model by looking for the sky, and a trace through
+// the map that hits nothing finds it (engine::SkyOnMiss)
 
 namespace gmx::client
 {

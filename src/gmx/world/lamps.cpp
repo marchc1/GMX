@@ -154,6 +154,7 @@ namespace gmx::world
 			lamp.constantAttn = atLeastEpsilon(e.Number("_constant_attn").value_or(0.0));
 			lamp.linearAttn = atLeastEpsilon(e.Number("_linear_attn").value_or(0.0));
 			lamp.quadraticAttn = atLeastEpsilon(e.Number("_quadratic_attn").value_or(0.0));
+			lamp.radius = e.Number("_distance").value_or(0.0);
 			if (lamp.constantAttn == 0.0 && lamp.linearAttn == 0.0 && lamp.quadraticAttn == 0.0)
 				lamp.constantAttn = 1.0;
 			// the colour is the brightness at 100 units
@@ -255,5 +256,23 @@ namespace gmx::world
 			(at(middle) < limit ? high : low) = middle;
 		}
 		return high;
+	}
+
+	ModelLight ExportedLight(const Lamp& lamp, bool hdr)
+	{
+		ModelLight light;
+		light.origin = lamp.origin;
+		// the lump has a luxel's linear value
+		light.intensity = (lamp.intensity * (1.0 / 255.0)).ToFloat();
+		light.normal = lamp.direction.ToFloat();
+		light.type = lamp.spot ? EmitSpotlight : EmitPoint;
+		light.stopdot = static_cast<float>(lamp.stopdot);
+		light.stopdot2 = static_cast<float>(lamp.stopdot2);
+		light.exponent = static_cast<float>(lamp.exponent);
+		light.radius = static_cast<float>(lamp.radius);
+		light.constantAttn = static_cast<float>(lamp.constantAttn);
+		light.linearAttn = static_cast<float>(lamp.linearAttn);
+		light.quadraticAttn = static_cast<float>(lamp.quadraticAttn);
+		return LoadedLight(light, hdr);
 	}
 }

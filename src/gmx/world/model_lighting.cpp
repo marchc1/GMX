@@ -81,8 +81,6 @@ namespace gmx::world
 			return std::max(0.0f, (-b + std::sqrt(discriminant)) / (2.0f * a));
 		}
 
-		/// With Mod_LoadWorldlights' fixups: no attenuation is quadratic, a spot's exponent at least 1, and a radius under 1
-		/// worked out
 		ModelLight LightOf(const gmxbsp::WorldLight& w, bool hdr)
 		{
 			ModelLight light;
@@ -101,14 +99,7 @@ namespace gmx::world
 			light.quadraticAttn = w.quadraticAttn;
 			light.flags = w.flags;
 			light.texinfo = w.texinfo;
-			bool noAttenuation = light.constantAttn == 0.0f && light.linearAttn == 0.0f && light.quadraticAttn == 0.0f;
-			if ((light.type == EmitSpotlight || light.type == EmitPoint) && noAttenuation)
-				light.quadraticAttn = 1.0f;
-			if (light.type == EmitSpotlight && light.exponent == 0.0f)
-				light.exponent = 1.0f;
-			if (light.radius < 1.0f)
-				light.radius = RadiusOf(light, hdr);
-			return light;
+			return LoadedLight(light, hdr);
 		}
 
 		/// One cluster's row of the PVS, decompressed
@@ -270,12 +261,25 @@ namespace gmx::world
 		return lighting;
 	}
 
-	ModelLighting ModelLighting::OpenSky(const LightCube& cube)
+	ModelLight LoadedLight(ModelLight light, bool hdr)
+	{
+		bool noAttenuation = light.constantAttn == 0.0f && light.linearAttn == 0.0f && light.quadraticAttn == 0.0f;
+		if ((light.type == EmitSpotlight || light.type == EmitPoint) && noAttenuation)
+			light.quadraticAttn = 1.0f;
+		if (light.type == EmitSpotlight && light.exponent == 0.0f)
+			light.exponent = 1.0f;
+		if (light.radius < 1.0f)
+			light.radius = RadiusOf(light, hdr);
+		return light;
+	}
+
+	ModelLighting ModelLighting::OpenSky(const LightCube& cube, std::vector<ModelLight> lights)
 	{
 		ModelLighting lighting;
 		lighting.headNode_ = -1;
 		lighting.leafs_.push_back({0, 0, 1, -1});
 		lighting.samples_.push_back({cube, {}});
+		lighting.lights_ = std::move(lights);
 		return lighting;
 	}
 

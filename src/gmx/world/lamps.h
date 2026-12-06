@@ -2,6 +2,7 @@
 
 #include "gmx/math/vector.h"
 #include "gmx/world/keyvalue_text.h"
+#include "gmx/world/model_lighting.h"
 
 #include <span>
 #include <vector>
@@ -34,6 +35,8 @@ namespace gmx::world
 		/// Faded out from start to end, for a hard falloff. None where end isn't past start
 		double startFade = 0.0;
 		double endFade = -1.0;
+		/// _distance: how far the engine lights models with it. 0 to work it out
+		double radius = 0.0;
 	};
 
 	std::vector<Lamp> LampsOf(std::span<const KeyValues> entities, bool hdr);
@@ -44,4 +47,7 @@ namespace gmx::world
 
 	/// How far a lamp lights at all: where its brightest channel times the falloff drops under limit
 	double LampReach(const Lamp& lamp, double limit);
+
+	/// The world light vrad writes for a lamp (ExportDirectLightsToWorldLights), as the engine loads it (LoadedLight)
+	ModelLight ExportedLight(const Lamp& lamp, bool hdr);
 }

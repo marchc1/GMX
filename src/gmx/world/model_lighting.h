@@ -50,6 +50,10 @@ namespace gmx::world
 		int texinfo = 0;
 	};
 
+	/// A world light with Mod_LoadWorldlights' fixups, as the engine keeps it: no attenuation is quadratic, a spot's
+	/// exponent at least 1, and a radius under 1 worked out (ComputeLightRadius)
+	ModelLight LoadedLight(ModelLight light, bool hdr);
+
 	/// emittype_t
 	enum LightType : int
 	{
@@ -75,8 +79,8 @@ namespace gmx::world
 		/// lighting, a cube per leaf (OldAmbientLighting), is one sample in the middle of each leaf
 		static ModelLighting FromMap(const gmxbsp::Map& map, bool hdr, std::span<const std::uint8_t> oldAmbient = {});
 
-		/// One leaf everywhere with one ambient sample, and no lights: a model in the open
-		static ModelLighting OpenSky(const LightCube& cube);
+		/// One leaf everywhere with one ambient sample, and the lights: a model in the open
+		static ModelLighting OpenSky(const LightCube& cube, std::vector<ModelLight> lights = {});
 
 		/// The leaf a point is in, down the world model's tree
 		int LeafAt(const math::Vector3d& point) const;

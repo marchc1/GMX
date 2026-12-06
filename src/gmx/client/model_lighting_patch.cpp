@@ -103,6 +103,8 @@ namespace gmx::client
 			std::shared_ptr<const level::Level> level;
 			world::SkyLight levelSky;
 			EngineLight levelSun{};
+			/// Its lamps as the engine's lights, in the frame
+			std::vector<EngineLight> levelLamps;
 		};
 
 		/// What grass reflects, near enough for any ground
@@ -290,23 +292,36 @@ namespace gmx::client
 			double sunVisible = level::Trace(level, at, toSun * SkyTraceLength, {}, MaskOpaque).fraction >= 1.0 ? 1.0 : 0.0;
 			auto* lightingState = SetAmbient(cache, level::AmbientCubeOf(snapshot.levelSky, skyVisible, sunVisible), staticProp);
 			// the engine's own original, past AddWorldLightHook
-			engine::SkyOnMiss sky;
-			state.addWorldLight(const_cast<EngineLight*>(&snapshot.levelSun), nullptr, lightingState, cache, origin, vis, false, true, false);
+			{
+				engine::SkyOnMiss sky;
+				state.addWorldLight(const_cast<EngineLight*>(&snapshot.levelSun), nullptr, lightingState, cache, origin, vis, false, true, false);
+			}
+			// the lamps whose radius reaches it, the engine choosing the brightest and checking each gets there
+			for (const auto& lamp : snapshot.levelLamps)
+			{
+				float dx = lamp.origin[0] - origin[0], dy = lamp.origin[1] - origin[1], dz = lamp.origin[2] - origin[2];
+				if (dx * dx + dy * dy + dz * dz > lamp.radius * lamp.radius)
+					continue;
+				state.addWorldLight(const_cast<EngineLight*>(&lamp), nullptr, lightingState, cache, origin, vis, false, true, false);
+			}
 			return vis;
 		}
 
-		/// On a GMX map the sun's test for the sky past a model finds it where nothing's in the way, in the static lighting
-		/// and the dynamic lighting the engine works out again each frame for a moving model
+		/// On a GMX map, in the static lighting and the dynamic lighting the engine works out again each frame for a moving
+		/// model: the sun's test for the sky past a model finds it where nothing's in the way, and no light is held to the
+		/// stub's PVS, which says nothing about where the map's lamps are
 		const std::byte* AddWorldLightHook(void* light, void* zBuffer, std::byte* lightingState, std::byte* info, const float* origin,
 			const std::byte* vis, bool dynamic, bool ignoreVis, bool ignoreVisTest)
 		{
 			auto& state = Current();
-			if (static_cast<const EngineLight*>(light)->type == world::EmitSkylight && level::CurrentLevel())
+			if (!level::CurrentLevel())
+				return state.addWorldLight(light, zBuffer, lightingState, info, origin, vis, dynamic, ignoreVis, ignoreVisTest);
+			if (static_cast<const EngineLight*>(light)->type == world::EmitSkylight)
 			{
 				engine::SkyOnMiss sky;
-				return state.addWorldLight(light, zBuffer, lightingState, info, origin, vis, dynamic, ignoreVis, ignoreVisTest);
+				return state.addWorldLight(light, zBuffer, lightingState, info, origin, vis, dynamic, true, ignoreVisTest);
 			}
-			return state.addWorldLight(light, zBuffer, lightingState, info, origin, vis, dynamic, ignoreVis, ignoreVisTest);
+			return state.addWorldLight(light, zBuffer, lightingState, info, origin, vis, dynamic, true, ignoreVisTest);
 		}
 
 		const std::byte* ComputeStaticHook(std::byte* cache, const float* origin, int leaf, bool staticProp)
@@ -484,6 +499,8 @@ namespace gmx::client
 			sun.normal[0] = static_cast<float>(direction.x);
 			sun.normal[1] = static_cast<float>(direction.y);
 			sun.normal[2] = static_cast<float>(direction.z);
+			for (const auto& light : LevelWorldLights())
+				snapshot->levelLamps.push_back(Placed(light, {}, 0, frame));
 		}
 		for (auto& [bspInsert, lighting] : bspInserts)
 		{

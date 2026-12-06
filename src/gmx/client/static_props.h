@@ -59,6 +59,10 @@ namespace gmx::client
 	/// The same props in another light, a state for each of LightingPoints
 	std::shared_ptr<const StaticProps> Relit(const StaticProps& props, std::span<const world::ModelLightState> states);
 
+	/// The same with other lights: the states' local lights are indices into lights
+	std::shared_ptr<const StaticProps> Relit(const StaticProps& props, std::span<const world::ModelLightState> states,
+		std::vector<world::ModelLight> lights);
+
 	struct PropPlacement
 	{
 		std::shared_ptr<const StaticProps> props;

@@ -8,6 +8,7 @@
 #include "gmx/engine/double_queries.h"
 #include "gmx/level/level.h"
 #include "gmx/level/level_light.h"
+#include "gmx/level/level_trace.h"
 #include "gmx/log.h"
 #include "gmx/memory/code.h"
 #include "gmx/platform/module.h"
@@ -300,6 +301,8 @@ namespace gmx::client
 			int uploads = 0;
 			/// The level's, as it was lit
 			std::optional<world::SkyLight> sky;
+			/// Its lamps as the engine would load them from vrad's world lights
+			std::vector<world::ModelLight> worldLights;
 		};
 
 		State& Current()
@@ -732,6 +735,11 @@ namespace gmx::client
 			return triangles;
 		}
 
+		/// MASK_OPAQUE
+		constexpr std::uint32_t MaskOpaque = 0x4081;
+		/// A lamp lights a prop when what's in the way stops a trace to it at most this short, as the engine's test does
+		constexpr double LampBlockedSlack = 8.0;
+
 		/// How far from the eye, in its own sizes, a node gives way to its children
 		constexpr double GroundSplit = 2.5;
 		/// World units a sea's texture's texel spans, Hammer's default scale
@@ -1123,6 +1131,9 @@ namespace gmx::client
 			auto lightStarted = std::chrono::steady_clock::now();
 			auto threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
 			auto lamps = world::LampsOf(entities, hdrType != 0);
+			state.worldLights.clear();
+			for (const auto& lamp : lamps)
+				state.worldLights.push_back(world::ExportedLight(lamp, hdrType != 0));
 			auto light = level::LightLevel(level, sky, lamps, [&](std::uint32_t model) -> const std::vector<math::Vector3f>* {
 				return shapes[model] && !shapes[model]->empty() ? &*shapes[model] : nullptr;
 			}, threads);
@@ -1284,16 +1295,42 @@ namespace gmx::client
 				return shapes[model] && !shapes[model]->empty() ? &*shapes[model] : nullptr;
 			}, probes, threads);
 			std::size_t nextCube = 0;
-			for (auto& placement : graphics->props)
+			for (std::size_t p = 0; p < graphics->props.size(); ++p)
 			{
+				auto& placement = graphics->props[p];
+				// the lamps that reach the tile, in the props' coordinates
+				const auto& tileBounds = graphics->propBounds[p];
+				std::vector<world::ModelLight> reaching;
+				std::vector<math::Vector3d> reachingOrigins;
+				for (const auto& worldLight : state.worldLights)
+				{
+					const auto& o = worldLight.origin;
+					math::Vector3d closest{std::clamp(o.x, tileBounds.min.x, tileBounds.max.x), std::clamp(o.y, tileBounds.min.y, tileBounds.max.y),
+						std::clamp(o.z, tileBounds.min.z, tileBounds.max.z)};
+					if (math::Length(closest - o) > worldLight.radius)
+						continue;
+					reachingOrigins.push_back(o);
+					auto placed = worldLight;
+					placed.origin = o - placement.origin;
+					reaching.push_back(placed);
+				}
+				// a lamp gets to a prop where a trace through the map stops at most LampBlockedSlack short of it
+				auto reaches = [&](int index, const math::Vector3d& point) {
+					if (index == world::SunLight)
+						return true;
+					auto from = point + placement.origin;
+					auto delta = reachingOrigins[static_cast<std::size_t>(index)] - from;
+					auto hit = level::Trace(level, from, delta, {}, MaskOpaque);
+					return (1.0 - hit.fraction) * math::Length(delta) <= LampBlockedSlack;
+				};
 				auto points = LightingPoints(*placement.props);
 				std::vector<world::ModelLightState> states;
 				for (const auto& point : points)
 				{
-					auto open = world::ModelLighting::OpenSky(nextCube < cubes.size() ? cubes[nextCube++] : cube);
-					states.push_back(world::LightModel(open, point, sun, [](int, const math::Vector3d&) { return true; }));
+					auto open = world::ModelLighting::OpenSky(nextCube < cubes.size() ? cubes[nextCube++] : cube, reaching);
+					states.push_back(world::LightModel(open, point, sun, reaches));
 				}
-				placement.props = Relit(*placement.props, states);
+				placement.props = Relit(*placement.props, states, std::move(reaching));
 			}
 			Log::Info("map {}: {} props' ambient light in {:.0f} ms", level.name, probes.size(),
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probesStarted).count());
@@ -1624,5 +1661,10 @@ namespace gmx::client
 		auto lo = mins + frame, hi = maxs + frame;
 		return lo.x <= sea.areaMax[0] && hi.x >= sea.areaMin[0] && lo.y <= sea.areaMax[1] && hi.y >= sea.areaMin[1] && lo.z <= sea.surface &&
 			hi.z >= sea.bottom;
+	}
+
+	std::vector<world::ModelLight> LevelWorldLights()
+	{
+		return Current().worldLights;
 	}
 }

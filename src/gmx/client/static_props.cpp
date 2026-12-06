@@ -1344,7 +1344,14 @@ float4 PsDepth(DepthOut i) : COLOR
 
 	std::shared_ptr<const StaticProps> Relit(const StaticProps& props, std::span<const world::ModelLightState> states)
 	{
+		return Relit(props, states, props.lights);
+	}
+
+	std::shared_ptr<const StaticProps> Relit(const StaticProps& props, std::span<const world::ModelLightState> states,
+		std::vector<world::ModelLight> lights)
+	{
 		auto relit = std::make_shared<StaticProps>(props);
+		relit->lights = std::move(lights);
 		std::size_t next = 0;
 		for (auto& group : relit->groups)
 		{
