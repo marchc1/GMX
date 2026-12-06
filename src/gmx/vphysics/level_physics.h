@@ -9,7 +9,8 @@
 
 // A GMX map's world (level/level.h) in this process's physics environment, made once when the map's environment is: its
 // pieces as convex hulls, one static object per tile, contents and surface, and its heightfield as a triangle soup per
-// column. Each object is made at its tile's corner, so its shapes are small floats.
+// column, every few samples where it's deep under a sea. Each object is made at its tile's corner, so its shapes are small
+// floats.
 // Its solid instances are static objects of their models' first collision solid (the .phy's), as the engine makes a
 // static prop's, and traces meet them through vphysics as they meet stock static props.
 // Seas have no fluid

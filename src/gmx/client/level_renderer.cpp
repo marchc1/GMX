@@ -27,9 +27,11 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <functional>
 #include <map>
 #include <memory>
 #include <numbers>
+#include <numeric>
 #include <optional>
 #include <thread>
 #include <string_view>
@@ -202,7 +204,7 @@ namespace gmx::client
 		{
 			int width = 0;
 			int height = 0;
-			std::vector<math::Vector3d> texels;
+			std::vector<math::Vector3f> texels;
 		};
 
 		struct Drawn
@@ -216,12 +218,50 @@ namespace gmx::client
 			partition::Bounds bounds;
 		};
 
+		/// A node of the heightfield's quadtree: at level L it covers 2^L columns a side, reading every 2^L-th sample, with as
+		/// many cells as a column
+		struct GroundNode
+		{
+			int level = 0;
+			std::int32_t x = 0;
+			std::int32_t y = 0;
+			/// In the world
+			partition::Bounds bounds;
+			/// MATERIALS: its first column's
+			std::uint32_t material = 0;
+			std::array<std::int32_t, 4> children{-1, -1, -1, -1};
+			/// Its light block's place on a page, and the world units between its texels
+			std::size_t lightPage = 0;
+			double lightX = 0.0;
+			double lightY = 0.0;
+			double lightSpacing = 1.0;
+			void* mesh = nullptr;
+			void* drawnMaterial = nullptr;
+			/// Its mesh is never let go
+			bool kept = false;
+			/// The frames it was last drawn and last asked for
+			std::uint64_t used = 0;
+			std::uint64_t wanted = 0;
+		};
+
+		struct Ground
+		{
+			std::vector<GroundNode> nodes;
+			std::vector<std::int32_t> roots;
+			/// Nodes asked for this frame, without meshes
+			std::vector<std::int32_t> requests;
+			std::uint64_t frame = 0;
+			int meshes = 0;
+		};
+
 		struct Graphics
 		{
 			std::vector<void*> pages;
+			std::vector<std::pair<int, int>> pageSizes;
 			std::vector<Drawn> drawn;
 			std::vector<PropPlacement> props;
 			std::vector<partition::Bounds> propBounds;
+			Ground ground;
 		};
 
 		/// ConVar::SetValue(int)
@@ -268,16 +308,22 @@ namespace gmx::client
 			return static_cast<std::uint16_t>(sign | (exponent << 10) | (mantissa >> 13));
 		}
 
-		/// lineartovertex: linear light to gamma 2.2, halved for overbright 2, at most 1 (BuildGammaTable)
-		float LinearToVertexLight(double linear)
+		/// lineartovertex as a lightmap byte: linear light to gamma 2.2, halved for overbright 2, at most 1 (BuildGammaTable).
+		/// A table of the engine's 4096 steps
+		std::byte LinearToLightmapByte(double linear)
 		{
-			auto index = std::clamp(static_cast<int>(std::lround(linear * 1024.0)), 0, 4095);
-			return std::min(std::pow(index / 1024.0f, 1.0f / 2.2f) * 0.5f, 1.0f);
-		}
-
-		std::byte LightmapByte(float value)
-		{
-			return static_cast<std::byte>(std::clamp(static_cast<int>(std::lround(value * 255.0f)), 0, 255));
+			static const auto table = [] {
+				std::array<std::byte, 4096> bytes{};
+				for (int index = 0; index < 4096; ++index)
+				{
+					float value = std::min(std::pow(index / 1024.0f, 1.0f / 2.2f) * 0.5f, 1.0f);
+					bytes[static_cast<std::size_t>(index)] = static_cast<std::byte>(std::clamp(static_cast<int>(std::lround(value * 255.0f)), 0, 255));
+				}
+				return bytes;
+			}();
+			double scaled = linear * 1024.0;
+			auto index = scaled > 0.0 ? static_cast<std::size_t>(std::min(scaled, 4095.0) + 0.5) : std::size_t{0};
+			return table[index];
 		}
 
 		/// The page as the engine fills its own: LDR through lineartolightmap, HDR integer scaled by 1/16, HDR float as it is
@@ -290,9 +336,9 @@ namespace gmx::client
 				bits.resize(page.texels.size() * 4);
 				for (std::size_t i = 0; i < page.texels.size(); ++i)
 				{
-					bits[i * 4 + 0] = LightmapByte(LinearToVertexLight(page.texels[i].x));
-					bits[i * 4 + 1] = LightmapByte(LinearToVertexLight(page.texels[i].y));
-					bits[i * 4 + 2] = LightmapByte(LinearToVertexLight(page.texels[i].z));
+					bits[i * 4 + 0] = LinearToLightmapByte(page.texels[i].x);
+					bits[i * 4 + 1] = LinearToLightmapByte(page.texels[i].y);
+					bits[i * 4 + 2] = LinearToLightmapByte(page.texels[i].z);
 					bits[i * 4 + 3] = std::byte{255};
 				}
 				return bits;
@@ -302,9 +348,10 @@ namespace gmx::client
 			for (std::size_t i = 0; i < page.texels.size(); ++i)
 			{
 				const auto& texel = page.texels[i];
+				const float channels[3] = {texel.x, texel.y, texel.z};
 				for (std::size_t c = 0; c < 3; ++c)
 				{
-					auto linear = static_cast<float>(texel[c]);
+					auto linear = channels[c];
 					out[i * 4 + c] = hdrType == 1 ? static_cast<std::uint16_t>(std::clamp(linear * 4096.0f, 0.0f, 65535.0f)) : Half(linear);
 				}
 				out[i * 4 + 3] = hdrType == 1 ? std::uint16_t{65535} : Half(1.0f);
@@ -531,6 +578,13 @@ namespace gmx::client
 					Virtual<void (*)(void*, void*)>(*context, DestroyStaticMeshSlot)(*context, drawn.mesh);
 				Virtual<void (*)(void*)>(drawn.material, MaterialReleaseSlot)(drawn.material);
 			}
+			for (auto& node : state.graphics->ground.nodes)
+			{
+				if (node.mesh && context)
+					Virtual<void (*)(void*, void*)>(*context, DestroyStaticMeshSlot)(*context, node.mesh);
+				if (node.drawnMaterial)
+					Virtual<void (*)(void*)>(node.drawnMaterial, MaterialReleaseSlot)(node.drawnMaterial);
+			}
 			for (auto* page : state.graphics->pages)
 				Virtual<void (*)(void*)>(page, TextureReleaseSlot)(page);
 			state.graphics.reset();
@@ -580,7 +634,7 @@ namespace gmx::client
 					auto& page = pages.emplace_back();
 					page.width = std::max(GroundPageSize, texture.width);
 					page.height = std::max(GroundPageSize, texture.height);
-					page.texels.assign(static_cast<std::size_t>(page.width) * page.height, math::Vector3d{});
+					page.texels.assign(static_cast<std::size_t>(page.width) * page.height, math::Vector3f{});
 					x_ = y_ = rowHeight_ = 0;
 				}
 				auto& page = pages.back();
@@ -588,7 +642,7 @@ namespace gmx::client
 				{
 					for (int column = 0; column < texture.width; ++column)
 						page.texels[static_cast<std::size_t>(y_ + row) * page.width + static_cast<std::size_t>(x_ + column)] =
-							math::Vector3d(texture.texels[static_cast<std::size_t>(row) * texture.width + column]);
+							texture.texels[static_cast<std::size_t>(row) * texture.width + column];
 				}
 				Place place{pages.size() - 1, x_, y_};
 				x_ += texture.width;
@@ -602,7 +656,7 @@ namespace gmx::client
 				auto& page = pages.emplace_back();
 				page.width = width;
 				page.height = height;
-				page.texels.assign(static_cast<std::size_t>(width) * height, math::Vector3d{});
+				page.texels.assign(static_cast<std::size_t>(width) * height, math::Vector3f{});
 				fresh_ = true;
 				return pages.size() - 1;
 			}
@@ -648,6 +702,286 @@ namespace gmx::client
 			return triangles;
 		}
 
+		/// How far from the eye, in its own sizes, a node gives way to its children
+		constexpr double GroundSplit = 2.5;
+		/// Ground meshes made a frame, and kept at most
+		constexpr int GroundMeshesPerFrame = 48;
+		constexpr int GroundMeshesKept = 3072;
+		/// Nodes this many levels below the roots have their meshes from the start, and keep them
+		constexpr int GroundLevelsKept = 4;
+		/// 16 bit indices
+		constexpr std::size_t MeshVertexLimit = 65536;
+
+		/// A ground node mesh's vertices: its samples, then two for each edge cell of its skirts
+		std::size_t GroundVertices(std::uint32_t samplesPerColumn)
+		{
+			std::size_t n = samplesPerColumn;
+			return n * n + 8 * (n - 1);
+		}
+
+		std::uint64_t NodeKey(int level, std::int32_t x, std::int32_t y)
+		{
+			return (static_cast<std::uint64_t>(level) << 58) | ((static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) & 0x1FFFFFFF) << 29) |
+				(static_cast<std::uint64_t>(static_cast<std::uint32_t>(y)) & 0x1FFFFFFF);
+		}
+
+		/// A sample of the whole heightfield, counted from the origin: its column and its place in it. A sample on a column's
+		/// edge is in either column there
+		struct GroundSample
+		{
+			const level::Column* column = nullptr;
+			std::uint32_t i = 0;
+			std::uint32_t j = 0;
+		};
+
+		std::int64_t FloorDivide(std::int64_t a, std::int64_t b)
+		{
+			return a >= 0 ? a / b : -((-a + b - 1) / b);
+		}
+
+		GroundSample SampleAt(const level::Level& level, std::int64_t gx, std::int64_t gy)
+		{
+			std::int64_t cells = level.world.samplesPerColumn - 1;
+			auto cx = FloorDivide(gx, cells), cy = FloorDivide(gy, cells);
+			auto i = gx - cx * cells, j = gy - cy * cells;
+			for (int k = 0; k < 4; ++k)
+			{
+				bool left = k & 1, down = k & 2;
+				if ((left && i != 0) || (down && j != 0))
+					continue;
+				if (const auto* column = level.ColumnAt(static_cast<std::int32_t>(cx - left), static_cast<std::int32_t>(cy - down)))
+					return {column, static_cast<std::uint32_t>(left ? cells : i), static_cast<std::uint32_t>(down ? cells : j)};
+			}
+			return {};
+		}
+
+		/// The light of a column's texture at a point in the world, between its texels
+		math::Vector3f ColumnLightAt(const level::Level& level, const level::LevelLight& light, double x, double y)
+		{
+			auto cx = level.TileIndexOf(x), cy = level.TileIndexOf(y);
+			const auto* column = level.ColumnAt(cx, cy);
+			if (!column)
+				column = level.ColumnAt(level.TileIndexOf(x - 1.0), level.TileIndexOf(y - 1.0));
+			if (!column)
+				return {};
+			const auto& texture = light.columns[static_cast<std::size_t>(column - level.columns.data())];
+			double spacing = level.TileSize() / std::max(texture.width - 1, 1);
+			double u = std::clamp((x - column->record.index[0] * level.TileSize()) / spacing, 0.0, texture.width - 1.0);
+			double v = std::clamp((y - column->record.index[1] * level.TileSize()) / spacing, 0.0, texture.height - 1.0);
+			int i = std::min(static_cast<int>(u), texture.width - 2), j = std::min(static_cast<int>(v), texture.height - 2);
+			i = std::max(i, 0);
+			j = std::max(j, 0);
+			double fu = std::clamp(u - i, 0.0, 1.0), fv = std::clamp(v - j, 0.0, 1.0);
+			auto at = [&](int a, int b) {
+				return math::Vector3d(texture.texels[static_cast<std::size_t>(std::min(b, texture.height - 1)) * texture.width +
+					static_cast<std::size_t>(std::min(a, texture.width - 1))]);
+			};
+			auto bottom = at(i, j) * (1.0 - fu) + at(i + 1, j) * fu;
+			auto top = at(i, j + 1) * (1.0 - fu) + at(i + 1, j + 1) * fu;
+			return (bottom * (1.0 - fv) + top * fv).ToFloat();
+		}
+
+		/// The columns as the quadtree's leaves, their light packed, and the nodes above them up to one root, each with a light
+		/// block of a texel per vertex taken from the columns' light
+		void BuildGround(const level::Level& level, const level::LevelLight& light, Pages& packed, Ground& ground)
+		{
+			const auto& world = level.world;
+			if (level.columns.empty())
+				return;
+			std::unordered_map<std::uint64_t, std::int32_t> index;
+			// largest first
+			std::vector<std::size_t> order(level.columns.size());
+			std::iota(order.begin(), order.end(), std::size_t{0});
+			std::ranges::stable_sort(order, [&](std::size_t a, std::size_t b) { return light.columns[a].height > light.columns[b].height; });
+			std::vector<Pages::Place> places(level.columns.size());
+			for (auto c : order)
+				places[c] = packed.Add(light.columns[c]);
+			for (std::size_t c = 0; c < level.columns.size(); ++c)
+			{
+				const auto& column = level.columns[c];
+				const auto& texture = light.columns[c];
+				auto place = places[c];
+				GroundNode node;
+				node.x = column.record.index[0];
+				node.y = column.record.index[1];
+				node.material = column.record.material;
+				node.bounds = {{node.x * world.tileSize, node.y * world.tileSize, column.record.heightMin * world.heightScale + world.heightOffset},
+					{(node.x + 1) * world.tileSize, (node.y + 1) * world.tileSize, column.record.heightMax * world.heightScale + world.heightOffset}};
+				node.lightPage = place.page;
+				node.lightX = place.x;
+				node.lightY = place.y;
+				node.lightSpacing = world.tileSize / std::max(texture.width - 1, 1);
+				index.emplace(NodeKey(0, node.x, node.y), static_cast<std::int32_t>(ground.nodes.size()));
+				ground.nodes.push_back(node);
+			}
+			auto cells = static_cast<int>(world.samplesPerColumn - 1);
+			std::size_t levelStart = 0;
+			for (int levelIndex = 1;; ++levelIndex)
+			{
+				auto levelEnd = ground.nodes.size();
+				// up to where nothing merges any more: one root, or one each side of 0, where halving keeps -1 at -1
+				std::unordered_map<std::uint64_t, int> parents;
+				for (auto n = levelStart; n < levelEnd; ++n)
+					++parents[NodeKey(levelIndex, ground.nodes[n].x >> 1, ground.nodes[n].y >> 1)];
+				if (levelEnd - levelStart <= 1 || parents.size() == levelEnd - levelStart)
+				{
+					for (auto n = levelStart; n < levelEnd; ++n)
+						ground.roots.push_back(static_cast<std::int32_t>(n));
+					break;
+				}
+				for (auto n = levelStart; n < levelEnd; ++n)
+				{
+					auto child = ground.nodes[n];
+					std::int32_t px = child.x >> 1, py = child.y >> 1;
+					auto key = NodeKey(levelIndex, px, py);
+					auto [found, added] = index.try_emplace(key, static_cast<std::int32_t>(ground.nodes.size()));
+					if (added)
+					{
+						GroundNode parent;
+						parent.level = levelIndex;
+						parent.x = px;
+						parent.y = py;
+						parent.material = child.material;
+						parent.bounds = child.bounds;
+						ground.nodes.push_back(parent);
+					}
+					auto& parent = ground.nodes[static_cast<std::size_t>(found->second)];
+					parent.children[static_cast<std::size_t>((child.x & 1) | ((child.y & 1) << 1))] = static_cast<std::int32_t>(n);
+					for (std::size_t axis = 0; axis < 3; ++axis)
+					{
+						parent.bounds.min[axis] = std::min(parent.bounds.min[axis], child.bounds.min[axis]);
+						parent.bounds.max[axis] = std::max(parent.bounds.max[axis], child.bounds.max[axis]);
+					}
+				}
+				for (auto n = levelEnd; n < ground.nodes.size(); ++n)
+				{
+					auto& node = ground.nodes[n];
+					double size = world.tileSize * static_cast<double>(1ll << node.level);
+					double cell = size / cells;
+					level::LightTexture block{cells + 1, cells + 1, {}};
+					for (int j = 0; j <= cells; ++j)
+						for (int i = 0; i <= cells; ++i)
+							block.texels.push_back(ColumnLightAt(level, light, node.x * size + i * cell, node.y * size + j * cell));
+					auto place = packed.Add(block);
+					node.lightPage = place.page;
+					node.lightX = place.x;
+					node.lightY = place.y;
+					node.lightSpacing = cell;
+				}
+				levelStart = levelEnd;
+			}
+		}
+
+		/// A node's mesh: its cells from every 2^level-th sample, and skirts hanging from its edges that hide the cracks against
+		/// coarser neighbours
+		void MakeGroundMesh(State& state, void* context, const level::Level& level, const Graphics& graphics, GroundNode& node)
+		{
+			const auto& world = level.world;
+			auto cells = static_cast<std::int64_t>(world.samplesPerColumn - 1);
+			std::int64_t step = 1ll << node.level;
+			double size = world.tileSize * static_cast<double>(step);
+			double cell = world.heightSpacing * static_cast<double>(step);
+			math::Vector3d corner{node.x * size, node.y * size, 0.0};
+			auto* material = WorldMaterial(state, level.MaterialName(node.material));
+			if (!material)
+				return;
+			double texelSize = world.groundTexelSize > 0.0f ? world.groundTexelSize : 1.0;
+			double textureWidth = std::max(1, Virtual<int (*)(void*)>(material, MappingWidthSlot)(material));
+			double textureHeight = std::max(1, Virtual<int (*)(void*)>(material, MappingHeightSlot)(material));
+			double originU = std::floor(corner.x / texelSize / textureWidth) * textureWidth;
+			double originV = std::floor(-corner.y / texelSize / textureHeight) * textureHeight;
+			auto [pageWidth, pageHeight] = graphics.pageSizes[node.lightPage];
+
+			std::int64_t baseX = node.x * cells * step, baseY = node.y * cells * step;
+			auto sample = [&](std::int64_t i, std::int64_t j) { return SampleAt(level, baseX + i * step, baseY + j * step); };
+			auto height = [&](std::int64_t i, std::int64_t j, double fallback) {
+				auto at = sample(i, j);
+				return at.column ? level.SampleHeight(*at.column, at.i, at.j) : fallback;
+			};
+			if (GroundVertices(world.samplesPerColumn) > MeshVertexLimit)
+				return;
+			auto n = static_cast<int>(cells + 1);
+			std::vector<Vertex> vertices;
+			std::vector<std::uint16_t> indices;
+			std::vector<bool> present(static_cast<std::size_t>(n) * n);
+			for (int j = 0; j < n; ++j)
+			{
+				for (int i = 0; i < n; ++i)
+				{
+					auto at = sample(i, j);
+					present[static_cast<std::size_t>(j) * n + i] = at.column != nullptr;
+					double h = at.column ? level.SampleHeight(*at.column, at.i, at.j) : node.bounds.min.z;
+					Vertex out;
+					math::Vector3d p{i * cell, j * cell, h};
+					out.position = p.ToFloat();
+					double dx = (height(i + 1, j, h) - height(i - 1, j, h)) / (2.0 * cell);
+					double dy = (height(i, j + 1, h) - height(i, j - 1, h)) / (2.0 * cell);
+					out.normal = math::Normalized(math::Vector3d{-dx, -dy, 1.0}).ToFloat();
+					out.base[0] = static_cast<float>((corner.x + p.x) / texelSize - originU);
+					out.base[1] = static_cast<float>(-(corner.y + p.y) / texelSize - originV);
+					out.lightmap[0] = static_cast<float>((node.lightX + p.x / node.lightSpacing + 0.5) / pageWidth);
+					out.lightmap[1] = static_cast<float>((node.lightY + p.y / node.lightSpacing + 0.5) / pageHeight);
+					if (at.column)
+					{
+						auto b = (static_cast<std::size_t>(at.j) * world.samplesPerColumn + at.i) * 3;
+						out.specular = (static_cast<std::uint32_t>(at.column->blend[b + 2]) << 24) |
+							(static_cast<std::uint32_t>(at.column->blend[b]) << 8) | at.column->blend[b + 1];
+					}
+					vertices.push_back(out);
+				}
+			}
+			auto vertex = [n](int i, int j) { return static_cast<std::uint16_t>(j * n + i); };
+			for (int j = 0; j + 1 < n; ++j)
+			{
+				for (int i = 0; i + 1 < n; ++i)
+				{
+					auto at = [&](int a, int b) { return present[static_cast<std::size_t>(b) * n + a]; };
+					if (!at(i, j) || !at(i + 1, j) || !at(i, j + 1) || !at(i + 1, j + 1))
+						continue;
+					auto corner00 = sample(i, j);
+					if (level.IsHole(*corner00.column, std::min(corner00.i, static_cast<std::uint32_t>(cells - 1)),
+							std::min(corner00.j, static_cast<std::uint32_t>(cells - 1))))
+						continue;
+					// clockwise seen from above
+					indices.insert(indices.end(), {vertex(i, j), vertex(i + 1, j + 1), vertex(i + 1, j), vertex(i, j), vertex(i, j + 1),
+						vertex(i + 1, j + 1)});
+				}
+			}
+			// skirts: each edge's vertices again lower, faces both ways. As deep as the node's ground rises, at most a cell
+			double skirtDepth = std::min(cell, node.bounds.max.z - node.bounds.min.z + 64.0);
+			auto skirt = [&](int i0, int j0, int di, int dj) {
+				for (int k = 0; k + 1 < n; ++k)
+				{
+					int ai = i0 + di * k, aj = j0 + dj * k, bi = ai + di, bj = aj + dj;
+					if (!present[static_cast<std::size_t>(aj) * n + ai] || !present[static_cast<std::size_t>(bj) * n + bi])
+						continue;
+					auto top0 = vertex(ai, aj), top1 = vertex(bi, bj);
+					auto low0 = static_cast<std::uint16_t>(vertices.size());
+					for (auto from : {top0, top1})
+					{
+						auto lowered = vertices[from];
+						lowered.position.z -= static_cast<float>(skirtDepth);
+						vertices.push_back(lowered);
+					}
+					auto low1 = static_cast<std::uint16_t>(low0 + 1);
+					indices.insert(indices.end(), {top0, top1, low1, top0, low1, low0, top0, low1, top1, top0, low0, low1});
+				}
+			};
+			skirt(0, 0, 1, 0);
+			skirt(0, n - 1, 1, 0);
+			skirt(0, 0, 0, 1);
+			skirt(n - 1, 0, 0, 1);
+			if (indices.empty())
+				return;
+			Tangents(vertices, indices);
+			node.mesh = MakeMesh(context, material, vertices, indices);
+			if (node.mesh)
+			{
+				Virtual<void (*)(void*)>(material, MaterialAddRefSlot)(material);
+				node.drawnMaterial = material;
+			}
+		}
+
 		void Build(State& state, const level::Level& level)
 		{
 			auto started = std::chrono::steady_clock::now();
@@ -687,8 +1021,7 @@ namespace gmx::client
 				if (found->second >= DirectionPageSize * DirectionPageSize)
 					found->second = 0;
 				else if (added)
-					packed.pages[*directionPage].texels[static_cast<std::size_t>(found->second)] =
-						math::Vector3d(level::SurfaceLight(sky, normal, 1.0));
+					packed.pages[*directionPage].texels[static_cast<std::size_t>(found->second)] = level::SurfaceLight(sky, normal, 1.0);
 				return found->second;
 			};
 
@@ -743,69 +1076,14 @@ namespace gmx::client
 				}
 			}
 
-			// the columns: their light textures, a texel every GroundTexel units with one on each edge
-			const auto& world = level.world;
-			auto n = static_cast<int>(world.samplesPerColumn);
-			double texelSize = world.groundTexelSize > 0.0f ? world.groundTexelSize : 1.0;
-			for (std::size_t c = 0; c < level.columns.size(); ++c)
-			{
-				const auto& column = level.columns[c];
-				auto place = packed.Add(light.columns[c]);
-				const auto& page = packed.pages[place.page];
-				math::Vector3d corner{column.record.index[0] * world.tileSize, column.record.index[1] * world.tileSize, 0.0};
-				auto heightAt = [&](std::int64_t i, std::int64_t j) {
-					auto x = corner.x + static_cast<double>(i) * world.heightSpacing;
-					auto y = corner.y + static_cast<double>(j) * world.heightSpacing;
-					if (i >= 0 && j >= 0 && i < n && j < n)
-						return level.SampleHeight(column, static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(j));
-					return level.GroundHeight(x, y).value_or(level.SampleHeight(column,
-						static_cast<std::uint32_t>(std::clamp<std::int64_t>(i, 0, n - 1)), static_cast<std::uint32_t>(std::clamp<std::int64_t>(j, 0, n - 1))));
-				};
-				// whole textures off the coordinates, so they stay small
-				auto* material = WorldMaterial(state, level.MaterialName(column.record.material));
-				double textureWidth = material ? std::max(1, Virtual<int (*)(void*)>(material, MappingWidthSlot)(material)) : 512.0;
-				double textureHeight = material ? std::max(1, Virtual<int (*)(void*)>(material, MappingHeightSlot)(material)) : 512.0;
-				double originU = std::floor(corner.x / texelSize / textureWidth) * textureWidth;
-				double originV = std::floor(-corner.y / texelSize / textureHeight) * textureHeight;
-				vertices.clear();
-				indices.clear();
-				for (int j = 0; j < n; ++j)
-				{
-					for (int i = 0; i < n; ++i)
-					{
-						Vertex out;
-						auto p = level.SamplePoint(column, static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(j)) - corner;
-						out.position = p.ToFloat();
-						double dx = (heightAt(i + 1, j) - heightAt(i - 1, j)) / (2.0 * world.heightSpacing);
-						double dy = (heightAt(i, j + 1) - heightAt(i, j - 1)) / (2.0 * world.heightSpacing);
-						out.normal = math::Normalized(math::Vector3d{-dx, -dy, 1.0}).ToFloat();
-						out.base[0] = static_cast<float>((corner.x + p.x) / texelSize - originU);
-						out.base[1] = static_cast<float>(-(corner.y + p.y) / texelSize - originV);
-						// texel k's centre is k GroundTexel units in
-						out.lightmap[0] = static_cast<float>((place.x + p.x / level::GroundTexel + 0.5) / page.width);
-						out.lightmap[1] = static_cast<float>((place.y + p.y / level::GroundTexel + 0.5) / page.height);
-						auto at = static_cast<std::size_t>(j * n + i) * 3;
-						out.specular = (static_cast<std::uint32_t>(column.blend[at + 2]) << 24) |
-							(static_cast<std::uint32_t>(column.blend[at]) << 8) | column.blend[at + 1];
-						vertices.push_back(out);
-					}
-				}
-				for (int j = 0; j + 1 < n; ++j)
-				{
-					for (int i = 0; i + 1 < n; ++i)
-					{
-						if (level.IsHole(column, static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(j)))
-							continue;
-						auto at = [n](int a, int b) { return static_cast<std::uint16_t>(b * n + a); };
-						// clockwise seen from above
-						indices.insert(indices.end(), {at(i, j), at(i + 1, j + 1), at(i + 1, j), at(i, j), at(i, j + 1), at(i + 1, j + 1)});
-					}
-				}
-				Add(state, *graphics, *context, level.MaterialName(column.record.material), vertices, indices, place.page, corner);
-			}
+			// the columns' light, and the ground's quadtree over them
+			if (!level.columns.empty() && GroundVertices(level.world.samplesPerColumn) > MeshVertexLimit)
+				Log::Error("map {}: its ground columns have {} samples a side, more than a mesh holds, so the ground isn't drawn", level.name,
+					level.world.samplesPerColumn);
+			BuildGround(level, light, packed, graphics->ground);
 			auto& pages = packed.pages;
 
-			for (const auto& page : pages)
+			for (auto& page : pages)
 			{
 				auto* texture = MakePage(state, page, hdrType);
 				if (!texture)
@@ -816,6 +1094,22 @@ namespace gmx::client
 					return;
 				}
 				graphics->pages.push_back(texture);
+				graphics->pageSizes.emplace_back(page.width, page.height);
+				page.texels = {};
+			}
+
+			// the coarsest levels, made up front and kept
+			auto& ground = graphics->ground;
+			int top = 0;
+			for (auto root : ground.roots)
+				top = std::max(top, ground.nodes[static_cast<std::size_t>(root)].level);
+			for (auto& node : ground.nodes)
+			{
+				if (node.level < top - GroundLevelsKept)
+					continue;
+				MakeGroundMesh(state, *context, level, *graphics, node);
+				node.kept = true;
+				ground.meshes += node.mesh ? 1 : 0;
 			}
 
 			// the instances, a set of static props per tile at its corner
@@ -856,8 +1150,8 @@ namespace gmx::client
 				}
 			}
 
-			Log::Info("map {}: {} meshes, {} lightmap pages and {} prop sets made in {:.0f} ms", level.name, graphics->drawn.size(),
-				graphics->pages.size(), graphics->props.size(),
+			Log::Info("map {}: {} meshes, {} ground nodes ({} drawn from the start), {} lightmap pages and {} prop sets made in {:.0f} ms",
+				level.name, graphics->drawn.size(), ground.nodes.size(), ground.meshes, graphics->pages.size(), graphics->props.size(),
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
 			state.graphics = std::move(graphics);
 		}
@@ -918,7 +1212,124 @@ namespace gmx::client
 			return true;
 		}
 
-		void Draw(unsigned long flags, const math::Vector3d&)
+		/// The nodes to draw from the eye: a node near enough gives way to its children once they all have meshes. Those
+		/// without one are asked for
+		void DrawGround(State& state, void* c, const math::Vector3d& frame, const math::Vector3d& eye,
+			const std::function<bool(const partition::Bounds&)>& visible)
+		{
+			auto& ground = state.graphics->ground;
+			const auto& world = state.level->world;
+			auto ask = [&](std::int32_t n) {
+				auto& node = ground.nodes[static_cast<std::size_t>(n)];
+				if (!node.mesh && node.wanted != ground.frame)
+				{
+					node.wanted = ground.frame;
+					ground.requests.push_back(n);
+				}
+			};
+			std::vector<std::int32_t> stack(ground.roots.begin(), ground.roots.end());
+			while (!stack.empty())
+			{
+				auto n = stack.back();
+				stack.pop_back();
+				auto& node = ground.nodes[static_cast<std::size_t>(n)];
+				if (!visible(node.bounds))
+					continue;
+				math::Vector3d nearest{std::clamp(eye.x, node.bounds.min.x, node.bounds.max.x), std::clamp(eye.y, node.bounds.min.y, node.bounds.max.y),
+					std::clamp(eye.z, node.bounds.min.z, node.bounds.max.z)};
+				double size = world.tileSize * static_cast<double>(1ll << node.level);
+				bool split = node.level > 0 && math::Length(nearest - eye) < GroundSplit * size;
+				if (split)
+				{
+					bool ready = true;
+					for (auto child : node.children)
+					{
+						if (child >= 0 && !ground.nodes[static_cast<std::size_t>(child)].mesh)
+						{
+							ask(child);
+							ready = false;
+						}
+					}
+					if (ready || !node.mesh)
+					{
+						for (auto child : node.children)
+						{
+							if (child >= 0)
+								stack.push_back(child);
+						}
+						continue;
+					}
+				}
+				if (!node.mesh)
+				{
+					ask(n);
+					continue;
+				}
+				node.used = ground.frame;
+				Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, node.drawnMaterial, nullptr);
+				Virtual<void (*)(void*, void*)>(c, BindLightmapTextureSlot)(c, state.graphics->pages[node.lightPage]);
+				auto offset = math::Vector3d{node.x * size, node.y * size, 0.0} - frame;
+				Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
+				Virtual<void (*)(void*, float, float, float)>(c, TranslateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
+					static_cast<float>(offset.z));
+				Virtual<void (*)(void*, int, int)>(node.mesh, DrawSlot)(node.mesh, -1, 0);
+				Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
+			}
+		}
+
+		/// The asked for nodes' meshes, coarsest first, a few a frame. Past the budget the least recently drawn are let go
+		void UpdateGround(State& state)
+		{
+			if (!state.graphics || !state.level)
+				return;
+			auto& ground = state.graphics->ground;
+			++ground.frame;
+			if (ground.requests.empty())
+				return;
+			RenderContext context(state.materials);
+			if (!context)
+				return;
+			std::ranges::sort(ground.requests, [&](std::int32_t a, std::int32_t b) {
+				return ground.nodes[static_cast<std::size_t>(a)].level > ground.nodes[static_cast<std::size_t>(b)].level;
+			});
+			int made = 0;
+			for (auto n : ground.requests)
+			{
+				auto& node = ground.nodes[static_cast<std::size_t>(n)];
+				if (node.mesh)
+					continue;
+				if (made++ >= GroundMeshesPerFrame)
+					break;
+				MakeGroundMesh(state, *context, *state.level, *state.graphics, node);
+				if (node.mesh)
+					++ground.meshes;
+			}
+			ground.requests.clear();
+			if (ground.meshes <= GroundMeshesKept)
+				return;
+			std::vector<std::int32_t> held;
+			for (std::size_t n = 0; n < ground.nodes.size(); ++n)
+			{
+				if (ground.nodes[n].mesh && !ground.nodes[n].kept && ground.nodes[n].used + 2 < ground.frame)
+					held.push_back(static_cast<std::int32_t>(n));
+			}
+			std::ranges::sort(held, [&](std::int32_t a, std::int32_t b) {
+				return ground.nodes[static_cast<std::size_t>(a)].used < ground.nodes[static_cast<std::size_t>(b)].used;
+			});
+			for (auto n : held)
+			{
+				if (ground.meshes <= GroundMeshesKept * 3 / 4)
+					break;
+				auto& node = ground.nodes[static_cast<std::size_t>(n)];
+				Virtual<void (*)(void*, void*)>(*context, DestroyStaticMeshSlot)(*context, node.mesh);
+				Virtual<void (*)(void*)>(node.drawnMaterial, MaterialReleaseSlot)(node.drawnMaterial);
+				node.mesh = nullptr;
+				node.drawnMaterial = nullptr;
+				--ground.meshes;
+			}
+		}
+
+		void Draw(unsigned long flags, const math::Vector3d& view)
 		{
 			auto& state = Current();
 			if ((flags & ShadowDepthPass) || !state.graphics || !state.materials)
@@ -934,8 +1345,11 @@ namespace gmx::client
 				return;
 			auto* c = *context;
 			auto frame = engine::ClientFrame().value_or(math::Vector3d{});
+			auto eye = view + frame;
 			auto frustum = engine::ViewFrustum();
-			auto visible = [&](const partition::Bounds& bounds) { return !frustum || InView(*frustum, bounds.min - frame, bounds.max - frame); };
+			std::function<bool(const partition::Bounds&)> visible = [&](const partition::Bounds& bounds) {
+				return !frustum || InView(*frustum, bounds.min - frame, bounds.max - frame);
+			};
 			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
 			// the sun is in the pages
 			Virtual<void (*)(void*, int, int)>(c, SetIntParameterSlot)(c, SunApartParameter, 0);
@@ -954,6 +1368,7 @@ namespace gmx::client
 				if (!drawn.translucent && visible(drawn.bounds))
 					draw(drawn);
 			}
+			DrawGround(state, c, frame, eye, visible);
 			std::vector<PropPlacement> props;
 			for (std::size_t i = 0; i < state.graphics->props.size(); ++i)
 			{
@@ -984,7 +1399,7 @@ namespace gmx::client
 		auto& state = Current();
 		auto level = level::CurrentLevel();
 		if (level == state.level)
-			return;
+			return UpdateGround(state);
 		if (!state.materials)
 		{
 			state.materials = Interface("materialsystem.dll", MaterialSystemVersion);

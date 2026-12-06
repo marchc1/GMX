@@ -17,6 +17,8 @@ namespace gmx::level
 		constexpr int Soften = 1;
 		/// A depth map is at most this many texels on a side, coarser texels past it
 		constexpr int MaxDepthTexels = 2048;
+		/// How far under a sea a column's top is when it's lit coarsely
+		constexpr double SubmergedDepth = 64.0;
 
 		struct SunBasis
 		{
@@ -359,10 +361,12 @@ namespace gmx::level
 			const CasterShapeFn& shapes, const Column& column, bool sunLit)
 		{
 			const auto& world = level.world;
-			int n = static_cast<int>(std::lround(world.tileSize / GroundTexel)) + 1;
+			bool submerged = Submerged(level, column, SubmergedDepth);
+			double spacing = submerged ? world.heightSpacing : GroundTexel;
+			int n = static_cast<int>(std::lround(world.tileSize / spacing)) + 1;
 			LightTexture texture{n, n, std::vector<math::Vector3f>(static_cast<std::size_t>(n) * n)};
 			std::optional<DepthMap> map;
-			if (sunLit)
+			if (sunLit && !submerged)
 				map.emplace(MapAround(level, casters, basis, shapes, ColumnBounds(level, column), GroundTexel * 0.5));
 			double cornerX = column.record.index[0] * world.tileSize, cornerY = column.record.index[1] * world.tileSize;
 			auto edge = static_cast<std::uint32_t>(world.samplesPerColumn - 1);
@@ -370,13 +374,13 @@ namespace gmx::level
 			{
 				for (int i = 0; i < n; ++i)
 				{
-					double x = cornerX + i * GroundTexel, y = cornerY + j * GroundTexel;
+					double x = cornerX + i * spacing, y = cornerY + j * spacing;
 					// the sample nearest, for where the ground has a hole
-					auto si = static_cast<std::uint32_t>(std::min<double>(std::lround(i * GroundTexel / world.heightSpacing), edge));
-					auto sj = static_cast<std::uint32_t>(std::min<double>(std::lround(j * GroundTexel / world.heightSpacing), edge));
+					auto si = static_cast<std::uint32_t>(std::min<double>(std::lround(i * spacing / world.heightSpacing), edge));
+					auto sj = static_cast<std::uint32_t>(std::min<double>(std::lround(j * spacing / world.heightSpacing), edge));
 					double h = level.GroundHeight(x, y).value_or(level.SampleHeight(column, si, sj));
 					auto normal = GroundNormal(level, x, y, h);
-					double visible = map ? map->Visible({x, y, h}, Bias(basis, normal, map->Texel())) : 0.0;
+					double visible = map ? map->Visible({x, y, h}, Bias(basis, normal, map->Texel())) : (submerged ? 1.0 : 0.0);
 					texture.texels[static_cast<std::size_t>(j) * n + i] = SurfaceLight(sky, normal, visible);
 				}
 			}
@@ -477,6 +481,20 @@ namespace gmx::level
 			Dilate(texture, covered);
 			return texture;
 		}
+	}
+
+	bool Submerged(const Level& level, const Column& column, double depth)
+	{
+		const auto& world = level.world;
+		double top = column.record.heightMax * world.heightScale + world.heightOffset;
+		double x0 = column.record.index[0] * world.tileSize, y0 = column.record.index[1] * world.tileSize;
+		for (const auto& sea : level.seas)
+		{
+			if (sea.areaMin[0] <= x0 && sea.areaMin[1] <= y0 && sea.areaMax[0] >= x0 + world.tileSize && sea.areaMax[1] >= y0 + world.tileSize &&
+				top < sea.surface - depth)
+				return true;
+		}
+		return false;
 	}
 
 	math::Vector3f SurfaceLight(const world::SkyLight& sky, const math::Vector3d& normal, double sunVisible)

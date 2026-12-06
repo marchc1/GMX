@@ -3,6 +3,7 @@
 #include "gmx/client/game_files.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/level/level.h"
+#include "gmx/level/level_light.h"
 #include "gmx/log.h"
 #include "gmx/vphysics/constraint_frames.h"
 #include "gmx/vphysics/physics_object_double.h"
@@ -44,6 +45,8 @@ namespace gmx::vphysics
 		constexpr int IsCollisionModelUsedSlot = 55;
 		/// vphysics drops a triangle smaller than 7.75e-4 square inches with a warning
 		constexpr double SmallestTriangle = 1e-3;
+		/// How far under a sea a column's top is when its physics is coarse
+		constexpr double DeepSeaFloor = 512.0;
 
 		using GetCallbackFlagsFn = unsigned short (*)(void* object);
 		using SetCallbackFlagsFn = void (*)(void* object, unsigned short flags);
@@ -124,18 +127,21 @@ namespace gmx::vphysics
 			if (!soup)
 				return nullptr;
 			auto last = level.world.samplesPerColumn - 1;
+			// deep under a sea, every few samples: a soup costs vphysics about 150 bytes a triangle
+			std::uint32_t step = level::Submerged(level, column, DeepSeaFloor) ? std::max(last / 2, 1u) : 1u;
 			int triangles = 0;
 			auto local = [&](std::uint32_t i, std::uint32_t j) {
 				auto p = level.SamplePoint(column, i, j) - corner;
 				return Vector3f{static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z)};
 			};
-			for (std::uint32_t j = 0; j < last; ++j)
+			for (std::uint32_t j = 0; j < last; j += step)
 			{
-				for (std::uint32_t i = 0; i < last; ++i)
+				for (std::uint32_t i = 0; i < last; i += step)
 				{
 					if (level.IsHole(column, i, j))
 						continue;
-					auto p00 = local(i, j), p10 = local(i + 1, j), p11 = local(i + 1, j + 1), p01 = local(i, j + 1);
+					auto i1 = std::min(i + step, last), j1 = std::min(j + step, last);
+					auto p00 = local(i, j), p10 = local(i1, j), p11 = local(i1, j1), p01 = local(i, j1);
 					// clockwise from above, as vphysics wants its triangles' fronts
 					for (const auto& triangle : {std::array{p00, p11, p10}, std::array{p00, p01, p11}})
 					{

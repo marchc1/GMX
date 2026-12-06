@@ -13,7 +13,8 @@
 // opaque meshes, the heightfield and the instances' shapes). A point is in sunlight where it isn't behind that depth,
 // softened over the texels around it. The sky lights a surface by how much of the sky it faces.
 // The heightfield has a light texture per column, a texel every GroundTexel units with one on each edge, so a column's
-// edge texels are where its neighbours' are. The tiles' meshes have a texel per luxel of their charts (gmxmap.h)
+// edge texels are where its neighbours' are. A column under a sea has a texel per height sample instead, and no
+// shadows. The tiles' meshes have a texel per luxel of their charts (gmxmap.h)
 
 namespace gmx::level
 {
@@ -28,9 +29,13 @@ namespace gmx::level
 		std::vector<math::Vector3f> texels;
 	};
 
+	/// Whether a column is all under a sea, deeper than depth
+	bool Submerged(const Level& level, const Column& column, double depth);
+
 	struct LevelLight
 	{
-		/// By column, (tileSize / GroundTexel + 1) texels a side, rows south to north
+		/// By column, rows south to north, a texel on each edge: (tileSize / GroundTexel + 1) texels a side, or
+		/// samplesPerColumn under a sea
 		std::vector<LightTexture> columns;
 		/// By MESHES record, its chart's size. Empty for a mesh without a chart
 		std::vector<LightTexture> meshes;
