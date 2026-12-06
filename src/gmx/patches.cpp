@@ -3,11 +3,8 @@
 #include "gmx/client/bone_setup_patch.h"
 #include "gmx/client/client_frame_patch.h"
 #include "gmx/client/client_lua_patch.h"
-#include "gmx/client/dxvk_check.h"
 #include "gmx/client/far_plane_patch.h"
 #include "gmx/client/frame_step_shift.h"
-#include "gmx/client/model_lighting_patch.h"
-#include "gmx/client/shadow_direction.h"
 #include "gmx/client/showpos_patch.h"
 #include "gmx/engine/client_view_patch.h"
 #include "gmx/engine/handshake_patch.h"
@@ -67,22 +64,18 @@ namespace gmx
 			// before the trace patch, which hooks what this one checks
 			registry.Add(std::make_unique<engine::ClientViewPatch>());
 			registry.Add(std::make_unique<engine::TracePatch>(true));
-			registry.Add(std::make_unique<client::ModelLightingPatch>());
 			registry.Add(std::make_unique<client::ClientFramePatch>());
 			registry.Add(std::make_unique<client::ClientShiftPatch>());
 			registry.Add(std::make_unique<client::EngineShiftPatch>());
 			registry.Add(std::make_unique<client::BoneSetupPatch>());
 			registry.Add(std::make_unique<client::ShowPosPatch>());
 			registry.Add(std::make_unique<client::FarPlanePatch>());
-			registry.Add(std::make_unique<client::ShadowDirectionPatch>());
 			registry.Add(std::make_unique<client::ClientLuaPatch>());
 			registry.Add(std::make_unique<lua::UserdataPatch>());
 			registry.Add(std::make_unique<lua::LuaCallsPatch>());
 			registry.Add(std::make_unique<lua::CoordinateEnumsPatch>(true));
 			registry.Add(std::make_unique<lua::MenuStatusPatch>());
 			registry.Add(std::make_unique<platform::D3D9DevicePatch>(platform::HasLaunchOption(platform::BackgroundOption)));
-			if (platform::HasLaunchOption(client::DxvkCheckOption))
-				client::StartDxvkCheck();
 			return;
 		}
 

@@ -1,7 +1,6 @@
 // GMX's launcher.dll for the game client. gmod.exe loads launcher.dll and calls LauncherMain, which starts the
 // engine. This one hands over to the stock launcher, kept beside it as launcher_stock.dll, after loading GMX
-// (gmx.dll) when the game was started with -gmx, and DXVK with -gmx_dxvk too. Without -gmx nothing but the stock
-// launcher runs.
+// (gmx.dll) when the game was started with -gmx. Without -gmx nothing but the stock launcher runs.
 // CreateInterface and cvar go straight to the stock one
 
 #include <cwctype>
@@ -71,14 +70,6 @@ extern "C" int LauncherMain(HINSTANCE instance, HINSTANCE previous, LPSTR comman
 	{
 		// the engine's HTML system falls back to a bare LoadLibrary("html_chromium.dll"), found here
 		SetDllDirectoryW(directory.c_str());
-		// the game's D3D9 on Vulkan: GMX hands shaderapidx9's Direct3DCreate9 calls to DXVK, and Chromium keeps the system's
-		if (HasOption(L"-gmx_dxvk"))
-		{
-			auto dxvk = directory / L"dxvk" / L"dxvk_d3d9.dll";
-			SetEnvironmentVariableW(L"DXVK_LOG_PATH", dxvk.parent_path().c_str());
-			if (!Load(dxvk))
-				Complain(L"-gmx_dxvk was given, but DXVK couldn't load:\n" + dxvk.wstring() + L"\n\nThe game starts on D3D9.");
-		}
 		auto gmxPath = directory / L"gmx.dll";
 		if (!Load(gmxPath))
 			Complain(L"-gmx was given, but GMX couldn't load:\n" + gmxPath.wstring() + L"\n\nThe game starts without it.");

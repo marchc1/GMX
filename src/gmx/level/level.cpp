@@ -330,6 +330,20 @@ namespace gmx::level
 		return reach * std::sqrt(3.0) * instance.scale;
 	}
 
+	bool Submerged(const Level& level, const Column& column, double depth)
+	{
+		const auto& world = level.world;
+		double top = column.record.heightMax * world.heightScale + world.heightOffset;
+		double x0 = column.record.index[0] * world.tileSize, y0 = column.record.index[1] * world.tileSize;
+		for (const auto& sea : level.seas)
+		{
+			if (sea.areaMin[0] <= x0 && sea.areaMin[1] <= y0 && sea.areaMax[0] >= x0 + world.tileSize && sea.areaMax[1] >= y0 + world.tileSize &&
+				top < sea.surface - depth)
+				return true;
+		}
+		return false;
+	}
+
 	std::shared_ptr<const Level> CurrentLevel()
 	{
 		return Loaded().load();

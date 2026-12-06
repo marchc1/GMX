@@ -4,14 +4,11 @@
 #include "gmx/client/level_renderer.h"
 #include "gmx/client/render_space.h"
 #include "gmx/client/render_thread.h"
-#include "gmx/client/sun_shadows.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/log.h"
 #include "gmx/platform/process.h"
-#include "gmx/shaders/embedded_sources.h"
 #include "gmx/world/generator.h"
 #include "gmx/world/model_lighting.h"
-#include "gmx/world/sky_light.h"
 #include "gmx/world/studio_model.h"
 #include "gmx/world/vmt.h"
 #include "gmx/world/vtf.h"
@@ -83,7 +80,7 @@ namespace gmx::client
 			std::array<float, 3> selfIllumTint{1.0f, 1.0f, 1.0f};
 			/// $selfillummask, instead of the base's alpha
 			std::shared_ptr<Texture> selfIllumMask;
-			/// $phong: highlights from the sun and the lamps, a pixel at a time, as a phong VertexLitGeneric has them
+			/// $phong: highlights from the lamps, a pixel at a time, as a phong VertexLitGeneric has them
 			bool phong = false;
 			/// $phongexponent, or negative for $phongexponenttexture's
 			float phongExponent = 5.0f;
@@ -128,7 +125,7 @@ namespace gmx::client
 
 		/// A prop's place in its tile and the light it's in: 3 rows of a 3x4 matrix, then the light from +x, -x, +y,
 		/// -y, +z and -z, then how faded in it is in the view, 1 solid, then its local lights as the shader finds them in
-		/// the batch's table: from 1, 0 the sun, -1 none
+		/// the batch's table: from 1, -1 none
 		struct Instance
 		{
 			float rows[3][4];
@@ -180,10 +177,8 @@ namespace gmx::client
 			std::vector<math::Vector3d> lightAt;
 			/// Each instance's bounds as a sphere: lightAt and a radius
 			std::vector<float> radii;
-			/// Each instance's highest point, in its tile
-			std::vector<double> tops;
 			std::vector<Fade> fades;
-			/// Each instance's local lights: indices into the props' lights, world::SunLight or NoLight
+			/// Each instance's local lights: indices into the props' lights or NoLight
 			std::vector<std::array<int, world::MaxLocalLights>> locals;
 		};
 
@@ -368,8 +363,6 @@ namespace gmx::client
 float4 viewProjection[4] : register(c0);
 // the placement: the tile's coordinates to the view's frame
 float4 placement[3] : register(c4);
-float4 sunDirection : register(c7);
-float4 sunColour : register(c8);
 // x 1 for $halflambert
 float4 vsHalfLambert : register(c9);
 // the batch's lights, 4 each, in the view's frame: position and type (emittype_t), intensity and exponent, constant,
@@ -392,7 +385,7 @@ struct VsIn
 	float3 cubeZPos : COLOR0;
 	float3 cubeZNeg : COLOR1;
 	float fade : BLENDWEIGHT0;
-	// slots in the table from 1, 0 the sun, -1 none
+	// slots in the table from 1, -1 none
 	float4 lights : BLENDINDICES0;
 };
 
@@ -404,18 +397,13 @@ struct VsOut
 	// the light, or with a bump map the lamps' light; w the fade
 	float4 light : TEXCOORD1;
 #ifdef BUMP
-	// in the tile's axes; normal.w 1 when the sun reaches it, tangent.w the side the binormal is on
+	// in the tile's axes; tangent.w the side the binormal is on
 	float4 normal : TEXCOORD2;
 	float4 tangent : TEXCOORD3;
 	// where the lamps' light comes from, in the view's axes
 	float3 lampDirection : TEXCOORD4;
 	// the cube's 18 values in order, then where it is in x and y
 	float4 cube[5] : TEXCOORD5;
-#else
-	// the sun's light, apart from the rest for its shadow; w where it is in x
-	float4 sun : TEXCOORD2;
-	// its normal in the view's axes; w where it is in y
-	float4 surface : TEXCOORD3;
 #endif
 };
 
@@ -434,9 +422,9 @@ float Facing(float3 normal, float3 toLight, float halfLambert)
 // and the way to it
 float3 Reaching(float slot, float3 world, out float3 toLight)
 {
-	toLight = -sunDirection.xyz;
+	toLight = float3(0, 0, 1);
 	if (slot < 0.5)
-		return slot < -0.5 ? float3(0, 0, 0) : sunColour.rgb;
+		return float3(0, 0, 0);
 	int at = (int)(slot - 0.5) * 4;
 	float4 a = lightTable[at];
 	float4 b = lightTable[at + 1];
@@ -490,11 +478,6 @@ VsOut Vs(VsIn i)
 	float3 lampDirection = float3(0, 0, 0);
 	for (int k = 0; k < 4; ++k)
 	{
-		if (lights[k] > -0.5 && lights[k] < 0.5)
-		{
-			o.normal.w = 1.0;
-			continue;
-		}
 		float3 toLight;
 		float3 colour = Reaching(lights[k], world.xyz, toLight);
 		lamps += colour;
@@ -511,23 +494,15 @@ VsOut Vs(VsIn i)
 	float3 n2 = normal * normal;
 	float3 light = n2.x * (normal.x >= 0 ? i.cubeXPos : i.cubeXNeg) + n2.y * (normal.y >= 0 ? i.cubeYPos : i.cubeYNeg) +
 		n2.z * (normal.z >= 0 ? i.cubeZPos : i.cubeZNeg);
-	float3 sun = float3(0, 0, 0);
 	for (int k = 0; k < 4; ++k)
 	{
 		float3 toLight;
-		float3 colour = Reaching(lights[k], world.xyz, toLight) * Facing(turned, toLight, vsHalfLambert.x);
-		if (lights[k] > -0.5 && lights[k] < 0.5)
-			sun += colour;
-		else
-			light += colour;
+		light += Reaching(lights[k], world.xyz, toLight) * Facing(turned, toLight, vsHalfLambert.x);
 	}
 #ifdef UNLIT
 	light = float3(1, 1, 1);
-	sun = float3(0, 0, 0);
 #endif
 	o.light = float4(light, i.fade);
-	o.sun = float4(sun, world.x);
-	o.surface = float4(turned, world.y);
 #endif
 	return o;
 }
@@ -548,8 +523,6 @@ float4 fogColour : register(c3);
 float4 eyeAndScale : register(c4);
 // $selfillumtint, w 1 when $selfillummask masks it instead of the base's alpha
 float4 selfIllum : register(c5);
-float4 psSunDirection : register(c6);
-float4 psSunColour : register(c7);
 // the placement's first two rows, turning the tile's axes into the view's
 float4 psPlacement[2] : register(c8);
 // in the view's frame
@@ -573,33 +546,6 @@ float3 Fogged(float3 colour, VsOut i)
 	}
 	float fog = saturate(min(fogParams.z, projectedZ * fogParams.w - fogParams.x));
 	return lerp(colour, fogColour.rgb, fog * fog);
-}
-
-// how much of the sun reaches a point in the view's frame by the shadow atlas, all of it without one
-float SunReaching(float3 at, float3 surface)
-{
-	if (g_GmxSunColour.w <= 0)
-		return 1.0;
-	float level;
-	return GmxSunShadow(at, surface, level);
-}
-
-struct DepthOut
-{
-	float4 position : POSITION;
-	float2 uv : TEXCOORD0;
-};
-
-// the sun's shadow tiles: depth alone, through viewProjection
-DepthOut VsDepth(VsIn i)
-{
-	DepthOut o;
-	float4 model = float4(i.position, 1.0);
-	float4 local = float4(dot(i.row0, model), dot(i.row1, model), dot(i.row2, model), 1.0);
-	float4 world = float4(dot(placement[0], local), dot(placement[1], local), dot(placement[2], local), 1.0);
-	o.position = float4(dot(viewProjection[0], world), dot(viewProjection[1], world), dot(viewProjection[2], world), dot(viewProjection[3], world));
-	o.uv = i.uv;
-	return o;
 }
 
 // a 4x4 Bayer matrix from two 2x2 ones, (2x + 3y) mod 4
@@ -636,25 +582,21 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 	float3 light = n2.x * (normal.x >= 0 ? cube[0] : cube[1]) + n2.y * (normal.y >= 0 ? cube[2] : cube[3]) +
 		n2.z * (normal.z >= 0 ? cube[4] : cube[5]);
 	float3 turned = float3(dot(psPlacement[0].xyz, normal), dot(psPlacement[1].xyz, normal), normal.z);
-	float3 surface = float3(dot(psPlacement[0].xyz, i.normal.xyz), dot(psPlacement[1].xyz, i.normal.xyz), i.normal.z);
-	float sunReach = i.normal.w * SunReaching(float3(i.cube[4].zw, i.uvFog.w), surface);
-	light += sunReach * psSunColour.rgb * Facing(turned, -psSunDirection.xyz, detailAndAlpha.w);
 	float lampLength = length(i.lampDirection);
 	if (lampLength > 0)
 		light += i.light.rgb * Facing(turned, i.lampDirection / lampLength, detailAndAlpha.w);
 #else
-	float3 light = i.light.rgb + i.sun.rgb * SunReaching(float3(i.sun.w, i.surface.w, i.uvFog.w), normalize(i.surface.xyz));
+	float3 light = i.light.rgb;
 #endif
 	float3 colour = albedo.rgb * light;
 #ifdef PHONG
-	// SpecularAndRimTerms and the three-range Fresnel, for the sun and the lamps
+	// SpecularAndRimTerms and the three-range Fresnel, for the lamps
 	float3 position = float3(i.cube[4].zw, i.uvFog.w);
 	float3 toEye = normalize(psEye.xyz - position);
 	float3 reflected = reflect(-toEye, turned);
 	float4 exponentTexel = tex2D(phongExponent, uv);
 	float exponent = phongTerms.x >= 0 ? phongTerms.x : exponentTexel.r * 149.0 + 1.0;
-	float3 toSun = -psSunDirection.xyz;
-	float3 specular = sunReach * psSunColour.rgb * pow(saturate(dot(reflected, toSun)), exponent) * saturate(dot(turned, toSun));
+	float3 specular = float3(0, 0, 0);
 	if (lampLength > 0)
 	{
 		float3 toLamps = i.lampDirection / lampLength;
@@ -674,13 +616,6 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 	return float4(Fogged(colour * eyeAndScale.y, i), 1.0);
 }
 
-float4 PsDepth(DepthOut i) : COLOR
-{
-#ifdef ALPHATEST
-	clip(tex2D(baseTexture, i.uv).a - detailAndAlpha.z);
-#endif
-	return float4(0, 0, 0, 0);
-}
 )";
 
 		using D3DCompileFn = HRESULT(WINAPI*)(const void*, SIZE_T, const char*, const D3D_SHADER_MACRO*, void*, const char*, const char*, UINT,
@@ -716,10 +651,6 @@ float4 PsDepth(DepthOut i) : COLOR
 			std::array<IDirect3DVertexShader9*, VertexVariants.size()> vertexShaders{};
 			std::array<IDirect3DPixelShader9*, Variants> pixelShaders{};
 			std::array<bool, Variants> pixelTried{};
-			/// The sun's tiles: depth alone, then with alpha test
-			IDirect3DVertexShader9* depthVertex = nullptr;
-			std::array<IDirect3DPixelShader9*, 2> depthPixel{};
-			bool depthTried = false;
 			/// The instances drawn in a pass, filled again each pass
 			IDirect3DVertexBuffer9* instances = nullptr;
 			std::size_t capacity = 0;
@@ -771,8 +702,7 @@ float4 PsDepth(DepthOut i) : COLOR
 			if (variant & PhongVariant)
 				macros.push_back({"PHONG", "1"});
 			macros.push_back({nullptr, nullptr});
-			// the sun's shadow, as the world's shaders read it
-			static const std::string source = shaders::EmbeddedSources()("gmx_sun_fxc.h").value_or("") + ShaderSource;
+			static const std::string_view source = ShaderSource;
 			ID3DBlob* code = nullptr;
 			ID3DBlob* errors = nullptr;
 			if (FAILED(gpu.compile(source.data(), source.size(), "gmx static props", macros.data(), nullptr, entry, target, 0, 0, &code, &errors)))
@@ -853,29 +783,6 @@ float4 PsDepth(DepthOut i) : COLOR
 				}
 			}
 			return gpu.pixelShaders[variant];
-		}
-
-		/// The depth shaders, made the first time. False when they can't be
-		bool MakeDepthShaders(Gpu& gpu, IDirect3DDevice9& device)
-		{
-			if (!gpu.depthTried)
-			{
-				gpu.depthTried = true;
-				if (auto* code = Compile(gpu, "VsDepth", "vs_3_0", 0))
-				{
-					device.CreateVertexShader(static_cast<const DWORD*>(code->GetBufferPointer()), &gpu.depthVertex);
-					code->Release();
-				}
-				for (unsigned alphaTest = 0; alphaTest < 2; ++alphaTest)
-				{
-					if (auto* code = Compile(gpu, "PsDepth", "ps_3_0", alphaTest ? AlphaTestVariant : 0u))
-					{
-						device.CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()), &gpu.depthPixel[alphaTest]);
-						code->Release();
-					}
-				}
-			}
-			return gpu.depthVertex && gpu.depthPixel[0] && gpu.depthPixel[1];
 		}
 
 		template <class Buffer, class Make>
@@ -1162,8 +1069,6 @@ float4 PsDepth(DepthOut i) : COLOR
 								auto light = locals[k];
 								if (light == NoLight)
 									instance.lights[k] = -1.0f;
-								else if (light == world::SunLight)
-									instance.lights[k] = 0.0f;
 								else
 								{
 									auto slot = std::ranges::find(table, light);
@@ -1220,15 +1125,7 @@ float4 PsDepth(DepthOut i) : COLOR
 		}
 	}
 
-	world::Sun SunOf(const world::SkyLight& sky)
-	{
-		auto d = math::Normalized(sky.direction);
-		return {{static_cast<float>(d.x), static_cast<float>(d.y), static_cast<float>(d.z)},
-			{static_cast<float>(sky.sun.x / 255.0), static_cast<float>(sky.sun.y / 255.0), static_cast<float>(sky.sun.z / 255.0)}};
-	}
-
-	std::shared_ptr<const StaticProps> StaticPropsOf(std::span<const world::Prop> placed, const world::ModelLighting& lighting,
-		const std::optional<world::Sun>& sun)
+	std::shared_ptr<const StaticProps> StaticPropsOf(std::span<const world::Prop> placed, const world::ModelLighting& lighting)
 	{
 		if (placed.empty())
 			return nullptr;
@@ -1263,15 +1160,6 @@ float4 PsDepth(DepthOut i) : COLOR
 				at[r] += rotation[r][0] * middle.x + rotation[r][1] * middle.y + rotation[r][2] * middle.z;
 			group.lightAt.push_back(at);
 			group.radii.push_back(static_cast<float>(math::Length(bounds.max - bounds.min) * 0.5 * scale));
-			double top = -1e300;
-			for (int corner = 0; corner < 8; ++corner)
-			{
-				math::Vector3d point{corner & 1 ? bounds.max.x : bounds.min.x, corner & 2 ? bounds.max.y : bounds.min.y,
-					corner & 4 ? bounds.max.z : bounds.min.z};
-				point = point * scale;
-				top = std::max(top, origin.z + rotation[2][0] * point.x + rotation[2][1] * point.y + rotation[2][2] * point.z);
-			}
-			group.tops.push_back(top);
 			group.fades.push_back(fade);
 			group.locals.emplace_back();
 		};
@@ -1285,11 +1173,10 @@ float4 PsDepth(DepthOut i) : COLOR
 		if (props->groups.empty())
 			return nullptr;
 		props->lights = lighting.Lights();
-		// until the relighter traces them, nothing blocks a light
 		for (auto& group : props->groups)
 		{
 			for (std::size_t i = 0; i < group.instances.size(); ++i)
-				Light(group, i, world::LightModel(lighting, group.lightAt[i], sun, Unblocked));
+				Light(group, i, world::LightModel(lighting, group.lightAt[i], std::nullopt, Unblocked));
 		}
 		return props;
 	}
@@ -1300,41 +1187,6 @@ float4 PsDepth(DepthOut i) : COLOR
 		for (const auto& group : props.groups)
 			count += group.instances.size();
 		return count;
-	}
-
-	std::vector<math::Vector3d> LightingPoints(const StaticProps& props)
-	{
-		std::vector<math::Vector3d> points;
-		for (const auto& group : props.groups)
-			points.insert(points.end(), group.lightAt.begin(), group.lightAt.end());
-		return points;
-	}
-
-	std::vector<double> PropTops(const StaticProps& props)
-	{
-		std::vector<double> tops;
-		for (const auto& group : props.groups)
-			tops.insert(tops.end(), group.tops.begin(), group.tops.end());
-		return tops;
-	}
-
-	std::shared_ptr<const StaticProps> Relit(const StaticProps& props, std::span<const world::ModelLightState> states)
-	{
-		return Relit(props, states, props.lights);
-	}
-
-	std::shared_ptr<const StaticProps> Relit(const StaticProps& props, std::span<const world::ModelLightState> states,
-		std::vector<world::ModelLight> lights)
-	{
-		auto relit = std::make_shared<StaticProps>(props);
-		relit->lights = std::move(lights);
-		std::size_t next = 0;
-		for (auto& group : relit->groups)
-		{
-			for (std::size_t i = 0; i < group.instances.size() && next < states.size(); ++i)
-				Light(group, i, states[next++]);
-		}
-		return relit;
 	}
 
 	namespace
@@ -1359,87 +1211,6 @@ float4 PsDepth(DepthOut i) : COLOR
 		}
 	}
 
-	void DrawStaticPropDepth(std::span<const PropPlacement> placements, const std::array<float, 16>& clip, const std::array<int, 4>& viewport)
-	{
-		auto placed = PlacedOf(placements);
-		if (placed.empty())
-			return;
-		auto eye = CurrentEye().value_or(std::array<float, 3>{});
-		OnRenderThread([placed = std::move(placed), clip, eye, viewport](IDirect3DDevice9& device) {
-			auto& gpu = GpuNow();
-			if (!MakeShared(gpu, device) || !MakeDepthShaders(gpu, device))
-				return;
-			// the shader API may not have put its viewport on the device yet, and a new render target resets it to the whole
-			// target
-			D3DVIEWPORT9 rectangle{static_cast<DWORD>(viewport[0]), static_cast<DWORD>(viewport[1]), static_cast<DWORD>(viewport[2]),
-				static_cast<DWORD>(viewport[3]), 0.0f, 1.0f};
-			device.SetViewport(&rectangle);
-			device.SetVertexDeclaration(gpu.declaration);
-			device.SetVertexShaderConstantF(0, clip.data(), 4);
-			device.SetVertexShader(gpu.depthVertex);
-			device.SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
-			device.SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
-			device.SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
-			device.SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-			device.SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-			device.SetRenderState(D3DRS_STENCILENABLE, FALSE);
-			device.SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-			device.SetRenderState(D3DRS_FOGENABLE, FALSE);
-			device.SetRenderState(D3DRS_COLORWRITEENABLE, 0);
-			device.SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, 0);
-			device.SetRenderState(D3DRS_DEPTHBIAS, 0);
-			// both sides, as the engine's shadow depth draws them
-			device.SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-			device.SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-			device.SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-			device.SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
-			device.SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
-			device.SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
-			device.SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
-			auto batches = Choose(gpu, device, placed, clip, eye);
-			if (!Upload(gpu, device))
-				return;
-			const Placed* placedNow = nullptr;
-			for (const auto& batch : batches)
-			{
-				if (batch.placed != placedNow)
-				{
-					placedNow = batch.placed;
-					device.SetVertexShaderConstantF(4, placedNow->rows.data(), 3);
-				}
-				const auto& group = *batch.group;
-				auto& model = *group.model;
-				const auto& lod = model.lods[batch.lod];
-				const auto& gpuMeshes = model.gpu[batch.lod];
-				device.SetStreamSource(1, gpu.instances, batch.first * static_cast<UINT>(sizeof(Instance)), sizeof(Instance));
-				device.SetStreamSourceFreq(1, D3DSTREAMSOURCE_INSTANCEDATA | 1u);
-				for (std::size_t m = 0; m < lod.meshes.size() && m < gpuMeshes.size(); ++m)
-				{
-					const auto& mesh = lod.meshes[m];
-					const auto& buffers = gpuMeshes[m];
-					auto materialIndex = static_cast<std::size_t>(world::MaterialOf(lod, mesh, group.skin));
-					const auto* material = materialIndex < model.materials.size() ? model.materials[materialIndex].get() : nullptr;
-					if (!material || !buffers.vertices || !buffers.indices)
-						continue;
-					bool alphaTest = material->alphaTest && material->base && MakeTexture(device, *material->base);
-					device.SetPixelShader(gpu.depthPixel[alphaTest ? 1 : 0]);
-					if (alphaTest)
-					{
-						const float detailAndAlpha[4] = {0.0f, 0.0f, material->alphaReference, 0.0f};
-						device.SetPixelShaderConstantF(1, detailAndAlpha, 1);
-						device.SetTexture(0, material->base->gpu);
-					}
-					device.SetStreamSource(0, buffers.vertices, 0, sizeof(world::StudioVertex));
-					device.SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | batch.count);
-					device.SetIndices(buffers.indices);
-					device.DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, static_cast<UINT>(mesh.vertices.size()), 0,
-						static_cast<UINT>(mesh.indices.size() / 3));
-				}
-			}
-			device.SetStreamSource(1, nullptr, 0, 0);
-		});
-	}
-
 	void DrawStaticProps(std::span<const PropPlacement> placements, bool mirrored)
 	{
 		if (placements.empty())
@@ -1448,11 +1219,9 @@ float4 PsDepth(DepthOut i) : COLOR
 		if (!viewProjection)
 			return;
 		auto placed = PlacedOf(placements);
-		std::array<float, 4> sunDirection{0.0f, 0.0f, -1.0f, 0.0f};
-		std::array<float, 4> sunColour{};
 		auto fog = FogConstants();
 		auto eye = CurrentEye().value_or(std::array<float, 3>{});
-		OnRenderThread([placed = std::move(placed), viewProjection = *viewProjection, sunDirection, sunColour, fog, eye, mirrored](IDirect3DDevice9& device) {
+		OnRenderThread([placed = std::move(placed), viewProjection = *viewProjection, fog, eye, mirrored](IDirect3DDevice9& device) {
 			{
 				std::vector<IUnknown*> letGo;
 				{
@@ -1469,28 +1238,9 @@ float4 PsDepth(DepthOut i) : COLOR
 			++stats.passes;
 			device.SetVertexDeclaration(gpu.declaration);
 			device.SetVertexShaderConstantF(0, viewProjection.data(), 4);
-			device.SetVertexShaderConstantF(7, sunDirection.data(), 1);
-			device.SetVertexShaderConstantF(8, sunColour.data(), 1);
 			device.SetPixelShaderConstantF(2, fog.data(), 3);
-			device.SetPixelShaderConstantF(6, sunDirection.data(), 1);
-			device.SetPixelShaderConstantF(7, sunColour.data(), 1);
 			const float eyeAt[4] = {eye[0], eye[1], eye[2], 0.0f};
 			device.SetPixelShaderConstantF(10, eyeAt, 1);
-			// the sun's shadow, once the world's shaders have bound its atlas this frame
-			{
-				auto* atlas = static_cast<IDirect3DBaseTexture9*>(SunAtlasTexture());
-				SunShadowFrame sun = CurrentSunShadow();
-				bool shadowed = atlas && sun.constants[SunColourRegister][3] > 0.0f;
-				sun.constants[SunColourRegister][3] = shadowed ? 1.0f : 0.0f;
-				device.SetPixelShaderConstantF(SunFirstRegister, &sun.constants[0][0], SunRegisters);
-				device.SetTexture(15, shadowed ? atlas : nullptr);
-				device.SetSamplerState(15, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-				device.SetSamplerState(15, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-				device.SetSamplerState(15, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-				device.SetSamplerState(15, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-				device.SetSamplerState(15, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-				device.SetSamplerState(15, D3DSAMP_SRGBTEXTURE, FALSE);
-			}
 			device.SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
 			device.SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
 			device.SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);

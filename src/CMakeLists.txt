@@ -12,16 +12,8 @@ add_library(gmx STATIC
 	gmx/client/far_plane_patch.cpp
 	gmx/client/frame_step_shift.cpp
 	gmx/client/level_renderer.cpp
-	gmx/client/model_lighting_patch.cpp
 	gmx/client/render_space.cpp
 	gmx/client/world_objects.cpp
-	gmx/client/shader_dll_patch.cpp
-	gmx/client/shadow_direction.cpp
-	gmx/client/sun_tiles.cpp
-	gmx/client/sun_shadow_pass.cpp
-	gmx/client/sun_shadows.cpp
-	gmx/client/world_shader.cpp
-	gmx/shaders/combo_spec.cpp
 	gmx/client/showpos_patch.cpp
 	gmx/engine/partition_binary.cpp
 	gmx/engine/client_view_patch.cpp
@@ -37,9 +29,6 @@ add_library(gmx STATIC
 	gmx/fatal.cpp
 	gmx/log.cpp
 	gmx/level/level.cpp
-	gmx/level/bounce_probes.cpp
-	gmx/level/level_bounce.cpp
-	gmx/level/level_light.cpp
 	gmx/level/level_trace.cpp
 	gmx/lua/lua_api.cpp
 	gmx/lua/anchored_functions.cpp
@@ -110,10 +99,8 @@ add_library(gmx STATIC
 	gmx/world/boxes.cpp
 	gmx/world/brush_faces.cpp
 	gmx/world/displacement_grid.cpp
-	gmx/gpu/bvh.cpp
 	gmx/world/flat_ground.cpp
 	gmx/client/render_thread.cpp
-	gmx/client/dxvk_check.cpp
 	gmx/client/sea_water.cpp
 	gmx/client/game_files.cpp
 	gmx/client/static_props.cpp
@@ -126,15 +113,10 @@ add_library(gmx STATIC
 	gmx/world/paths.cpp
 	gmx/world/footprints.cpp
 	gmx/world/generator_registry.cpp
-	gmx/world/bsp_insert_mesh.cpp
 	gmx/world/keyvalue_text.cpp
 	gmx/world/model_lighting.cpp
 	gmx/world/pakfile.cpp
-	gmx/world/ray_scene.cpp
-	gmx/world/relight.cpp
 	gmx/world/scatter.cpp
-	gmx/world/lamps.cpp
-	gmx/world/sky_light.cpp
 	gmx/world/studio_model.cpp
 	gmx/world/triangle_mesh.cpp
 	gmx/world/vmt.cpp
@@ -143,7 +125,6 @@ add_library(gmx STATIC
 
 if(WIN32)
 	target_sources(gmx PRIVATE
-		gmx/gpu/ray_tracer.cpp
 		gmx/platform/windows/code_address.cpp
 		gmx/platform/windows/module.cpp
 		gmx/platform/windows/module_watcher.cpp
@@ -153,11 +134,6 @@ if(WIN32)
 		gmx/platform/windows/d3d9_device_patch.cpp
 		gmx/platform/windows/rtti.cpp
 		gmx/platform/windows/watchpoints.cpp
-		gmx/client/shader_api_patch.cpp
-		gmx/shaders/embedded_sources.cpp
-	gmx/shaders/shader_cache.cpp
-	gmx/shaders/index_header.cpp
-		gmx/shaders/shader_compiler.cpp
 	)
 endif()
 
@@ -183,10 +159,7 @@ if(MSVC)
 	target_compile_options(gmx_bsp PRIVATE /W3 /utf-8)
 endif()
 
-target_link_libraries(gmx PRIVATE minhook ws2_32 gmx_bsp embree vulkan_headers)
-# Embree is loaded the first time an bspInsert is relit: a server never needs it
-target_link_options(gmx INTERFACE /DELAYLOAD:embree4.dll)
-target_link_libraries(gmx INTERFACE delayimp)
+target_link_libraries(gmx PRIVATE minhook ws2_32 gmx_bsp)
 gmx_configure_target(gmx)
 if(GMX_AVX2)
 	gmx_enable_avx2(gmx)
@@ -210,90 +183,6 @@ target_compile_definitions(ghostinj PRIVATE SWDS)
 
 if(WIN32)
 	gmx_add_host_dll(gmx_client gmx)
-
-	# gmx.dll is a shader DLL as well (client/shader_dll_patch.h)
-	target_sources(gmx_client PRIVATE $<TARGET_OBJECTS:sdk_shaderlib>)
-	target_link_libraries(gmx_client PRIVATE ${GMX_SDK_IMPORT_LIBS})
-
-	# The shader sources gmx.dll compiles at run time (shaders/embedded_sources.h): the SDK's stdshaders, then GMX's own
-	file(GLOB sdkShaderSources ${GMX_SDK_STDSHADERS_DIR}/*.fxc ${GMX_SDK_STDSHADERS_DIR}/*.h)
-	file(GLOB gmxShaderSources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.fxc ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.h)
-	set(shaderResources "")
-	set(shaderTable "")
-	set(resourceId 1000)
-	foreach(file IN LISTS sdkShaderSources gmxShaderSources)
-		get_filename_component(fileName ${file} NAME)
-		string(APPEND shaderResources "${resourceId} RCDATA \"${file}\"\n")
-		string(APPEND shaderTable "\t\t{\"${fileName}\", ${resourceId}},\n")
-		math(EXPR resourceId "${resourceId} + 1")
-	endforeach()
-	set(generatedShaders ${CMAKE_CURRENT_BINARY_DIR}/generated/shader_sources)
-	file(CONFIGURE OUTPUT ${generatedShaders}.rc CONTENT "${shaderResources}" @ONLY)
-	file(CONFIGURE OUTPUT ${generatedShaders}.cpp CONTENT "#include \"gmx/shaders/embedded_sources.h\"
-
-namespace
-{
-	const gmx::shaders::EmbeddedSource Table[] = {
-${shaderTable}	};
-	const bool Registered = (gmx::shaders::SetEmbeddedSourceTable(Table, sizeof(Table) / sizeof(Table[0])), true);
-}
-" @ONLY)
-	set_source_files_properties(${generatedShaders}.rc PROPERTIES OBJECT_DEPENDS "${sdkShaderSources};${gmxShaderSources}")
-	target_sources(gmx_client PRIVATE ${generatedShaders}.rc ${generatedShaders}.cpp)
-	target_include_directories(gmx_client PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-
-	# The .inc combo headers Source shader C++ includes, written from the shaders' sources at build time
-	add_executable(gmx_shaderinc shaderinc/main.cpp gmx/shaders/combo_spec.cpp gmx/shaders/index_header.cpp)
-	target_include_directories(gmx_shaderinc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-	gmx_configure_target(gmx_shaderinc)
-
-	# The stdshaders gmx.dll replaces the game's with, and GMX_World. Their shaders are asked for as gmx_<name>
-	# (stdshaders/gmx_shader_names.h), so they compile at run time from the sources above
-	set(stdshaderSources
-		BaseVSShader.cpp
-		cloak_blended_pass_helper.cpp
-		emissive_scroll_blended_pass_helper.cpp
-		flesh_interior_blended_pass_helper.cpp
-		unlitgeneric_dx9.cpp
-		vertexlitgeneric_dx9.cpp
-	)
-	list(TRANSFORM stdshaderSources PREPEND ${GMX_SDK_STDSHADERS_DIR}/)
-	# GMX's own copies of SDK shader C++, changed for GMX
-	set(gmxStdshaderSources
-		stdshaders/gmx_sun.cpp
-		stdshaders/gmx_world.cpp
-		stdshaders/lightmappedgeneric_dx9_helper.cpp
-		stdshaders/skin_dx9_helper.cpp
-		stdshaders/vertexlitgeneric_dx9_helper.cpp
-	)
-	list(TRANSFORM gmxStdshaderSources PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/)
-	set(shaderIncs "")
-	foreach(source IN LISTS stdshaderSources gmxStdshaderSources sdkShaderSources)
-		file(STRINGS ${source} includes REGEX "#include[ \t]+\"[A-Za-z0-9_]+\\.inc\"")
-		foreach(line IN LISTS includes)
-			string(REGEX REPLACE ".*\"([A-Za-z0-9_]+)\\.inc\".*" "\\1" incName "${line}")
-			list(APPEND shaderIncs ${incName})
-		endforeach()
-	endforeach()
-	list(REMOVE_DUPLICATES shaderIncs)
-	set(incDir ${CMAKE_CURRENT_BINARY_DIR}/generated/shaderinc)
-	set(incFiles "")
-	foreach(incName IN LISTS shaderIncs)
-		add_custom_command(OUTPUT ${incDir}/${incName}.inc
-			COMMAND gmx_shaderinc ${incDir}/${incName}.inc ${incName} ${GMX_SDK_STDSHADERS_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/shaders
-			DEPENDS gmx_shaderinc ${sdkShaderSources} ${gmxShaderSources}
-			VERBATIM)
-		list(APPEND incFiles ${incDir}/${incName}.inc)
-	endforeach()
-	add_custom_target(gmx_shader_incs DEPENDS ${incFiles})
-
-	add_library(gmx_stdshaders OBJECT ${stdshaderSources} ${gmxStdshaderSources} stdshaders/shared_convars.cpp)
-	add_dependencies(gmx_stdshaders gmx_shader_incs)
-	target_link_libraries(gmx_stdshaders PRIVATE sdk_shaderlib)
-	target_include_directories(gmx_stdshaders PRIVATE ${incDir} ${CMAKE_CURRENT_SOURCE_DIR}/stdshaders ${CMAKE_CURRENT_SOURCE_DIR})
-	target_compile_definitions(gmx_stdshaders PRIVATE STDSHADER_DX9_DLL_EXPORT)
-	target_compile_options(gmx_stdshaders PRIVATE /w /FIminmax.h /FIgmx_shader_names.h)
-	target_sources(gmx_client PRIVATE $<TARGET_OBJECTS:gmx_stdshaders>)
 endif()
 
 # The game client's launcher.dll: hands over to the stock one, loading gmx.dll first with -gmx
@@ -314,9 +203,6 @@ if(WIN32 AND GMX_CLIENT_DIR)
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:gmx_launcher> ${GMX_CLIENT_DIR}/bin/win64/launcher.dll
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:gmx_client> ${GMX_CLIENT_DIR}/bin/win64/gmx.dll
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_PDB_FILE:gmx_client> ${GMX_CLIENT_DIR}/bin/win64/gmx.pdb
-		COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GMX_EMBREE_RUNTIME} ${GMX_CLIENT_DIR}/bin/win64
-		COMMAND ${CMAKE_COMMAND} -E make_directory ${GMX_CLIENT_DIR}/bin/win64/dxvk
-		COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GMX_DXVK_RUNTIME} ${GMX_CLIENT_DIR}/bin/win64/dxvk/dxvk_d3d9.dll
 		DEPENDS gmx_launcher gmx_client
 		VERBATIM
 	)
@@ -337,11 +223,9 @@ if(WIN32)
 	set(dedicatedPackage ${CMAKE_BINARY_DIR}/packages/win64-dedicated)
 	add_custom_target(packages
 		COMMAND ${CMAKE_COMMAND} -E rm -rf ${launcherPackage} ${dedicatedPackage}
-		COMMAND ${CMAKE_COMMAND} -E make_directory ${launcherPackage}/bin/win64/licenses/embree ${dedicatedPackage}
+		COMMAND ${CMAKE_COMMAND} -E make_directory ${launcherPackage}/bin/win64 ${dedicatedPackage}
 		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_launcher> ${launcherPackage}/bin/win64/launcher.dll
 		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_client> ${launcherPackage}/bin/win64/gmx.dll
-		COMMAND ${CMAKE_COMMAND} -E copy ${GMX_EMBREE_RUNTIME} ${launcherPackage}/bin/win64
-		COMMAND ${CMAKE_COMMAND} -E copy ${GMX_EMBREE_NOTICES} ${launcherPackage}/bin/win64/licenses/embree
 		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:ghostinj> ${dedicatedPackage}/ghostinj.dll
 		DEPENDS gmx_launcher gmx_client ghostinj
 		VERBATIM

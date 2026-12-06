@@ -23,17 +23,6 @@ namespace gmx::engine
 
 	void SetCollideableMover(CollideableToOriginFn toOrigin, CollideableBackFn back);
 
-	/// While one lives on a thread, a world trace there through a GMX map that hits nothing ends in the sky (SURF_SKY).
-	/// The map is open above, and the engine's test for the sun reaching a model looks for the sky
-	class SkyOnMiss
-	{
-	public:
-		SkyOnMiss();
-		~SkyOnMiss();
-		SkyOnMiss(const SkyOnMiss&) = delete;
-		SkyOnMiss& operator=(const SkyOnMiss&) = delete;
-	};
-
 	struct TraceSites
 	{
 		/// CEngineTraceServer::ClipRayToCollideable

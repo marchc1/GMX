@@ -3,7 +3,6 @@
 #include "gmx/client/game_files.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/level/level.h"
-#include "gmx/level/level_light.h"
 #include "gmx/log.h"
 #include "gmx/vphysics/constraint_frames.h"
 #include "gmx/vphysics/physics_object_double.h"

@@ -1,4 +1,3 @@
-#include "gmx/world/bsp_insert_mesh.h"
 #include "gmx/world/flat_ground.h"
 #include "gmx/world/footprints.h"
 #include "gmx/world/generator_registry.h"
@@ -89,16 +88,6 @@ TEST(TriangleMesh, SkirtsHangFromOpenEdgesOnly)
 	// on a grid only the edges along its lines: x = 0 and y = 0 on one 1000 apart
 	EXPECT_EQ(BorderEdges(mesh, 10.0).size(), 4u);
 	EXPECT_EQ(BorderEdges(mesh, 1000.0).size(), 2u);
-
-	auto map = std::make_shared<TriangleMesh>(mesh);
-	gmxbsp::Map empty;
-	empty.models.emplace_back();
-	auto drawn = BuildBspInsertMesh(empty, {.mesh = map.get(), .meshSkirt = 50.0});
-	ASSERT_TRUE(drawn) << drawn.error();
-	std::size_t indices = 0;
-	for (const auto& batch : drawn->batches)
-		indices += batch.indices.size();
-	EXPECT_EQ(indices, (2u + 4u * 4u) * 3u);
 }
 
 TEST(TriangleMesh, FrontIsClockwiseFromAbove)
@@ -176,28 +165,6 @@ namespace
 			bytes.insert(bytes.end(), {255, 0, 0, 0, 0, 0, 0, 255});
 		return bytes;
 	}
-}
-
-TEST(TriangleMesh, BlendWeightsDrawAsLayers)
-{
-	auto mesh = Square(100.0, 0.0);
-	mesh.vertices[0].blend = {128, 0, 0, 127};
-	mesh.vertices[1].blend = {0, 0, 128, 127};
-	gmxbsp::Map empty;
-	empty.models.emplace_back();
-	auto drawn = BuildBspInsertMesh(empty, {.mesh = &mesh});
-	ASSERT_TRUE(drawn) << drawn.error();
-	std::set<std::uint32_t> speculars;
-	for (const auto& batch : drawn->batches)
-	{
-		for (const auto& vertex : batch.vertices)
-			speculars.insert(vertex.specular);
-	}
-	// the fourth over half, then the third over all that's left
-	EXPECT_TRUE(speculars.contains(0x7f000000u));
-	EXPECT_TRUE(speculars.contains(0x7f0000ffu)) << ::testing::PrintToString(speculars);
-	// the first texture alone
-	EXPECT_TRUE(speculars.contains(0u));
 }
 
 TEST(HeightmapGround, SamplesBetweenItsPoints)

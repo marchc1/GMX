@@ -3,7 +3,6 @@
 #include "gmx/client/client_binary.h"
 #include "gmx/client/level_renderer.h"
 #include "gmx/client/sea_water.h"
-#include "gmx/client/model_lighting_patch.h"
 #include "gmx/vphysics/level_physics.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/engine/map_bounds.h"
@@ -393,7 +392,6 @@ namespace gmx::client
 				// a stock server: what a GMX world left behind, its drawing and physics, goes
 				vphysics::UpdateLevelPhysics();
 				UpdateLevelRenderer();
-				UpdateModelLighting();
 				return;
 			}
 			auto frame = engine::ClientFrame();
@@ -414,7 +412,6 @@ namespace gmx::client
 			state.player = position;
 			vphysics::UpdateLevelPhysics();
 			UpdateLevelRenderer();
-			UpdateModelLighting();
 			std::optional<std::pair<math::Vector3d, math::Vector3d>> map;
 			if (auto bounds = engine::MapBounds())
 				map = std::pair{bounds->min, bounds->max};

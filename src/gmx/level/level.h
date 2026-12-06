@@ -159,6 +159,9 @@ namespace gmx::level
 	/// How far from its origin an instance reaches, however it's turned
 	double InstanceRadius(const Level& level, const gmxmap::Instance& instance);
 
+	/// Whether a column is all under a sea, deeper than depth
+	bool Submerged(const Level& level, const Column& column, double depth);
+
 	/// The GMX map loaded now, or null
 	std::shared_ptr<const Level> CurrentLevel();
 	void SetCurrentLevel(std::shared_ptr<const Level> level);
