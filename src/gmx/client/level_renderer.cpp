@@ -103,6 +103,9 @@ namespace gmx::client
 		/// DRAWWORLDLISTS_DRAW_SHADOWDEPTH and DRAWWORLDLISTS_DRAW_REFLECTION
 		constexpr unsigned long ShadowDepthPass = 0x40;
 		constexpr unsigned long ReflectionPass = 0x100;
+		/// DRAWWORLDLISTS_DRAW_WATERSURFACE and DRAWWORLDLISTS_DRAW_REFRACTION
+		constexpr unsigned long WaterSurfacePass = 0x8;
+		constexpr unsigned long RefractionPass = 0x80;
 		// ImageFormat
 		constexpr int Rgba8888 = 0;
 		constexpr int Rgba16161616F = 24;
@@ -218,6 +221,15 @@ namespace gmx::client
 			partition::Bounds bounds;
 		};
 
+		struct WaterMesh
+		{
+			void* mesh = nullptr;
+			void* material = nullptr;
+			double surface = 0.0;
+			/// Seen from under the surface, with the sea's underside material
+			bool underside = false;
+		};
+
 		/// A node of the heightfield's quadtree: at level L it covers 2^L columns a side, reading every 2^L-th sample, with as
 		/// many cells as a column
 		struct GroundNode
@@ -237,6 +249,8 @@ namespace gmx::client
 			double lightSpacing = 1.0;
 			void* mesh = nullptr;
 			void* drawnMaterial = nullptr;
+			/// The surfaces of the seas its ground dips under, made and let go with its mesh
+			std::vector<WaterMesh> waters;
 			/// Its mesh is never let go
 			bool kept = false;
 			/// The frames it was last drawn and last asked for
@@ -250,6 +264,8 @@ namespace gmx::client
 			std::vector<std::int32_t> roots;
 			/// Nodes asked for this frame, without meshes
 			std::vector<std::int32_t> requests;
+			/// Nodes drawn in this view with water over them
+			std::vector<std::int32_t> watered;
 			std::uint64_t frame = 0;
 			int meshes = 0;
 		};
@@ -569,6 +585,17 @@ namespace gmx::client
 
 		constexpr partition::Bounds Empty{{1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
 
+		void ReleaseWaters(void* context, GroundNode& node)
+		{
+			for (auto& water : node.waters)
+			{
+				if (context)
+					Virtual<void (*)(void*, void*)>(context, DestroyStaticMeshSlot)(context, water.mesh);
+				Virtual<void (*)(void*)>(water.material, MaterialReleaseSlot)(water.material);
+			}
+			node.waters.clear();
+		}
+
 		void Release(State& state)
 		{
 			if (!state.graphics)
@@ -586,6 +613,7 @@ namespace gmx::client
 					Virtual<void (*)(void*, void*)>(*context, DestroyStaticMeshSlot)(*context, node.mesh);
 				if (node.drawnMaterial)
 					Virtual<void (*)(void*)>(node.drawnMaterial, MaterialReleaseSlot)(node.drawnMaterial);
+				ReleaseWaters(context ? *context : nullptr, node);
 			}
 			for (auto* page : state.graphics->pages)
 				Virtual<void (*)(void*)>(page, TextureReleaseSlot)(page);
@@ -706,6 +734,15 @@ namespace gmx::client
 
 		/// How far from the eye, in its own sizes, a node gives way to its children
 		constexpr double GroundSplit = 2.5;
+		/// World units a sea's texture's texel spans, Hammer's default scale
+		constexpr double SeaTexelSize = 0.25;
+
+		/// Whether a sea's surface is over a square of ground that's lowest at low
+		bool SeaOver(const gmxmap::Sea& sea, double x0, double y0, double x1, double y1, double low)
+		{
+			return low < sea.surface && sea.areaMin[0] < x1 && sea.areaMax[0] > x0 && sea.areaMin[1] < y1 && sea.areaMax[1] > y0;
+		}
+
 		/// Ground meshes made a frame, and kept at most
 		constexpr int GroundMeshesPerFrame = 48;
 		constexpr int GroundMeshesKept = 3072;
@@ -813,6 +850,12 @@ namespace gmx::client
 				node.lightX = place.x;
 				node.lightY = place.y;
 				node.lightSpacing = world.tileSize / std::max(texture.width - 1, 1);
+				// up to the surfaces of the seas over it, which show where the seabed is out of view
+				for (const auto& sea : level.seas)
+				{
+					if (SeaOver(sea, node.bounds.min.x, node.bounds.min.y, node.bounds.max.x, node.bounds.max.y, node.bounds.min.z))
+						node.bounds.max.z = std::max(node.bounds.max.z, sea.surface);
+				}
 				index.emplace(NodeKey(0, node.x, node.y), static_cast<std::int32_t>(ground.nodes.size()));
 				ground.nodes.push_back(node);
 			}
@@ -984,6 +1027,78 @@ namespace gmx::client
 			}
 		}
 
+		/// The surfaces of the seas over a node's ground: a quad over the part of the node each covers, and one facing down
+		/// with its underside material
+		void MakeSeaMeshes(State& state, void* context, const level::Level& level, GroundNode& node)
+		{
+			if (!node.waters.empty())
+				return;
+			double size = level.world.tileSize * static_cast<double>(1ll << node.level);
+			math::Vector3d corner{node.x * size, node.y * size, 0.0};
+			for (const auto& sea : level.seas)
+			{
+				if (!SeaOver(sea, corner.x, corner.y, corner.x + size, corner.y + size, node.bounds.min.z))
+					continue;
+				double x0 = std::max(corner.x, sea.areaMin[0]) - corner.x, x1 = std::min(corner.x + size, sea.areaMax[0]) - corner.x;
+				double y0 = std::max(corner.y, sea.areaMin[1]) - corner.y, y1 = std::min(corner.y + size, sea.areaMax[1]) - corner.y;
+				for (bool underside : {false, true})
+				{
+					auto materialIndex = underside ? sea.undersideMaterial : sea.surfaceMaterial;
+					if (materialIndex == gmxmap::NoIndex)
+						continue;
+					auto* material = WorldMaterial(state, level.MaterialName(materialIndex));
+					if (!material)
+						continue;
+					double textureWidth = std::max(1, Virtual<int (*)(void*)>(material, MappingWidthSlot)(material));
+					double textureHeight = std::max(1, Virtual<int (*)(void*)>(material, MappingHeightSlot)(material));
+					double originU = std::floor(corner.x / SeaTexelSize / textureWidth) * textureWidth;
+					double originV = std::floor(-corner.y / SeaTexelSize / textureHeight) * textureHeight;
+					std::vector<Vertex> vertices;
+					for (auto [x, y] : {std::pair{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}})
+					{
+						Vertex vertex;
+						vertex.position = math::Vector3d{x, y, sea.surface}.ToFloat();
+						vertex.normal = {0.0f, 0.0f, underside ? -1.0f : 1.0f};
+						vertex.base[0] = static_cast<float>((corner.x + x) / SeaTexelSize - originU);
+						vertex.base[1] = static_cast<float>(-(corner.y + y) / SeaTexelSize - originV);
+						vertices.push_back(vertex);
+					}
+					// clockwise from the side it faces
+					std::vector<std::uint16_t> indices = underside ? std::vector<std::uint16_t>{0, 1, 2, 0, 2, 3} : std::vector<std::uint16_t>{0, 2, 1, 0, 3, 2};
+					Tangents(vertices, indices);
+					auto* mesh = MakeMesh(context, material, vertices, indices);
+					if (!mesh)
+						continue;
+					Virtual<void (*)(void*)>(material, MaterialAddRefSlot)(material);
+					node.waters.push_back({mesh, material, sea.surface, underside});
+				}
+			}
+		}
+
+		/// The water over the nodes drawn in this view, the side the eye is on
+		void DrawWaters(State& state, void* c, const math::Vector3d& frame, const math::Vector3d& eye)
+		{
+			auto& ground = state.graphics->ground;
+			const auto& world = state.level->world;
+			for (auto n : ground.watered)
+			{
+				const auto& node = ground.nodes[static_cast<std::size_t>(n)];
+				double size = world.tileSize * static_cast<double>(1ll << node.level);
+				auto offset = math::Vector3d{node.x * size, node.y * size, 0.0} - frame;
+				for (const auto& water : node.waters)
+				{
+					if (water.underside != (eye.z < water.surface))
+						continue;
+					Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, water.material, nullptr);
+					Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
+					Virtual<void (*)(void*, float, float, float)>(c, TranslateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
+						static_cast<float>(offset.z));
+					Virtual<void (*)(void*, int, int)>(water.mesh, DrawSlot)(water.mesh, -1, 0);
+					Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
+				}
+			}
+		}
+
 		void Build(State& state, const level::Level& level)
 		{
 			auto started = std::chrono::steady_clock::now();
@@ -1111,6 +1226,7 @@ namespace gmx::client
 				if (node.level < top - GroundLevelsKept)
 					continue;
 				MakeGroundMesh(state, *context, level, *graphics, node);
+				MakeSeaMeshes(state, *context, level, node);
 				node.kept = true;
 				ground.meshes += node.mesh ? 1 : 0;
 			}
@@ -1258,6 +1374,7 @@ namespace gmx::client
 					ground.requests.push_back(n);
 				}
 			};
+			ground.watered.clear();
 			std::vector<std::int32_t> stack(ground.roots.begin(), ground.roots.end());
 			while (!stack.empty())
 			{
@@ -1297,6 +1414,8 @@ namespace gmx::client
 					continue;
 				}
 				node.used = ground.frame;
+				if (!node.waters.empty())
+					ground.watered.push_back(n);
 				Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, node.drawnMaterial, nullptr);
 				Virtual<void (*)(void*, void*)>(c, BindLightmapTextureSlot)(c, state.graphics->pages[node.lightPage]);
 				auto offset = math::Vector3d{node.x * size, node.y * size, 0.0} - frame;
@@ -1332,6 +1451,7 @@ namespace gmx::client
 				if (made++ >= GroundMeshesPerFrame)
 					break;
 				MakeGroundMesh(state, *context, *state.level, *state.graphics, node);
+				MakeSeaMeshes(state, *context, *state.level, node);
 				if (node.mesh)
 					++ground.meshes;
 			}
@@ -1354,6 +1474,7 @@ namespace gmx::client
 				auto& node = ground.nodes[static_cast<std::size_t>(n)];
 				Virtual<void (*)(void*, void*)>(*context, DestroyStaticMeshSlot)(*context, node.mesh);
 				Virtual<void (*)(void*)>(node.drawnMaterial, MaterialReleaseSlot)(node.drawnMaterial);
+				ReleaseWaters(*context, node);
 				node.mesh = nullptr;
 				node.drawnMaterial = nullptr;
 				--ground.meshes;
@@ -1413,6 +1534,9 @@ namespace gmx::client
 				if (drawn.translucent && visible(drawn.bounds))
 					draw(drawn);
 			}
+			// water's surface, not into its own reflection or refraction
+			if ((flags & WaterSurfacePass) && !(flags & (ReflectionPass | RefractionPass)))
+				DrawWaters(state, c, frame, eye);
 		}
 	}
 
@@ -1449,5 +1573,55 @@ namespace gmx::client
 	std::optional<world::SkyLight> LevelSky()
 	{
 		return Current().sky;
+	}
+
+	std::optional<SeenWater> SeaSeenFrom(const math::Vector3d& eye)
+	{
+		const auto& state = Current();
+		if (!state.level)
+			return std::nullopt;
+		const auto& level = *state.level;
+		auto frame = engine::ClientFrame().value_or(math::Vector3d{});
+		auto at = eye + frame;
+		std::optional<SeenWater> best;
+		for (std::size_t i = 0; i < level.seas.size(); ++i)
+		{
+			const auto& sea = level.seas[i];
+			bool over = at.x >= sea.areaMin[0] && at.x <= sea.areaMax[0] && at.y >= sea.areaMin[1] && at.y <= sea.areaMax[1];
+			auto ground = level.GroundHeight(at.x, at.y);
+			bool inside = over && at.z >= sea.bottom && at.z <= sea.surface && (!ground || *ground < at.z);
+			double dx = std::max({sea.areaMin[0] - at.x, 0.0, at.x - sea.areaMax[0]});
+			double dy = std::max({sea.areaMin[1] - at.y, 0.0, at.y - sea.areaMax[1]});
+			double dz = at.z - sea.surface;
+			double distance = inside ? 0.0 : std::sqrt(dx * dx + dy * dy + dz * dz);
+			if (best && (best->eyeIn > inside || (best->eyeIn == inside && best->distance <= distance)))
+				continue;
+			best = SeenWater{SeaWaterIds + static_cast<int>(i), inside, distance, sea.surface - frame.z, level.MaterialName(sea.surfaceMaterial)};
+		}
+		return best;
+	}
+
+	std::optional<SeenWater> SeaById(int id)
+	{
+		const auto& state = Current();
+		auto index = static_cast<std::size_t>(id - SeaWaterIds);
+		if (!state.level || id < SeaWaterIds || index >= state.level->seas.size())
+			return std::nullopt;
+		auto frame = engine::ClientFrame().value_or(math::Vector3d{});
+		const auto& sea = state.level->seas[index];
+		return SeenWater{id, false, 0.0, sea.surface - frame.z, state.level->MaterialName(sea.surfaceMaterial)};
+	}
+
+	bool BoxInSea(int id, const math::Vector3d& mins, const math::Vector3d& maxs)
+	{
+		const auto& state = Current();
+		auto index = static_cast<std::size_t>(id - SeaWaterIds);
+		if (!state.level || id < SeaWaterIds || index >= state.level->seas.size())
+			return false;
+		auto frame = engine::ClientFrame().value_or(math::Vector3d{});
+		const auto& sea = state.level->seas[index];
+		auto lo = mins + frame, hi = maxs + frame;
+		return lo.x <= sea.areaMax[0] && hi.x >= sea.areaMin[0] && lo.y <= sea.areaMax[1] && hi.y >= sea.areaMin[1] && lo.z <= sea.surface &&
+			hi.z >= sea.bottom;
 	}
 }

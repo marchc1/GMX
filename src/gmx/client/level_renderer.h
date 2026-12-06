@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gmx/client/bsp_insert_renderer.h"
+#include "gmx/math/vector.h"
 #include "gmx/world/sky_light.h"
 
 #include <expected>
@@ -10,7 +12,9 @@
 // at their corners, with their materials' GMX_World copies (client/world_shader.h), and the instances as static props
 // (client/static_props.h). The heightfield is a quadtree over its columns: the nearer a node, the more it gives way to
 // its children, each read from every 2^level-th sample. Node meshes are made as they're needed, a few a frame, and the
-// least recently drawn let go past a budget. Tiles and nodes outside the view's frustum are skipped.
+// least recently drawn let go past a budget. A sea is a water quad over each drawn node that dips under it, facing up or
+// down by which side the eye is on, drawn in the view's water surface pass. Tiles and nodes outside the view's frustum
+// are skipped.
 // Light is the map's light_environment's, worked out when the map loads (level/level_light.h): the columns' light
 // textures and the meshes' charts, packed into lightmap pages. A mesh without a chart is lit as if nothing were in the
 // way, from a page of a luxel per surface direction. Instances are lit by the sun and by an ambient cube from just over
@@ -25,4 +29,13 @@ namespace gmx::client
 
 	/// The current GMX map's sun and sky, as its light was worked out with. Nothing without one. Main thread
 	std::optional<world::SkyLight> LevelSky();
+
+	/// The GMX map's seas as the view's water (client/bsp_insert_water.h), from this id up
+	inline constexpr int SeaWaterIds = 1 << 20;
+
+	/// The sea an eye in the frame is in, else the nearest. Main thread
+	std::optional<SeenWater> SeaSeenFrom(const math::Vector3d& eye);
+	std::optional<SeenWater> SeaById(int id);
+	/// Whether a box in the frame reaches into that sea, under its surface. Main thread
+	bool BoxInSea(int id, const math::Vector3d& mins, const math::Vector3d& maxs);
 }
