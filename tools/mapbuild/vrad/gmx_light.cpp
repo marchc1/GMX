@@ -1203,23 +1203,59 @@ namespace
 				}
 			}
 		}
-		// through each tile's content
+		// in each tile, where its content is: a sample in each cell of a TileAmbientSpacing grid that a triangle's box reaches,
+		// and in the cell at each instance's middle
+		int cells = (std::max)( 1, (int)std::lround( world.tileSize / TileAmbientSpacing ) );
+		std::vector<bool> marked( (std::size_t)cells * cells * cells );
 		for ( const auto &tile : g_pWorld->tiles )
 		{
 			if ( !tile.meshCount && !tile.instanceCount )
 				continue;
 			DVector corner = TileCorner( tile );
-			DVector low = corner + DVector( tile.boundsMin[0], tile.boundsMin[1], tile.boundsMin[2] );
-			DVector high = corner + DVector( tile.boundsMax[0], tile.boundsMax[1], tile.boundsMax[2] );
-			for ( int axis = 0; axis < 3; axis++ )
+			std::fill( marked.begin(), marked.end(), false );
+			auto mark = [&]( const DVector &low, const DVector &high ) {
+				int from[3], to[3];
+				for ( int axis = 0; axis < 3; axis++ )
+				{
+					from[axis] = std::clamp( (int)std::floor( ( low[axis] - corner[axis] ) / TileAmbientSpacing ), 0, cells - 1 );
+					to[axis] = std::clamp( (int)std::floor( ( high[axis] - corner[axis] ) / TileAmbientSpacing ), 0, cells - 1 );
+				}
+				for ( int z = from[2]; z <= to[2]; z++ )
+					for ( int y = from[1]; y <= to[1]; y++ )
+						for ( int x = from[0]; x <= to[0]; x++ )
+							marked[( (std::size_t)z * cells + y ) * cells + x] = true;
+			};
+			DVector reach( TileAmbientSpacing * 0.5, TileAmbientSpacing * 0.5, TileAmbientSpacing * 0.5 );
+			for ( std::uint32_t m = tile.meshFirst; m < tile.meshFirst + tile.meshCount; m++ )
 			{
-				low[axis] = (std::max)( low[axis], corner[axis] );
-				high[axis] = (std::min)( high[axis], corner[axis] + world.tileSize );
+				const auto &mesh = g_pWorld->meshes[m];
+				for ( std::uint32_t k = 0; k + 2 < mesh.indexCount; k += 3 )
+				{
+					DVector low( 1e300, 1e300, 1e300 ), high( -1e300, -1e300, -1e300 );
+					for ( int n = 0; n < 3; n++ )
+					{
+						const float *p = g_pWorld->vertices[mesh.vertexFirst + g_pWorld->indices[mesh.indexFirst + k + n]].position;
+						AddPointToBounds( corner + DVector( p[0], p[1], p[2] ), low, high );
+					}
+					mark( low - reach, high + reach );
+				}
 			}
-			for ( double z = low.z + TileAmbientSpacing * 0.5; z < high.z; z += TileAmbientSpacing )
-				for ( double y = low.y + TileAmbientSpacing * 0.5; y < high.y; y += TileAmbientSpacing )
-					for ( double x = low.x + TileAmbientSpacing * 0.5; x < high.x; x += TileAmbientSpacing )
-						points.push_back( DVector( x, y, z ) );
+			for ( std::uint32_t i = tile.instanceFirst; i < tile.instanceFirst + tile.instanceCount; i++ )
+			{
+				const auto &instance = g_pWorld->instances[i];
+				const auto &model = g_pWorld->models[instance.model];
+				DVector middle( instance.origin[0], instance.origin[1],
+					instance.origin[2] + ( model.boundsMin[2] + model.boundsMax[2] ) * 0.5 * instance.scale );
+				mark( middle, middle );
+			}
+			for ( int z = 0; z < cells; z++ )
+				for ( int y = 0; y < cells; y++ )
+					for ( int x = 0; x < cells; x++ )
+					{
+						if ( marked[( (std::size_t)z * cells + y ) * cells + x] )
+							points.push_back( corner + DVector( ( x + 0.5 ) * TileAmbientSpacing, ( y + 0.5 ) * TileAmbientSpacing,
+								( z + 0.5 ) * TileAmbientSpacing ) );
+					}
 		}
 		g_AmbientPoints.clear();
 		for ( const auto &point : points )
