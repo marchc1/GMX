@@ -15,8 +15,10 @@
 #include <algorithm>
 #include <array>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <random>
 #include <stdexcept>
 #include <utility>
 
@@ -36,7 +38,7 @@ namespace gmxgpu
 	X( vkDestroyPipelineLayout ) X( vkCreateComputePipelines ) X( vkDestroyPipeline ) X( vkCreateDescriptorPool ) \
 	X( vkDestroyDescriptorPool ) X( vkAllocateDescriptorSets ) X( vkUpdateDescriptorSets ) X( vkCmdBindPipeline ) \
 	X( vkCmdBindDescriptorSets ) X( vkCmdPushConstants ) X( vkCmdDispatch ) X( vkCmdCopyBuffer ) \
-	X( vkCmdPipelineBarrier ) X( vkDeviceWaitIdle )
+	X( vkCmdPipelineBarrier ) X( vkDeviceWaitIdle ) X( vkGetPhysicalDeviceMemoryProperties2 ) X( vkEnumerateDeviceExtensionProperties )
 
 		struct Vk
 		{
@@ -105,11 +107,17 @@ namespace gmxgpu
 			VkBuffer buffer = VK_NULL_HANDLE;
 			VkDeviceMemory memory = VK_NULL_HANDLE;
 			VkDeviceSize size = 0;
+			/// What its memory takes
+			VkDeviceSize allocated = 0;
 		};
 
-		// rays a dispatch traces at most
-		const std::uint64_t RaysPerDispatch = 1ull << 24;
+		/// How long a submission is meant to keep the GPU busy. Windows resets a GPU that spends 2 s on one
+		const double SubmitSeconds = 0.1;
+		/// The rays a second the first submission is sized for, before any have been timed
+		const double FirstRaysPerSecond = 16.0e6;
 		const VkDeviceSize StagingSize = 64ull << 20;
+		/// GPU memory left free past the buffers, for the driver and the rest of the system
+		const VkDeviceSize MemorySpare = 512ull << 20;
 
 		// A position as a cell and a float from its corner
 		void Split( const double p[3], std::int32_t cell[3], float local[3] )
@@ -428,6 +436,23 @@ namespace gmxgpu
 					return false;
 				}
 				vk_.vkGetPhysicalDeviceMemoryProperties( physical_, &memory_ );
+				bool local = false;
+				for ( std::uint32_t h = 0; h < memory_.memoryHeapCount; h++ )
+				{
+					if ( ( memory_.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT ) &&
+						( !local || memory_.memoryHeaps[h].size > memory_.memoryHeaps[heap_].size ) )
+					{
+						heap_ = h;
+						local = true;
+					}
+				}
+				std::uint32_t extensionCount = 0;
+				vk_.vkEnumerateDeviceExtensionProperties( physical_, nullptr, &extensionCount, nullptr );
+				std::vector<VkExtensionProperties> extensions( extensionCount );
+				vk_.vkEnumerateDeviceExtensionProperties( physical_, nullptr, &extensionCount, extensions.data() );
+				for ( const auto &extension : extensions )
+					budget_ = budget_ || !strcmp( extension.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME );
+				const char *budgetName = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
 
 				float priority = 1.0f;
 				VkDeviceQueueCreateInfo queueInfo{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
@@ -437,6 +462,11 @@ namespace gmxgpu
 				VkDeviceCreateInfo deviceInfo{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
 				deviceInfo.queueCreateInfoCount = 1;
 				deviceInfo.pQueueCreateInfos = &queueInfo;
+				if ( budget_ )
+				{
+					deviceInfo.enabledExtensionCount = 1;
+					deviceInfo.ppEnabledExtensionNames = &budgetName;
+				}
 				if ( vk_.vkCreateDevice( physical_, &deviceInfo, nullptr, &device_ ) != VK_SUCCESS )
 				{
 					why = "vkCreateDevice failed";
@@ -585,26 +615,21 @@ namespace gmxgpu
 
 			void SetSamples( const std::vector<Sample> &samples ) override
 			{
-				const std::size_t Piece = 1 << 20;
-				const std::size_t Size = 48;
-				Reserve( Samples, samples.size() * Size );
-				std::vector<std::uint32_t> words;
-				for ( std::size_t first = 0; first < samples.size(); first += Piece )
+				// in blocks of neighbours, the blocks in no order: each submission gets as much of the slow parts as the rest
+				const std::size_t Block = 256;
+				std::vector<std::uint32_t> blocks( ( samples.size() + Block - 1 ) / Block );
+				for ( std::size_t b = 0; b < blocks.size(); b++ )
+					blocks[b] = (std::uint32_t)b;
+				std::mt19937_64 random( 1 );
+				std::shuffle( blocks.begin(), blocks.end(), random );
+				order_.clear();
+				order_.reserve( samples.size() );
+				for ( auto b : blocks )
 				{
-					words.clear();
-					std::size_t last = std::min( samples.size(), first + Piece );
-					for ( std::size_t i = first; i < last; i++ )
-					{
-						const auto &sample = samples[i];
-						std::int32_t cell[3];
-						float local[3];
-						Split( sample.position, cell, local );
-						words.insert( words.end(), { Bits( local[0] ), Bits( local[1] ), Bits( local[2] ), 0u, Bits( cell[0] ), Bits( cell[1] ),
-							Bits( cell[2] ), 0u, Bits( sample.normal[0] ), Bits( sample.normal[1] ), Bits( sample.normal[2] ), 0u } );
-					}
-					PutAt( Samples, first * Size, words.data(), words.size() * 4 );
+					for ( std::size_t i = b * Block; i < std::min( samples.size(), ( b + 1 ) * Block ); i++ )
+						order_.push_back( (std::uint32_t)i );
 				}
-				sampleCount_ = samples.size();
+				samples_ = samples;
 			}
 
 			void SetLight( const std::vector<float> &light ) override
@@ -619,29 +644,50 @@ namespace gmxgpu
 				for ( std::uint32_t r = 0; r < rays; r++ )
 					directions.insert( directions.end(), { hemisphere[r * 3], hemisphere[r * 3 + 1], hemisphere[r * 3 + 2], 0.0f } );
 				Put( Hemisphere, directions.data(), directions.size() * sizeof( float ) );
-				Reserve( Gathered, sampleCount_ * 16 );
-				Bind();
 
-				std::uint32_t chunk = (std::uint32_t)std::max<std::uint64_t>( 1024, RaysPerDispatch / std::max( rays, 1u ) );
-				for ( std::size_t first = 0; first < sampleCount_; first += chunk )
+				// the samples go up a segment at a time, so the GPU holds a segment's worth of them and not all
+				// a segment's samples and what they gather take 64 bytes each, in a quarter of what's free
+				Free( buffers_[Samples] );
+				Free( buffers_[Gathered] );
+				bound_ = false;
+				const std::size_t Segment = std::clamp<std::size_t>( (std::size_t)( Room() / 4 / 64 ), 1 << 16, 1 << 23 );
+				std::size_t count = samples_.size();
+				std::vector<float> light( count * 3 );
+				std::vector<std::uint32_t> words;
+				std::vector<float> out;
+				for ( std::size_t start = 0; start < count; start += Segment )
 				{
-					GatherPush push{ (std::uint32_t)first, (std::uint32_t)std::min<std::size_t>( chunk, sampleCount_ - first ), rays, lookupCount_, nudge,
-						maxDistance };
-					Begin();
-					vk_.vkCmdBindPipeline( command_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_ );
-					vk_.vkCmdBindDescriptorSets( command_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &set_, 0, nullptr );
-					vk_.vkCmdPushConstants( command_, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( push ), &push );
-					vk_.vkCmdDispatch( command_, ( push.count + 63 ) / 64, 1, 1 );
-					Submit();
-				}
-				std::vector<float> out( sampleCount_ * 4 );
-				Get( Gathered, out.data(), out.size() * sizeof( float ) );
-				std::vector<float> light( sampleCount_ * 3 );
-				for ( std::size_t i = 0; i < sampleCount_; i++ )
-				{
-					light[i * 3] = out[i * 4];
-					light[i * 3 + 1] = out[i * 4 + 1];
-					light[i * 3 + 2] = out[i * 4 + 2];
+					std::size_t segment = std::min( Segment, count - start );
+					words.clear();
+					words.reserve( segment * 12 );
+					for ( std::size_t i = start; i < start + segment; i++ )
+					{
+						const auto &sample = samples_[order_[i]];
+						std::int32_t cell[3];
+						float local[3];
+						Split( sample.position, cell, local );
+						words.insert( words.end(), { Bits( local[0] ), Bits( local[1] ), Bits( local[2] ), 0u, Bits( cell[0] ), Bits( cell[1] ),
+							Bits( cell[2] ), 0u, Bits( sample.normal[0] ), Bits( sample.normal[1] ), Bits( sample.normal[2] ), 0u } );
+					}
+					Put( Samples, words.data(), words.size() * 4 );
+					Reserve( Gathered, segment * 16 );
+					Bind();
+					Dispatch( GatherRate, segment, rays, [&]( std::size_t first, std::size_t pieceCount ) {
+						GatherPush push{ (std::uint32_t)first, (std::uint32_t)pieceCount, rays, lookupCount_, nudge, maxDistance };
+						vk_.vkCmdBindPipeline( command_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_ );
+						vk_.vkCmdBindDescriptorSets( command_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &set_, 0, nullptr );
+						vk_.vkCmdPushConstants( command_, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( push ), &push );
+						vk_.vkCmdDispatch( command_, ( push.count + 63 ) / 64, 1, 1 );
+					} );
+					out.resize( segment * 4 );
+					Get( Gathered, out.data(), out.size() * sizeof( float ) );
+					for ( std::size_t i = 0; i < segment; i++ )
+					{
+						std::size_t sample = order_[start + i];
+						light[sample * 3] = out[i * 4];
+						light[sample * 3 + 1] = out[i * 4 + 1];
+						light[sample * 3 + 2] = out[i * 4 + 2];
+					}
 				}
 				return light;
 			}
@@ -688,18 +734,13 @@ namespace gmxgpu
 				Reserve( Lit, samples.size() * 64 );
 				Bind();
 
-				std::uint32_t chunk = (std::uint32_t)std::max<std::uint64_t>( 256, RaysPerDispatch / std::max<std::uint64_t>( raysPerSample_, 1 ) );
-				for ( std::size_t first = 0; first < samples.size(); first += chunk )
-				{
-					DirectPush push{ (std::uint32_t)first, (std::uint32_t)std::min<std::size_t>( chunk, samples.size() - first ), lightCount_,
-						softenCosine ? 1u : 0u, epsilon, surfaceOffset };
-					Begin();
+				Dispatch( DirectRate, samples.size(), raysPerSample_, [&]( std::size_t first, std::size_t count ) {
+					DirectPush push{ (std::uint32_t)first, (std::uint32_t)count, lightCount_, softenCosine ? 1u : 0u, epsilon, surfaceOffset };
 					vk_.vkCmdBindPipeline( command_, VK_PIPELINE_BIND_POINT_COMPUTE, directPipeline_ );
 					vk_.vkCmdBindDescriptorSets( command_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &set_, 0, nullptr );
 					vk_.vkCmdPushConstants( command_, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( push ), &push );
 					vk_.vkCmdDispatch( command_, ( push.count + 63 ) / 64, 1, 1 );
-					Submit();
-				}
+				} );
 				std::vector<float> out( samples.size() * 16 );
 				Get( Lit, out.data(), out.size() * sizeof( float ) );
 				std::vector<float> light( samples.size() * 12 );
@@ -734,18 +775,13 @@ namespace gmxgpu
 				Reserve( Cubes, points.size() * 96 );
 				Bind();
 
-				std::uint32_t chunk = (std::uint32_t)std::max<std::uint64_t>( 256, RaysPerDispatch / std::max( rays, 1u ) );
-				for ( std::size_t first = 0; first < points.size(); first += chunk )
-				{
-					AmbientPush push{ (std::uint32_t)first, (std::uint32_t)std::min<std::size_t>( chunk, points.size() - first ), rays, lookupCount_,
-						{ sky[0], sky[1], sky[2] }, maxDistance };
-					Begin();
+				Dispatch( AmbientRate, points.size(), rays, [&]( std::size_t first, std::size_t count ) {
+					AmbientPush push{ (std::uint32_t)first, (std::uint32_t)count, rays, lookupCount_, { sky[0], sky[1], sky[2] }, maxDistance };
 					vk_.vkCmdBindPipeline( command_, VK_PIPELINE_BIND_POINT_COMPUTE, ambientPipeline_ );
 					vk_.vkCmdBindDescriptorSets( command_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &set_, 0, nullptr );
 					vk_.vkCmdPushConstants( command_, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( push ), &push );
 					vk_.vkCmdDispatch( command_, ( push.count + 63 ) / 64, 1, 1 );
-					Submit();
-				}
+				} );
 				std::vector<float> out( points.size() * 24 );
 				Get( Cubes, out.data(), out.size() * sizeof( float ) );
 				std::vector<float> cubes( points.size() * 18 );
@@ -788,6 +824,23 @@ namespace gmxgpu
 				return None;
 			}
 
+			// The device's memory this process can still take: the driver's budget for it less what it uses, or without
+			// VK_EXT_memory_budget the heap less what this has made
+			VkDeviceSize Room()
+			{
+				if ( budget_ )
+				{
+					VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+					VkPhysicalDeviceMemoryProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 };
+					properties.pNext = &budget;
+					vk_.vkGetPhysicalDeviceMemoryProperties2( physical_, &properties );
+					VkDeviceSize used = budget.heapUsage[heap_], allowed = budget.heapBudget[heap_];
+					return allowed > used ? allowed - used : 0;
+				}
+				VkDeviceSize heap = memory_.memoryHeaps[heap_].size;
+				return heap > allocated_ ? heap - allocated_ : 0;
+			}
+
 			Buffer Make( VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags flags )
 			{
 				Buffer out;
@@ -800,6 +853,13 @@ namespace gmxgpu
 					throw std::runtime_error( "vkCreateBuffer failed" );
 				VkMemoryRequirements requirements;
 				vk_.vkGetBufferMemoryRequirements( device_, out.buffer, &requirements );
+				// past what the GPU has free, Windows moves memory in and out under a dispatch, and resets the GPU when that
+				// keeps it waiting
+				if ( ( flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ) && requirements.size + MemorySpare > Room() )
+				{
+					vk_.vkDestroyBuffer( device_, out.buffer, nullptr );
+					throw std::runtime_error( "the GPU has too little memory free" );
+				}
 				std::uint32_t type = MemoryType( requirements.memoryTypeBits, flags );
 				if ( type == None && ( flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ) )
 					type = MemoryType( requirements.memoryTypeBits, 0 );
@@ -808,6 +868,8 @@ namespace gmxgpu
 				allocate.memoryTypeIndex = type;
 				if ( type == None || vk_.vkAllocateMemory( device_, &allocate, nullptr, &out.memory ) != VK_SUCCESS )
 					throw std::runtime_error( "the GPU has no memory for a buffer" );
+				out.allocated = requirements.size;
+				allocated_ += out.allocated;
 				vk_.vkBindBufferMemory( device_, out.buffer, out.memory, 0 );
 				return out;
 			}
@@ -818,6 +880,7 @@ namespace gmxgpu
 					vk_.vkDestroyBuffer( device_, buffer.buffer, nullptr );
 				if ( buffer.memory )
 					vk_.vkFreeMemory( device_, buffer.memory, nullptr );
+				allocated_ -= buffer.allocated;
 				buffer = {};
 			}
 
@@ -863,6 +926,28 @@ namespace gmxgpu
 				if ( vk_.vkQueueSubmit( queue_, 1, &submit, fence_ ) != VK_SUCCESS ||
 					vk_.vkWaitForFences( device_, 1, &fence_, VK_TRUE, ~0ull ) != VK_SUCCESS )
 					throw std::runtime_error( "the GPU stopped" );
+			}
+
+			// count items of rays each, recorded a piece at a time and each piece submitted, the pieces sized from the rays a
+			// second the pass has traced so far to take about SubmitSeconds
+			template <class Record>
+			void Dispatch( int pass, std::size_t count, std::uint64_t rays, Record record )
+			{
+				double &raysPerSecond = raysPerSecond_[pass];
+				double perItem = (double)std::max<std::uint64_t>( rays, 1 );
+				for ( std::size_t first = 0; first < count; )
+				{
+					auto chunk = (std::size_t)std::max( 64.0, raysPerSecond * SubmitSeconds / perItem );
+					chunk = std::min( chunk, count - first );
+					auto start = std::chrono::steady_clock::now();
+					Begin();
+					record( first, chunk );
+					Submit();
+					double seconds = std::chrono::duration<double>( std::chrono::steady_clock::now() - start ).count();
+					// up slowly, down at once
+					raysPerSecond = std::min( (double)chunk * perItem / std::max( seconds, 1e-4 ), raysPerSecond * 2.0 );
+					first += chunk;
+				}
 			}
 
 			void Put( Binding binding, const void *data, VkDeviceSize size )
@@ -927,6 +1012,10 @@ namespace gmxgpu
 			VkInstance instance_ = VK_NULL_HANDLE;
 			VkPhysicalDevice physical_ = VK_NULL_HANDLE;
 			VkPhysicalDeviceMemoryProperties memory_{};
+			/// The device local heap buffers go in, whether the driver reports its budget, and what this has taken of it
+			std::uint32_t heap_ = 0;
+			bool budget_ = false;
+			VkDeviceSize allocated_ = 0;
 			std::uint32_t family_ = 0;
 			std::string name_;
 			VkDevice device_ = VK_NULL_HANDLE;
@@ -946,9 +1035,15 @@ namespace gmxgpu
 			void *mapped_ = nullptr;
 			bool bound_ = false;
 			std::uint32_t lookupCount_ = 0;
-			std::size_t sampleCount_ = 0;
+			/// The bounce's samples, sent up a segment at a time
+			std::vector<Sample> samples_;
+			/// The samples in the order they are on the GPU
+			std::vector<std::uint32_t> order_;
 			std::uint32_t lightCount_ = 0;
 			std::uint64_t raysPerSample_ = 0;
+			/// By pass: gather, direct, ambient
+			enum { GatherRate, DirectRate, AmbientRate };
+			double raysPerSecond_[3] = { FirstRaysPerSecond, FirstRaysPerSecond, FirstRaysPerSecond };
 		};
 	}
 

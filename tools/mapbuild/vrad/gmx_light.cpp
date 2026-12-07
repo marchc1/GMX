@@ -654,6 +654,7 @@ namespace
 		}
 		std::vector<gmxgpu::LookupSurface> surfaces( world.surfaces.size() );
 		std::vector<gmxgpu::Sample> samples;
+		std::size_t unplaced = 0;
 		for ( std::size_t s = 0; s < world.surfaces.size(); s++ )
 		{
 			const auto &surface = world.surfaces[s];
@@ -672,6 +673,15 @@ namespace
 			{
 				if ( !surface.covered[luxel] )
 					continue;
+				// a ray from nowhere, or every way, would walk the whole scene
+				const DVector &position = surface.positions[luxel];
+				const Vector &normal = surface.normals[luxel];
+				if ( !std::isfinite( position.x ) || !std::isfinite( position.y ) || !std::isfinite( position.z ) || !std::isfinite( normal.x ) ||
+					!std::isfinite( normal.y ) || !std::isfinite( normal.z ) || normal.LengthSqr() < 0.5f )
+				{
+					++unplaced;
+					continue;
+				}
 				gmxgpu::Sample sample;
 				put( surface.positions[luxel], sample.position );
 				for ( int k = 0; k < 3; k++ )
@@ -685,6 +695,8 @@ namespace
 			Msg( "GMX: too many luxels for the GPU, lighting on the CPU\n" );
 			return nullptr;
 		}
+		if ( unplaced )
+			Warning( "GMX: %zu luxels have no position or normal, and take no bounced light\n", unplaced );
 		std::vector<gmxgpu::LookupVertex> vertices( world.vertices.size() );
 		for ( std::size_t v = 0; v < world.vertices.size(); v++ )
 		{

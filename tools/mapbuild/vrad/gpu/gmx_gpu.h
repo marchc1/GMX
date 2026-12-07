@@ -3,8 +3,10 @@
 // Positions come in as doubles. On the GPU they're a cell, CellSize on a side, and a float from its corner, and a
 // ray meets a triangle in the cells' difference plus the floats' difference. Points near each other compare exactly
 // anywhere in the world, as in vrad's frames (frames.h) on the CPU.
-// Work goes out in dispatches of a few hundred thousand points, each waited for. The driver resets the GPU when one
-// runs too long
+// Work goes out in submissions sized from each pass's measured rays a second to take about a tenth of a second, each
+// waited for: Windows resets a GPU that spends 2 s on one. Buffers are only made where the driver's memory budget has
+// room for them, as Windows moving memory under a dispatch stalls it too. Where they don't fit, the call throws and
+// vrad lights on the CPU
 #pragma once
 
 #include <array>

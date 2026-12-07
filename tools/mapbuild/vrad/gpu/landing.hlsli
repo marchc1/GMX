@@ -31,6 +31,10 @@ float3 LightAtLuxel(Surface surface, float u, float v)
 {
 	int width = (int)surface.info.y;
 	int height = (int)surface.info.z;
+	uint luxels, stride;
+	light.GetDimensions(luxels, stride);
+	if (width < 1 || height < 1)
+		return float3(0, 0, 0);
 	u = clamp(u, 0.0, width - 1.0);
 	v = clamp(v, 0.0, height - 1.0);
 	int i = max(min((int)u, width - 2), 0);
@@ -44,7 +48,7 @@ float3 LightAtLuxel(Surface surface, float u, float v)
 		int x = min(i + (k & 1), width - 1);
 		int y = min(j + (k >> 1), height - 1);
 		uint at = (surface.info.x + (uint)(y * width + x)) * 3;
-		if (light[at] < 0.0)
+		if (at + 2 >= luxels || light[at] < 0.0)
 			continue;
 		float w = ((k & 1) ? fu : 1.0 - fu) * ((k >> 1) ? fv : 1.0 - fv);
 		sum += float3(light[at], light[at + 1], light[at + 2]) * w;
@@ -69,7 +73,10 @@ bool Landed(int3 cell, float3 start, float3 direction, float maxDistance, uint l
 	if (triangleId >= lookupCount)
 		return true;
 	uint4 lookup = lookupTriangles[triangleId];
-	if (lookup.x == NoHit)
+	uint surfaceCount, vertexCount, stride;
+	surfaces.GetDimensions(surfaceCount, stride);
+	lookupVertices.GetDimensions(vertexCount, stride);
+	if (lookup.x >= surfaceCount)
 		return true;
 	Surface surface = surfaces[lookup.x];
 	float3 seen;
@@ -84,6 +91,8 @@ bool Landed(int3 cell, float3 start, float3 direction, float maxDistance, uint l
 	}
 	else
 	{
+		if (lookup.y >= vertexCount || lookup.z >= vertexCount || lookup.w >= vertexCount)
+			return true;
 		LookupVertex a = lookupVertices[lookup.y];
 		LookupVertex b = lookupVertices[lookup.z];
 		LookupVertex c = lookupVertices[lookup.w];

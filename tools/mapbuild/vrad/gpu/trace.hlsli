@@ -24,6 +24,8 @@ struct Tri
 [[vk::binding(1)]] StructuredBuffer<Tri> tris;
 
 static const uint NoHit = 0xFFFFFFFFu;
+// Nodes a ray visits at most. A ray takes hundreds: this only ends one that would hold the GPU past what Windows allows
+static const uint MostSteps = 1u << 20;
 
 float3 Inverse(float3 d)
 {
@@ -69,7 +71,8 @@ bool Closest(int3 cell, float3 local, float3 d, float tMax, out float tHit, out 
 	uint stack[64];
 	int depth = 0;
 	stack[depth++] = 0;
-	while (depth > 0)
+	uint steps = 0;
+	while (depth > 0 && ++steps < MostSteps)
 	{
 		Node node = nodes[stack[--depth]];
 		float3 t0 = (node.lo.xyz - o) * inv;
@@ -114,7 +117,8 @@ bool Occluded(int3 cell, float3 local, float3 d, float tMax)
 	uint stack[64];
 	int depth = 0;
 	stack[depth++] = 0;
-	while (depth > 0)
+	uint steps = 0;
+	while (depth > 0 && ++steps < MostSteps)
 	{
 		Node node = nodes[stack[--depth]];
 		float3 t0 = (node.lo.xyz - o) * inv;
