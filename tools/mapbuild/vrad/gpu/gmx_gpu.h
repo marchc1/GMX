@@ -7,6 +7,7 @@
 // runs too long
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -127,5 +128,11 @@ namespace gmxgpu
 		/// epsilon: EQUAL_EPSILON, surfaceOffset: DIST_EPSILON
 		virtual std::vector<float> Direct( const std::vector<DirectSample> &samples, bool softenCosine, float epsilon,
 			float surfaceOffset ) = 0;
+
+		/// Ambient light at points, as vrad's ComputeAmbientFromSphericalSamples takes it: what a ray in each direction
+		/// (directions, 3 floats each) brings back as Gather's do, or the sky's light where it leaves the scene, weighed
+		/// into a cube's faces. 6 faces of 3 floats a point: +x, -x, +y, -y, +z, -z
+		virtual std::vector<float> Ambient( const std::vector<std::array<double, 3>> &points, const std::vector<float> &directions,
+			const float sky[3], float maxDistance ) = 0;
 	};
 }

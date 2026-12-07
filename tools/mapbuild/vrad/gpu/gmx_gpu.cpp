@@ -8,6 +8,7 @@
 #endif
 #include <windows.h>
 
+#include "ambient_spv.h"
 #include "direct_spv.h"
 #include "gather_spv.h"
 
@@ -62,6 +63,8 @@ namespace gmxgpu
 			Directions,
 			Lit,
 			TriIds,
+			AmbientPoints,
+			Cubes,
 			BindingCount,
 		};
 
@@ -85,7 +88,17 @@ namespace gmxgpu
 			float surfaceOffset;
 		};
 
-		const std::uint32_t PushSize = (std::uint32_t)std::max( sizeof( GatherPush ), sizeof( DirectPush ) );
+		struct AmbientPush
+		{
+			std::uint32_t first;
+			std::uint32_t count;
+			std::uint32_t rays;
+			std::uint32_t lookupCount;
+			float sky[3];
+			float maxDistance;
+		};
+
+		const std::uint32_t PushSize = (std::uint32_t)std::max( { sizeof( GatherPush ), sizeof( DirectPush ), sizeof( AmbientPush ) } );
 
 		struct Buffer
 		{
@@ -330,6 +343,8 @@ namespace gmxgpu
 						vk_.vkDestroyPipeline( device_, pipeline_, nullptr );
 					if ( directPipeline_ )
 						vk_.vkDestroyPipeline( device_, directPipeline_, nullptr );
+					if ( ambientPipeline_ )
+						vk_.vkDestroyPipeline( device_, ambientPipeline_, nullptr );
 					if ( pipelineLayout_ )
 						vk_.vkDestroyPipelineLayout( device_, pipelineLayout_, nullptr );
 					if ( descriptorPool_ )
@@ -485,6 +500,11 @@ namespace gmxgpu
 				if ( !MakePipeline( DirectSpv, sizeof( DirectSpv ), directPipeline_ ) )
 				{
 					why = "the direct light shader couldn't be loaded";
+					return false;
+				}
+				if ( !MakePipeline( AmbientSpv, sizeof( AmbientSpv ), ambientPipeline_ ) )
+				{
+					why = "the ambient light shader couldn't be loaded";
 					return false;
 				}
 				staging_ = Make( StagingSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -692,6 +712,52 @@ namespace gmxgpu
 				return light;
 			}
 
+			std::vector<float> Ambient( const std::vector<std::array<double, 3>> &points, const std::vector<float> &directions, const float sky[3],
+				float maxDistance ) override
+			{
+				std::uint32_t rays = (std::uint32_t)( directions.size() / 3 );
+				std::vector<float> ways;
+				for ( std::uint32_t r = 0; r < rays; r++ )
+					ways.insert( ways.end(), { directions[r * 3], directions[r * 3 + 1], directions[r * 3 + 2], 0.0f } );
+				std::vector<std::uint32_t> words;
+				words.reserve( points.size() * 8 );
+				for ( const auto &point : points )
+				{
+					std::int32_t cell[3];
+					float local[3];
+					Split( point.data(), cell, local );
+					words.insert( words.end(), { Bits( local[0] ), Bits( local[1] ), Bits( local[2] ), 0u, Bits( cell[0] ), Bits( cell[1] ), Bits( cell[2] ),
+						0u } );
+				}
+				Put( Hemisphere, ways.data(), ways.size() * sizeof( float ) );
+				Put( AmbientPoints, words.data(), words.size() * 4 );
+				Reserve( Cubes, points.size() * 96 );
+				Bind();
+
+				std::uint32_t chunk = (std::uint32_t)std::max<std::uint64_t>( 256, RaysPerDispatch / std::max( rays, 1u ) );
+				for ( std::size_t first = 0; first < points.size(); first += chunk )
+				{
+					AmbientPush push{ (std::uint32_t)first, (std::uint32_t)std::min<std::size_t>( chunk, points.size() - first ), rays, lookupCount_,
+						{ sky[0], sky[1], sky[2] }, maxDistance };
+					Begin();
+					vk_.vkCmdBindPipeline( command_, VK_PIPELINE_BIND_POINT_COMPUTE, ambientPipeline_ );
+					vk_.vkCmdBindDescriptorSets( command_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &set_, 0, nullptr );
+					vk_.vkCmdPushConstants( command_, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( push ), &push );
+					vk_.vkCmdDispatch( command_, ( push.count + 63 ) / 64, 1, 1 );
+					Submit();
+				}
+				std::vector<float> out( points.size() * 24 );
+				Get( Cubes, out.data(), out.size() * sizeof( float ) );
+				std::vector<float> cubes( points.size() * 18 );
+				for ( std::size_t i = 0; i < points.size() * 6; i++ )
+				{
+					cubes[i * 3] = out[i * 4];
+					cubes[i * 3 + 1] = out[i * 4 + 1];
+					cubes[i * 3 + 2] = out[i * 4 + 2];
+				}
+				return cubes;
+			}
+
 		private:
 			bool MakePipeline( const unsigned char *code, std::size_t size, VkPipeline &pipeline )
 			{
@@ -874,6 +940,7 @@ namespace gmxgpu
 			VkDescriptorSet set_ = VK_NULL_HANDLE;
 			VkPipeline pipeline_ = VK_NULL_HANDLE;
 			VkPipeline directPipeline_ = VK_NULL_HANDLE;
+			VkPipeline ambientPipeline_ = VK_NULL_HANDLE;
 			std::array<Buffer, BindingCount> buffers_;
 			Buffer staging_;
 			void *mapped_ = nullptr;

@@ -450,11 +450,13 @@ namespace
 	}
 
 	// What four rays from points in a frame land on: the light they bring back, reflected, and whether each left the
-	// world (missed) or hit the back of a surface (inside)
-	void Gather4( const DVector &frame, const FourRays &rays, float maxDistance, Vector out[4], bool missed[4], bool inside[4] )
+	// world (missed) or hit the back of a surface (inside), and how far each went. They pass through the triangles with
+	// id skip
+	void Gather4( const DVector &frame, const FourRays &rays, float maxDistance, Vector out[4], bool missed[4], bool inside[4], int32 skip = -1,
+		float distances[4] = nullptr )
 	{
 		TraceWorldResult result;
-		g_TraceWorld.Trace4Rays( frame, rays, Four_Zeros, ReplicateX4( maxDistance ), &result );
+		g_TraceWorld.Trace4Rays( frame, rays, Four_Zeros, ReplicateX4( maxDistance ), &result, skip );
 		for ( int k = 0; k < 4; k++ )
 		{
 			out[k].Init( 0, 0, 0 );
@@ -471,6 +473,8 @@ namespace
 			const Triangle &triangle = g_pWorld->triangles[id & TriangleIdMask];
 			Vector direction = rays.direction.Vec( k );
 			float distance = SubFloat( result.m_Result.HitDistance, k );
+			if ( distances )
+				distances[k] = distance;
 			DVector point = frame + ToDVector( rays.origin.Vec( k ) + direction * distance );
 			Vector light, normal;
 			if ( !LightOnTriangle( triangle, point, light, normal ) )
@@ -707,7 +711,8 @@ namespace
 	}
 
 	// A bounce on the GPU into each surface's gathered light. False when the GPU failed
-	bool GpuGather( Gpu &gpu )
+	// The light on every luxel, as the GPU reads it where rays land
+	std::vector<float> GpuLight( const Gpu &gpu )
 	{
 		auto &world = *g_pWorld;
 		std::vector<float> light( gpu.lightLuxels * 3 );
@@ -724,10 +729,16 @@ namespace
 				out[2] = total.z;
 			}
 		}
+		return light;
+	}
+
+	bool GpuGather( Gpu &gpu )
+	{
+		auto &world = *g_pWorld;
 		std::vector<float> gathered;
 		try
 		{
-			gpu.tracer->SetLight( light );
+			gpu.tracer->SetLight( GpuLight( gpu ) );
 			gathered = gpu.tracer->Gather( gpu.hemisphere, (float)SampleNudge, MAX_TRACE_LENGTH );
 		}
 		catch ( const std::exception &e )
@@ -1038,8 +1049,9 @@ namespace
 		}
 	}
 
-	// As ComputeDirectLightingAtPoint: the lights without a style, each from a point pushed toward it
-	Vector InstanceDirect( const DVector &frame, const Vector &position, const Vector &normal, int iThread )
+	// As ComputeDirectLightingAtPoint: the lights without a style, each from a point pushed toward it, through the
+	// instance's own triangles as through a static prop's
+	Vector InstanceDirect( const DVector &frame, const Vector &position, const Vector &normal, int iThread, std::uint32_t instance )
 	{
 		Vector color( 0, 0, 0 );
 		for ( directlight_t *dl = activelights; dl != NULL; dl = dl->next )
@@ -1059,10 +1071,53 @@ namespace
 			position4.DuplicateVector( adjusted );
 			normal4.DuplicateVector( normal );
 			SSE_sampleLightOutput_t out;
-			GatherSampleLightSSE( frame, out, dl, -1, position4, &normal4, 1, iThread, GATHERLFLAGS_FORCE_FAST, -1, 0.0f );
+			GatherSampleLightSSE( frame, out, dl, -1, position4, &normal4, 1, iThread, GATHERLFLAGS_FORCE_FAST, (int)instance, 0.0f );
 			color += dl->light.intensity * ( SubFloat( out.m_flFalloff, 0 ) * SubFloat( out.m_flDot[0], 0 ) );
 		}
 		return color;
+	}
+
+	// As ComputeIndirectLightingAtPoint with force_fast, which vrad lights static props' vertices with: rays from the
+	// point in DirectionalSampler_t's directions in front of the normal, the light where they land times the surface's
+	// reflectivity and 1 / (1 + (distance / 128)^2), summed and divided by the sum of their dots. Rays that leave the
+	// world bring nothing: the sky's ambient light is direct light. They pass through the triangles with id skip
+	Vector InstanceIndirect( const DVector &frame, const Vector &position, const Vector &normal, int32 skip )
+	{
+		int count = NUMVERTEXNORMALS / 4;
+		DirectionalSampler_t sampler;
+		std::vector<Vector> directions;
+		float totalDot = 0.0f;
+		for ( int j = 0; j < count; j++ )
+		{
+			Vector direction = sampler.NextValue();
+			float dot = DotProduct( normal, direction );
+			if ( dot <= EQUAL_EPSILON )
+				continue;
+			totalDot += dot;
+			directions.push_back( direction );
+		}
+		Vector sum( 0, 0, 0 );
+		for ( std::size_t k = 0; k < directions.size(); k += 4 )
+		{
+			FourRays four;
+			four.origin.DuplicateVector( position );
+			Vector ways[4];
+			for ( std::size_t n = 0; n < 4; n++ )
+				ways[n] = directions[(std::min)( k + n, directions.size() - 1 )];
+			four.direction.LoadAndSwizzle( ways[0], ways[1], ways[2], ways[3] );
+			Vector light[4];
+			bool missed[4], inside[4];
+			float distances[4] = {};
+			Gather4( frame, four, MAX_TRACE_LENGTH, light, missed, inside, skip, distances );
+			for ( std::size_t n = 0; n < 4 && k + n < directions.size(); n++ )
+			{
+				if ( missed[n] )
+					continue;
+				float scaled = distances[n] / 128.0f;
+				sum += light[n] * ( 1.0f / ( 1.0f + scaled * scaled ) );
+			}
+		}
+		return totalDot > 0.0f ? sum * ( 1.0f / totalDot ) : sum;
 	}
 
 	void ThreadInstance( int iThread, int i )
@@ -1076,9 +1131,9 @@ namespace
 		matrix3x4_t m = InstanceMatrix( instance, frame );
 		auto &light = g_pWorld->instanceLight[i];
 		ForEachVertex( *model, m, [&]( const Vector &position, const Vector &normal ) {
-			Vector color = InstanceDirect( frame, position, normal, iThread );
+			Vector color = InstanceDirect( frame, position, normal, iThread, (std::uint32_t)i );
 			if ( g_pWorld->bounces > 0 )
-				color += GatherBounce( frame + ToDVector( position ), normal );
+				color += InstanceIndirect( frame, position, normal, TRACE_ID_STATICPROP | (int32)i );
 			light.push_back( color );
 		} );
 	}
@@ -1169,6 +1224,9 @@ namespace
 	void ThreadAmbient( int iThread, int s )
 	{
 		AmbientPoint &ambient = g_AmbientPoints[s];
+		// found solid already
+		if ( ambient.position.z < -1e299 )
+			return;
 		if ( InSolid( ambient.position ) )
 		{
 			ambient.position.z = -1e300;
@@ -1210,6 +1268,52 @@ namespace
 			ambient.cube[j] *= 1.0f / total;
 		}
 	}
+
+	void ThreadAmbientSolid( int iThread, int s )
+	{
+		AmbientPoint &ambient = g_AmbientPoints[s];
+		if ( InSolid( ambient.position ) )
+			ambient.position.z = -1e300;
+	}
+
+#ifdef GMX_VRAD_GPU
+	// ThreadAmbient on the GPU, after ThreadAmbientSolid. False when the GPU fails
+	bool GpuAmbient( Gpu &gpu )
+	{
+		std::vector<std::array<double, 3>> points;
+		std::vector<std::size_t> which;
+		for ( std::size_t s = 0; s < g_AmbientPoints.size(); s++ )
+		{
+			const auto &position = g_AmbientPoints[s].position;
+			if ( position.z < -1e299 )
+				continue;
+			points.push_back( { position.x, position.y, position.z } );
+			which.push_back( s );
+		}
+		std::vector<float> directions;
+		for ( int k = 0; k < NUMVERTEXNORMALS; k++ )
+			directions.insert( directions.end(), { g_anorms[k].x, g_anorms[k].y, g_anorms[k].z } );
+		const float sky[3] = { g_pWorld->skyAmbient.x, g_pWorld->skyAmbient.y, g_pWorld->skyAmbient.z };
+		std::vector<float> cubes;
+		try
+		{
+			gpu.tracer->SetLight( GpuLight( gpu ) );
+			cubes = gpu.tracer->Ambient( points, directions, sky, MAX_TRACE_LENGTH );
+		}
+		catch ( const std::exception &e )
+		{
+			Msg( "GMX: the GPU failed (%s), lighting on the CPU\n", e.what() );
+			return false;
+		}
+		for ( std::size_t i = 0; i < which.size(); i++ )
+		{
+			auto &ambient = g_AmbientPoints[which[i]];
+			for ( int j = 0; j < 6; j++ )
+				ambient.cube[j].Init( cubes[i * 18 + j * 3], cubes[i * 18 + j * 3 + 1], cubes[i * 18 + j * 3 + 2] );
+		}
+		return true;
+	}
+#endif
 
 	gmxmap::ColorRGBExp32 Packed( const Vector &light )
 	{
@@ -1577,7 +1681,16 @@ void GmxLightAndWrite()
 
 	start = Plat_FloatTime();
 	PlaceAmbientSamples();
-	RunThreadsOnIndividual( (int)g_AmbientPoints.size(), true, ThreadAmbient );
+#ifdef GMX_VRAD_GPU
+	bool ambientLit = false;
+	if ( gpu )
+	{
+		RunThreadsOnIndividual( (int)g_AmbientPoints.size(), true, ThreadAmbientSolid );
+		ambientLit = GpuAmbient( *gpu );
+	}
+	if ( !ambientLit )
+#endif
+		RunThreadsOnIndividual( (int)g_AmbientPoints.size(), true, ThreadAmbient );
 	CollectAmbient();
 	Msg( "GMX: %d ambient samples in %.1f s\n", (int)world.ambient.samples.size(), Plat_FloatTime() - start );
 

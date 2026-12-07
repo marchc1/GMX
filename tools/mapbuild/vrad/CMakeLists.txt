@@ -37,7 +37,7 @@ if(GMX_VULKAN_SDK)
 endif()
 if(GMX_VULKAN_INCLUDE AND GMX_DXC)
 	set(spirv_headers)
-	foreach(shader gather direct)
+	foreach(shader gather direct ambient)
 		string(SUBSTRING ${shader} 0 1 first)
 		string(SUBSTRING ${shader} 1 -1 rest)
 		string(TOUPPER ${first} first)
@@ -47,7 +47,7 @@ if(GMX_VULKAN_INCLUDE AND GMX_DXC)
 			OUTPUT ${spirv_header}
 			COMMAND ${GMX_DXC} -spirv -T cs_6_0 -E main -O3 -Fo ${spirv} ${CMAKE_CURRENT_SOURCE_DIR}/gpu/${shader}.hlsl
 			COMMAND ${CMAKE_COMMAND} -DINPUT=${spirv} -DOUTPUT=${spirv_header} -DNAME=${first}${rest}Spv -P ${CMAKE_CURRENT_SOURCE_DIR}/gpu/embed_spirv.cmake
-			DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gpu/${shader}.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/gpu/trace.hlsli ${CMAKE_CURRENT_SOURCE_DIR}/gpu/embed_spirv.cmake
+			DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gpu/${shader}.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/gpu/trace.hlsli ${CMAKE_CURRENT_SOURCE_DIR}/gpu/landing.hlsli ${CMAKE_CURRENT_SOURCE_DIR}/gpu/embed_spirv.cmake
 			VERBATIM
 		)
 		list(APPEND spirv_headers ${spirv_header})
