@@ -413,6 +413,35 @@ namespace gmx::engine
 		Current().found = found;
 	}
 
+	partition::ListMask ClientLists()
+	{
+		return Current().grid ? Current().binary.clientLists : 0;
+	}
+
+	double NearestElement(partition::ListMask lists, const float* at, double reach, ElementCounted counted)
+	{
+		auto& state = Current();
+		if (!state.grid || !lists)
+			return reach;
+		// as the stock queries take their points
+		auto point = DoublePoint(at);
+		QueryScope scope(lists);
+		Matches matches;
+		math::Vector3d extent{reach, reach, reach};
+		Grid().QueryBox(lists, {point - extent, point + extent}, matches.List());
+		double nearest = reach;
+		for (const auto& match : matches.List())
+		{
+			partition::Bounds bounds;
+			if (!Grid().StillValid(match) || !Grid().BoundsOf(match.handle, bounds))
+				continue;
+			double distance = partition::DistanceTo(bounds, point);
+			if (distance < nearest && (!counted || counted(match.entity, bounds, point)))
+				nearest = distance;
+		}
+		return nearest;
+	}
+
 	void SetElementBoundsProvider(ElementBoundsProvider provider)
 	{
 		Current().provider = provider;

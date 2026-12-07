@@ -276,6 +276,7 @@ namespace gmx::client
 			std::shared_ptr<const level::Level> level;
 			std::unique_ptr<Graphics> graphics;
 			int uploads = 0;
+			std::optional<ViewClearance> view;
 		};
 
 		State& Current()
@@ -1362,6 +1363,44 @@ namespace gmx::client
 			}
 		}
 
+		/// From the eye to the nearest of the map's drawn world, by its boxes, up to reach
+		double Clearance(const State& state, const math::Vector3d& eye, double reach)
+		{
+			double nearest = reach;
+			for (const auto& drawn : state.graphics->drawn)
+				nearest = std::min(nearest, partition::DistanceTo(drawn.bounds, eye));
+			for (const auto& bounds : state.graphics->propBounds)
+				nearest = std::min(nearest, partition::DistanceTo(bounds, eye));
+			for (const auto& sea : state.level->seas)
+			{
+				double dx = std::max({sea.areaMin[0] - eye.x, 0.0, eye.x - sea.areaMax[0]});
+				double dy = std::max({sea.areaMin[1] - eye.y, 0.0, eye.y - sea.areaMax[1]});
+				nearest = std::min(nearest, std::sqrt(dx * dx + dy * dy + (eye.z - sea.surface) * (eye.z - sea.surface)));
+			}
+			const auto& ground = state.graphics->ground;
+			std::vector<std::int32_t> stack(ground.roots.begin(), ground.roots.end());
+			while (!stack.empty())
+			{
+				const auto& node = ground.nodes[static_cast<std::size_t>(stack.back())];
+				stack.pop_back();
+				double distance = partition::DistanceTo(node.bounds, eye);
+				if (distance >= nearest)
+					continue;
+				bool leaf = true;
+				for (auto child : node.children)
+				{
+					if (child >= 0)
+					{
+						stack.push_back(child);
+						leaf = false;
+					}
+				}
+				if (leaf)
+					nearest = distance;
+			}
+			return nearest;
+		}
+
 		void Draw(unsigned long flags, const math::Vector3d& view)
 		{
 			auto& state = Current();
@@ -1379,6 +1418,8 @@ namespace gmx::client
 			auto* c = *context;
 			auto frame = engine::ClientFrame().value_or(math::Vector3d{});
 			auto eye = view + frame;
+			if (!(flags & (ReflectionPass | RefractionPass)))
+				state.view = ViewClearance{view.ToFloat(), Clearance(state, eye, ViewClearanceReach)};
 			auto frustum = engine::ViewFrustum();
 			std::function<bool(const partition::Bounds&)> visible = [&](const partition::Bounds& bounds) {
 				return !frustum || InView(*frustum, bounds.min - frame, bounds.max - frame);
@@ -1441,11 +1482,17 @@ namespace gmx::client
 				return;
 		}
 		Release(state);
+		state.view.reset();
 		state.level = level;
 		if (level)
 			Build(state, *level);
 		// the engine set mat_fullbright for the unlit stub, a world with light turns it off
 		state.firstDraw = state.graphics && level->light.Baked();
+	}
+
+	std::optional<ViewClearance> LastViewClearance()
+	{
+		return Current().view;
 	}
 
 	int CurrentHdrType()

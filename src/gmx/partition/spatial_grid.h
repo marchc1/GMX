@@ -49,6 +49,8 @@ namespace gmx::partition
 
 	bool Overlaps(const Bounds& a, const Bounds& b);
 	bool Contains(const Bounds& box, const math::Vector3d& point);
+	/// From a point to the nearest point of a box, 0 inside it
+	double DistanceTo(const Bounds& box, const math::Vector3d& point);
 	/// Whether the sweep touches box at any point of its path, edges included
 	bool Touches(const Sweep& sweep, const Bounds& box);
 
@@ -80,6 +82,8 @@ namespace gmx::partition
 
 		/// Whether a match is still the same, unhidden element
 		bool StillValid(const Match& match) const;
+		/// Where a live element is, padded
+		bool BoundsOf(Handle handle, Bounds& out) const;
 
 		void QueryBox(ListMask lists, const Bounds& box, std::vector<Match>& out) const;
 		void QueryPoint(ListMask lists, const math::Vector3d& point, std::vector<Match>& out) const;

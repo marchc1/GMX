@@ -98,6 +98,13 @@ namespace gmx::partition
 			point.z >= box.min.z && point.z <= box.max.z;
 	}
 
+	double DistanceTo(const Bounds& box, const math::Vector3d& point)
+	{
+		math::Vector3d nearest{std::clamp(point.x, box.min.x, box.max.x), std::clamp(point.y, box.min.y, box.max.y),
+			std::clamp(point.z, box.min.z, box.max.z)};
+		return math::Length(nearest - point);
+	}
+
 	bool Touches(const Sweep& sweep, const Bounds& box)
 	{
 		double enter = 0.0;
@@ -294,6 +301,15 @@ namespace gmx::partition
 			return false;
 		auto value = validity_[match.handle].load(std::memory_order_acquire);
 		return (value >> 32) == match.generation && (value & ValidAlive) && !(value & ValidHidden);
+	}
+
+	bool SpatialGrid::BoundsOf(Handle handle, Bounds& out) const
+	{
+		std::shared_lock lock(mutex_);
+		if (handle >= elements_.size() || !elements_[handle].alive)
+			return false;
+		out = elements_[handle].bounds;
+		return true;
 	}
 
 	void SpatialGrid::QueryBox(ListMask lists, const Bounds& box, std::vector<Match>& out) const

@@ -28,6 +28,21 @@ namespace gmx::client
 	/// HDRType_t: 0 none, 1 integer, 2 float. Main thread
 	int CurrentHdrType();
 
+	/// How far ViewClearance looks
+	inline constexpr double ViewClearanceReach = 131072.0;
+
+	/// The last view the map was drawn into, not a reflection or refraction
+	struct ViewClearance
+	{
+		/// In the frame
+		math::Vector3f eye;
+		/// To the nearest of the map's drawn world, by its boxes, ViewClearanceReach at most
+		double distance = 0.0;
+	};
+
+	/// Main thread
+	std::optional<ViewClearance> LastViewClearance();
+
 	/// The GMX map's seas as the view's water (client/sea_water.h), from this id up
 	inline constexpr int SeaWaterIds = 1 << 20;
 
