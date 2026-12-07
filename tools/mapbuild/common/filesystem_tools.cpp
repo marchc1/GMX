@@ -69,6 +69,63 @@ void FileSystem_SetupStandardDirectories( const char *pFilename, const char *pGa
 }
 
 
+#if defined( _WIN32 )
+// Every <name>_dir.vpk in a folder, as <name>.vpk, which is how a search path names a VPK
+static void AddVpksIn( IFileSystem *pFileSystem, const char *pFolder )
+{
+	char pattern[MAX_PATH];
+	Q_snprintf( pattern, sizeof( pattern ), "%s\\*_dir.vpk", pFolder );
+	WIN32_FIND_DATAA found;
+	HANDLE handle = FindFirstFileA( pattern, &found );
+	if ( handle == INVALID_HANDLE_VALUE )
+		return;
+	do
+	{
+		char name[MAX_PATH];
+		Q_strncpy( name, found.cFileName, sizeof( name ) );
+		int length = Q_strlen( name );
+		// "_dir.vpk" off, ".vpk" on
+		name[length - 8] = 0;
+		char path[MAX_PATH];
+		Q_snprintf( path, sizeof( path ), "%s\\%s.vpk", pFolder, name );
+		pFileSystem->AddSearchPath( path, "GAME", PATH_ADD_TO_TAIL );
+	} while ( FindNextFileA( handle, &found ) );
+	FindClose( handle );
+}
+
+// What Garry's Mod mounts itself, not through gameinfo.txt: its sourceengine folder's VPKs, then each game
+// cfg/mount.cfg names, with that game's VPKs
+static void FileSystem_AddGModContent( IFileSystem *pFileSystem, const char *pGameInfoPath )
+{
+	char game[MAX_PATH];
+	Q_strncpy( game, pGameInfoPath, sizeof( game ) );
+	Q_StripTrailingSlash( game );
+	char root[MAX_PATH];
+	Q_strncpy( root, game, sizeof( root ) );
+	Q_StripLastDir( root, sizeof( root ) );
+	Q_StripTrailingSlash( root );
+	char sourceEngine[MAX_PATH];
+	Q_snprintf( sourceEngine, sizeof( sourceEngine ), "%s\\sourceengine", root );
+	AddVpksIn( pFileSystem, sourceEngine );
+
+	char mountCfg[MAX_PATH];
+	Q_snprintf( mountCfg, sizeof( mountCfg ), "%s\\cfg\\mount.cfg", game );
+	KeyValues *mounts = new KeyValues( "mountcfg" );
+	if ( mounts->LoadFromFile( pFileSystem, mountCfg ) )
+	{
+		for ( KeyValues *mount = mounts->GetFirstValue(); mount; mount = mount->GetNextValue() )
+		{
+			const char *folder = mount->GetString();
+			if ( !*folder )
+				continue;
+			pFileSystem->AddSearchPath( folder, "GAME", PATH_ADD_TO_TAIL );
+			AddVpksIn( pFileSystem, folder );
+		}
+	}
+	mounts->deleteThis();
+}
+#endif
+
 bool FileSystem_Init_Normal( const char *pFilename, FSInitType_t initType, bool bOnlyUseDirectoryName )
 {
 	if ( initType == FS_INIT_FULL )
@@ -110,6 +167,9 @@ bool FileSystem_Init_Normal( const char *pFilename, FSInitType_t initType, bool 
 		g_pFullFileSystemModule = loadModuleInfo.m_pModule;
 
 		FileSystem_AddSearchPath_Platform( g_pFullFileSystem, loadModuleInfo.m_GameInfoPath );
+#if defined( _WIN32 )
+		FileSystem_AddGModContent( g_pFullFileSystem, loadModuleInfo.m_GameInfoPath );
+#endif
 
 		FileSystem_SetupStandardDirectories( pFilename, loadModuleInfo.m_GameInfoPath );
 	}
