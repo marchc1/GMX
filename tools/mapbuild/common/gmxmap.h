@@ -335,6 +335,8 @@ namespace gmxmap
 	inline constexpr std::uint32_t InstanceSolid = 1u << 0;
 	inline constexpr std::uint32_t InstanceCastsShadows = 1u << 1;
 	inline constexpr std::uint32_t InstanceNoLodMerge = 1u << 2;
+	/// prop_static's disablevertexlighting: vrad bakes it no light, and it's lit from the ambient light where it stands
+	inline constexpr std::uint32_t InstanceNoVertexLight = 1u << 3;
 
 	/// A sea: water from bottom to surface over a rectangle, where nothing solid is
 	struct Sea

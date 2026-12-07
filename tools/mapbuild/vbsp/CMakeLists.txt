@@ -24,10 +24,41 @@ target_link_libraries(vbsp PRIVATE mb_fgdlib mb_vtf mb_bitmap odbc32 odbccp32)
 target_compile_options(vbsp PRIVATE /fp:precise)
 target_compile_definitions(vbsp PRIVATE POLYLIB_NO_FLOAT_BRIDGE)
 
+# gmx_layer's generators for gmxc, from GMX's own sources and in its C++ (gmxc_layers.h)
+set(GMX_SRC ${MB}/../../src)
+add_library(gmxc_layers STATIC
+	gmxc_layers.cpp
+	${GMX_SRC}/gmx/partition/spatial_grid.cpp
+	${GMX_SRC}/gmx/world/boxes.cpp
+	${GMX_SRC}/gmx/world/brush_faces.cpp
+	${GMX_SRC}/gmx/world/features.cpp
+	${GMX_SRC}/gmx/world/flat_ground.cpp
+	${GMX_SRC}/gmx/world/footprints.cpp
+	${GMX_SRC}/gmx/world/generator_registry.cpp
+	${GMX_SRC}/gmx/world/grid_ground.cpp
+	${GMX_SRC}/gmx/world/heightmap_ground.cpp
+	${GMX_SRC}/gmx/world/keyvalue_text.cpp
+	${GMX_SRC}/gmx/world/noise_ground.cpp
+	${GMX_SRC}/gmx/world/paths.cpp
+	${GMX_SRC}/gmx/world/scatter.cpp
+	${GMX_SRC}/gmx/world/sea.cpp
+	${GMX_SRC}/gmx/world/triangle_mesh.cpp
+)
+set_target_properties(gmxc_layers PROPERTIES
+	CXX_STANDARD 23
+	CXX_STANDARD_REQUIRED ON
+	CXX_EXTENSIONS OFF
+	MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+	FOLDER mapbuild
+)
+target_include_directories(gmxc_layers PRIVATE ${GMX_SRC})
+target_compile_definitions(gmxc_layers PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(gmxc_layers PRIVATE /permissive- /utf-8 /Zc:__cplusplus)
+
 # vbsp's .vmf handling writing a GMX map (gmxc.cpp)
 add_executable(gmxc ${VBSP_SOURCES} gmxc.cpp ${MB}/common/gmxmaplib.cpp)
 mb_tool(gmxc)
 target_compile_definitions(gmxc PRIVATE MACRO_MATHLIB EXENAME=gmxc GMXC)
-target_link_libraries(gmxc PRIVATE mb_fgdlib mb_vtf mb_bitmap odbc32 odbccp32)
+target_link_libraries(gmxc PRIVATE mb_fgdlib mb_vtf mb_bitmap odbc32 odbccp32 gmxc_layers)
 target_compile_options(gmxc PRIVATE /fp:precise)
 target_compile_definitions(gmxc PRIVATE POLYLIB_NO_FLOAT_BRIDGE)

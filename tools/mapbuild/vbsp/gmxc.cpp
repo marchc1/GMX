@@ -1,8 +1,9 @@
 // gmxc: vbsp's .vmf handling, then the world as GMX lumps instead of a BSP tree (gmxmap.h).
 // The world's brushes become convex pieces and their faces meshes, displacements and overlays meshes of their own,
 // prop_static entities become instances and gmx_map's ground a heightfield. gmx_map's import brings a compiled map's
-// world in the same way. vbsp then writes a stub map with the entities, the brush entities and one small brush, and the
-// GMX lumps are added to it
+// world in the same way, and gmx_layer entities run GMX's generators over the ground (gmxc_layers.h): their triangles
+// become colliding meshes and their props instances. vbsp then writes a stub map with the entities, the brush entities
+// and one small brush, and the GMX lumps are added to it
 
 #include "vbsp.h"
 #include "disp_vbsp.h"
@@ -10,6 +11,7 @@
 #include "utilmatlib.h"
 #include "gmxmaplib.h"
 #include "gmxbsplib.h"
+#include "gmxc_layers.h"
 #include "gamebspfile.h"
 #include "zip_utils.h"
 #include "studio.h"
@@ -61,6 +63,8 @@ namespace
 	const std::uint32_t DisplacementMesh = 0x80000000u;
 	/// And this one for overlays' meshes, drawn over faces and casting no shadow
 	const std::uint32_t OverlayMesh = 0x40000000u;
+	/// And this one for gmx_layers' meshes, which collide
+	const std::uint32_t LayerMesh = 0x20000000u;
 	/// Faces' lightmaps are laid out in rows this wide in a mesh's chart
 	const int ChartWidth = 512;
 
@@ -169,6 +173,18 @@ namespace
 		FaceTexture texture;
 	};
 
+	/// A gmx_layer's own keys for how gmxc stores what it makes
+	struct LayerStorage
+	{
+		std::string name;
+		/// Its meshes' luxels
+		double luxelSize = 16.0;
+		/// Its props: prop_static's solid, disableshadows and disablevertexlighting
+		bool solid = true;
+		bool castsShadows = true;
+		bool vertexLit = true;
+	};
+
 	struct Builder
 	{
 		double tileSize = gmxmap::DefaultTileSize;
@@ -192,6 +208,11 @@ namespace
 		DVector importOrigin = DVector( 0, 0, 0 );
 		int displacements = 0;
 		int overlays = 0;
+		/// The gmx_layers, in the map's order, and how what each makes is stored
+		std::vector<gmxc::LayerSettings> layers;
+		std::vector<LayerStorage> layerStorage;
+		int layerTriangles = 0;
+		int layerProps = 0;
 		int removedOverlays = 0;
 		/// The world's drawn faces by side id, for overlays
 		std::map<int, FaceTarget> drawnSides;
@@ -863,7 +884,7 @@ namespace
 
 	/// A static prop as an instance of its model in its tile
 	void AddInstance( const std::string &path, const DVector &origin, const QAngle &angles, float scale, int skin, bool solid,
-		bool castsShadows, float fadeMin, float fadeMax )
+		bool castsShadows, bool vertexLit, float fadeMin, float fadeMax )
 	{
 		auto &builder = *g_Builder;
 		Quaternion rotation;
@@ -884,6 +905,8 @@ namespace
 			instance.flags |= gmxmap::InstanceSolid;
 		if ( castsShadows )
 			instance.flags |= gmxmap::InstanceCastsShadows;
+		if ( !vertexLit )
+			instance.flags |= gmxmap::InstanceNoVertexLight;
 		instance.fadeMin = std::max( 0.0f, fadeMin );
 		instance.fadeMax = std::max( 0.0f, fadeMax );
 
@@ -908,8 +931,8 @@ namespace
 		QAngle angles;
 		GetAnglesForKey( entity, "angles", angles );
 		AddInstance( NormalizedPath( modelName ), origin, angles, FloatForKeyWithDefault( entity, "modelscale", 1.0f ), IntForKey( entity, "skin" ),
-			IntForKeyWithDefault( entity, "solid", 6 ) != 0, !IntForKey( entity, "disableshadows" ), FloatForKey( entity, "fademindist" ),
-			FloatForKey( entity, "fademaxdist" ) );
+			IntForKeyWithDefault( entity, "solid", 6 ) != 0, !IntForKey( entity, "disableshadows" ), !IntForKey( entity, "disablevertexlighting" ),
+			FloatForKey( entity, "fademindist" ), FloatForKey( entity, "fademaxdist" ) );
 	}
 
 	/// The stub's faces as having no lightmaps: no styles and no samples. vbsp leaves each face four style 0 lightmaps at
@@ -1199,6 +1222,47 @@ namespace
 		}
 	}
 
+	/// A ground sample's height in its heightmap's steps, as the heightfield stores it: at multiples of the spacing
+	double GroundSteps( double x, double y )
+	{
+		const auto &ground = g_Builder->ground;
+		if ( ground.heights.empty() )
+			return 0.0;
+		double steps = Bilinear( x, y, ground.originX, ground.originY, ground.sourceSpacing, ground.columns, ground.rows,
+			[&]( std::uint32_t i, std::uint32_t j ) { return (double)ground.heights[(size_t)j * ground.columns + i]; } );
+		return (double)lround( std::min( std::max( steps, -32768.0 ), 32767.0 ) );
+	}
+
+	/// The blend map's four weights at a point, 0 to 255
+	void GroundShares( double x, double y, double shares[4] )
+	{
+		const auto &ground = g_Builder->ground;
+		for ( int k = 0; k < 4; ++k )
+		{
+			shares[k] = Bilinear( x, y, ground.blendOriginX, ground.blendOriginY, ground.blendSpacing, ground.blendColumns, ground.blendRows,
+				[&]( std::uint32_t a, std::uint32_t b ) { return (double)ground.weights[( (size_t)b * ground.blendColumns + a ) * 4 + k]; } );
+		}
+	}
+
+	/// The columns the ground has
+	void GroundTiles( int &firstX, int &lastX, int &firstY, int &lastY )
+	{
+		const auto &builder = *g_Builder;
+		const auto &ground = builder.ground;
+		double minX = -ground.extent, minY = -ground.extent, maxX = ground.extent, maxY = ground.extent;
+		if ( !ground.heights.empty() )
+		{
+			minX = ground.originX;
+			minY = ground.originY;
+			maxX = ground.originX + ( ground.columns - 1 ) * ground.sourceSpacing;
+			maxY = ground.originY + ( ground.rows - 1 ) * ground.sourceSpacing;
+		}
+		firstX = TileIndex( minX, builder.tileSize );
+		lastX = TileIndex( maxX - 1e-6, builder.tileSize );
+		firstY = TileIndex( minY, builder.tileSize );
+		lastY = TileIndex( maxY - 1e-6, builder.tileSize );
+	}
+
 	void WriteGround( gmxmap::World &world, std::vector<gmxmap::Column> &columns, gmxmap::Bytes &data )
 	{
 		auto &builder = *g_Builder;
@@ -1211,32 +1275,14 @@ namespace
 		if ( !ground.on )
 			return;
 
-		double minX, minY, maxX, maxY;
-		bool fromFile = !ground.heights.empty();
-		if ( fromFile )
-		{
+		if ( !ground.heights.empty() )
 			world.heightScale = ground.scale;
-			minX = ground.originX;
-			minY = ground.originY;
-			maxX = ground.originX + ( ground.columns - 1 ) * ground.sourceSpacing;
-			maxY = ground.originY + ( ground.rows - 1 ) * ground.sourceSpacing;
-		}
 		else
-		{
 			world.heightOffset = ground.height;
-			minX = minY = -ground.extent;
-			maxX = maxY = ground.extent;
-		}
 		auto material = MaterialOf( ground.material ).index;
 		std::uint32_t n = world.samplesPerColumn;
-		auto heightAt = [&]( double x, double y ) {
-			if ( !fromFile )
-				return 0.0;
-			return Bilinear( x, y, ground.originX, ground.originY, ground.sourceSpacing, ground.columns, ground.rows,
-				[&]( std::uint32_t i, std::uint32_t j ) { return (double)ground.heights[(size_t)j * ground.columns + i]; } );
-		};
-		int firstX = TileIndex( minX, builder.tileSize ), lastX = TileIndex( maxX - 1e-6, builder.tileSize );
-		int firstY = TileIndex( minY, builder.tileSize ), lastY = TileIndex( maxY - 1e-6, builder.tileSize );
+		int firstX, lastX, firstY, lastY;
+		GroundTiles( firstX, lastX, firstY, lastY );
 		for ( int cy = firstY; cy <= lastY; ++cy )
 		{
 			for ( int cx = firstX; cx <= lastX; ++cx )
@@ -1252,8 +1298,7 @@ namespace
 					{
 						double x = cx * builder.tileSize + i * ground.spacing;
 						double y = cy * builder.tileSize + j * ground.spacing;
-						double steps = std::min( std::max( heightAt( x, y ), -32768.0 ), 32767.0 );
-						auto height = (std::int16_t)lround( steps );
+						auto height = (std::int16_t)GroundSteps( x, y );
 						size_t at = (size_t)j * n + i;
 						samples.heights[at] = height;
 						low = std::min( low, height );
@@ -1261,13 +1306,7 @@ namespace
 						if ( !ground.weights.empty() )
 						{
 							double shares[4];
-							for ( int k = 0; k < 4; ++k )
-							{
-								shares[k] = Bilinear( x, y, ground.blendOriginX, ground.blendOriginY, ground.blendSpacing, ground.blendColumns,
-									ground.blendRows, [&]( std::uint32_t a, std::uint32_t b ) {
-										return (double)ground.weights[( (size_t)b * ground.blendColumns + a ) * 4 + k];
-									} );
-							}
+							GroundShares( x, y, shares );
 							BlendLayers( shares, &samples.blend[at * 3] );
 						}
 					}
@@ -1689,7 +1728,7 @@ namespace
 			std::string path( name.data(), strnlen( name.data(), name.size() ) );
 			AddInstance( NormalizedPath( path.c_str() ), DVector( prop.origin[0], prop.origin[1], prop.origin[2] ) + offset,
 				QAngle( prop.angles[0], prop.angles[1], prop.angles[2] ), prop.uniformScale, prop.skin, prop.solid != 0,
-				!( prop.flags & STATIC_PROP_NO_SHADOW ), prop.fadeMinDist, prop.fadeMaxDist );
+				!( prop.flags & STATIC_PROP_NO_SHADOW ), !( prop.flags & STATIC_PROP_NO_PER_VERTEX_LIGHTING ), prop.fadeMinDist, prop.fadeMaxDist );
 			++propCount;
 		}
 
@@ -1758,6 +1797,232 @@ namespace
 			Warning( "gmxc: %s's 3D skybox left out: %d brushes, displacements, overlays, props and entities\n", path.c_str(), skyContent );
 		if ( brushEntities )
 			Warning( "gmxc: %d of %s's brush entities left out\n", brushEntities, path.c_str() );
+	}
+
+	/// Luxel axes as vbsp's texture axes go: the world axes nearest a face's plane, the floor's first
+	void LuxelAxes( const DVector &normal, DVector &u, DVector &v )
+	{
+		double x = fabs( normal.x ), y = fabs( normal.y ), z = fabs( normal.z );
+		if ( z >= x && z >= y )
+		{
+			u = DVector( 1, 0, 0 );
+			v = DVector( 0, -1, 0 );
+		}
+		else if ( x >= y )
+		{
+			u = DVector( 0, 1, 0 );
+			v = DVector( 0, 0, -1 );
+		}
+		else
+		{
+			u = DVector( 1, 0, 0 );
+			v = DVector( 0, 0, -1 );
+		}
+	}
+
+	/// A gmx_layer's triangles as faces in their tiles' colliding meshes: the triangles that touch, share a material and lie
+	/// in one plane are a face, with a lightmap of its own in the mesh's chart
+	void AddLayerMesh( const gmxc::LayerOutput &out, const LayerStorage &storage )
+	{
+		size_t count = out.triangles.size();
+		auto at = [&]( std::uint32_t vertex ) {
+			const double *p = out.vertices[vertex].position;
+			return DVector( p[0], p[1], p[2] );
+		};
+		std::vector<DVector> normals( count );
+		std::vector<double> dists( count );
+		std::vector<bool> kept( count );
+		std::vector<std::uint32_t> parent( count );
+		std::vector<std::vector<std::uint32_t>> touching( out.vertices.size() );
+		for ( size_t t = 0; t < count; ++t )
+		{
+			const auto &triangle = out.triangles[t];
+			parent[t] = (std::uint32_t)t;
+			if ( triangle.material >= out.materials.size() )
+				continue;
+			DVector a = at( triangle.vertices[0] ), b = at( triangle.vertices[1] ), c = at( triangle.vertices[2] );
+			// clockwise seen from the front
+			DVector normal = CrossProduct( c - a, b - a );
+			double length = VectorLength( normal );
+			if ( length < 1e-6 )
+				continue;
+			normals[t] = normal * ( 1.0 / length );
+			dists[t] = DotProduct( normals[t], a );
+			kept[t] = true;
+			for ( auto vertex : triangle.vertices )
+				touching[vertex].push_back( (std::uint32_t)t );
+		}
+		auto root = [&]( std::uint32_t t ) {
+			while ( parent[t] != t )
+				t = parent[t] = parent[parent[t]];
+			return t;
+		};
+		for ( const auto &around : touching )
+		{
+			for ( size_t i = 0; i < around.size(); ++i )
+			{
+				for ( size_t j = i + 1; j < around.size(); ++j )
+				{
+					auto p = around[i], q = around[j];
+					if ( out.triangles[p].material == out.triangles[q].material && DotProduct( normals[p], normals[q] ) > 0.9999 &&
+						fabs( dists[p] - dists[q] ) < 0.05 )
+						parent[root( p )] = root( q );
+				}
+			}
+		}
+		std::map<std::uint32_t, std::vector<std::uint32_t>> faces;
+		for ( size_t t = 0; t < count; ++t )
+		{
+			if ( kept[t] )
+				faces[root( (std::uint32_t)t )].push_back( (std::uint32_t)t );
+		}
+
+		for ( const auto &entry : faces )
+		{
+			const auto &triangles = entry.second;
+			std::map<std::uint32_t, std::uint32_t> local;
+			std::vector<std::uint32_t> order;
+			std::vector<DVector> points;
+			DVector mins( 1e300, 1e300, 1e300 ), maxs( -1e300, -1e300, -1e300 );
+			double lowU = 1e300, lowV = 1e300;
+			for ( auto t : triangles )
+			{
+				for ( auto vertex : out.triangles[t].vertices )
+				{
+					if ( local.count( vertex ) )
+						continue;
+					local[vertex] = (std::uint32_t)points.size();
+					order.push_back( vertex );
+					points.push_back( at( vertex ) );
+					AddPointToBounds( points.back(), mins, maxs );
+					lowU = std::min( lowU, out.vertices[vertex].texel[0] );
+					lowV = std::min( lowV, out.vertices[vertex].texel[1] );
+				}
+			}
+			auto &tile = TileAt( ( mins + maxs ) * 0.5 );
+			const auto &name = out.materials[out.triangles[triangles[0]].material];
+			const auto &material = MaterialOf( name );
+			auto &mesh = tile.meshes[material.index | LayerMesh];
+			const DVector &front = normals[triangles[0]];
+			FaceTexture texture;
+			texture.name = name;
+			LuxelAxes( front, texture.luxelU, texture.luxelV );
+			texture.luxelSize = storage.luxelSize;
+			auto luxels = PlaceLuxels( mesh, texture, points.data(), (int)points.size() );
+			double originU = TextureOrigin( lowU, material.width );
+			double originV = TextureOrigin( lowV, material.height );
+			auto normal = gmxmap::PackNormal( (float)front.x, (float)front.y, (float)front.z );
+			auto base = (std::uint32_t)mesh.vertices.size();
+			for ( size_t i = 0; i < points.size(); ++i )
+			{
+				const DVector &p = points[i];
+				gmxmap::Vertex vertex{};
+				for ( int axis = 0; axis < 3; ++axis )
+					vertex.position[axis] = (float)( p[axis] - tile.corner[axis] );
+				vertex.normal = normal;
+				vertex.uv[0] = (float)( out.vertices[order[i]].texel[0] - originU );
+				vertex.uv[1] = (float)( out.vertices[order[i]].texel[1] - originV );
+				luxels.Set( vertex, p );
+				vertex.colour = 0xFFFFFFFFu;
+				mesh.vertices.push_back( vertex );
+				tile.Add( p );
+			}
+			for ( auto t : triangles )
+			{
+				for ( auto vertex : out.triangles[t].vertices )
+					mesh.indices.push_back( base + local[vertex] );
+			}
+			tile.solid = true;
+			g_Builder->layerTriangles += (int)triangles.size();
+		}
+	}
+
+	void AddLayerProps( const gmxc::LayerOutput &out, const LayerStorage &storage )
+	{
+		for ( const auto &prop : out.props )
+		{
+			float fadeMin = prop.fadeMin < 0.0f ? prop.fadeMax : prop.fadeMin;
+			AddInstance( NormalizedPath( prop.model.c_str() ), DVector( prop.origin[0], prop.origin[1], prop.origin[2] ),
+				QAngle( prop.angles[0], prop.angles[1], prop.angles[2] ), prop.scale, prop.skin, storage.solid, storage.castsShadows,
+				storage.vertexLit, fadeMin, prop.fadeMax );
+			++g_Builder->layerProps;
+		}
+	}
+
+	/// A gmx_layer's keys, taken out of the stub
+	void CollectLayer( entity_t *entity )
+	{
+		auto &builder = *g_Builder;
+		gmxc::LayerSettings settings;
+		for ( epair_t *pair = entity->epairs; pair; pair = pair->next )
+		{
+			if ( stricmp( pair->key, "classname" ) && stricmp( pair->key, "origin" ) )
+				settings.keys.emplace_back( pair->key, pair->value );
+		}
+		LayerStorage storage;
+		storage.name = ValueForKey( entity, "name" );
+		const char *luxelSize = ValueForKey( entity, "luxelsize" );
+		if ( *luxelSize )
+			storage.luxelSize = std::max( atof( luxelSize ), 1.0 );
+		storage.solid = IntForKeyWithDefault( entity, "solid", 6 ) != 0;
+		storage.castsShadows = !IntForKey( entity, "disableshadows" );
+		storage.vertexLit = !IntForKey( entity, "disablevertexlighting" );
+		builder.layers.push_back( settings );
+		builder.layerStorage.push_back( storage );
+		entity->epairs = NULL;
+	}
+
+	/// The gmx_layers over the ground, their meshes and props into the tiles
+	void RunLayers()
+	{
+		auto &builder = *g_Builder;
+		if ( builder.layers.empty() )
+			return;
+		const auto &ground = builder.ground;
+		gmxc::GroundSource source;
+		source.on = ground.on;
+		if ( ground.on )
+		{
+			int firstX, lastX, firstY, lastY;
+			GroundTiles( firstX, lastX, firstY, lastY );
+			source.material = ground.material;
+			source.spacing = ground.spacing;
+			source.minX = firstX * builder.tileSize;
+			source.minY = firstY * builder.tileSize;
+			source.maxX = ( lastX + 1 ) * builder.tileSize;
+			source.maxY = ( lastY + 1 ) * builder.tileSize;
+			double scale = ground.heights.empty() ? 1.0 : ground.scale;
+			double offset = ground.heights.empty() ? ground.height : 0.0;
+			source.low = source.high = offset;
+			if ( !ground.heights.empty() )
+			{
+				auto range = std::minmax_element( ground.heights.begin(), ground.heights.end() );
+				source.low = *range.first * scale;
+				source.high = *range.second * scale;
+			}
+			source.heightAt = [scale, offset]( double x, double y ) { return GroundSteps( x, y ) * scale + offset; };
+			if ( !ground.weights.empty() )
+			{
+				source.blendAt = []( double x, double y, std::uint8_t shares[4] ) {
+					double weights[4];
+					GroundShares( x, y, weights );
+					for ( int k = 0; k < 4; ++k )
+						shares[k] = (std::uint8_t)std::clamp( (int)lround( weights[k] ), 0, 255 );
+				};
+			}
+		}
+		double start = Plat_FloatTime();
+		auto error = gmxc::RunLayers( builder.layers, source, builder.tileSize, 0,
+			[]( const std::string &name, std::vector<std::uint8_t> &out ) { return ReadWholeFile( NearSource( name.c_str() ), out ); },
+			[&]( const gmxc::LayerOutput &out ) {
+				const auto &storage = builder.layerStorage[out.layer];
+				AddLayerMesh( out, storage );
+				AddLayerProps( out, storage );
+			} );
+		if ( !error.empty() )
+			Error( "gmxc: %s\n", error.c_str() );
+		Msg( "gmxc: %d layers made %d triangles and %d props in %.1f s\n", (int)builder.layers.size(), builder.layerTriangles,
+			builder.layerProps, Plat_FloatTime() - start );
 	}
 }
 
@@ -1843,7 +2108,10 @@ void GmxcCollect()
 		// named overlays' handles, to overlays the stub doesn't have
 		else if ( !strcmp( className, "info_overlay_accessor" ) )
 			entity->epairs = NULL;
+		else if ( !strcmp( className, "gmx_layer" ) )
+			CollectLayer( entity );
 	}
+	RunLayers();
 	MakeStubBrush( world );
 	g_MainMap->entities[0] = *world;
 	for ( auto *lighting : { &dlightdataLDR, &dlightdataHDR } )
@@ -1911,12 +2179,12 @@ void GmxcWrite()
 			while ( triangle * 3 < mesh.indices.size() )
 			{
 				gmxmap::Mesh record{};
-				record.material = meshEntry.first & ~( DisplacementMesh | OverlayMesh );
+				record.material = meshEntry.first & ~( DisplacementMesh | OverlayMesh | LayerMesh );
 				record.vertexFirst = (std::uint32_t)vertices.size();
 				record.indexFirst = (std::uint32_t)indices.size();
 				const auto &info = builder.materials[record.material];
 				record.flags = gmxmap::MeshLightmapped;
-				if ( meshEntry.first & DisplacementMesh )
+				if ( meshEntry.first & ( DisplacementMesh | LayerMesh ) )
 					record.flags |= gmxmap::MeshCollides;
 				if ( meshEntry.first & OverlayMesh )
 					record.flags |= gmxmap::MeshNoShadow;

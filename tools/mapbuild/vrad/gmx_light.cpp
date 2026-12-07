@@ -1123,9 +1123,9 @@ namespace
 	void ThreadInstance( int iThread, int i )
 	{
 		InstanceModel *model = g_pWorld->instanceModel[i];
-		if ( !model )
-			return;
 		const auto &instance = g_pWorld->instances[i];
+		if ( !model || ( instance.flags & gmxmap::InstanceNoVertexLight ) )
+			return;
 		DVector origin( instance.origin[0], instance.origin[1], instance.origin[2] );
 		DVector frame = FrameOrigin( origin );
 		matrix3x4_t m = InstanceMatrix( instance, frame );
