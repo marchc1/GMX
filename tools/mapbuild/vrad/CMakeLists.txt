@@ -36,16 +36,23 @@ if(GMX_VULKAN_SDK)
 	find_program(GMX_DXC dxc PATHS ${GMX_VULKAN_SDK}/Bin NO_DEFAULT_PATH)
 endif()
 if(GMX_VULKAN_INCLUDE AND GMX_DXC)
-	set(spirv ${CMAKE_CURRENT_BINARY_DIR}/gpu/gather.spv)
-	set(spirv_header ${CMAKE_CURRENT_BINARY_DIR}/gpu/gather_spv.h)
-	add_custom_command(
-		OUTPUT ${spirv_header}
-		COMMAND ${GMX_DXC} -spirv -T cs_6_0 -E main -O3 -Fo ${spirv} ${CMAKE_CURRENT_SOURCE_DIR}/gpu/gather.hlsl
-		COMMAND ${CMAKE_COMMAND} -DINPUT=${spirv} -DOUTPUT=${spirv_header} -DNAME=GatherSpv -P ${CMAKE_CURRENT_SOURCE_DIR}/gpu/embed_spirv.cmake
-		DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gpu/gather.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/gpu/embed_spirv.cmake
-		VERBATIM
-	)
-	add_library(vrad_gpu STATIC gpu/gmx_gpu.cpp ${spirv_header})
+	set(spirv_headers)
+	foreach(shader gather direct)
+		string(SUBSTRING ${shader} 0 1 first)
+		string(SUBSTRING ${shader} 1 -1 rest)
+		string(TOUPPER ${first} first)
+		set(spirv ${CMAKE_CURRENT_BINARY_DIR}/gpu/${shader}.spv)
+		set(spirv_header ${CMAKE_CURRENT_BINARY_DIR}/gpu/${shader}_spv.h)
+		add_custom_command(
+			OUTPUT ${spirv_header}
+			COMMAND ${GMX_DXC} -spirv -T cs_6_0 -E main -O3 -Fo ${spirv} ${CMAKE_CURRENT_SOURCE_DIR}/gpu/${shader}.hlsl
+			COMMAND ${CMAKE_COMMAND} -DINPUT=${spirv} -DOUTPUT=${spirv_header} -DNAME=${first}${rest}Spv -P ${CMAKE_CURRENT_SOURCE_DIR}/gpu/embed_spirv.cmake
+			DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gpu/${shader}.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/gpu/trace.hlsli ${CMAKE_CURRENT_SOURCE_DIR}/gpu/embed_spirv.cmake
+			VERBATIM
+		)
+		list(APPEND spirv_headers ${spirv_header})
+	endforeach()
+	add_library(vrad_gpu STATIC gpu/gmx_gpu.cpp ${spirv_headers})
 	mb_configure(vrad_gpu)
 	target_include_directories(vrad_gpu PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gpu ${GMX_VULKAN_INCLUDE})
 	target_link_libraries(vrad_dll PRIVATE vrad_gpu)

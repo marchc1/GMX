@@ -6,6 +6,7 @@
 #include "mathlib/anorms.h"
 #include "mathlib/bumpvects.h"
 #include "mathlib/halton.h"
+#include "coordsize.h"
 #include "studio.h"
 #include "optimize.h"
 #include "tier1/utlbuffer.h"
@@ -603,15 +604,12 @@ namespace
 	}
 
 #ifdef GMX_VRAD_GPU
-	// ---- bounced light on the GPU
+	// ---- light on the GPU
 
-	struct GpuBounce
+	struct Gpu
 	{
 		std::unique_ptr<gmxgpu::Tracer> tracer;
-		// positions go to the GPU from here, the middle of the traced triangles
-		DVector origin;
-		std::vector<gmxgpu::Sample> samples;
-		// by sample, its surface and luxel
+		// by bounce sample, its surface and luxel
 		std::vector<std::pair<std::uint32_t, int>> luxels;
 		// by surface, its first luxel in the light buffer
 		std::vector<std::uint32_t> lightOffset;
@@ -619,43 +617,30 @@ namespace
 		std::vector<float> hemisphere;
 	};
 
-	std::unique_ptr<GpuBounce> MakeGpuBounce()
+	std::unique_ptr<Gpu> MakeGpu()
 	{
 		auto &world = *g_pWorld;
 		std::string why;
-		auto gpu = std::make_unique<GpuBounce>();
+		auto gpu = std::make_unique<Gpu>();
 		gpu->tracer = gmxgpu::Tracer::Create( why );
 		if ( !gpu->tracer )
 		{
-			Msg( "GMX: no GPU (%s), bouncing light on the CPU\n", why.c_str() );
+			Msg( "GMX: no GPU (%s), lighting on the CPU\n", why.c_str() );
 			return nullptr;
 		}
-		Msg( "GMX: bouncing light on %s\n", gpu->tracer->DeviceName().c_str() );
+		Msg( "GMX: lighting on %s\n", gpu->tracer->DeviceName().c_str() );
 
-		DVector lo( 1e300, 1e300, 1e300 ), hi( -1e300, -1e300, -1e300 );
-		for ( const auto &t : world.traced )
-		{
-			for ( const auto &p : t )
-			{
-				for ( int k = 0; k < 3; k++ )
-				{
-					lo[k] = (std::min)( lo[k], p[k] );
-					hi[k] = (std::max)( hi[k], p[k] );
-				}
-			}
-		}
-		gpu->origin = world.traced.empty() ? DVector( 0, 0, 0 ) : ( lo + hi ) * 0.5;
-		auto local = [&]( const DVector &p, float out[3] ) {
+		auto put = []( const DVector &p, double out[3] ) {
 			for ( int k = 0; k < 3; k++ )
-				out[k] = (float)( p[k] - gpu->origin[k] );
+				out[k] = p[k];
 		};
 
 		std::vector<gmxgpu::Triangle> triangles( world.traced.size() );
 		for ( std::size_t t = 0; t < world.traced.size(); t++ )
 		{
-			local( world.traced[t][0], triangles[t].a );
-			local( world.traced[t][1], triangles[t].b );
-			local( world.traced[t][2], triangles[t].c );
+			put( world.traced[t][0], triangles[t].a );
+			put( world.traced[t][1], triangles[t].b );
+			put( world.traced[t][2], triangles[t].c );
 			triangles[t].id = world.tracedId[t];
 		}
 		std::vector<gmxgpu::LookupTriangle> lookupTriangles( world.triangles.size() );
@@ -666,6 +651,7 @@ namespace
 				lookupTriangles[t].vertex[n] = world.triangles[t].vertex[n];
 		}
 		std::vector<gmxgpu::LookupSurface> surfaces( world.surfaces.size() );
+		std::vector<gmxgpu::Sample> samples;
 		for ( std::size_t s = 0; s < world.surfaces.size(); s++ )
 		{
 			const auto &surface = world.surfaces[s];
@@ -673,12 +659,11 @@ namespace
 			out.lightOffset = (std::uint32_t)gpu->lightLuxels;
 			out.width = surface.width;
 			out.height = surface.height;
-			out.column = surface.column ? 1 : 0;
-			local( surface.corner, out.corner );
+			out.column = surface.column;
+			put( surface.corner, out.corner );
 			out.luxelSize = (float)world.groundLuxelSize;
 			for ( int k = 0; k < 3; k++ )
 				out.reflectivity[k] = surface.reflectivity[k];
-			out.reserved = 0.0f;
 			gpu->lightOffset.push_back( out.lightOffset );
 			gpu->lightLuxels += surface.Luxels();
 			for ( int luxel = 0; luxel < surface.Luxels(); luxel++ )
@@ -686,16 +671,16 @@ namespace
 				if ( !surface.covered[luxel] )
 					continue;
 				gmxgpu::Sample sample;
-				local( surface.positions[luxel], sample.position );
+				put( surface.positions[luxel], sample.position );
 				for ( int k = 0; k < 3; k++ )
 					sample.normal[k] = surface.normals[luxel][k];
-				gpu->samples.push_back( sample );
+				samples.push_back( sample );
 				gpu->luxels.push_back( { (std::uint32_t)s, luxel } );
 			}
 		}
 		if ( gpu->lightLuxels > 0xFFFFFFFFull / 3 )
 		{
-			Msg( "GMX: too many luxels for the GPU, bouncing light on the CPU\n" );
+			Msg( "GMX: too many luxels for the GPU, lighting on the CPU\n" );
 			return nullptr;
 		}
 		std::vector<gmxgpu::LookupVertex> vertices( world.vertices.size() );
@@ -712,17 +697,19 @@ namespace
 		try
 		{
 			gpu->tracer->SetScene( triangles, lookupTriangles, surfaces, vertices );
+			if ( world.bounces > 0 )
+				gpu->tracer->SetSamples( samples );
 		}
 		catch ( const std::exception &e )
 		{
-			Msg( "GMX: the GPU can't hold the scene (%s), bouncing light on the CPU\n", e.what() );
+			Msg( "GMX: the GPU can't hold the scene (%s), lighting on the CPU\n", e.what() );
 			return nullptr;
 		}
 		return gpu;
 	}
 
 	// A bounce on the GPU into each surface's gathered light. False when the GPU failed
-	bool GpuGather( GpuBounce &gpu )
+	bool GpuGather( Gpu &gpu )
 	{
 		auto &world = *g_pWorld;
 		std::vector<float> light( gpu.lightLuxels * 3 );
@@ -743,11 +730,11 @@ namespace
 		try
 		{
 			gpu.tracer->SetLight( light );
-			gathered = gpu.tracer->Gather( gpu.samples, gpu.hemisphere, (float)SampleNudge, MAX_TRACE_LENGTH );
+			gathered = gpu.tracer->Gather( gpu.hemisphere, (float)SampleNudge, MAX_TRACE_LENGTH );
 		}
 		catch ( const std::exception &e )
 		{
-			Msg( "GMX: the GPU failed (%s), bouncing light on the CPU\n", e.what() );
+			Msg( "GMX: the GPU failed (%s), lighting on the CPU\n", e.what() );
 			return false;
 		}
 		for ( auto &surface : world.surfaces )
@@ -756,6 +743,177 @@ namespace
 		{
 			auto [s, luxel] = gpu.luxels[i];
 			world.surfaces[s].gathered[luxel].Init( gathered[i * 3], gathered[i * 3 + 1], gathered[i * 3 + 2] );
+		}
+		return true;
+	}
+
+	// What the GPU's direct light leaves out: 3D skyboxes, texture shadows and quake lights
+	bool GpuLightsAll()
+	{
+		if ( ( num_sky_cameras > 0 && !g_bNoSkyRecurse ) || g_bTextureShadows )
+			return false;
+		for ( directlight_t *dl = activelights; dl != NULL; dl = dl->next )
+		{
+			if ( dl->light.type == emit_quakelight )
+				return false;
+		}
+		return true;
+	}
+
+	// The active lights by style, as the GPU has them
+	void GpuLights( std::map<int, std::vector<gmxgpu::Light>> &lights, std::map<int, std::vector<float>> &directions )
+	{
+		for ( directlight_t *dl = activelights; dl != NULL; dl = dl->next )
+		{
+			gmxgpu::Light light{};
+			auto &rays = directions[dl->light.style];
+			light.directionFirst = (std::uint32_t)( rays.size() / 4 );
+			auto addRay = [&]( Vector way, float reach ) {
+				rays.insert( rays.end(), { way.x, way.y, way.z, reach } );
+				light.directionCount++;
+			};
+			switch ( dl->light.type )
+			{
+			case emit_skylight:
+			{
+				light.type = gmxgpu::LightType::Sun;
+				// GatherSampleSkyLightSSE's rays
+				float extent = dl->m_bHasSunAngularExtent ? dl->m_flSunAngularExtent : g_SunAngularExtent;
+				int count = 1;
+				if ( extent > 0.0f )
+				{
+					count = g_nSunSamplesAreaLight;
+					if ( do_fast )
+						count /= 4;
+				}
+				DirectionalSampler_t sampler;
+				for ( int d = 0; d < count; d++ )
+				{
+					Vector delta = dl->light.normal * -MAX_TRACE_LENGTH;
+					if ( d )
+						delta += sampler.NextValue() * ( MAX_TRACE_LENGTH * extent );
+					float reach = VectorNormalize( delta );
+					addRay( delta, reach );
+				}
+				break;
+			}
+			case emit_skyambient:
+			{
+				light.type = gmxgpu::LightType::SkyAmbient;
+				// GatherSampleAmbientSkySSE's rays
+				int count = NUMVERTEXNORMALS;
+				if ( do_fast )
+					count /= 4;
+				else
+					count *= g_flSkySampleScale;
+				DirectionalSampler_t sampler;
+				for ( int d = 0; d < count; d++ )
+					addRay( -sampler.NextValue(), MAX_TRACE_LENGTH );
+				break;
+			}
+			case emit_point:
+				light.type = gmxgpu::LightType::Point;
+				break;
+			case emit_spotlight:
+				light.type = gmxgpu::LightType::Spot;
+				break;
+			default:
+				light.type = gmxgpu::LightType::Surface;
+				break;
+			}
+			for ( int k = 0; k < 3; k++ )
+			{
+				light.origin[k] = dl->m_vWorldOrigin[k];
+				light.normal[k] = dl->light.normal[k];
+				light.intensity[k] = dl->light.intensity[k];
+			}
+			light.capDistance = dl->m_flCapDist;
+			light.exponent = dl->light.exponent;
+			light.constantAttenuation = dl->light.constant_attn;
+			light.linearAttenuation = dl->light.linear_attn;
+			light.quadraticAttenuation = dl->light.quadratic_attn;
+			light.stopdot = dl->light.stopdot;
+			light.stopdot2 = dl->light.stopdot2;
+			light.startFade = dl->m_flStartFadeDistance;
+			light.endFade = dl->m_flEndFadeDistance;
+			lights[dl->light.style].push_back( light );
+		}
+	}
+
+	// Direct light on the GPU into each surface's direct light, a million or so luxels at a time. False when the GPU fails
+	bool GpuDirect( Gpu &gpu )
+	{
+		const std::size_t Batch = 1 << 20;
+		auto &world = *g_pWorld;
+		std::map<int, std::vector<gmxgpu::Light>> lights;
+		std::map<int, std::vector<float>> directions;
+		GpuLights( lights, directions );
+		for ( auto &surface : world.surfaces )
+		{
+			surface.direct.clear();
+			for ( const auto &style : lights )
+				surface.direct[style.first].assign( (std::size_t)surface.Luxels() * surface.Maps(), Vector( 0, 0, 0 ) );
+		}
+
+		std::vector<gmxgpu::DirectSample> samples;
+		std::vector<std::pair<std::uint32_t, int>> luxels;
+		auto flush = [&]() {
+			for ( const auto &style : lights )
+			{
+				gpu.tracer->SetLights( style.second, directions[style.first] );
+				auto lit = gpu.tracer->Direct( samples, g_bSoftenCosine, EQUAL_EPSILON, DIST_EPSILON );
+				for ( std::size_t i = 0; i < luxels.size(); i++ )
+				{
+					auto [s, luxel] = luxels[i];
+					auto &surface = world.surfaces[s];
+					auto &light = surface.direct[style.first];
+					for ( int k = 0; k < surface.Maps(); k++ )
+					{
+						const float *c = &lit[i * 12 + k * 3];
+						light[(std::size_t)k * surface.Luxels() + luxel] += Vector( c[0], c[1], c[2] );
+					}
+				}
+			}
+			samples.clear();
+			luxels.clear();
+		};
+		try
+		{
+			for ( std::size_t s = 0; s < world.surfaces.size(); s++ )
+			{
+				const auto &surface = world.surfaces[s];
+				for ( int luxel = 0; luxel < surface.Luxels(); luxel++ )
+				{
+					if ( !surface.covered[luxel] )
+						continue;
+					gmxgpu::DirectSample sample{};
+					DVector at = surface.positions[luxel] + ToDVector( surface.normals[luxel] ) * SampleNudge;
+					for ( int k = 0; k < 3; k++ )
+					{
+						sample.position[k] = at[k];
+						sample.normals[0][k] = surface.normals[luxel][k];
+					}
+					sample.maps = surface.Maps();
+					for ( int b = 0; b < NUM_BUMP_VECTS && surface.bumped; b++ )
+					{
+						for ( int k = 0; k < 3; k++ )
+							sample.normals[b + 1][k] = surface.bumpNormals[(std::size_t)luxel * NUM_BUMP_VECTS + b][k];
+					}
+					samples.push_back( sample );
+					luxels.push_back( { (std::uint32_t)s, luxel } );
+					if ( samples.size() == Batch )
+						flush();
+				}
+			}
+			if ( !samples.empty() )
+				flush();
+		}
+		catch ( const std::exception &e )
+		{
+			Msg( "GMX: the GPU failed (%s), lighting on the CPU\n", e.what() );
+			for ( auto &surface : world.surfaces )
+				surface.direct.clear();
+			return false;
 		}
 		return true;
 	}
@@ -1369,15 +1527,25 @@ void GmxLightAndWrite()
 			world.skyAmbient = dl->light.intensity;
 	}
 
-	double start = Plat_FloatTime();
-	RunThreadsOnIndividual( (int)world.surfaces.size(), true, ThreadDirect );
-	Msg( "GMX: direct light in %.1f s\n", Plat_FloatTime() - start );
-
 #ifdef GMX_VRAD_GPU
-	std::unique_ptr<GpuBounce> gpu;
-	if ( world.bounces > 0 && !g_bGmxNoGpu )
-		gpu = MakeGpuBounce();
+	std::unique_ptr<Gpu> gpu;
+	if ( !g_bGmxNoGpu )
+		gpu = MakeGpu();
 #endif
+
+	double start = Plat_FloatTime();
+#ifdef GMX_VRAD_GPU
+	bool lit = false;
+	if ( gpu && GpuLightsAll() )
+	{
+		lit = GpuDirect( *gpu );
+		if ( !lit )
+			gpu.reset();
+	}
+	if ( !lit )
+#endif
+		RunThreadsOnIndividual( (int)world.surfaces.size(), true, ThreadDirect );
+	Msg( "GMX: direct light in %.1f s\n", Plat_FloatTime() - start );
 	double last = 0.0;
 	for ( int bounce = 0; bounce < world.bounces; bounce++ )
 	{

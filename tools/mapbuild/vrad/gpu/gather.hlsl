@@ -1,28 +1,14 @@
 // Light bounced onto points: rays about each point's normal, traced through the scene's BVH, reading the light where
 // they land. gmx_gpu.h has the buffers as the C++ side fills them
-
-struct Node
-{
-	// lo.w: a leaf's first triangle or an inner node's first child (the second follows it); hi.w: a leaf's triangle
-	// count, 0 for an inner node
-	float4 lo;
-	float4 hi;
-};
-
-struct Tri
-{
-	// a.w: the triangle's id
-	float4 a;
-	float4 e1;
-	float4 e2;
-};
+#include "trace.hlsli"
 
 struct Surface
 {
 	// lightOffset, width, height, column
 	uint4 info;
-	// xyz the corner, w the units between luxels
+	// A column's first luxel from the corner of cornerCell, w the units between luxels
 	float4 corner;
+	int4 cornerCell;
 	float4 reflectivity;
 };
 
@@ -36,12 +22,12 @@ struct LookupVertex
 
 struct Sample
 {
+	// from the corner of cell
 	float4 p;
+	int4 cell;
 	float4 n;
 };
 
-[[vk::binding(0)]] StructuredBuffer<Node> nodes;
-[[vk::binding(1)]] StructuredBuffer<Tri> tris;
 [[vk::binding(2)]] StructuredBuffer<uint4> lookupTriangles;
 [[vk::binding(3)]] StructuredBuffer<Surface> surfaces;
 [[vk::binding(4)]] StructuredBuffer<LookupVertex> lookupVertices;
@@ -49,6 +35,8 @@ struct Sample
 [[vk::binding(6)]] StructuredBuffer<Sample> samples;
 [[vk::binding(7)]] StructuredBuffer<float4> hemisphere;
 [[vk::binding(8)]] RWStructuredBuffer<float4> gathered;
+// by triangle in tris, its id
+[[vk::binding(13)]] StructuredBuffer<uint> triIds;
 
 struct Push
 {
@@ -61,71 +49,6 @@ struct Push
 };
 
 [[vk::push_constant]] Push push;
-
-static const uint NoHit = 0xFFFFFFFFu;
-
-// The closest triangle a ray hits short of tMax, both sides counting: its index in tris and its barycentrics
-bool Closest(float3 o, float3 d, float tMax, out float tHit, out uint hit, out float2 uv)
-{
-	float3 inv;
-	inv.x = abs(d.x) > 1e-12 ? 1.0 / d.x : (d.x >= 0.0 ? 1e30 : -1e30);
-	inv.y = abs(d.y) > 1e-12 ? 1.0 / d.y : (d.y >= 0.0 ? 1e30 : -1e30);
-	inv.z = abs(d.z) > 1e-12 ? 1.0 / d.z : (d.z >= 0.0 ? 1e30 : -1e30);
-	tHit = tMax;
-	hit = NoHit;
-	uv = float2(0, 0);
-	uint stack[64];
-	int depth = 0;
-	stack[depth++] = 0;
-	while (depth > 0)
-	{
-		Node node = nodes[stack[--depth]];
-		float3 t0 = (node.lo.xyz - o) * inv;
-		float3 t1 = (node.hi.xyz - o) * inv;
-		float3 near = min(t0, t1);
-		float3 far = max(t0, t1);
-		float enter = max(max(near.x, near.y), max(near.z, 0.0));
-		float leave = min(min(far.x, far.y), min(far.z, tHit));
-		if (enter > leave)
-			continue;
-		uint first = asuint(node.lo.w);
-		uint count = asuint(node.hi.w);
-		if (count == 0)
-		{
-			if (depth < 62)
-			{
-				stack[depth++] = first + 1;
-				stack[depth++] = first;
-			}
-			continue;
-		}
-		for (uint i = first; i < first + count; ++i)
-		{
-			Tri tri = tris[i];
-			float3 p = cross(d, tri.e2.xyz);
-			float det = dot(tri.e1.xyz, p);
-			if (abs(det) < 1e-12)
-				continue;
-			float invDet = 1.0 / det;
-			float3 s = o - tri.a.xyz;
-			float u = dot(s, p) * invDet;
-			if (u < 0.0 || u > 1.0)
-				continue;
-			float3 q = cross(s, tri.e1.xyz);
-			float v = dot(d, q) * invDet;
-			if (v < 0.0 || u + v > 1.0)
-				continue;
-			float t = dot(tri.e2.xyz, q) * invDet;
-			if (t > 0.0 && t < tHit)
-			{
-				tHit = t;
-				hit = i;
-				uv = float2(u, v);
-			}
-		}
-	}
-	return hit != NoHit;
-}
 
 // Bilinear over a surface's luxels, leaving out uncovered ones. u and v in luxels, centres at integers
 float3 LightAtLuxel(Surface surface, float u, float v)
@@ -177,6 +100,7 @@ void main(uint3 id : SV_DispatchThreadID)
 	float3 normal = sample.n.xyz;
 	float3 tangent, binormal;
 	Across(normal, tangent, binormal);
+	int3 cell = sample.cell.xyz;
 	float3 start = sample.p.xyz + normal * push.nudge;
 	float3 sum = float3(0, 0, 0);
 	for (uint r = 0; r < push.rays; ++r)
@@ -186,10 +110,10 @@ void main(uint3 id : SV_DispatchThreadID)
 		float distance;
 		uint hit;
 		float2 uv;
-		if (!Closest(start, direction, push.maxDistance, distance, hit, uv))
+		if (!Closest(cell, start, direction, push.maxDistance, distance, hit, uv))
 			continue;
 		Tri tri = tris[hit];
-		uint triangleId = asuint(tri.a.w);
+		uint triangleId = triIds[hit];
 		if (triangleId >= push.lookupCount)
 			continue;
 		uint4 lookup = lookupTriangles[triangleId];
@@ -200,8 +124,8 @@ void main(uint3 id : SV_DispatchThreadID)
 		float3 facing;
 		if (surface.info.w != 0)
 		{
-			float3 landed = start + direction * distance;
-			seen = LightAtLuxel(surface, (landed.x - surface.corner.x) / surface.corner.w, (landed.y - surface.corner.y) / surface.corner.w);
+			float3 landed = float3(cell - surface.cornerCell.xyz) * CellSize + (start - surface.corner.xyz) + direction * distance;
+			seen = LightAtLuxel(surface, landed.x / surface.corner.w, landed.y / surface.corner.w);
 			facing = normalize(cross(tri.e1.xyz, tri.e2.xyz));
 			if (facing.z < 0.0)
 				facing = -facing;

@@ -1,6 +1,8 @@
 // GMX lighting on the GPU, through Vulkan. vulkan-1.dll is loaded at run time, so vrad runs where there's none and
-// lights on the CPU instead. The scene's triangles go into a BVH built here and traced in a compute shader.
-// Positions are floats from the scene's origin, near the middle of the world.
+// lights on the CPU instead. The scene's triangles go into a BVH built here and traced in compute shaders.
+// Positions come in as doubles. On the GPU they're a cell, CellSize on a side, and a float from its corner, and a
+// ray meets a triangle in the cells' difference plus the floats' difference. Points near each other compare exactly
+// anywhere in the world, as in vrad's frames (frames.h) on the CPU.
 // Work goes out in dispatches of a few hundred thousand points, each waited for. The driver resets the GPU when one
 // runs too long
 #pragma once
@@ -13,11 +15,12 @@
 namespace gmxgpu
 {
 	inline constexpr std::uint32_t None = 0xFFFFFFFFu;
+	inline constexpr double CellSize = 1024.0;
 
 	/// A triangle that blocks light. id: what a hit reports, for the lookup tables below or an instance's
 	struct Triangle
 	{
-		float a[3], b[3], c[3];
+		double a[3], b[3], c[3];
 		std::uint32_t id;
 	};
 
@@ -27,13 +30,12 @@ namespace gmxgpu
 		/// In the light buffer, width * height luxels
 		std::uint32_t lightOffset;
 		std::uint32_t width, height;
-		/// 1 for a column, read by position; 0 for a mesh, read through its triangles' luxel coordinates
-		std::uint32_t column;
-		/// A column's first luxel, from the scene's origin, and the units between its luxels
-		float corner[3];
+		/// A column's, read by position, or a mesh's, read through its triangles' luxel coordinates
+		bool column;
+		/// A column's first luxel and the units between its luxels
+		double corner[3];
 		float luxelSize;
 		float reflectivity[3];
-		float reserved;
 	};
 
 	struct LookupVertex
@@ -51,18 +53,52 @@ namespace gmxgpu
 		std::uint32_t vertex[3];
 	};
 
-	/// A point light is gathered at, from the scene's origin, and the way its surface faces
+	/// A point light is gathered at and the way its surface faces
 	struct Sample
 	{
-		float position[3];
+		double position[3];
 		float normal[3];
+	};
+
+	enum class LightType : std::uint32_t
+	{
+		Point,
+		Spot,
+		Surface,
+		Sun,
+		SkyAmbient,
+	};
+
+	/// A light as vrad's directlight_t has it
+	struct Light
+	{
+		LightType type;
+		/// A sun's or sky's rays, in the directions
+		std::uint32_t directionFirst, directionCount;
+		double origin[3];
+		float capDistance;
+		float normal[3];
+		float exponent;
+		float intensity[3];
+		float constantAttenuation, linearAttenuation, quadraticAttenuation;
+		float stopdot, stopdot2;
+		float startFade, endFade;
+	};
+
+	/// A point lit directly, with its normals: the flat one, then the bump ones
+	struct DirectSample
+	{
+		double position[3];
+		/// 1, or 4 when bumped
+		std::uint32_t maps;
+		float normals[4][3];
 	};
 
 	class Tracer
 	{
 	public:
 		/// Null without a Vulkan GPU that runs compute shaders, with why
-		static std::unique_ptr<Tracer> Create(std::string &why);
+		static std::unique_ptr<Tracer> Create( std::string &why );
 		virtual ~Tracer() = default;
 
 		virtual std::string DeviceName() const = 0;
@@ -72,13 +108,24 @@ namespace gmxgpu
 		virtual void SetScene( const std::vector<Triangle> &triangles, const std::vector<LookupTriangle> &lookupTriangles,
 			const std::vector<LookupSurface> &surfaces, const std::vector<LookupVertex> &vertices ) = 0;
 
+		/// The points Gather gathers at
+		virtual void SetSamples( const std::vector<Sample> &samples ) = 0;
+
 		/// The light on the surfaces, 3 floats a luxel, a luxel that nothing covers with a negative red
 		virtual void SetLight( const std::vector<float> &light ) = 0;
 
 		/// The light bounced onto each sample from a nudge off its surface: the mean over cosine weighted directions
 		/// about its normal (hemisphere, about +z) of the light where they land times that surface's reflectivity, or
 		/// nothing where they land on the back of a surface, leave the scene or read nothing. 3 floats a sample
-		virtual std::vector<float> Gather( const std::vector<Sample> &samples, const std::vector<float> &hemisphere, float nudge,
-			float maxDistance ) = 0;
+		virtual std::vector<float> Gather( const std::vector<float> &hemisphere, float nudge, float maxDistance ) = 0;
+
+		/// The lights Direct adds up. directions: a sun's or sky's rays, 4 floats each, the way they go and how far
+		virtual void SetLights( const std::vector<Light> &lights, const std::vector<float> &directions ) = 0;
+
+		/// The lights on each sample, as vrad's GatherSampleLightSSE has them: each light's intensity times its falloff
+		/// and its dot with each normal, shadowed by the scene. 4 maps of 3 floats a sample, unused maps 0.
+		/// epsilon: EQUAL_EPSILON, surfaceOffset: DIST_EPSILON
+		virtual std::vector<float> Direct( const std::vector<DirectSample> &samples, bool softenCosine, float epsilon,
+			float surfaceOffset ) = 0;
 	};
 }

@@ -8,11 +8,13 @@
 #endif
 #include <windows.h>
 
+#include "direct_spv.h"
 #include "gather_spv.h"
 
 #include <algorithm>
 #include <array>
 #include <cfloat>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
@@ -43,7 +45,7 @@ namespace gmxgpu
 #undef GMX_VK_MEMBER
 		};
 
-		// the buffers the gather shader reads and writes, by binding
+		// the buffers the shaders read and write, by binding
 		enum Binding
 		{
 			Nodes,
@@ -51,14 +53,19 @@ namespace gmxgpu
 			LookupTriangles,
 			Surfaces,
 			LookupVertices,
-			Light,
+			LightBuffer,
 			Samples,
 			Hemisphere,
 			Gathered,
+			DirectSamples,
+			Lights,
+			Directions,
+			Lit,
+			TriIds,
 			BindingCount,
 		};
 
-		struct Push
+		struct GatherPush
 		{
 			std::uint32_t first;
 			std::uint32_t count;
@@ -67,6 +74,18 @@ namespace gmxgpu
 			float nudge;
 			float maxDistance;
 		};
+
+		struct DirectPush
+		{
+			std::uint32_t first;
+			std::uint32_t count;
+			std::uint32_t lightCount;
+			std::uint32_t softenCosine;
+			float epsilon;
+			float surfaceOffset;
+		};
+
+		const std::uint32_t PushSize = (std::uint32_t)std::max( sizeof( GatherPush ), sizeof( DirectPush ) );
 
 		struct Buffer
 		{
@@ -78,6 +97,26 @@ namespace gmxgpu
 		// rays a dispatch traces at most
 		const std::uint64_t RaysPerDispatch = 1ull << 24;
 		const VkDeviceSize StagingSize = 64ull << 20;
+
+		// A position as a cell and a float from its corner
+		void Split( const double p[3], std::int32_t cell[3], float local[3] )
+		{
+			for ( int k = 0; k < 3; k++ )
+			{
+				double c = std::floor( p[k] / CellSize );
+				cell[k] = (std::int32_t)c;
+				local[k] = (float)( p[k] - c * CellSize );
+			}
+		}
+
+		template <class T>
+		std::uint32_t Bits( T value )
+		{
+			static_assert( sizeof( T ) == 4 );
+			std::uint32_t bits;
+			std::memcpy( &bits, &value, 4 );
+			return bits;
+		}
 
 		// ---- the BVH
 
@@ -117,8 +156,13 @@ namespace gmxgpu
 			}
 		};
 
+		struct FloatTriangle
+		{
+			float a[3], b[3], c[3];
+		};
+
 		// Binned surface area heuristic, a leaf at four triangles or fewer. An inner node's children are next to each other
-		std::vector<BuildNode> BuildBvh( const std::vector<Triangle> &triangles, std::vector<std::uint32_t> &order )
+		std::vector<BuildNode> BuildBvh( const std::vector<FloatTriangle> &triangles, std::vector<std::uint32_t> &order )
 		{
 			const int Bins = 16;
 			const std::uint32_t LeafSize = 4;
@@ -254,6 +298,18 @@ namespace gmxgpu
 				node.first = 0;
 				node.count = 1;
 			}
+			// grown by more than the float error in the boxes and in a ray's start
+			for ( auto &node : nodes )
+			{
+				for ( int k = 0; k < 3; k++ )
+				{
+					if ( node.lo[k] > node.hi[k] )
+						continue;
+					float margin = 0.01f + 1e-6f * std::max( std::fabs( node.lo[k] ), std::fabs( node.hi[k] ) );
+					node.lo[k] -= margin;
+					node.hi[k] += margin;
+				}
+			}
 			return nodes;
 		}
 
@@ -272,6 +328,8 @@ namespace gmxgpu
 					Free( staging_ );
 					if ( pipeline_ )
 						vk_.vkDestroyPipeline( device_, pipeline_, nullptr );
+					if ( directPipeline_ )
+						vk_.vkDestroyPipeline( device_, directPipeline_, nullptr );
 					if ( pipelineLayout_ )
 						vk_.vkDestroyPipelineLayout( device_, pipelineLayout_, nullptr );
 					if ( descriptorPool_ )
@@ -392,7 +450,7 @@ namespace gmxgpu
 				VkDescriptorSetLayoutCreateInfo setInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
 				setInfo.bindingCount = BindingCount;
 				setInfo.pBindings = bindings;
-				VkPushConstantRange pushRange{ VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( Push ) };
+				VkPushConstantRange pushRange{ VK_SHADER_STAGE_COMPUTE_BIT, 0, PushSize };
 				VkPipelineLayoutCreateInfo layoutInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
 				layoutInfo.setLayoutCount = 1;
 				layoutInfo.pushConstantRangeCount = 1;
@@ -419,26 +477,14 @@ namespace gmxgpu
 					return false;
 				}
 
-				VkShaderModuleCreateInfo moduleInfo{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
-				moduleInfo.codeSize = sizeof( GatherSpv );
-				moduleInfo.pCode = reinterpret_cast<const std::uint32_t *>( GatherSpv );
-				VkShaderModule module = VK_NULL_HANDLE;
-				if ( vk_.vkCreateShaderModule( device_, &moduleInfo, nullptr, &module ) != VK_SUCCESS )
+				if ( !MakePipeline( GatherSpv, sizeof( GatherSpv ), pipeline_ ) )
 				{
 					why = "the gather shader couldn't be loaded";
 					return false;
 				}
-				VkComputePipelineCreateInfo pipelineInfo{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
-				pipelineInfo.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
-				pipelineInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-				pipelineInfo.stage.module = module;
-				pipelineInfo.stage.pName = "main";
-				pipelineInfo.layout = pipelineLayout_;
-				VkResult made = vk_.vkCreateComputePipelines( device_, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline_ );
-				vk_.vkDestroyShaderModule( device_, module, nullptr );
-				if ( made != VK_SUCCESS )
+				if ( !MakePipeline( DirectSpv, sizeof( DirectSpv ), directPipeline_ ) )
 				{
-					why = "the gather pipeline couldn't be made";
+					why = "the direct light shader couldn't be loaded";
 					return false;
 				}
 				staging_ = Make( StagingSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -459,53 +505,108 @@ namespace gmxgpu
 			void SetScene( const std::vector<Triangle> &triangles, const std::vector<LookupTriangle> &lookupTriangles,
 				const std::vector<LookupSurface> &surfaces, const std::vector<LookupVertex> &vertices ) override
 			{
+				std::vector<FloatTriangle> flat( triangles.size() );
+				for ( std::size_t t = 0; t < triangles.size(); t++ )
+				{
+					for ( int k = 0; k < 3; k++ )
+					{
+						flat[t].a[k] = (float)triangles[t].a[k];
+						flat[t].b[k] = (float)triangles[t].b[k];
+						flat[t].c[k] = (float)triangles[t].c[k];
+					}
+				}
 				std::vector<std::uint32_t> order;
-				auto nodes = BuildBvh( triangles, order );
-				std::vector<float> tris;
+				auto nodes = BuildBvh( flat, order );
+				flat.clear();
+				flat.shrink_to_fit();
+
+				std::vector<std::uint32_t> tris;
+				std::vector<std::uint32_t> ids;
 				tris.reserve( std::max<std::size_t>( order.size(), 1 ) * 12 );
 				for ( auto t : order )
 				{
 					const auto &tri = triangles[t];
-					float id;
-					std::memcpy( &id, &tri.id, 4 );
-					tris.insert( tris.end(), { tri.a[0], tri.a[1], tri.a[2], id, tri.b[0] - tri.a[0], tri.b[1] - tri.a[1], tri.b[2] - tri.a[2], 0.0f,
-						tri.c[0] - tri.a[0], tri.c[1] - tri.a[1], tri.c[2] - tri.a[2], 0.0f } );
+					std::int32_t cell[3];
+					float a[3];
+					Split( tri.a, cell, a );
+					for ( int k = 0; k < 3; k++ )
+						tris.push_back( Bits( a[k] ) );
+					tris.push_back( Bits( cell[0] ) );
+					for ( int k = 0; k < 3; k++ )
+						tris.push_back( Bits( (float)( tri.b[k] - tri.a[k] ) ) );
+					tris.push_back( Bits( cell[1] ) );
+					for ( int k = 0; k < 3; k++ )
+						tris.push_back( Bits( (float)( tri.c[k] - tri.a[k] ) ) );
+					tris.push_back( Bits( cell[2] ) );
+					ids.push_back( tri.id );
+				}
+				std::vector<std::uint32_t> lookupSurfaces;
+				for ( const auto &surface : surfaces )
+				{
+					std::int32_t cell[3];
+					float corner[3];
+					Split( surface.corner, cell, corner );
+					lookupSurfaces.insert( lookupSurfaces.end(), { surface.lightOffset, surface.width, surface.height, surface.column ? 1u : 0u,
+						Bits( corner[0] ), Bits( corner[1] ), Bits( corner[2] ), Bits( surface.luxelSize ),
+						Bits( cell[0] ), Bits( cell[1] ), Bits( cell[2] ), 0u,
+						Bits( surface.reflectivity[0] ), Bits( surface.reflectivity[1] ), Bits( surface.reflectivity[2] ), 0u } );
 				}
 				std::vector<float> lookupVertices;
 				for ( const auto &v : vertices )
 					lookupVertices.insert( lookupVertices.end(), { v.luxel[0], v.luxel[1], 0.0f, 0.0f, v.normal[0], v.normal[1], v.normal[2], 0.0f } );
 				Put( Nodes, nodes.data(), nodes.size() * sizeof( BuildNode ) );
-				Put( Tris, tris.data(), tris.size() * sizeof( float ) );
+				Put( Tris, tris.data(), tris.size() * 4 );
+				Put( TriIds, ids.data(), ids.size() * 4 );
 				Put( LookupTriangles, lookupTriangles.data(), lookupTriangles.size() * sizeof( LookupTriangle ) );
-				Put( Surfaces, surfaces.data(), surfaces.size() * sizeof( LookupSurface ) );
+				Put( Surfaces, lookupSurfaces.data(), lookupSurfaces.size() * 4 );
 				Put( LookupVertices, lookupVertices.data(), lookupVertices.size() * sizeof( float ) );
 				lookupCount_ = (std::uint32_t)lookupTriangles.size();
 			}
 
-			void SetLight( const std::vector<float> &light ) override
+			void SetSamples( const std::vector<Sample> &samples ) override
 			{
-				Put( Light, light.data(), light.size() * sizeof( float ) );
+				const std::size_t Piece = 1 << 20;
+				const std::size_t Size = 48;
+				Reserve( Samples, samples.size() * Size );
+				std::vector<std::uint32_t> words;
+				for ( std::size_t first = 0; first < samples.size(); first += Piece )
+				{
+					words.clear();
+					std::size_t last = std::min( samples.size(), first + Piece );
+					for ( std::size_t i = first; i < last; i++ )
+					{
+						const auto &sample = samples[i];
+						std::int32_t cell[3];
+						float local[3];
+						Split( sample.position, cell, local );
+						words.insert( words.end(), { Bits( local[0] ), Bits( local[1] ), Bits( local[2] ), 0u, Bits( cell[0] ), Bits( cell[1] ),
+							Bits( cell[2] ), 0u, Bits( sample.normal[0] ), Bits( sample.normal[1] ), Bits( sample.normal[2] ), 0u } );
+					}
+					PutAt( Samples, first * Size, words.data(), words.size() * 4 );
+				}
+				sampleCount_ = samples.size();
 			}
 
-			std::vector<float> Gather( const std::vector<Sample> &samples, const std::vector<float> &hemisphere, float nudge, float maxDistance ) override
+			void SetLight( const std::vector<float> &light ) override
+			{
+				Put( LightBuffer, light.data(), light.size() * sizeof( float ) );
+			}
+
+			std::vector<float> Gather( const std::vector<float> &hemisphere, float nudge, float maxDistance ) override
 			{
 				std::uint32_t rays = (std::uint32_t)( hemisphere.size() / 3 );
 				std::vector<float> directions;
 				for ( std::uint32_t r = 0; r < rays; r++ )
 					directions.insert( directions.end(), { hemisphere[r * 3], hemisphere[r * 3 + 1], hemisphere[r * 3 + 2], 0.0f } );
-				std::vector<float> points;
-				points.reserve( samples.size() * 8 );
-				for ( const auto &s : samples )
-					points.insert( points.end(), { s.position[0], s.position[1], s.position[2], 0.0f, s.normal[0], s.normal[1], s.normal[2], 0.0f } );
 				Put( Hemisphere, directions.data(), directions.size() * sizeof( float ) );
-				Put( Samples, points.data(), points.size() * sizeof( float ) );
-				Reserve( Gathered, samples.size() * 16 );
+				Reserve( Gathered, sampleCount_ * 16 );
 				Bind();
 
 				std::uint32_t chunk = (std::uint32_t)std::max<std::uint64_t>( 1024, RaysPerDispatch / std::max( rays, 1u ) );
-				for ( std::uint32_t first = 0; first < samples.size(); first += chunk )
+				for ( std::size_t first = 0; first < sampleCount_; first += chunk )
 				{
-					Push push{ first, (std::uint32_t)std::min<std::size_t>( chunk, samples.size() - first ), rays, lookupCount_, nudge, maxDistance };
+					GatherPush push{ (std::uint32_t)first, (std::uint32_t)std::min<std::size_t>( chunk, sampleCount_ - first ), rays, lookupCount_, nudge,
+						maxDistance };
 					Begin();
 					vk_.vkCmdBindPipeline( command_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_ );
 					vk_.vkCmdBindDescriptorSets( command_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &set_, 0, nullptr );
@@ -513,10 +614,76 @@ namespace gmxgpu
 					vk_.vkCmdDispatch( command_, ( push.count + 63 ) / 64, 1, 1 );
 					Submit();
 				}
-				std::vector<float> out( samples.size() * 4 );
+				std::vector<float> out( sampleCount_ * 4 );
 				Get( Gathered, out.data(), out.size() * sizeof( float ) );
-				std::vector<float> light( samples.size() * 3 );
-				for ( std::size_t i = 0; i < samples.size(); i++ )
+				std::vector<float> light( sampleCount_ * 3 );
+				for ( std::size_t i = 0; i < sampleCount_; i++ )
+				{
+					light[i * 3] = out[i * 4];
+					light[i * 3 + 1] = out[i * 4 + 1];
+					light[i * 3 + 2] = out[i * 4 + 2];
+				}
+				return light;
+			}
+
+			void SetLights( const std::vector<Light> &lights, const std::vector<float> &directions ) override
+			{
+				std::vector<std::uint32_t> words;
+				raysPerSample_ = 0;
+				for ( const auto &light : lights )
+				{
+					std::int32_t cell[3];
+					float origin[3];
+					Split( light.origin, cell, origin );
+					words.insert( words.end(), { (std::uint32_t)light.type, light.directionFirst, light.directionCount, 0u,
+						Bits( origin[0] ), Bits( origin[1] ), Bits( origin[2] ), Bits( light.capDistance ),
+						Bits( cell[0] ), Bits( cell[1] ), Bits( cell[2] ), 0u,
+						Bits( light.normal[0] ), Bits( light.normal[1] ), Bits( light.normal[2] ), Bits( light.exponent ),
+						Bits( light.intensity[0] ), Bits( light.intensity[1] ), Bits( light.intensity[2] ), 0u,
+						Bits( light.constantAttenuation ), Bits( light.linearAttenuation ), Bits( light.quadraticAttenuation ), Bits( light.stopdot2 ),
+						Bits( light.stopdot ), Bits( light.startFade ), Bits( light.endFade ), 0u } );
+					// sun and sky lights trace a ray per direction, the others one
+					raysPerSample_ += light.type == LightType::Sun || light.type == LightType::SkyAmbient ? light.directionCount : 1;
+				}
+				Put( Lights, words.data(), words.size() * 4 );
+				Put( Directions, directions.data(), directions.size() * sizeof( float ) );
+				lightCount_ = (std::uint32_t)lights.size();
+			}
+
+			std::vector<float> Direct( const std::vector<DirectSample> &samples, bool softenCosine, float epsilon, float surfaceOffset ) override
+			{
+				std::vector<std::uint32_t> words;
+				words.reserve( samples.size() * 24 );
+				for ( const auto &sample : samples )
+				{
+					std::int32_t cell[3];
+					float local[3];
+					Split( sample.position, cell, local );
+					words.insert( words.end(), { Bits( local[0] ), Bits( local[1] ), Bits( local[2] ), sample.maps, Bits( cell[0] ), Bits( cell[1] ),
+						Bits( cell[2] ), 0u } );
+					for ( int k = 0; k < 4; k++ )
+						words.insert( words.end(), { Bits( sample.normals[k][0] ), Bits( sample.normals[k][1] ), Bits( sample.normals[k][2] ), 0u } );
+				}
+				Put( DirectSamples, words.data(), words.size() * 4 );
+				Reserve( Lit, samples.size() * 64 );
+				Bind();
+
+				std::uint32_t chunk = (std::uint32_t)std::max<std::uint64_t>( 256, RaysPerDispatch / std::max<std::uint64_t>( raysPerSample_, 1 ) );
+				for ( std::size_t first = 0; first < samples.size(); first += chunk )
+				{
+					DirectPush push{ (std::uint32_t)first, (std::uint32_t)std::min<std::size_t>( chunk, samples.size() - first ), lightCount_,
+						softenCosine ? 1u : 0u, epsilon, surfaceOffset };
+					Begin();
+					vk_.vkCmdBindPipeline( command_, VK_PIPELINE_BIND_POINT_COMPUTE, directPipeline_ );
+					vk_.vkCmdBindDescriptorSets( command_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &set_, 0, nullptr );
+					vk_.vkCmdPushConstants( command_, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( push ), &push );
+					vk_.vkCmdDispatch( command_, ( push.count + 63 ) / 64, 1, 1 );
+					Submit();
+				}
+				std::vector<float> out( samples.size() * 16 );
+				Get( Lit, out.data(), out.size() * sizeof( float ) );
+				std::vector<float> light( samples.size() * 12 );
+				for ( std::size_t i = 0; i < samples.size() * 4; i++ )
 				{
 					light[i * 3] = out[i * 4];
 					light[i * 3 + 1] = out[i * 4 + 1];
@@ -526,6 +693,25 @@ namespace gmxgpu
 			}
 
 		private:
+			bool MakePipeline( const unsigned char *code, std::size_t size, VkPipeline &pipeline )
+			{
+				VkShaderModuleCreateInfo moduleInfo{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+				moduleInfo.codeSize = size;
+				moduleInfo.pCode = reinterpret_cast<const std::uint32_t *>( code );
+				VkShaderModule module = VK_NULL_HANDLE;
+				if ( vk_.vkCreateShaderModule( device_, &moduleInfo, nullptr, &module ) != VK_SUCCESS )
+					return false;
+				VkComputePipelineCreateInfo pipelineInfo{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+				pipelineInfo.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
+				pipelineInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+				pipelineInfo.stage.module = module;
+				pipelineInfo.stage.pName = "main";
+				pipelineInfo.layout = pipelineLayout_;
+				VkResult made = vk_.vkCreateComputePipelines( device_, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline );
+				vk_.vkDestroyShaderModule( device_, module, nullptr );
+				return made == VK_SUCCESS;
+			}
+
 			std::uint32_t MemoryType( std::uint32_t allowed, VkMemoryPropertyFlags wanted ) const
 			{
 				for ( std::uint32_t i = 0; i < memory_.memoryTypeCount; i++ )
@@ -578,6 +764,7 @@ namespace gmxgpu
 				Free( buffer );
 				buffer = Make( size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
 					VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
+				bound_ = false;
 				return buffer;
 			}
 
@@ -587,10 +774,21 @@ namespace gmxgpu
 				VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 				begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 				vk_.vkBeginCommandBuffer( command_, &begin );
+				// what earlier submissions wrote
+				VkMemoryBarrier barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+				barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+				barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+				vk_.vkCmdPipelineBarrier( command_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0,
+					nullptr );
 			}
 
 			void Submit()
 			{
+				// for the host to read
+				VkMemoryBarrier barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+				barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+				barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+				vk_.vkCmdPipelineBarrier( command_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr );
 				vk_.vkEndCommandBuffer( command_ );
 				VkSubmitInfo submit{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
 				submit.commandBufferCount = 1;
@@ -601,20 +799,25 @@ namespace gmxgpu
 					throw std::runtime_error( "the GPU stopped" );
 			}
 
-			// Through the staging buffer, a piece at a time
 			void Put( Binding binding, const void *data, VkDeviceSize size )
 			{
-				Buffer &buffer = Reserve( binding, size );
+				Reserve( binding, size );
+				PutAt( binding, 0, data, size );
+			}
+
+			// Into a buffer made big enough already, through the staging buffer a piece at a time
+			void PutAt( Binding binding, VkDeviceSize offset, const void *data, VkDeviceSize size )
+			{
+				Buffer &buffer = buffers_[binding];
 				for ( VkDeviceSize at = 0; at < size; at += StagingSize )
 				{
 					VkDeviceSize piece = std::min( StagingSize, size - at );
 					std::memcpy( mapped_, static_cast<const std::uint8_t *>( data ) + at, (std::size_t)piece );
 					Begin();
-					VkBufferCopy copy{ 0, at, piece };
+					VkBufferCopy copy{ 0, offset + at, piece };
 					vk_.vkCmdCopyBuffer( command_, staging_.buffer, buffer.buffer, 1, &copy );
 					Submit();
 				}
-				bound_ = false;
 			}
 
 			void Get( Binding binding, void *data, VkDeviceSize size )
@@ -670,11 +873,15 @@ namespace gmxgpu
 			VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
 			VkDescriptorSet set_ = VK_NULL_HANDLE;
 			VkPipeline pipeline_ = VK_NULL_HANDLE;
+			VkPipeline directPipeline_ = VK_NULL_HANDLE;
 			std::array<Buffer, BindingCount> buffers_;
 			Buffer staging_;
 			void *mapped_ = nullptr;
 			bool bound_ = false;
 			std::uint32_t lookupCount_ = 0;
+			std::size_t sampleCount_ = 0;
+			std::uint32_t lightCount_ = 0;
+			std::uint64_t raysPerSample_ = 0;
 		};
 	}
 

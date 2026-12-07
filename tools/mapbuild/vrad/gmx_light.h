@@ -2,10 +2,11 @@
 // instead of BSP faces, with the same lights and light math: the ground columns and the meshes' charts get lightmaps,
 // the instances light per vertex, ambient samples light models between them, and the lights go out as world lights.
 // Bounced light is gathered: rays from each luxel, the light where they land times that surface's reflectivity, a
-// bounce at a time, on the GPU when there is one (gpu/gmx_gpu.h). A run writes its LDR or HDR lumps into the map and keeps the other ones
+// bounce at a time. Direct and bounced light run on the GPU when there is one (gpu/gmx_gpu.h). A run writes its LDR or
+// HDR lumps into the map and keeps the other ones
 #pragma once
 
-// -nogpu: bounce light on the CPU even with a Vulkan GPU
+// -nogpu: light on the CPU even with a Vulkan GPU
 extern bool g_bGmxNoGpu;
 
 // The world of the GMX map at pFilename, read when it is one. False for any other map
