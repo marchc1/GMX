@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 // A GMX map's world (level/level.h) in this process's physics environment, made once when the map's environment is: its
@@ -15,12 +16,14 @@
 // static prop's, and traces meet them through vphysics as they meet stock static props.
 // A sea is static boxes from its bottom to its surface, a stock map's extent across at most, over the parts of its rectangle
 // where the ground dips under it and around what the map has. Each is a fluid as vbsp writes a water volume's (surfaceprop
-// water, damping 0.01, the sea's contents), floating what's in it
+// water, damping 0.01, the sea's contents), floating what's in it.
+// A server has all of them. A client with a frame has only those within 65,536 units of its player on either axis, as
+// each frame step moves every object the client has
 
 namespace gmx::vphysics
 {
-	/// Main thread, once a frame
-	void UpdateLevelPhysics();
+	/// Main thread, once a frame. A client passes where its player is in the world
+	void UpdateLevelPhysics(const std::optional<math::Vector3d>& player = std::nullopt);
 
 	/// The current map's models' collision, loaded once per map for the whole process
 	class InstanceShapes

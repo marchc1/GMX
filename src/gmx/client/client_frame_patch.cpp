@@ -412,7 +412,7 @@ namespace gmx::client
 			auto* abs = Virtual<GetAbsOriginFn>(player, GetAbsOriginSlot)(player);
 			auto position = math::Vector3d(*abs) + *frame;
 			state.player = position;
-			vphysics::UpdateLevelPhysics();
+			vphysics::UpdateLevelPhysics(position);
 			UpdateLevelRenderer();
 			UpdateModelLighting();
 			std::optional<std::pair<math::Vector3d, math::Vector3d>> map;

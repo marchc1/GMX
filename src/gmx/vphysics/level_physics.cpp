@@ -67,12 +67,29 @@ namespace gmx::vphysics
 		using SetContentsFn = void (*)(void* object, unsigned int contents);
 		using IsCollisionModelUsedFn = bool (*)(void* environment, void* collide);
 
-		struct Body
+		/// How near the player a client keeps the map's objects, on either axis, and how far the player goes before they're placed again
+		constexpr double ClientReach = 65536.0;
+		constexpr double ClientReplace = 8192.0;
+
+		/// A static object of the map's, made while it's in reach
+		struct Placement
 		{
-			void* object = nullptr;
 			void* collide = nullptr;
-			/// Made for the object, destroyed with it. Instances' are their shapes'
+			/// Destroyed with the map. Instances' are their shapes'
 			bool owned = true;
+			int surface = 0;
+			/// Without, it keeps vphysics' own, as the engine leaves a world fluid's
+			std::optional<unsigned> contents;
+			math::Vector3d corner;
+			math::Vector3f turned;
+			const char* name = "";
+			/// Its extent on x and y, in the world
+			double min[2]{};
+			double max[2]{};
+			/// The sea it's the water of, else -1
+			int sea = -1;
+			void* object = nullptr;
+			void* fluid = nullptr;
 		};
 
 		/// A body's collide, kept until the environment's dead objects no longer use it
@@ -89,10 +106,12 @@ namespace gmx::vphysics
 			void* worldEntity = nullptr;
 			std::shared_ptr<const level::Level> level;
 			std::shared_ptr<const InstanceShapes> shapes;
-			std::vector<Body> bodies;
+			std::vector<Placement> placements;
 			std::vector<Retired> retired;
-			/// The seas' fluid controllers, destroyed before their objects
-			std::vector<void*> fluids;
+			/// The frame and the player's place they were last placed for
+			std::optional<math::Vector3d> placedFrame;
+			std::optional<math::Vector3d> placedAround;
+			bool placed = false;
 		};
 
 		State& Current()
@@ -202,37 +221,6 @@ namespace gmx::vphysics
 			return collide;
 		}
 
-		/// A static object of the world entity's. Without contents it keeps vphysics' own, as the engine leaves a world fluid's
-		void* MakeObject(State& state, void* collide, int surface, std::optional<unsigned> contents, const math::Vector3d& corner, const char* name,
-			const math::Vector3f& turned = {}, bool owned = true)
-		{
-			auto* environment = state.environment;
-			// a client's physics is in its frame, and moves with it
-			auto origin = corner - engine::ClientFrame().value_or(math::Vector3d{});
-			Vector3f position{static_cast<float>(origin.x), static_cast<float>(origin.y), static_cast<float>(origin.z)};
-			Vector3f angles{turned.x, turned.y, turned.z};
-			// as PhysCreateWorld_Shared makes the world's, from g_PhysDefaultObjectParams
-			ObjectParams params;
-			params.damping = 0.1f;
-			params.rotDamping = 0.1f;
-			params.rotInertiaLimit = 0.05f;
-			params.name = name;
-			params.gameData = state.worldEntity;
-			auto* object = Virtual<CreatePolyObjectFn>(environment, CreatePolyObjectStaticSlot)(environment, collide, surface, &position,
-				&angles, &params);
-			if (!object)
-				return nullptr;
-			auto flags = Virtual<GetCallbackFlagsFn>(object, GetCallbackFlagsSlot)(object);
-			Virtual<SetCallbackFlagsFn>(object, SetCallbackFlagsSlot)(object, static_cast<unsigned short>(flags | FluidTouchCallback));
-			if (contents)
-				Virtual<SetContentsFn>(object, SetContentsSlot)(object, *contents);
-			// made through float metres: far out it goes where the double says
-			if (DoublePhysicsObjects() && IsFar(origin))
-				DoublePhysicsObjects()->SetPosition(static_cast<GamePhysicsObject*>(object), origin, {turned.x, turned.y, turned.z}, true);
-			state.bodies.push_back({object, collide, owned});
-			return object;
-		}
-
 		/// A sea's fluid as vbsp writes a water volume's (water surface, damping 0.01, no current), filled in by vphysics' own
 		/// parser. False if it won't parse
 		bool SeaFluid(void* collision, const gmxmap::Sea& sea, double surface, std::byte* fluid)
@@ -256,6 +244,104 @@ namespace gmx::vphysics
 			}
 			Virtual<void (*)(void*, void*)>(collision, KeyParserDestroySlot)(collision, parser);
 			return parsed;
+		}
+
+		/// A placement's static object, the world entity's, and a sea's fluid with its surface where the physics has it
+		void Place(State& state, Placement& placement)
+		{
+			auto* environment = state.environment;
+			// a client's physics is in its frame, and moves with it
+			auto frame = engine::ClientFrame().value_or(math::Vector3d{});
+			auto origin = placement.corner - frame;
+			Vector3f position{static_cast<float>(origin.x), static_cast<float>(origin.y), static_cast<float>(origin.z)};
+			Vector3f angles{placement.turned.x, placement.turned.y, placement.turned.z};
+			// as PhysCreateWorld_Shared makes the world's, from g_PhysDefaultObjectParams
+			ObjectParams params;
+			params.damping = 0.1f;
+			params.rotDamping = 0.1f;
+			params.rotInertiaLimit = 0.05f;
+			params.name = placement.name;
+			params.gameData = state.worldEntity;
+			auto* object = Virtual<CreatePolyObjectFn>(environment, CreatePolyObjectStaticSlot)(environment, placement.collide,
+				placement.surface, &position, &angles, &params);
+			if (!object)
+				return;
+			auto flags = Virtual<GetCallbackFlagsFn>(object, GetCallbackFlagsSlot)(object);
+			Virtual<SetCallbackFlagsFn>(object, SetCallbackFlagsSlot)(object, static_cast<unsigned short>(flags | FluidTouchCallback));
+			if (placement.contents)
+				Virtual<SetContentsFn>(object, SetContentsSlot)(object, *placement.contents);
+			// made through float metres: far out it goes where the double says
+			if (DoublePhysicsObjects() && IsFar(origin))
+				DoublePhysicsObjects()->SetPosition(static_cast<GamePhysicsObject*>(object), origin,
+					{placement.turned.x, placement.turned.y, placement.turned.z}, true);
+			placement.object = object;
+			if (placement.sea < 0)
+				return;
+			const auto& sea = state.level->seas[static_cast<std::size_t>(placement.sea)];
+			alignas(16) std::byte fluid[FluidSize]{};
+			if (!SeaFluid(PhysicsInterfaces().collision, sea, sea.surface - frame.z, fluid))
+				return;
+			placement.fluid = Virtual<void* (*)(void*, void*, void*)>(environment, CreateFluidControllerSlot)(environment, object,
+				fluid + FluidParams);
+		}
+
+		void Unplace(State& state, Placement& placement)
+		{
+			// the fluid before its object
+			if (placement.fluid)
+				Virtual<void (*)(void*, void*)>(state.environment, DestroyFluidControllerSlot)(state.environment, placement.fluid);
+			if (placement.object)
+				Virtual<DestroyObjectFn>(state.environment, DestroyObjectSlot)(state.environment, placement.object);
+			placement.fluid = nullptr;
+			placement.object = nullptr;
+		}
+
+		/// A client makes the placements in reach of its player and lets the rest go, a server makes them all. Seas again when
+		/// the frame moves, their fluids' surfaces with it
+		void PlaceInReach(State& state, const std::optional<math::Vector3d>& player)
+		{
+			auto frame = engine::ClientFrame();
+			bool reaching = frame && player;
+			if (state.placed && frame == state.placedFrame)
+			{
+				if (!reaching)
+					return;
+				if (state.placedAround && std::abs(player->x - state.placedAround->x) < ClientReplace &&
+					std::abs(player->y - state.placedAround->y) < ClientReplace)
+					return;
+			}
+			bool moved = state.placed && frame != state.placedFrame;
+			for (auto& placement : state.placements)
+			{
+				bool wanted = !reaching || (placement.max[0] > player->x - ClientReach && placement.min[0] < player->x + ClientReach &&
+					placement.max[1] > player->y - ClientReach && placement.min[1] < player->y + ClientReach);
+				if (placement.object && (!wanted || (moved && placement.sea >= 0)))
+					Unplace(state, placement);
+				if (wanted && !placement.object)
+					Place(state, placement);
+			}
+			state.placed = true;
+			state.placedFrame = frame;
+			state.placedAround = reaching ? player : std::nullopt;
+		}
+
+		void Add(State& state, void* collide, int surface, std::optional<unsigned> contents, const math::Vector3d& corner, double x0, double y0,
+			double x1, double y1, const char* name, const math::Vector3f& turned = {}, bool owned = true, int sea = -1)
+		{
+			Placement placement;
+			placement.collide = collide;
+			placement.owned = owned;
+			placement.surface = surface;
+			placement.contents = contents;
+			placement.corner = corner;
+			placement.turned = turned;
+			placement.name = name;
+			placement.min[0] = x0;
+			placement.min[1] = y0;
+			placement.max[0] = x1;
+			placement.max[1] = y1;
+			placement.sea = sea;
+			state.placements.push_back(placement);
 		}
 
 		/// Each sea as boxes of water from its bottom to its surface, over the parts of its rectangle the ground dips under,
@@ -297,18 +383,17 @@ namespace gmx::vphysics
 				auto bounds = level.BoundsOf(tile);
 				grow(bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y);
 			}
-			for (const auto& found : level.seas)
+			for (std::size_t s = 0; s < level.seas.size(); ++s)
 			{
-				auto sea = found;
+				auto sea = level.seas[s];
 				sea.areaMin[0] = std::max(sea.areaMin[0], extentMin[0] - SeaPiece);
 				sea.areaMin[1] = std::max(sea.areaMin[1], extentMin[1] - SeaPiece);
 				sea.areaMax[0] = std::min(sea.areaMax[0], extentMax[0] + SeaPiece);
 				sea.areaMax[1] = std::min(sea.areaMax[1], extentMax[1] + SeaPiece);
 				if (!(sea.areaMax[0] > sea.areaMin[0] && sea.areaMax[1] > sea.areaMin[1] && sea.surface > sea.bottom))
 					continue;
-				double surface = sea.surface - engine::ClientFrame().value_or(math::Vector3d{}).z;
 				alignas(16) std::byte fluid[FluidSize]{};
-				if (!SeaFluid(collision, sea, surface, fluid))
+				if (!SeaFluid(collision, sea, sea.surface, fluid))
 					continue;
 				// in pieces a stock map's size at most, over the squares where it's over the ground
 				for (double y = std::floor(sea.areaMin[1] / SeaPiece) * SeaPiece; y < sea.areaMax[1]; y += SeaPiece)
@@ -330,21 +415,9 @@ namespace gmx::vphysics
 						auto* collide = Virtual<void* (*)(void*, const Vector3f*, const Vector3f*)>(collision, BBoxToCollideSlot)(collision, &mins, &maxs);
 						if (!collide)
 							continue;
-						auto* object = MakeObject(state, collide, std::max(water, 0), std::nullopt, {x0 + halfX, y0 + halfY, sea.bottom}, "gmx sea");
-						if (!object)
-						{
-							Virtual<void (*)(void*, void*)>(collision, DestroyCollideSlot)(collision, collide);
-							continue;
-						}
-						// the controller takes its plane as the physics has it: on a client, in its frame
-						alignas(16) std::byte params[FluidSize];
-						std::memcpy(params, fluid, FluidSize);
-						if (auto* controller = Virtual<void* (*)(void*, void*, void*)>(state.environment, CreateFluidControllerSlot)(state.environment,
-								object, params + FluidParams))
-						{
-							state.fluids.push_back(controller);
-							++made;
-						}
+						Add(state, collide, std::max(water, 0), std::nullopt, {x0 + halfX, y0 + halfY, sea.bottom}, x0, y0, x1, y1, "gmx sea", {}, true,
+							static_cast<int>(s));
+						++made;
 					}
 				}
 			}
@@ -367,14 +440,14 @@ namespace gmx::vphysics
 					groups[{hull.contents, SurfaceOf(level, hull.material)}].push_back(index);
 				}
 				auto corner = level.Corner(tile);
+				auto bounds = level.BoundsOf(tile);
 				for (const auto& [key, hulls] : groups)
 				{
 					auto [contents, surface] = key;
 					auto* collide = HullsCollide(collision, level, hulls);
 					if (!collide)
 						continue;
-					if (!MakeObject(state, collide, surface, contents, corner, "gmx world"))
-						Virtual<void (*)(void*, void*)>(collision, DestroyCollideSlot)(collision, collide);
+					Add(state, collide, surface, contents, corner, bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y, "gmx world");
 					hullCount += static_cast<int>(hulls.size());
 				}
 				std::map<int, std::vector<std::uint32_t>> colliding;
@@ -389,10 +462,8 @@ namespace gmx::vphysics
 					auto* collide = MeshesCollide(collision, level, meshes);
 					if (!collide)
 						continue;
-					if (MakeObject(state, collide, surface, gmxmap::ContentsSolid, corner, "gmx mesh"))
-						meshCount += static_cast<int>(meshes.size());
-					else
-						Virtual<void (*)(void*, void*)>(collision, DestroyCollideSlot)(collision, collide);
+					Add(state, collide, surface, gmxmap::ContentsSolid, corner, bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y, "gmx mesh");
+					meshCount += static_cast<int>(meshes.size());
 				}
 			}
 			int columns = 0;
@@ -402,10 +473,9 @@ namespace gmx::vphysics
 				auto* collide = ColumnCollide(collision, level, column, corner);
 				if (!collide)
 					continue;
-				if (MakeObject(state, collide, SurfaceOf(level, column.record.material), gmxmap::ContentsSolid, corner, "gmx ground"))
-					++columns;
-				else
-					Virtual<void (*)(void*, void*)>(collision, DestroyCollideSlot)(collision, collide);
+				Add(state, collide, SurfaceOf(level, column.record.material), gmxmap::ContentsSolid, corner, corner.x, corner.y,
+					corner.x + level.world.tileSize, corner.y + level.world.tileSize, "gmx ground");
+				++columns;
 			}
 			int instances = 0;
 			if (state.shapes)
@@ -418,19 +488,19 @@ namespace gmx::vphysics
 					if (!collide)
 						continue;
 					math::Vector3d origin{instance.origin[0], instance.origin[1], instance.origin[2]};
-					if (MakeObject(state, collide, state.shapes->Surface(instance.model), gmxmap::ContentsSolid, origin, "gmx instance",
-							level::InstanceAngles(instance), false))
-						++instances;
+					Add(state, collide, state.shapes->Surface(instance.model), gmxmap::ContentsSolid, origin, origin.x, origin.y, origin.x, origin.y,
+						"gmx instance", level::InstanceAngles(instance), false);
+					++instances;
 				}
 			}
 			int seas = MakeSeas(state, level);
 			Log::Info("map {}: {} hulls, {} meshes, {} ground columns, {} instances and {} sea boxes in {} static objects, in {:.0f} ms", level.name,
-				hullCount, meshCount, columns, instances, seas, state.bodies.size(),
+				hullCount, meshCount, columns, instances, seas, state.placements.size(),
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
 		}
 	}
 
-	void UpdateLevelPhysics()
+	void UpdateLevelPhysics(const std::optional<math::Vector3d>& player)
 	{
 		auto& state = Current();
 		const auto& interfaces = PhysicsInterfaces();
@@ -440,8 +510,8 @@ namespace gmx::vphysics
 		if (environment != state.environment)
 		{
 			// a gone environment took its objects with it
-			state.fluids.clear();
-			state.bodies.clear();
+			state.placements.clear();
+			state.placed = false;
 			state.retired.clear();
 			state.level.reset();
 			state.worldEntity = nullptr;
@@ -461,16 +531,18 @@ namespace gmx::vphysics
 
 		auto level = level::CurrentLevel();
 		if (level == state.level)
-			return;
-		for (auto* fluid : state.fluids)
-			Virtual<void (*)(void*, void*)>(environment, DestroyFluidControllerSlot)(environment, fluid);
-		state.fluids.clear();
-		for (auto& body : state.bodies)
 		{
-			Virtual<DestroyObjectFn>(environment, DestroyObjectSlot)(environment, body.object);
-			state.retired.push_back({body.collide, body.owned, body.owned ? nullptr : state.shapes});
+			if (level)
+				PlaceInReach(state, player);
+			return;
 		}
-		state.bodies.clear();
+		for (auto& placement : state.placements)
+		{
+			Unplace(state, placement);
+			state.retired.push_back({placement.collide, placement.owned, placement.owned ? nullptr : state.shapes});
+		}
+		state.placements.clear();
+		state.placed = false;
 		state.level.reset();
 		state.shapes.reset();
 		if (!level)
@@ -486,6 +558,7 @@ namespace gmx::vphysics
 		state.level = level;
 		state.shapes = LevelInstanceShapes();
 		Make(state, *level);
+		PlaceInReach(state, player);
 	}
 
 	InstanceShapes::~InstanceShapes()
