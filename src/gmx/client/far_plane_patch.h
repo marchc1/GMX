@@ -7,8 +7,8 @@
 // r_farz, the fog's farz and CalcView's zfar still win, as they do over the stock default.
 // The near plane is 3 units, which leaves a 24 bit depth buffer about 38 units apart 44,000 units away. On a GMX map it
 // goes out to an eighth of the way to the nearest thing the last view saw: the map's world by its boxes, and entities by
-// their partition bounds, without the player's own body at the eye, viewmodels and weapons in hand. CalcView's znear
-// still wins
+// their render bounds, without the player's own body around the eye or what it and its viewmodel carry. CalcView's
+// znear still wins
 
 namespace gmx::client
 {

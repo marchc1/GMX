@@ -82,8 +82,6 @@ namespace gmx::partition
 
 		/// Whether a match is still the same, unhidden element
 		bool StillValid(const Match& match) const;
-		/// Where a live element is, padded
-		bool BoundsOf(Handle handle, Bounds& out) const;
 
 		void QueryBox(ListMask lists, const Bounds& box, std::vector<Match>& out) const;
 		void QueryPoint(ListMask lists, const math::Vector3d& point, std::vector<Match>& out) const;

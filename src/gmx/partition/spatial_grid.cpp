@@ -303,15 +303,6 @@ namespace gmx::partition
 		return (value >> 32) == match.generation && (value & ValidAlive) && !(value & ValidHidden);
 	}
 
-	bool SpatialGrid::BoundsOf(Handle handle, Bounds& out) const
-	{
-		std::shared_lock lock(mutex_);
-		if (handle >= elements_.size() || !elements_[handle].alive)
-			return false;
-		out = elements_[handle].bounds;
-		return true;
-	}
-
 	void SpatialGrid::QueryBox(ListMask lists, const Bounds& box, std::vector<Match>& out) const
 	{
 		Collect(lists, box, [&box](const Bounds& element) { return Overlaps(element, box); }, nullptr, out);

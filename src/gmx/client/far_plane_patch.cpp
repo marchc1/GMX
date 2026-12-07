@@ -2,16 +2,17 @@
 
 #include "gmx/client/client_binary.h"
 #include "gmx/client/level_renderer.h"
-#include "gmx/engine/partition_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/level/level.h"
 #include "gmx/memory/signature.h"
+#include "gmx/partition/spatial_grid.h"
 #include "gmx/platform/rtti.h"
 
 #include <algorithm>
 #include <cstring>
 #include <format>
 #include <optional>
+#include <string>
 
 namespace gmx::client
 {
@@ -29,10 +30,16 @@ namespace gmx::client
 		constexpr float WorldFar = 1048576.0f;
 		/// The near plane is this share of the way to the nearest thing, at most
 		constexpr double NearShare = 1.0 / 8.0;
-		constexpr std::uint32_t InvalidHandle = 0xFFFFFFFF;
+		/// IClientRenderable::GetRenderBoundsWorldspace (client.dll 0x1801b5230 in 2026.12.03)
+		constexpr int RenderBoundsWorldspaceSlot = 21;
+		/// How far up an entity's parents are followed
+		constexpr int ParentDepth = 8;
 
 		using GetZFn = float (*)(void* self);
 		using GetLocalPlayerFn = void* (*)();
+		using GetEntityFn = void* (*)(void* list, int index);
+		using GetEntityFromHandleFn = void* (*)(void* list, const std::uint32_t* handle);
+		using RenderBoundsFn = void (*)(void* renderable, math::Vector3f* mins, math::Vector3f* maxs);
 
 		struct State
 		{
@@ -41,6 +48,8 @@ namespace gmx::client
 			GetZFn originalNear = nullptr;
 			GetZFn originalFar = nullptr;
 			ClientBinary binary;
+			ModuleImage image;
+			void* entityList = nullptr;
 		};
 
 		State& Current()
@@ -49,19 +58,59 @@ namespace gmx::client
 			return state;
 		}
 
-		/// What's at the eye of a first person view isn't seen: the player's own body, a viewmodel, a weapon in hand
-		bool Counted(void* entity, const partition::Bounds& bounds, const math::Vector3d& eye)
+		template <class Fn>
+		Fn Virtual(void* object, int slot)
 		{
-			if (!entity || !platform::DerivesFrom(entity, "C_BaseEntity"))
-				return true;
-			if (platform::DerivesFrom(entity, "C_BaseViewModel"))
-				return false;
-			const auto& binary = Current().binary;
-			std::uint32_t parent = InvalidHandle;
-			std::memcpy(&parent, static_cast<const std::byte*>(entity) + binary.moveParent, sizeof(parent));
-			if (parent != InvalidHandle && platform::DerivesFrom(entity, "C_BaseCombatWeapon"))
-				return false;
-			return entity != reinterpret_cast<GetLocalPlayerFn>(binary.getLocalPlayer)() || !partition::Contains(bounds, eye);
+			return (*static_cast<Fn* const*>(object))[slot];
+		}
+
+		/// The local player's, its viewmodel's, or on one of those: weapons in hand, hands, beams
+		bool Carried(const State& state, void* entity, void* player)
+		{
+			for (int depth = 0; entity && depth < ParentDepth; ++depth)
+			{
+				if (entity == player || platform::DerivesFrom(entity, "C_BaseViewModel"))
+					return true;
+				std::uint32_t parent = InvalidHandle;
+				std::memcpy(&parent, static_cast<const std::byte*>(entity) + state.binary.moveParent, sizeof(parent));
+				if (parent == InvalidHandle)
+					return false;
+				entity = Virtual<GetEntityFromHandleFn>(state.entityList, GetClientEntityFromHandleSlot)(state.entityList, &parent);
+			}
+			return false;
+		}
+
+		/// From the eye, in the frame, to the nearest entity's render bounds, up to reach. Not what a first person view
+		/// doesn't see: the player's own body around the eye, and what it carries
+		double NearestEntity(State& state, const math::Vector3f& eye, double reach)
+		{
+			if (!state.entityList)
+			{
+				auto list = EntityList(state.image);
+				if (!list)
+					return 0.0;
+				state.entityList = *list;
+			}
+			auto* player = reinterpret_cast<GetLocalPlayerFn>(state.binary.getLocalPlayer)();
+			auto getEntity = Virtual<GetEntityFn>(state.entityList, GetClientEntitySlot);
+			math::Vector3d at(eye);
+			double nearest = reach;
+			for (int index = 0; index < EntityEntries; ++index)
+			{
+				auto* entity = getEntity(state.entityList, index);
+				if (!entity || !platform::DerivesFrom(entity, "C_BaseEntity"))
+					continue;
+				if (entity != player && Carried(state, entity, player))
+					continue;
+				auto* renderable = static_cast<std::byte*>(entity) + state.binary.renderable;
+				math::Vector3f mins, maxs;
+				Virtual<RenderBoundsFn>(renderable, RenderBoundsWorldspaceSlot)(renderable, &mins, &maxs);
+				partition::Bounds bounds{math::Vector3d(mins), math::Vector3d(maxs)};
+				if (entity == player && partition::Contains(bounds, at))
+					continue;
+				nearest = std::min(nearest, partition::DistanceTo(bounds, at));
+			}
+			return nearest;
 		}
 
 		float GetZNearHook(void* self)
@@ -73,8 +122,7 @@ namespace gmx::client
 			auto view = LastViewClearance();
 			if (!view || view->distance * NearShare <= near)
 				return near;
-			float eye[3] = {view->eye.x, view->eye.y, view->eye.z};
-			double nearest = engine::NearestElement(engine::ClientLists(), eye, view->distance, &Counted);
+			double nearest = NearestEntity(state, view->eye, view->distance);
 			return static_cast<float>(std::max(nearest * NearShare, static_cast<double>(near)));
 		}
 
@@ -117,6 +165,7 @@ namespace gmx::client
 			return std::unexpected(vtable.error());
 		auto& state = Current();
 		state.binary = *binary;
+		state.image = image;
 		auto* nearFunction = reinterpret_cast<void*>((*vtable)[GetZNearSlot]);
 		auto* farFunction = reinterpret_cast<void*>((*vtable)[GetZFarSlot]);
 		if (auto hooked = Hook(farFunction, GetZFarPattern, "GetZFar", reinterpret_cast<void*>(&GetZFarHook), state.farDetour, state.originalFar);

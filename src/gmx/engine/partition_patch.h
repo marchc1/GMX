@@ -21,14 +21,6 @@ namespace gmx::engine
 	using FoundInFrame = void (*)(void* entity);
 	void SetFoundInFrame(FoundInFrame found);
 
-	/// PARTITION_ALL_CLIENT_EDICTS, 0 before the partition is taken over
-	partition::ListMask ClientLists();
-
-	/// Whether a found element counts, given its bounds and the point asked about
-	using ElementCounted = bool (*)(void* entity, const partition::Bounds& bounds, const math::Vector3d& point);
-	/// From a point, as a query takes it, to the nearest element of these lists that counts, up to reach. Main thread
-	double NearestElement(partition::ListMask lists, const float* point, double reach, ElementCounted counted);
-
 	class PartitionPatch final : public Patch
 	{
 	public:
