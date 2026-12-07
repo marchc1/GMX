@@ -75,6 +75,43 @@ TEST(LevelLight, AmbientNearASampleIsItsCube)
 	EXPECT_FALSE((*level)->AmbientAt({5000.0, 5000.0, 0.0}));
 }
 
+TEST(LevelLight, AmbientReadsTheGroundLattice)
+{
+	// ground luxels every 256 units: lattice points 4096 apart, at 2048 and 6144 into a column. The ground is at -100
+	auto map = gmx::level::test::MakeMap();
+	auto worlds = gmxmap::RecordsOf<gmxmap::World>(map.lumps[gmxmap::WorldLump].data);
+	worlds[0].groundLuxelSize = 256.0f;
+	map.lumps[gmxmap::WorldLump].data = gmxmap::BytesOf(worlds);
+	EXPECT_EQ(gmxmap::GroundAmbientStep(worlds[0]), 4096.0);
+
+	gmxmap::Ambient ambient;
+	ambient.cells.push_back({{-1, -1, -1}, 0, 1});
+	ambient.cells.push_back({{0, -1, -1}, 1, 1});
+	gmxmap::AmbientSample lit{};
+	gmxmap::AmbientSample dark{};
+	for (std::size_t face = 0; face < 6; ++face)
+		lit.cube[face] = dark.cube[face] = {0, 0, 0, 0};
+	lit.cube[4] = {128, 128, 128, 1};
+	// (-2048, -2048, -52) and (2048, -2048, -52), in eighths of a unit from their cells' corners
+	lit.position[0] = 6144 * 8;
+	dark.position[0] = 2048 * 8;
+	lit.position[1] = dark.position[1] = 6144 * 8;
+	lit.position[2] = dark.position[2] = 8140 * 8;
+	ambient.samples = {lit, dark};
+	map.lumps[gmxmap::AmbientLump].data = gmxmap::WriteAmbient(ambient);
+
+	auto level = gmx::level::Level::Load("test", map, LightRange::Ldr);
+	ASSERT_TRUE(level) << level.error();
+	// halfway between them, past the cells around either: half of each
+	auto between = (*level)->AmbientAt({0.0, -2048.0, -52.0});
+	ASSERT_TRUE(between);
+	EXPECT_NEAR((*between)[4].x, 128.0f / 255.0f, 1e-5f);
+	// nearer the lit one
+	auto nearer = (*level)->AmbientAt({-1024.0, -2048.0, -52.0});
+	ASSERT_TRUE(nearer);
+	EXPECT_GT((*nearer)[4].x, 128.0f / 255.0f);
+}
+
 TEST(LevelLight, LoadsLeaveTheOtherRangeUnread)
 {
 	auto ldr = gmx::level::UnreadLightLumps(LightRange::Ldr);

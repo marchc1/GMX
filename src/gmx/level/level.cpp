@@ -1,5 +1,6 @@
 #include "gmx/level/level.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -265,31 +266,73 @@ namespace gmx::level
 	{
 		if (ambientPositions_.empty())
 			return std::nullopt;
+		std::vector<std::uint32_t> near;
 		auto key = AmbientKey(point);
-		Cube cube{};
-		double total = 0.0;
 		for (int dz = -1; dz <= 1; ++dz)
 			for (int dy = -1; dy <= 1; ++dy)
 				for (int dx = -1; dx <= 1; ++dx)
 				{
 					auto found = ambientIndex_.find(Key{key.x + dx, key.y + dy, key.z + dz});
-					if (found == ambientIndex_.end())
+					if (found != ambientIndex_.end())
+						near.insert(near.end(), found->second.begin(), found->second.end());
+				}
+
+		// the ground's lattice points around it, when they're further apart than the cells reach
+		double step = gmxmap::GroundAmbientStep(world);
+		if (step > AmbientGrid)
+		{
+			double nx = std::floor(point.x / step - 0.5);
+			double ny = std::floor(point.y / step - 0.5);
+			for (int j = 0; j <= 1; ++j)
+				for (int i = 0; i <= 1; ++i)
+				{
+					double x = (nx + i + 0.5) * step;
+					double y = (ny + j + 0.5) * step;
+					auto ground = GroundHeight(x, y);
+					if (!ground)
 						continue;
-					for (auto s : found->second)
+					for (double above : gmxmap::GroundAmbientHeights)
 					{
-						auto delta = ambientPositions_[s] - point;
-						double weight = 1.0 / (math::Dot(delta, delta) + 1.0);
-						total += weight;
-						for (std::size_t face = 0; face < 6; ++face)
+						math::Vector3d at{x, y, *ground + above};
+						// vrad's ground height can round into the next cell
+						auto low = AmbientKey(at - math::Vector3d{0.0, 0.0, 8.0});
+						auto high = AmbientKey(at + math::Vector3d{0.0, 0.0, 8.0});
+						for (auto cellKey : {low, high})
 						{
-							const auto& c = light.ambient.samples[s].cube[face];
-							float scale = static_cast<float>(weight) * std::ldexp(1.0f / 255.0f, c.exponent);
-							cube[face].x += c.r * scale;
-							cube[face].y += c.g * scale;
-							cube[face].z += c.b * scale;
+							auto found = ambientIndex_.find(cellKey);
+							if (found == ambientIndex_.end())
+								continue;
+							for (auto s : found->second)
+							{
+								auto delta = ambientPositions_[s] - at;
+								if (std::abs(delta.x) < 1.0 && std::abs(delta.y) < 1.0 && std::abs(delta.z) < 8.0)
+									near.push_back(s);
+							}
+							if (high == low)
+								break;
 						}
 					}
 				}
+		}
+		std::sort(near.begin(), near.end());
+		near.erase(std::unique(near.begin(), near.end()), near.end());
+
+		Cube cube{};
+		double total = 0.0;
+		for (auto s : near)
+		{
+			auto delta = ambientPositions_[s] - point;
+			double weight = 1.0 / (math::Dot(delta, delta) + 1.0);
+			total += weight;
+			for (std::size_t face = 0; face < 6; ++face)
+			{
+				const auto& c = light.ambient.samples[s].cube[face];
+				float scale = static_cast<float>(weight) * std::ldexp(1.0f / 255.0f, c.exponent);
+				cube[face].x += c.r * scale;
+				cube[face].y += c.g * scale;
+				cube[face].z += c.b * scale;
+			}
+		}
 		if (total <= 0.0)
 			return std::nullopt;
 		for (auto& face : cube)

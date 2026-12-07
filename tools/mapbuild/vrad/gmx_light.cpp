@@ -43,10 +43,8 @@ namespace
 	const unsigned MaxBounces = 8;
 	// bouncing stops once a bounce changes the bounced light by less than this share of it
 	const double BounceSettled = 0.005;
-	// ambient samples: every 512 units over the ground, every 256 through a tile's content
-	const double GroundAmbientSpacing = 512.0;
+	// ambient samples through a tile's content. Those over the ground are gmxmap::GroundAmbientStep apart
 	const double TileAmbientSpacing = 256.0;
-	const double GroundAmbientHeights[] = { 48.0, 256.0 };
 
 	struct Triangle
 	{
@@ -1124,15 +1122,16 @@ namespace
 		for ( std::uint32_t c = 0; c < g_pWorld->columns.size(); c++ )
 		{
 			const auto &record = g_pWorld->columns[c];
-			int steps = (std::max)( 1, (int)( world.tileSize / GroundAmbientSpacing ) );
+			double step = gmxmap::GroundAmbientStep( world );
+			int steps = (int)std::lround( world.tileSize / step );
 			for ( int j = 0; j < steps; j++ )
 			{
 				for ( int i = 0; i < steps; i++ )
 				{
-					double x = record.index[0] * world.tileSize + ( i + 0.5 ) * world.tileSize / steps;
-					double y = record.index[1] * world.tileSize + ( j + 0.5 ) * world.tileSize / steps;
+					double x = record.index[0] * world.tileSize + ( i + 0.5 ) * step;
+					double y = record.index[1] * world.tileSize + ( j + 0.5 ) * step;
 					double ground = HeightIn( c, x, y );
-					for ( double above : GroundAmbientHeights )
+					for ( double above : gmxmap::GroundAmbientHeights )
 						points.push_back( DVector( x, y, ground + above ) );
 				}
 			}

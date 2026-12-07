@@ -6,6 +6,7 @@
 // Little endian. World positions are doubles. Positions inside a tile are floats from the tile's corner (index times
 // the tile size), inside a library model floats from the model's origin. Indices are u32, NoIndex for none
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -455,6 +456,19 @@ namespace gmxmap
 		ColorRGBExp32 cube[6];
 	};
 	static_assert(sizeof(AmbientSample) == 32);
+
+	/// vrad's ambient samples over the ground: a lattice GroundAmbientStep apart, the first half a step in from a column's
+	/// corner, at each of these heights above the ground
+	inline constexpr double GroundAmbientHeights[2] = {48.0, 256.0};
+
+	/// 16 ground luxels, 512 units at least, made to divide the tile size
+	inline double GroundAmbientStep(const World& world)
+	{
+		double luxel = world.groundLuxelSize > 0.0f ? world.groundLuxelSize : DefaultGroundLuxelSize;
+		double spacing = 16.0 * luxel > 512.0 ? 16.0 * luxel : 512.0;
+		double steps = std::floor(world.tileSize / spacing);
+		return world.tileSize / (steps > 1.0 ? steps : 1.0);
+	}
 
 	/// WORLD_LIGHTS and WORLD_LIGHTS_HDR: the lights the engine lights models with, as stock dworldlight_t
 	struct WorldLight

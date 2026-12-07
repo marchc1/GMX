@@ -165,8 +165,9 @@ namespace gmx::level
 		/// Light arriving from +x, -x, +y, -y, +z and -z, linear
 		using Cube = std::array<math::Vector3f, 6>;
 
-		/// The baked ambient light at a point, as the engine takes a leaf's ambient samples: those near it, weighed by the
-		/// inverse square of their distance. Nullopt with none near
+		/// The baked ambient light at a point, as the engine takes a leaf's ambient samples: those near it, and the ground
+		/// lattice's around it (gmxmap::GroundAmbientStep), weighed by the inverse square of their distance. Nullopt with
+		/// none near
 		std::optional<Cube> AmbientAt(const math::Vector3d& point) const;
 
 	private:
