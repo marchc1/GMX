@@ -82,6 +82,8 @@ namespace gmx::world
 		/// fadeMin is fadeMax
 		float fadeMin = -1.0f;
 		float fadeMax = 0.0f;
+		/// Baked light by .vvd vertex, linear. Empty for none: the ambient light and local lights light it
+		std::vector<math::Vector3f> vertexLight;
 	};
 
 	/// A region a layer claims before any layer makes content

@@ -1133,6 +1133,15 @@ namespace gmx::client
 					prop.skin = static_cast<int>(instance.skin);
 					prop.fadeMin = instance.fadeMax > 0.0f ? instance.fadeMin : -1.0f;
 					prop.fadeMax = instance.fadeMax;
+					auto index = static_cast<std::size_t>(tile.instanceFirst + i);
+					if (index < light.instances.size())
+					{
+						for (const auto& c : light.instances[index])
+						{
+							float scale = std::ldexp(1.0f / 255.0f, c.exponent);
+							prop.vertexLight.push_back({c.r * scale, c.g * scale, c.b * scale});
+						}
+					}
 					props.push_back(std::move(prop));
 				}
 				auto ambientAt = [&](const math::Vector3d& point) {

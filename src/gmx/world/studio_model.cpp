@@ -192,6 +192,7 @@ namespace gmx::world
 		}
 		auto vertexAt = [&](std::size_t index) {
 			StudioVertex v;
+			v.lightIndex = static_cast<float>(index);
 			if (index >= order.size())
 			{
 				return v;

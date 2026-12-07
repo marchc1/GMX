@@ -109,6 +109,8 @@ namespace gmx::client
 			/// Render thread, by LOD, a mesh each
 			std::vector<std::vector<GpuMesh>> gpu;
 			bool gpuMade = false;
+			/// The .vvd vertices its LODs draw, which baked vertex light covers
+			std::size_t lightVertices = 0;
 
 			~Model()
 			{
@@ -125,15 +127,44 @@ namespace gmx::client
 
 		/// A prop's place in its tile and the light it's in: 3 rows of a 3x4 matrix, then the light from +x, -x, +y,
 		/// -y, +z and -z, then how faded in it is in the view, 1 solid, then its local lights as the shader finds them in
-		/// the batch's table: from 1, -1 none
+		/// the batch's table: from 1, -1 none, then where its baked vertex light starts in its props' light texture, -1
+		/// none
 		struct Instance
 		{
 			float rows[3][4];
 			float cube[6][3];
 			float fade = 1.0f;
 			float lights[world::MaxLocalLights] = {-1.0f, -1.0f, -1.0f, -1.0f};
+			float lightFirst = -1.0f;
 		};
-		static_assert(sizeof(Instance) == 140);
+		static_assert(sizeof(Instance) == 144);
+
+		/// Texels a row of a props' light texture, a power of two so the shader's divide is exact
+		constexpr std::size_t LightTextureWidth = 4096;
+		/// Rows at most
+		constexpr std::size_t LightTextureHeight = 4096;
+
+		/// IEEE half, rounded to nearest, past its range to its largest
+		std::uint16_t Half(float value)
+		{
+			std::uint32_t bits;
+			std::memcpy(&bits, &value, 4);
+			std::uint16_t sign = static_cast<std::uint16_t>((bits >> 16) & 0x8000u);
+			std::uint32_t magnitude = bits & 0x7FFFFFFFu;
+			if (magnitude >= 0x7F800000u)
+				return static_cast<std::uint16_t>(sign | (magnitude > 0x7F800000u ? 0x7E00u : 0x7BFFu));
+			// 65504, the largest
+			if (magnitude >= 0x477FF000u)
+				return static_cast<std::uint16_t>(sign | 0x7BFFu);
+			// under the smallest normal: denormals
+			if (magnitude < 0x38800000u)
+			{
+				float scaled = std::fabs(value) * 16777216.0f;
+				return static_cast<std::uint16_t>(sign | static_cast<std::uint16_t>(std::lround(scaled)));
+			}
+			std::uint32_t rounded = magnitude + 0x00000FFFu + ((magnitude >> 13) & 1u);
+			return static_cast<std::uint16_t>(sign | ((rounded - 0x38000000u) >> 13));
+		}
 
 		/// A local light that isn't there
 		constexpr int NoLight = -2;
@@ -329,6 +360,14 @@ namespace gmx::client
 			const auto& first = model->lods.front();
 			for (const auto& material : first.materials)
 				model->materials.push_back(LoadMaterial(material, first.materialFolders));
+			for (const auto& lod : model->lods)
+			{
+				for (const auto& mesh : lod.meshes)
+				{
+					for (const auto& vertex : mesh.vertices)
+						model->lightVertices = std::max(model->lightVertices, static_cast<std::size_t>(vertex.lightIndex) + 1);
+				}
+			}
 			files.models.emplace(key, model);
 			return model;
 		}
@@ -368,6 +407,11 @@ float4 vsHalfLambert : register(c9);
 // the batch's lights, 4 each, in the view's frame: position and type (emittype_t), intensity and exponent, constant,
 // linear and quadratic attenuation and stopdot, the way it points and stopdot2
 float4 lightTable[192] : register(c10);
+#ifdef VERTEXLIGHT
+// the props' baked vertex light, a texel a vertex, rows of x texels; y 1 / x, z 1 / the height
+sampler2D vertexLight : register(s0);
+float4 vertexLightSize : register(c7);
+#endif
 
 struct VsIn
 {
@@ -387,6 +431,9 @@ struct VsIn
 	float fade : BLENDWEIGHT0;
 	// slots in the table from 1, -1 none
 	float4 lights : BLENDINDICES0;
+	// the vertex's baked light: its number, and where the prop's start, -1 none
+	float lightIndex : TEXCOORD8;
+	float lightFirst : TEXCOORD9;
 };
 
 struct VsOut
@@ -491,13 +538,28 @@ VsOut Vs(VsIn i)
 	o.cube[3] = float4(i.cubeZPos, i.cubeZNeg.r);
 	o.cube[4] = float4(i.cubeZNeg.gb, world.xy);
 #else
-	float3 n2 = normal * normal;
-	float3 light = n2.x * (normal.x >= 0 ? i.cubeXPos : i.cubeXNeg) + n2.y * (normal.y >= 0 ? i.cubeYPos : i.cubeYNeg) +
-		n2.z * (normal.z >= 0 ? i.cubeZPos : i.cubeZNeg);
-	for (int k = 0; k < 4; ++k)
+	float3 light = float3(0, 0, 0);
+	bool baked = false;
+#ifdef VERTEXLIGHT
+	// in place of the ambient light and the local lights, as VertexLitGeneric's STATIC_LIGHT_VERTEX
+	baked = i.lightFirst >= 0;
+	if (baked)
 	{
-		float3 toLight;
-		light += Reaching(lights[k], world.xyz, toLight) * Facing(turned, toLight, vsHalfLambert.x);
+		float texel = i.lightFirst + i.lightIndex;
+		float row = floor(texel * vertexLightSize.y);
+		float column = texel - row * vertexLightSize.x;
+		light = tex2Dlod(vertexLight, float4((column + 0.5) * vertexLightSize.y, (row + 0.5) * vertexLightSize.z, 0, 0)).rgb;	}
+#endif
+	if (!baked)
+	{
+		float3 n2 = normal * normal;
+		light = n2.x * (normal.x >= 0 ? i.cubeXPos : i.cubeXNeg) + n2.y * (normal.y >= 0 ? i.cubeYPos : i.cubeYNeg) +
+			n2.z * (normal.z >= 0 ? i.cubeZPos : i.cubeZNeg);
+		for (int k = 0; k < 4; ++k)
+		{
+			float3 toLight;
+			light += Reaching(lights[k], world.xyz, toLight) * Facing(turned, toLight, vsHalfLambert.x);
+		}
 	}
 #ifdef UNLIT
 	light = float3(1, 1, 1);
@@ -632,8 +694,11 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 			Variants = 64,
 		};
 
-		/// Lit, unlit and bumped
-		constexpr std::array<unsigned, 3> VertexVariants = {0u, UnlitVariant, BumpVariant};
+		/// Lit by baked vertex light where there is some: vertex shaders only
+		constexpr unsigned VertexLightVariant = Variants;
+
+		/// Lit, unlit, bumped, and lit by baked vertex light
+		constexpr std::array<unsigned, 4> VertexVariants = {0u, UnlitVariant, BumpVariant, VertexLightVariant};
 
 		/// The vertex shader's light table: where it starts, and how many lights it holds
 		constexpr UINT LightTableRegister = 10;
@@ -649,6 +714,8 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 			IDirect3DVertexDeclaration9* declaration = nullptr;
 			/// By VertexVariants
 			std::array<IDirect3DVertexShader9*, VertexVariants.size()> vertexShaders{};
+			/// Vertex shaders read A16B16G16R16F textures: baked vertex light is drawn
+			bool vertexLight = false;
 			std::array<IDirect3DPixelShader9*, Variants> pixelShaders{};
 			std::array<bool, Variants> pixelTried{};
 			/// The instances drawn in a pass, filled again each pass
@@ -701,6 +768,8 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 				macros.push_back({"SELFILLUM", "1"});
 			if (variant & PhongVariant)
 				macros.push_back({"PHONG", "1"});
+			if (variant & VertexLightVariant)
+				macros.push_back({"VERTEXLIGHT", "1"});
 			macros.push_back({nullptr, nullptr});
 			static const std::string_view source = ShaderSource;
 			ID3DBlob* code = nullptr;
@@ -731,8 +800,21 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 				Log::Error("static props: no d3dcompiler_47.dll, they aren't drawn");
 				return false;
 			}
+			IDirect3D9* d3d = nullptr;
+			D3DDEVICE_CREATION_PARAMETERS creation{};
+			D3DDISPLAYMODE mode{};
+			if (SUCCEEDED(device.GetDirect3D(&d3d)) && SUCCEEDED(device.GetCreationParameters(&creation)) &&
+				SUCCEEDED(device.GetDisplayMode(0, &mode)))
+				gpu.vertexLight = SUCCEEDED(d3d->CheckDeviceFormat(creation.AdapterOrdinal, creation.DeviceType, mode.Format, D3DUSAGE_QUERY_VERTEXTEXTURE,
+					D3DRTYPE_TEXTURE, D3DFMT_A16B16G16R16F));
+			if (d3d)
+				d3d->Release();
+			if (!gpu.vertexLight)
+				Log::Warning("static props: vertex shaders can't read baked vertex light here, the ambient light lights props instead");
 			for (std::size_t v = 0; v < VertexVariants.size(); ++v)
 			{
+				if (VertexVariants[v] == VertexLightVariant && !gpu.vertexLight)
+					continue;
 				auto* code = Compile(gpu, "Vs", "vs_3_0", VertexVariants[v]);
 				if (!code)
 					return false;
@@ -749,6 +831,7 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 				{0, 12, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_NORMAL, 0},
 				{0, 24, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0},
 				{0, 32, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TANGENT, 0},
+				{0, 48, D3DDECLTYPE_FLOAT1, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 8},
 				{1, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 1},
 				{1, 16, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 2},
 				{1, 32, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 3},
@@ -760,6 +843,7 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 				{1, 108, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR, 1},
 				{1, 120, D3DDECLTYPE_FLOAT1, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_BLENDWEIGHT, 0},
 				{1, 124, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_BLENDINDICES, 0},
+				{1, 140, D3DDECLTYPE_FLOAT1, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 9},
 				D3DDECL_END(),
 			};
 			if (auto made = device.CreateVertexDeclaration(elements, &gpu.declaration); FAILED(made))
@@ -918,9 +1002,19 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 	class StaticProps
 	{
 	public:
+		~StaticProps()
+		{
+			Retire(lightTexture);
+		}
+
 		std::vector<Group> groups;
 		/// The map's lights, which the groups' locals index
 		std::vector<world::ModelLight> lights;
+		/// The instances' baked vertex light, A16B16G16R16F, LightTextureWidth texels a row
+		std::vector<std::uint16_t> lightTexels;
+		/// Render thread
+		mutable IDirect3DTexture9* lightTexture = nullptr;
+		mutable bool lightMade = false;
 	};
 
 	namespace
@@ -945,6 +1039,47 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 		};
 
 		constexpr std::size_t MaxLods = 8;
+
+		/// The props' light texture, made the first time they're drawn. Null without baked vertex light. Render thread
+		IDirect3DTexture9* LightTexture(IDirect3DDevice9& device, const StaticProps& props)
+		{
+			if (props.lightMade)
+				return props.lightTexture;
+			props.lightMade = true;
+			auto texels = props.lightTexels.size() / 4;
+			if (texels == 0)
+				return nullptr;
+			auto height = static_cast<UINT>((texels + LightTextureWidth - 1) / LightTextureWidth);
+			IDirect3DTexture9* staging = nullptr;
+			if (FAILED(device.CreateTexture(static_cast<UINT>(LightTextureWidth), height, 1, 0, D3DFMT_A16B16G16R16F, D3DPOOL_SYSTEMMEM, &staging,
+					nullptr)))
+				return nullptr;
+			D3DLOCKED_RECT rect{};
+			if (FAILED(staging->LockRect(0, &rect, nullptr, 0)))
+			{
+				staging->Release();
+				return nullptr;
+			}
+			std::size_t rowBytes = LightTextureWidth * 8;
+			for (UINT row = 0; row < height; ++row)
+			{
+				auto* to = static_cast<std::uint8_t*>(rect.pBits) + static_cast<std::size_t>(row) * static_cast<std::size_t>(rect.Pitch);
+				auto first = static_cast<std::size_t>(row) * LightTextureWidth * 4;
+				auto count = std::min(LightTextureWidth * 4, props.lightTexels.size() - first);
+				std::memset(to, 0, rowBytes);
+				std::memcpy(to, props.lightTexels.data() + first, count * 2);
+			}
+			staging->UnlockRect(0);
+			IDirect3DTexture9* texture = nullptr;
+			if (SUCCEEDED(device.CreateTexture(static_cast<UINT>(LightTextureWidth), height, 1, 0, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &texture,
+					nullptr)) &&
+				SUCCEEDED(device.UpdateTexture(staging, texture)))
+				props.lightTexture = texture;
+			else if (texture)
+				texture->Release();
+			staging->Release();
+			return props.lightTexture;
+		}
 
 		/// A light in the vertex shader's table, in the view's frame
 		void PutLight(std::vector<float>& table, const world::ModelLight& light, const std::array<float, 12>& r)
@@ -1125,7 +1260,8 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 			return nullptr;
 		auto props = std::make_shared<StaticProps>();
 		std::map<std::pair<std::string, int>, std::size_t, std::less<>> groupOf;
-		auto add = [&](std::string_view name, int skin, const math::Vector3d& origin, const float angles[3], double scale, Fade fade) {
+		auto add = [&](std::string_view name, int skin, const math::Vector3d& origin, const float angles[3], double scale, Fade fade,
+					   const std::vector<math::Vector3f>& vertexLight) {
 			auto key = std::pair(std::string(name), skin);
 			auto found = groupOf.find(key);
 			if (found == groupOf.end())
@@ -1145,6 +1281,21 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 					instance.rows[r][c] = static_cast<float>(rotation[r][c] * scale);
 				instance.rows[r][3] = static_cast<float>(origin[r]);
 			}
+			// baked light for every vertex its LODs draw, while the texture has room
+			auto lightVertices = group.model->lightVertices;
+			auto texels = props->lightTexels.size() / 4;
+			if (!vertexLight.empty() && vertexLight.size() < lightVertices)
+				Log::Warning("static props: {} has baked light for {} vertices, its LODs draw {}: lit by the ambient light instead", name,
+					vertexLight.size(), lightVertices);
+			if (lightVertices > 0 && vertexLight.size() >= lightVertices && texels + lightVertices <= LightTextureWidth * LightTextureHeight)
+			{
+				instance.lightFirst = static_cast<float>(texels);
+				for (std::size_t v = 0; v < lightVertices; ++v)
+				{
+					const auto& c = vertexLight[v];
+					props->lightTexels.insert(props->lightTexels.end(), {Half(c.x), Half(c.y), Half(c.z), Half(1.0f)});
+				}
+			}
 			group.instances.push_back(instance);
 			// light where the engine takes it: the middle of the prop's bounds
 			const auto& bounds = group.model->lods.front().bounds;
@@ -1162,7 +1313,7 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 			const float angles[3] = {prop.angles.x, prop.angles.y, prop.angles.z};
 			// as vbsp turns prop_static's keys into the lump's
 			auto fade = FadeOf(prop.fadeMax > 0.0f, prop.fadeMin < 0.0f ? prop.fadeMax : prop.fadeMin, prop.fadeMax);
-			add(prop.model, prop.skin, prop.origin, angles, prop.scale > 0.0f ? prop.scale : 1.0, fade);
+			add(prop.model, prop.skin, prop.origin, angles, prop.scale > 0.0f ? prop.scale : 1.0, fade, prop.vertexLight);
 		}
 		if (props->groups.empty())
 			return nullptr;
@@ -1258,10 +1409,18 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 				device.SetSamplerState(sampler, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
 				device.SetSamplerState(sampler, D3DSAMP_SRGBTEXTURE, sampler == 0 ? TRUE : FALSE);
 			}
+			// a texel a vertex
+			device.SetSamplerState(D3DVERTEXTEXTURESAMPLER0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+			device.SetSamplerState(D3DVERTEXTEXTURESAMPLER0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+			device.SetSamplerState(D3DVERTEXTEXTURESAMPLER0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+			device.SetSamplerState(D3DVERTEXTEXTURESAMPLER0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+			device.SetSamplerState(D3DVERTEXTEXTURESAMPLER0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+			device.SetSamplerState(D3DVERTEXTEXTURESAMPLER0, D3DSAMP_SRGBTEXTURE, FALSE);
 			auto batches = Choose(gpu, device, placed, viewProjection, eye);
 			if (!Upload(gpu, device))
 				return;
 			const Placed* placedNow = nullptr;
+			bool vertexLight = false;
 			for (const auto& batch : batches)
 			{
 				if (batch.placed != placedNow)
@@ -1269,6 +1428,17 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 					placedNow = batch.placed;
 					device.SetVertexShaderConstantF(4, placedNow->rows.data(), 3);
 					device.SetPixelShaderConstantF(8, placedNow->rows.data(), 2);
+					auto* lightTexture = gpu.vertexLight ? LightTexture(device, *placedNow->props) : nullptr;
+					vertexLight = lightTexture != nullptr;
+					device.SetTexture(D3DVERTEXTEXTURESAMPLER0, lightTexture);
+					if (vertexLight)
+					{
+						D3DSURFACE_DESC desc{};
+						lightTexture->GetLevelDesc(0, &desc);
+						const float size[4] = {static_cast<float>(LightTextureWidth), 1.0f / static_cast<float>(LightTextureWidth),
+							1.0f / static_cast<float>(desc.Height), 0.0f};
+						device.SetVertexShaderConstantF(7, size, 1);
+					}
 				}
 				if (batch.tableLights > 0)
 					device.SetVertexShaderConstantF(LightTableRegister, gpu.lightTables.data() + batch.tableFirst * LightTableFloats,
@@ -1309,7 +1479,7 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 						++stats.skipped;
 						continue;
 					}
-					device.SetVertexShader(gpu.vertexShaders[material->unlit ? 1 : bump ? 2 : 0]);
+					device.SetVertexShader(gpu.vertexShaders[material->unlit ? 1 : bump ? 2 : vertexLight ? 3 : 0]);
 					device.SetPixelShader(pixelShader);
 					const float halfLambert[4] = {material->halfLambert ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
 					const float colour[4] = {material->color[0], material->color[1], material->color[2], 1.0f};
@@ -1345,6 +1515,7 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 				}
 			}
 			device.SetStreamSource(1, nullptr, 0, 0);
+			device.SetTexture(D3DVERTEXTEXTURESAMPLER0, nullptr);
 			if (stats.on && std::chrono::steady_clock::now() - stats.since > std::chrono::seconds(5))
 			{
 				double passes = static_cast<double>(std::max(stats.passes, 1ll));

@@ -21,6 +21,8 @@ namespace gmx::world
 		float uv[2] = {};
 		/// xyz along increasing u, w the side the other tangent is on
 		float tangent[4] = {};
+		/// Its number among the .vvd's vertices, where baked vertex light is looked up (gmxmap::InstanceLightEntry)
+		float lightIndex = 0.0f;
 	};
 
 	struct StudioMesh
