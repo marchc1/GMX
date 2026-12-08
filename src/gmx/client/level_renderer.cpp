@@ -17,6 +17,7 @@
 #include "gmx/memory/code.h"
 #include "gmx/platform/d3d9_device_patch.h"
 #include "gmx/platform/module.h"
+#include "gmx/platform/process.h"
 #include "gmx/world/generator.h"
 #include "gmx/world/model_lighting.h"
 
@@ -123,7 +124,6 @@ namespace gmx::client
 		constexpr int WhitePage = -1;
 		constexpr int WhiteBumpPage = -2;
 		// ITexture
-		constexpr int TextureAddRefSlot = 10;
 		constexpr int TextureReleaseSlot = 11;
 		/// ITexture::DeleteIfUnreferenced (materialsystem.dll 0x18003d400 in 2026.09.17). DecrementReferenceCount only
 		/// removes a texture made with flag 0x100000, so a released page stays without this
@@ -163,6 +163,7 @@ namespace gmx::client
 		// ImageFormat
 		constexpr int Rgba8888 = 0;
 		constexpr int Bgra8888 = 12;
+		constexpr int Dxt1 = 13;
 		constexpr int Rgba16161616F = 24;
 		constexpr int Rgba16161616 = 25;
 		// TEXTUREFLAGS: clamped, no mips or LOD, and sRGB for LDR as the engine's own pages
@@ -434,6 +435,117 @@ namespace gmx::client
 			return bits;
 		}
 
+		/// DXT1 blocks of BGRA bits, width and height multiples of 4: each 4x4 block's two end colours along the line its texels
+		/// spread most along, and each texel the nearest of the four colours from one to the other
+		std::vector<std::byte> Dxt1Of(const std::vector<std::byte>& bgra, int width, int height)
+		{
+			int across = width / 4;
+			std::vector<std::byte> out(static_cast<std::size_t>(across) * (height / 4) * 8);
+			std::vector<int> blockRows(static_cast<std::size_t>(height / 4));
+			std::iota(blockRows.begin(), blockRows.end(), 0);
+			auto pack = [](const std::array<float, 3>& c) {
+				auto q = [](float v, int top) { return static_cast<unsigned>(std::lround(std::clamp(v, 0.0f, 255.0f) * top / 255.0f)); };
+				return static_cast<std::uint16_t>((q(c[0], 31) << 11) | (q(c[1], 63) << 5) | q(c[2], 31));
+			};
+			auto unpack = [](std::uint16_t c) {
+				unsigned r = c >> 11, g = (c >> 5) & 63, b = c & 31;
+				return std::array<float, 3>{static_cast<float>((r << 3) | (r >> 2)), static_cast<float>((g << 2) | (g >> 4)),
+					static_cast<float>((b << 3) | (b >> 2))};
+			};
+			std::for_each(std::execution::par, blockRows.begin(), blockRows.end(), [&](int by) {
+				for (int bx = 0; bx < across; ++bx)
+				{
+					// r, g, b
+					std::array<std::array<float, 3>, 16> texels;
+					std::array<float, 3> mean{};
+					for (int t = 0; t < 16; ++t)
+					{
+						const auto* at = &bgra[(static_cast<std::size_t>(by * 4 + t / 4) * width + static_cast<std::size_t>(bx * 4 + t % 4)) * 4];
+						texels[t] = {static_cast<float>(at[2]), static_cast<float>(at[1]), static_cast<float>(at[0])};
+						for (int c = 0; c < 3; ++c)
+							mean[c] += texels[t][c] / 16.0f;
+					}
+					float covariance[3][3]{};
+					for (const auto& texel : texels)
+					{
+						for (int i = 0; i < 3; ++i)
+							for (int j = 0; j < 3; ++j)
+								covariance[i][j] += (texel[i] - mean[i]) * (texel[j] - mean[j]);
+					}
+					std::array<float, 3> axis{1.0f, 1.0f, 1.0f};
+					for (int iteration = 0; iteration < 8; ++iteration)
+					{
+						std::array<float, 3> next{};
+						for (int i = 0; i < 3; ++i)
+							for (int j = 0; j < 3; ++j)
+								next[i] += covariance[i][j] * axis[j];
+						float length = std::sqrt(next[0] * next[0] + next[1] * next[1] + next[2] * next[2]);
+						if (length < 1e-6f)
+							break;
+						for (int i = 0; i < 3; ++i)
+							axis[i] = next[i] / length;
+					}
+					float low = 0.0f, high = 0.0f;
+					for (const auto& texel : texels)
+					{
+						float along = (texel[0] - mean[0]) * axis[0] + (texel[1] - mean[1]) * axis[1] + (texel[2] - mean[2]) * axis[2];
+						low = std::min(low, along);
+						high = std::max(high, along);
+					}
+					std::array<float, 3> end0, end1;
+					for (int c = 0; c < 3; ++c)
+					{
+						end0[c] = mean[c] + axis[c] * high;
+						end1[c] = mean[c] + axis[c] * low;
+					}
+					auto c0 = pack(end0), c1 = pack(end1);
+					// four colours need the first end above the second
+					if (c0 < c1)
+						std::swap(c0, c1);
+					std::uint32_t indices = 0;
+					if (c0 != c1)
+					{
+						auto p0 = unpack(c0), p1 = unpack(c1);
+						std::array<std::array<float, 3>, 4> palette{p0, p1, {}, {}};
+						for (int c = 0; c < 3; ++c)
+						{
+							palette[2][c] = (2.0f * p0[c] + p1[c]) / 3.0f;
+							palette[3][c] = (p0[c] + 2.0f * p1[c]) / 3.0f;
+						}
+						for (int t = 0; t < 16; ++t)
+						{
+							int best = 0;
+							float bestDistance = 1e30f;
+							for (int k = 0; k < 4; ++k)
+							{
+								float d = 0.0f;
+								for (int c = 0; c < 3; ++c)
+									d += (texels[t][c] - palette[k][c]) * (texels[t][c] - palette[k][c]);
+								if (d < bestDistance)
+								{
+									bestDistance = d;
+									best = k;
+								}
+							}
+							indices |= static_cast<std::uint32_t>(best) << (t * 2);
+						}
+					}
+					auto* block = &out[(static_cast<std::size_t>(by) * across + bx) * 8];
+					std::memcpy(block, &c0, 2);
+					std::memcpy(block + 2, &c1, 2);
+					std::memcpy(block + 4, &indices, 4);
+				}
+			});
+			return out;
+		}
+
+		/// LDR lightmap pages as DXT1, an eighth of the memory, with -gmx_lightmap_dxt
+		bool DxtPages()
+		{
+			static const bool on = platform::HasLaunchOption("-gmx_lightmap_dxt");
+			return on;
+		}
+
 		/// The D3D format a page's ImageFormat is drawn from
 		D3DFORMAT DeviceFormatOf(int format)
 		{
@@ -449,15 +561,19 @@ namespace gmx::client
 			auto name = std::format("gmx/level_lightmaps/{}", state.uploads++);
 			void* texture = nullptr;
 			IDirect3DTexture9* made = nullptr;
-			platform::WatchTexturesMade(
-				[&] {
-					texture = Virtual<void* (*)(void*, const char*, int, int, int, int, int, unsigned, unsigned)>(state.materials, CreateRenderTargetSlot)(
-						state.materials, name.c_str(), page.width, page.height, RenderTargetSizeAsGiven, format, RenderTargetNoDepth, TextureFlags, 0);
-				},
-				[&](void* seen) {
-					if (!made)
-						made = static_cast<IDirect3DTexture9*>(seen);
-				});
+			// a render target can't be compressed
+			if (format != Dxt1)
+			{
+				platform::WatchTexturesMade(
+					[&] {
+						texture = Virtual<void* (*)(void*, const char*, int, int, int, int, int, unsigned, unsigned)>(state.materials, CreateRenderTargetSlot)(
+							state.materials, name.c_str(), page.width, page.height, RenderTargetSizeAsGiven, format, RenderTargetNoDepth, TextureFlags, 0);
+					},
+					[&](void* seen) {
+						if (!made)
+							made = static_cast<IDirect3DTexture9*>(seen);
+					});
+			}
 			D3DSURFACE_DESC desc{};
 			auto deviceFormat = DeviceFormatOf(format);
 			if (texture && made && SUCCEEDED(made->GetLevelDesc(0, &desc)) && desc.Width == static_cast<UINT>(page.width) &&
@@ -490,7 +606,7 @@ namespace gmx::client
 				});
 				return texture;
 			}
-			if (texture)
+			if (texture && format != Dxt1)
 				Log::Warning("lightmap page {}: its render target's texture wasn't seen made, the material system keeps a copy of it", name);
 			if (format == Bgra8888)
 			{
@@ -503,8 +619,7 @@ namespace gmx::client
 			texture = Virtual<void* (*)(void*, const char*, const char*, int, int, int, int, int, std::byte*, int)>(state.materials,
 				CreateTextureFromBitsSlot)(state.materials, name.c_str(), "Lightmaps", page.width, page.height, 1, format,
 				static_cast<int>(bits.size()), bits.data(), flags);
-			if (texture)
-				Virtual<void (*)(void*)>(texture, TextureAddRefSlot)(texture);
+			// it comes with a reference too
 			return texture;
 		}
 
@@ -1350,6 +1465,11 @@ namespace gmx::client
 				int format = Rgba8888;
 				auto bits = PageBits(page, hdrType, format);
 				page.texels = std::vector<math::Vector3f>();
+				if (format == Bgra8888 && DxtPages() && page.width % 4 == 0 && page.height % 4 == 0)
+				{
+					bits = Dxt1Of(bits, page.width, page.height);
+					format = Dxt1;
+				}
 				auto* texture = pagesMade ? MakePage(state, page, bits, format, hdrType) : nullptr;
 				if (!texture)
 				{
