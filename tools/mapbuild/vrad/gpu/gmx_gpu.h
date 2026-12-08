@@ -113,11 +113,13 @@ namespace gmxgpu
 		virtual void SetScene( const std::vector<Triangle> &triangles, const std::vector<LookupTriangle> &lookupTriangles,
 			const std::vector<LookupSurface> &surfaces, const std::vector<LookupVertex> &vertices, const std::vector<std::uint32_t> &slots ) = 0;
 
-		/// The points Gather gathers at: count of them, each asked for from sampleAt when it's sent up
-		virtual void SetSamples( std::size_t count, std::function<Sample( std::size_t )> sampleAt ) = 0;
+		/// The points Gather gathers at: count of them, asked for a run at a time as they're sent up, as
+		/// samplesAt(first, count, out)
+		virtual void SetSamples( std::size_t count, std::function<void( std::size_t, std::size_t, Sample * )> samplesAt ) = 0;
 
-		/// The light on the surfaces' covered luxels, 3 floats each, where the slots say
-		virtual void SetLight( const std::vector<float> &light ) = 0;
+		/// The light on the surfaces' covered luxels, 3 floats each, where the slots say: count of them, asked for a run at
+		/// a time as lightAt(first, count, out)
+		virtual void SetLight( std::size_t count, const std::function<void( std::size_t, std::size_t, float * )> &lightAt ) = 0;
 
 		/// The light bounced onto each sample from a nudge off its surface: the mean over cosine weighted directions
 		/// about its normal (hemisphere, about +z) of the light where they land times that surface's reflectivity, or

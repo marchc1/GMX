@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <utility>
@@ -618,35 +619,24 @@ namespace gmxgpu
 				lookupCount_ = (std::uint32_t)lookupTriangles.size();
 			}
 
-			void SetSamples( std::size_t count, std::function<Sample( std::size_t )> sampleAt ) override
+			void SetSamples( std::size_t count, std::function<void( std::size_t, std::size_t, Sample * )> samplesAt ) override
 			{
-				// in blocks of neighbours, the blocks in no order: each submission gets as much of the slow parts as the rest
-				blocks_.assign( ( count + SampleBlock - 1 ) / SampleBlock, 0 );
-				for ( std::size_t b = 0; b < blocks_.size(); b++ )
-					blocks_[b] = (std::uint32_t)b;
-				std::mt19937_64 random( 1 );
-				std::shuffle( blocks_.begin(), blocks_.end(), random );
-				blockFirst_.clear();
-				std::size_t first = 0;
-				for ( auto b : blocks_ )
-				{
-					blockFirst_.push_back( first );
-					first += std::min( count, ( b + 1 ) * SampleBlock ) - b * SampleBlock;
-				}
 				sampleCount_ = count;
-				sampleAt_ = std::move( sampleAt );
+				samplesAt_ = std::move( samplesAt );
 			}
 
-			/// The sample at a place in the order they go up in
-			std::size_t SampleInOrder( std::size_t place ) const
+			void SetLight( std::size_t count, const std::function<void( std::size_t, std::size_t, float * )> &lightAt ) override
 			{
-				auto block = std::upper_bound( blockFirst_.begin(), blockFirst_.end(), place ) - blockFirst_.begin() - 1;
-				return blocks_[block] * SampleBlock + ( place - blockFirst_[block] );
-			}
-
-			void SetLight( const std::vector<float> &light ) override
-			{
-				Put( LightBuffer, light.data(), light.size() * sizeof( float ) );
+				Reserve( LightBuffer, count * 12 );
+				const std::size_t Run = StagingSize / 12;
+				std::vector<float> light;
+				for ( std::size_t first = 0; first < count; first += Run )
+				{
+					std::size_t run = std::min( Run, count - first );
+					light.resize( run * 3 );
+					lightAt( first, run, light.data() );
+					PutAt( LightBuffer, first * 12, light.data(), run * 12 );
+				}
 			}
 
 			void Gather( const std::vector<float> &hemisphere, float nudge, float maxDistance,
@@ -665,21 +655,33 @@ namespace gmxgpu
 				bound_ = false;
 				const std::size_t Segment = std::clamp<std::size_t>( (std::size_t)( Room() / 4 / 64 ), 1 << 16, 1 << 23 );
 				std::size_t count = sampleCount_;
+				std::vector<Sample> run;
+				std::vector<std::uint32_t> blocks;
 				std::vector<std::uint32_t> words;
 				std::vector<float> out;
 				for ( std::size_t start = 0; start < count; start += Segment )
 				{
 					std::size_t segment = std::min( Segment, count - start );
+					run.resize( segment );
+					samplesAt_( start, segment, run.data() );
+					// in blocks of neighbours, the blocks in no order: each submission gets as much of the slow parts as the rest
+					blocks.resize( ( segment + SampleBlock - 1 ) / SampleBlock );
+					std::iota( blocks.begin(), blocks.end(), 0u );
+					std::mt19937_64 random( 1 );
+					std::shuffle( blocks.begin(), blocks.end(), random );
 					words.clear();
 					words.reserve( segment * 12 );
-					for ( std::size_t i = start; i < start + segment; i++ )
+					for ( auto b : blocks )
 					{
-						const Sample sample = sampleAt_( SampleInOrder( i ) );
-						std::int32_t cell[3];
-						float local[3];
-						Split( sample.position, cell, local );
-						words.insert( words.end(), { Bits( local[0] ), Bits( local[1] ), Bits( local[2] ), 0u, Bits( cell[0] ), Bits( cell[1] ),
-							Bits( cell[2] ), 0u, Bits( sample.normal[0] ), Bits( sample.normal[1] ), Bits( sample.normal[2] ), 0u } );
+						for ( std::size_t i = b * SampleBlock; i < std::min( segment, ( b + 1 ) * SampleBlock ); i++ )
+						{
+							const Sample &sample = run[i];
+							std::int32_t cell[3];
+							float local[3];
+							Split( sample.position, cell, local );
+							words.insert( words.end(), { Bits( local[0] ), Bits( local[1] ), Bits( local[2] ), 0u, Bits( cell[0] ), Bits( cell[1] ),
+								Bits( cell[2] ), 0u, Bits( sample.normal[0] ), Bits( sample.normal[1] ), Bits( sample.normal[2] ), 0u } );
+						}
 					}
 					Put( Samples, words.data(), words.size() * 4 );
 					Reserve( Gathered, segment * 16 );
@@ -693,8 +695,12 @@ namespace gmxgpu
 					} );
 					out.resize( segment * 4 );
 					Get( Gathered, out.data(), out.size() * sizeof( float ) );
-					for ( std::size_t i = 0; i < segment; i++ )
-						gathered( SampleInOrder( start + i ), &out[i * 4] );
+					std::size_t place = 0;
+					for ( auto b : blocks )
+					{
+						for ( std::size_t i = b * SampleBlock; i < std::min( segment, ( b + 1 ) * SampleBlock ); i++ )
+							gathered( start + i, &out[place++ * 4] );
+					}
 				}
 			}
 
@@ -1043,10 +1049,7 @@ namespace gmxgpu
 			std::uint32_t lookupCount_ = 0;
 			/// The bounce's samples, asked for a segment at a time as they're sent up
 			std::size_t sampleCount_ = 0;
-			std::function<Sample( std::size_t )> sampleAt_;
-			/// The samples go up in blocks of SampleBlock, the blocks in this order, and each block's first place in it
-			std::vector<std::uint32_t> blocks_;
-			std::vector<std::size_t> blockFirst_;
+			std::function<void( std::size_t, std::size_t, Sample * )> samplesAt_;
 			std::uint32_t lightCount_ = 0;
 			std::uint64_t raysPerSample_ = 0;
 			/// By pass: gather, direct, ambient
