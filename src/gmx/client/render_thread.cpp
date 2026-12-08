@@ -24,8 +24,10 @@ namespace gmx::client
 		/// not an ICallQueue. The immediate context gives null
 		constexpr int GetCallQueueSlot = 145;
 		/// CMatCallQueue::QueueFunctorInternal(queue, functor), materialsystem.dll 0x180011430 in 2026.09.17 (10175) as Steam
-		/// updated it on 2026-12-03: appends the functor to the queue's list, keeping the reference it's given. The render
-		/// thread runs it at slot 3 then releases it. Found by how it starts, the only function in the module that starts so
+		/// updated it on 2026-12-03: appends the functor to the queue's list, keeping the reference it's given. Found by how it
+		/// starts, the only function in the module that starts so.
+		/// The render thread runs each at slot 3 and never releases it (0x18002ffb6: call [rax + 0x18], then the next
+		/// element, then the list is emptied). Its own functors live in the queue's memory stack
 		constexpr std::uint8_t QueueFunctorStart[] = {0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8B, 0x41, 0x10, 0x4C, 0x8D, 0x49, 0x10};
 
 		template <class Fn>
@@ -68,7 +70,8 @@ namespace gmx::client
 			saved->Apply();
 		}
 
-		/// A CFunctor: AddRef, Release, its destructor, then operator(). The destructor's slot runs it too, never called
+		/// A CFunctor: AddRef, Release, its destructor, then operator(), which lets go of the queue's reference once it has
+		/// run. The destructor's slot runs it too, never called
 		struct QueuedWork
 		{
 			const void* const* table;
@@ -93,6 +96,7 @@ namespace gmx::client
 					self->plain();
 				else
 					Run(self->work);
+				Release(self);
 			}
 			static const void* const Table[4];
 		};
