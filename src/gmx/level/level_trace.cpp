@@ -13,6 +13,8 @@ namespace gmx::level
 		constexpr double NeverUpdated = -9999.0;
 		/// How thick a colliding mesh's triangles are behind their fronts
 		constexpr double MeshSlab = 16.0;
+		/// A sweep's pieces at most, a longer one's longer
+		constexpr int MaxPieces = 4096;
 
 		struct Plane
 		{
@@ -113,10 +115,10 @@ namespace gmx::level
 				a.max.z >= b.min.z;
 		}
 
-		void TracePieces(const Level& level, const Sweep& sweep, std::uint32_t mask, TraceResult& trace)
+		void TracePieces(const Level& level, const Sweep& sweep, const partition::Bounds& region, std::uint32_t mask, TraceResult& trace)
 		{
 			std::vector<Plane> planes;
-			level.ForEachTileTouching(sweep.bounds, [&](const gmxmap::Tile& tile) {
+			level.ForEachTileTouching(region, [&](const gmxmap::Tile& tile) {
 				if (trace.allSolid)
 					return;
 				auto corner = level.Corner(tile);
@@ -127,7 +129,7 @@ namespace gmx::level
 					if (!(hull.contents & mask))
 						continue;
 					const auto& local = level.hullBounds[hullIndex];
-					if (!Overlap({local.min + corner, local.max + corner}, sweep.bounds))
+					if (!Overlap({local.min + corner, local.max + corner}, region))
 						continue;
 					planes.clear();
 					for (std::uint32_t k = 0; k < hull.planeCount; ++k)
@@ -272,12 +274,12 @@ namespace gmx::level
 			return AddBevels(corners, front, material, out, count);
 		}
 
-		void TraceMeshes(const Level& level, const Sweep& sweep, std::uint32_t mask, TraceResult& trace)
+		void TraceMeshes(const Level& level, const Sweep& sweep, const partition::Bounds& region, std::uint32_t mask, TraceResult& trace)
 		{
 			if (!(mask & gmxmap::ContentsSolid))
 				return;
 			std::array<Plane, 20> planes;
-			level.ForEachTileTouching(sweep.bounds, [&](const gmxmap::Tile& tile) {
+			level.ForEachTileTouching(region, [&](const gmxmap::Tile& tile) {
 				auto corner = level.Corner(tile);
 				for (std::uint32_t m = 0; m < tile.meshCount && !trace.allSolid; ++m)
 				{
@@ -287,7 +289,7 @@ namespace gmx::level
 						continue;
 					math::Vector3d slab{MeshSlab, MeshSlab, MeshSlab};
 					const auto& local = level.meshBounds[meshIndex];
-					if (!Overlap({local.min + corner - slab, local.max + corner + slab}, sweep.bounds))
+					if (!Overlap({local.min + corner - slab, local.max + corner + slab}, region))
 						continue;
 					auto vertex = [&](std::uint32_t i) -> const gmxmap::Vertex& { return level.vertices[mesh.vertexFirst + level.indices[mesh.indexFirst + i]]; };
 					for (std::uint32_t t = 0; t + 2 < mesh.indexCount && !trace.allSolid; t += 3)
@@ -308,7 +310,7 @@ namespace gmx::level
 								bounds.max[axis] = std::max(bounds.max[axis], front[k][axis] + MeshSlab);
 							}
 						}
-						if (!Overlap(bounds, sweep.bounds))
+						if (!Overlap(bounds, region))
 							continue;
 						auto count = SlabPlanes(front, facing, MeshSlab, mesh.material, planes);
 						if (count)
@@ -351,15 +353,15 @@ namespace gmx::level
 			return true;
 		}
 
-		void TraceGround(const Level& level, const Sweep& sweep, std::uint32_t mask, TraceResult& trace)
+		void TraceGround(const Level& level, const Sweep& sweep, const partition::Bounds& region, std::uint32_t mask, TraceResult& trace)
 		{
 			if (level.columns.empty() || !(mask & gmxmap::ContentsSolid))
 				return;
 			const auto& world = level.world;
 			double spacing = world.heightSpacing;
 			auto lastCell = world.samplesPerColumn - 2;
-			auto x0 = level.TileIndexOf(sweep.bounds.min.x), x1 = level.TileIndexOf(sweep.bounds.max.x);
-			auto y0 = level.TileIndexOf(sweep.bounds.min.y), y1 = level.TileIndexOf(sweep.bounds.max.y);
+			auto x0 = level.TileIndexOf(region.min.x), x1 = level.TileIndexOf(region.max.x);
+			auto y0 = level.TileIndexOf(region.min.y), y1 = level.TileIndexOf(region.max.y);
 			std::array<Plane, 20> planes;
 			for (auto cy = y0; cy <= y1 && !trace.allSolid; ++cy)
 			{
@@ -370,7 +372,7 @@ namespace gmx::level
 						continue;
 					double low = column->record.heightMin * world.heightScale + world.heightOffset;
 					double high = column->record.heightMax * world.heightScale + world.heightOffset;
-					if (sweep.bounds.max.z < low - GroundDepth || sweep.bounds.min.z > high)
+					if (region.max.z < low - GroundDepth || region.min.z > high)
 						continue;
 					double columnX = cx * world.tileSize;
 					double columnY = cy * world.tileSize;
@@ -389,7 +391,7 @@ namespace gmx::level
 							auto p01 = level.SamplePoint(*column, i, j + 1);
 							double cellLow = std::min({p00.z, p10.z, p11.z, p01.z});
 							double cellHigh = std::max({p00.z, p10.z, p11.z, p01.z});
-							if (sweep.bounds.max.z < cellLow - GroundDepth || sweep.bounds.min.z > cellHigh)
+							if (region.max.z < cellLow - GroundDepth || region.min.z > cellHigh)
 								continue;
 							for (const auto& triangle : {std::array{p00, p10, p11}, std::array{p00, p11, p01}})
 							{
@@ -450,11 +452,28 @@ namespace gmx::level
 			sweep.bounds.max[axis] = std::max(sweep.start[axis], sweep.end[axis]) + extents[axis] + 1.0;
 		}
 		TraceResult trace;
-		TracePieces(level, sweep, mask, trace);
-		if (!trace.allSolid)
-			TraceMeshes(level, sweep, mask, trace);
-		if (!trace.allSolid)
-			TraceGround(level, sweep, mask, trace);
+		// along the sweep a piece about a tile long at a time, what each piece's box reaches clipped against the whole sweep.
+		// A hit before a piece's end is the nearest: what's past it isn't looked at
+		double length = math::Length(delta);
+		auto pieces = static_cast<int>(std::clamp(std::ceil(length / std::max(level.TileSize(), 1.0)), 1.0, static_cast<double>(MaxPieces)));
+		for (int k = 0; k < pieces && !trace.allSolid; ++k)
+		{
+			double from = static_cast<double>(k) / pieces, to = static_cast<double>(k + 1) / pieces;
+			auto a = start + delta * from, b = start + delta * to;
+			partition::Bounds region;
+			for (std::size_t axis = 0; axis < 3; ++axis)
+			{
+				region.min[axis] = std::max(std::min(a[axis], b[axis]) - extents[axis] - 1.0, sweep.bounds.min[axis]);
+				region.max[axis] = std::min(std::max(a[axis], b[axis]) + extents[axis] + 1.0, sweep.bounds.max[axis]);
+			}
+			TracePieces(level, sweep, region, mask, trace);
+			if (!trace.allSolid)
+				TraceMeshes(level, sweep, region, mask, trace);
+			if (!trace.allSolid)
+				TraceGround(level, sweep, region, mask, trace);
+			if (trace.fraction <= to)
+				break;
+		}
 		if (!trace.allSolid)
 			TraceSeas(level, sweep, mask, trace);
 		return trace;
