@@ -2007,6 +2007,8 @@ CaptureTargets CapturePs(CaptureOut i)
 		struct Seen
 		{
 			std::array<std::array<float, 4>, 6> planes{};
+			/// A point's depth (its w)
+			std::array<float, 4> depth{};
 			float pixelsAtOne = 0.0f;
 		};
 
@@ -2027,6 +2029,7 @@ CaptureTargets CapturePs(CaptureOut i)
 				planes[3][k] = m[12 + k] - m[4 + k];
 				planes[4][k] = m[8 + k];
 				planes[5][k] = m[12 + k] - m[8 + k];
+				seen.depth[k] = m[12 + k];
 			}
 			for (auto& plane : planes)
 			{
@@ -2436,9 +2439,13 @@ CaptureTargets CapturePs(CaptureOut i)
 					continue;
 				math::Vector3d nearest{std::clamp(at.x, low.x, high.x), std::clamp(at.y, low.y, high.y), std::clamp(at.z, low.z, high.z)};
 				double distance = math::Length(nearest - at);
-				math::Vector3d farthest{std::max(at.x - low.x, high.x - at.x), std::max(at.y - low.y, high.y - at.y),
-					std::max(at.z - low.z, high.z - at.z)};
-				if (distance > reach || math::Length(farthest) < from)
+				double middle = seen.depth[3], spread = 0.0;
+				for (std::size_t axis = 0; axis < 3; ++axis)
+				{
+					middle += seen.depth[axis] * (low[axis] + high[axis]) * 0.5;
+					spread += std::abs(seen.depth[axis]) * (high[axis] - low[axis]) * 0.5;
+				}
+				if (middle - spread > reach || middle + spread < from)
 					continue;
 				auto& done = visit.done;
 				for (const auto& range : node.ranges)

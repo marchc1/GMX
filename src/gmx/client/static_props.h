@@ -71,7 +71,7 @@ namespace gmx::client
 
 	/// The field's props in the view being drawn. mirrored for a view seen in a mirror, as water's reflection is, which
 	/// turns their faces inside out. waterView for the water's reflection or refraction. clip: a plane in clip space they're
-	/// cut by, what's on its negative side left out, reach: how far from the eye props are drawn, and from: how far
+	/// cut by, what's on its negative side left out, reach: how deep in the view props are drawn, and from: how deep
 	/// something has to reach to be drawn. depthOnly writes no colour. Main thread
 	void DrawPropField(const std::shared_ptr<const PropField>& field, bool mirrored = false, bool waterView = false,
 		std::optional<WaterSide> side = std::nullopt, std::optional<std::array<float, 4>> clip = std::nullopt,

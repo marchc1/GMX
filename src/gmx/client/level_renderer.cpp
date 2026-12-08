@@ -1515,13 +1515,16 @@ namespace gmx::client
 				Virtual<void (*)(void*, int)>(c, BindLightmapPageSlot)(c, WhitePageOf(material));
 		}
 
-		/// From a point to the farthest corner of a box
-		double FarthestDistance(const partition::Bounds& bounds, const math::Vector3d& point)
+		/// The least and most a plane gives over a box, a view's depth for DepthSplitView::depth
+		std::pair<double, double> DepthRange(const std::array<double, 4>& plane, const math::Vector3d& mins, const math::Vector3d& maxs)
 		{
-			math::Vector3d corner;
+			double middle = plane[3], spread = 0.0;
 			for (std::size_t axis = 0; axis < 3; ++axis)
-				corner[axis] = std::max(std::abs(bounds.min[axis] - point[axis]), std::abs(bounds.max[axis] - point[axis]));
-			return math::Length(corner);
+			{
+				middle += plane[axis] * (mins[axis] + maxs[axis]) * 0.5;
+				spread += std::abs(plane[axis]) * (maxs[axis] - mins[axis]) * 0.5;
+			}
+			return {middle - spread, middle + spread};
 		}
 
 		/// Whether any of the box is inside every plane
@@ -1709,6 +1712,8 @@ namespace gmx::client
 			ViewMatrix projection{};
 			std::array<float, 4> nearPlane{};
 			std::array<float, 4> nearClip{};
+			/// A point's depth in the view (its w), from where it is in the frame
+			std::array<double, 4> depth{};
 		};
 
 		/// Nullopt for a view the split can't be made in: no perspective, or a far plane before the split
@@ -1732,6 +1737,7 @@ namespace gmx::client
 			double length = std::sqrt(double(m[12]) * m[12] + double(m[13]) * m[13] + double(m[14]) * m[14]);
 			if (!(length > 0.0))
 				return std::nullopt;
+			split.depth = {m[12], m[13], m[14], m[15]};
 			split.nearPlane = {static_cast<float>(-m[12] / length), static_cast<float>(-m[13] / length), static_cast<float>(-m[14] / length),
 				static_cast<float>((m[15] - DepthSplit) / length)};
 			// in clip space: z over w at the split's depth or less
@@ -2083,13 +2089,18 @@ namespace gmx::client
 				if (auto water = SeaSeenFrom(view))
 					side = WaterSide{water->height, (flags & AboveWater) != 0};
 			}
-			// in a split view, how far from the eye the section being drawn reaches
+			// in a split view, the depths the section being drawn reaches
 			double nearest = 0.0, farthest = std::numeric_limits<double>::infinity();
+			std::optional<std::array<double, 4>> depth;
 			std::function<bool(const partition::Bounds&)> visible = [&](const partition::Bounds& bounds) {
 				if (side && (side->above ? bounds.max.z - frame.z < side->height : bounds.min.z - frame.z > side->height))
 					return false;
-				if (partition::DistanceTo(bounds, eye) > farthest || FarthestDistance(bounds, eye) < nearest)
-					return false;
+				if (depth)
+				{
+					auto [from, to] = DepthRange(*depth, bounds.min - frame, bounds.max - frame);
+					if (from > farthest || to < nearest)
+						return false;
+				}
 				return !frustum || InView(*frustum, bounds.min - frame, bounds.max - frame);
 			};
 			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
@@ -2164,6 +2175,7 @@ namespace gmx::client
 				drawOver();
 				return;
 			}
+			depth = split->depth;
 			if (split->beyond)
 			{
 				// what's past the split, the sea's surface with it, then the depth buffer for what's nearer
