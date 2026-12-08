@@ -79,4 +79,8 @@ namespace gmx::client
 
 	/// Lets every model, material and texture go, as when the world changes. Main thread
 	void ForgetStaticPropFiles();
+
+	/// The pixel shader constants for the view's fog, as the props' shaders take them in c2 to c4: the fog's parameters,
+	/// its colour, and the eye's height and the tone mapping scale. Main thread
+	std::array<float, 12> ViewFogConstants();
 }

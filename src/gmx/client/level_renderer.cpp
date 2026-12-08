@@ -1,5 +1,6 @@
 #include "gmx/client/level_renderer.h"
 
+#include "gmx/client/detail_objects.h"
 #include "gmx/client/frame_profile.h"
 #include "gmx/client/game_files.h"
 #include "gmx/client/mesh_desc.h"
@@ -2164,6 +2165,10 @@ namespace gmx::client
 				{
 					ProfileTimer timer(ProfilePart::Overlays);
 					DrawWorldOverlays(c, frame, visible);
+				}
+				{
+					ProfileTimer timer(ProfilePart::Details);
+					DrawDetailObjects(frame, eye, visible);
 				}
 				ProfileTimer timer(ProfilePart::Lights);
 				DrawLights(state, c, frame, eye, visible);

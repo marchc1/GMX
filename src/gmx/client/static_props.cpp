@@ -2776,4 +2776,9 @@ CaptureTargets CapturePs(CaptureOut i)
 		files.textures.clear();
 		files.failed.clear();
 	}
+
+	std::array<float, 12> ViewFogConstants()
+	{
+		return FogConstants();
+	}
 }

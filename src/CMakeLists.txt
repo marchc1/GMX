@@ -7,6 +7,7 @@ add_library(gmx STATIC
 	gmx/client/client_binary.cpp
 	gmx/client/client_frame_patch.cpp
 	gmx/client/client_lua_patch.cpp
+	gmx/client/detail_objects.cpp
 	gmx/client/effect_data.cpp
 	gmx/client/far_entities.cpp
 	gmx/client/far_plane_patch.cpp

@@ -19,9 +19,10 @@ namespace gmx::client
 		PropModels,
 		PropImpostors,
 		ImpostorsMade,
-		/// Main thread: decals and shadows on the world, and the lights' passes
+		/// Main thread: decals and shadows on the world, the lights' passes and the detail sprites
 		Overlays,
 		Lights,
+		Details,
 		Count,
 	};
 
