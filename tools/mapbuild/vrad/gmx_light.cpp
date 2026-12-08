@@ -147,6 +147,13 @@ namespace
 
 	World *g_pWorld = nullptr;
 
+	// Lets go of a container's memory. v = {} only empties a vector
+	template <class T>
+	void Drop( T &v )
+	{
+		T().swap( v );
+	}
+
 	void NeedCpuTracer();
 
 	// Keeps a triangle the ray tracer has for the GPU, with its triangle in triangles or None
@@ -466,9 +473,9 @@ namespace
 
 	void Release( Surface &surface )
 	{
-		surface.positions = {};
-		surface.normals = {};
-		surface.bumpNormals = {};
+		Drop( surface.positions );
+		Drop( surface.normals );
+		Drop( surface.bumpNormals );
 	}
 
 	// Places a surface once, for the luxels its triangles cover and its stray samples
@@ -1022,7 +1029,7 @@ namespace
 		{
 			gpu->tracer->SetScene( world.traced, lookupTriangles, surfaces, vertices, slots );
 			// the GPU holds them from here
-			world.traced = {};
+			Drop( world.traced );
 			if ( world.bounces > 0 )
 			{
 				const Gpu *at = gpu.get();
@@ -1635,7 +1642,7 @@ namespace
 				(std::uint32_t)samples.size() };
 			out.cells.push_back( cell );
 			out.samples.insert( out.samples.end(), samples.begin(), samples.end() );
-			samples = {};
+			Drop( samples );
 		}
 	}
 
@@ -1947,21 +1954,21 @@ namespace
 		{
 			for ( const auto &light : world.instanceLight[i] )
 				instanceLight[i].push_back( Packed( light ) );
-			world.instanceLight[i] = {};
+			Drop( world.instanceLight[i] );
 		}
 		set( gmxmap::InstanceLightLump, gmxmap::InstanceLightHdrLump, gmxmap::WriteInstanceLight( instanceLight ) );
-		instanceLight = {};
+		Drop( instanceLight );
 		set( gmxmap::AmbientLump, gmxmap::AmbientHdrLump, gmxmap::WriteAmbient( world.ambient ) );
 		set( gmxmap::WorldLightsLump, gmxmap::WorldLightsHdrLump, gmxmap::BytesOf( WorldLights() ) );
 		// the other dynamic range's lumps stay as they were, packed again
 		for ( int lump = gmxmap::LightmapsLump; lump <= gmxmap::WorldLightsHdrLump; lump++ )
 			lumps[lump].compress = compress;
 		// the lumps hold all of this too
-		world.triangles = {};
-		world.vertices = {};
-		world.indices = {};
-		world.samples = {};
-		world.instanceModel = {};
+		Drop( world.triangles );
+		Drop( world.vertices );
+		Drop( world.indices );
+		Drop( world.samples );
+		Drop( world.instanceModel );
 		world.instanceModels.clear();
 
 		gmxmap::Bytes out;
@@ -2126,7 +2133,7 @@ void GmxLightAndWrite()
 			gpu.reset();
 			// it went over the bounce before, so they start again
 			for ( auto &surface : world.surfaces )
-				surface.bounced = {};
+				Drop( surface.bounced );
 			bounce = -1;
 			last = 0.0;
 			continue;
@@ -2142,7 +2149,7 @@ void GmxLightAndWrite()
 			for ( auto &surface : world.surfaces )
 			{
 				surface.bounced.swap( surface.gathered );
-				surface.gathered = {};
+				Drop( surface.gathered );
 			}
 		}
 		Vector total( 0, 0, 0 );
@@ -2213,10 +2220,10 @@ void GmxLightAndWrite()
 		progress.To( (double)( first + count ) / places.size() );
 	}
 	progress.End();
-	g_AmbientPoints = {};
+	Drop( g_AmbientPoints );
 	SetAmbient( cells );
 	Msg( "GMX: %d ambient samples in %.1f s\n", (int)world.ambient.samples.size(), Plat_FloatTime() - start );
-	places = {};
+	Drop( places );
 	cells = {};
 
 	// the lightmaps, each surface's direct light lit again with its bump maps and styles, and let go as it's written
@@ -2231,14 +2238,14 @@ void GmxLightAndWrite()
 			auto &surface = g_pWorld->surfaces[s];
 			( surface.column ? lightmaps.columns : lightmaps.meshes )[surface.index] = LightmapOf( surface );
 			surface.direct.clear();
-			surface.lit = {};
-			surface.bounced = {};
-			surface.slots = {};
-			surface.luxels = {};
-			surface.buried = {};
+			Drop( surface.lit );
+			Drop( surface.bounced );
+			Drop( surface.slots );
+			Drop( surface.luxels );
+			Drop( surface.buried );
 		}
 	} );
-	world.surfaces = {};
+	Drop( world.surfaces );
 	Msg( "GMX: lightmaps in %.1f s\n", Plat_FloatTime() - start );
 	gpu.reset();
 
