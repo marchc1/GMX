@@ -3,7 +3,7 @@
 
 struct Surface
 {
-	// lightOffset, width, height, column
+	// slotOffset, width, height, column
 	uint4 info;
 	// A column's first luxel from the corner of cornerCell, w the units between luxels
 	float4 corner;
@@ -25,14 +25,17 @@ struct LookupVertex
 [[vk::binding(5)]] StructuredBuffer<float> light;
 // by triangle in tris, its id
 [[vk::binding(13)]] StructuredBuffer<uint> triIds;
+// by each surface's luxel, its place in light, or 0xFFFFFFFF where nothing covers it
+[[vk::binding(16)]] StructuredBuffer<uint> slots;
 
 // Bilinear over a surface's luxels, leaving out uncovered ones. u and v in luxels, centres at integers
 float3 LightAtLuxel(Surface surface, float u, float v)
 {
 	int width = (int)surface.info.y;
 	int height = (int)surface.info.z;
-	uint luxels, stride;
+	uint luxels, slotCount, stride;
 	light.GetDimensions(luxels, stride);
+	slots.GetDimensions(slotCount, stride);
 	if (width < 1 || height < 1)
 		return float3(0, 0, 0);
 	u = clamp(u, 0.0, width - 1.0);
@@ -47,8 +50,11 @@ float3 LightAtLuxel(Surface surface, float u, float v)
 	{
 		int x = min(i + (k & 1), width - 1);
 		int y = min(j + (k >> 1), height - 1);
-		uint at = (surface.info.x + (uint)(y * width + x)) * 3;
-		if (at + 2 >= luxels || light[at] < 0.0)
+		uint slot = surface.info.x + (uint)(y * width + x);
+		if (slot >= slotCount || slots[slot] == 0xFFFFFFFFu)
+			continue;
+		uint at = slots[slot] * 3;
+		if (at + 2 >= luxels)
 			continue;
 		float w = ((k & 1) ? fu : 1.0 - fu) * ((k >> 1) ? fv : 1.0 - fv);
 		sum += float3(light[at], light[at + 1], light[at + 2]) * w;

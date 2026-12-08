@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -30,8 +31,8 @@ namespace gmxgpu
 	/// A surface whose light rays read where they land: a ground column's lightmap or a mesh's chart
 	struct LookupSurface
 	{
-		/// In the light buffer, width * height luxels
-		std::uint32_t lightOffset;
+		/// Its first luxel in the slots, width * height of them
+		std::uint32_t slotOffset;
 		std::uint32_t width, height;
 		/// A column's, read by position, or a mesh's, read through its triangles' luxel coordinates
 		bool column;
@@ -106,21 +107,24 @@ namespace gmxgpu
 
 		virtual std::string DeviceName() const = 0;
 
-		/// The scene, and what a ray that lands on a triangle reads: the triangles by id, the surfaces they show and the
-		/// meshes' vertices. Triangle ids at or past lookupTriangles.size() read nothing
+		/// The scene, and what a ray that lands on a triangle reads: the triangles by id, the surfaces they show, the
+		/// meshes' vertices, and by each surface's luxel its place in the light, or None where nothing covers it.
+		/// Triangle ids at or past lookupTriangles.size() read nothing
 		virtual void SetScene( const std::vector<Triangle> &triangles, const std::vector<LookupTriangle> &lookupTriangles,
-			const std::vector<LookupSurface> &surfaces, const std::vector<LookupVertex> &vertices ) = 0;
+			const std::vector<LookupSurface> &surfaces, const std::vector<LookupVertex> &vertices, const std::vector<std::uint32_t> &slots ) = 0;
 
-		/// The points Gather gathers at
-		virtual void SetSamples( const std::vector<Sample> &samples ) = 0;
+		/// The points Gather gathers at: count of them, each asked for from sampleAt when it's sent up
+		virtual void SetSamples( std::size_t count, std::function<Sample( std::size_t )> sampleAt ) = 0;
 
-		/// The light on the surfaces, 3 floats a luxel, a luxel that nothing covers with a negative red
+		/// The light on the surfaces' covered luxels, 3 floats each, where the slots say
 		virtual void SetLight( const std::vector<float> &light ) = 0;
 
 		/// The light bounced onto each sample from a nudge off its surface: the mean over cosine weighted directions
 		/// about its normal (hemisphere, about +z) of the light where they land times that surface's reflectivity, or
-		/// nothing where they land on the back of a surface, leave the scene or read nothing. 3 floats a sample
-		virtual std::vector<float> Gather( const std::vector<float> &hemisphere, float nudge, float maxDistance ) = 0;
+		/// nothing where they land on the back of a surface, leave the scene or read nothing. Handed to gathered with
+		/// the sample, 3 floats, in no order
+		virtual void Gather( const std::vector<float> &hemisphere, float nudge, float maxDistance,
+			const std::function<void( std::size_t, const float * )> &gathered ) = 0;
 
 		/// The lights Direct adds up. directions: a sun's or sky's rays, 4 floats each, the way they go and how far
 		virtual void SetLights( const std::vector<Light> &lights, const std::vector<float> &directions ) = 0;

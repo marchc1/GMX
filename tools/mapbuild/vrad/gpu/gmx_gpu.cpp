@@ -48,6 +48,9 @@ namespace gmxgpu
 #undef GMX_VK_MEMBER
 		};
 
+		// bounce samples go up in blocks of neighbours this big
+		constexpr std::size_t SampleBlock = 256;
+
 		// the buffers the shaders read and write, by binding
 		enum Binding
 		{
@@ -67,6 +70,7 @@ namespace gmxgpu
 			TriIds,
 			AmbientPoints,
 			Cubes,
+			Slots,
 			BindingCount,
 		};
 
@@ -553,7 +557,7 @@ namespace gmxgpu
 			}
 
 			void SetScene( const std::vector<Triangle> &triangles, const std::vector<LookupTriangle> &lookupTriangles,
-				const std::vector<LookupSurface> &surfaces, const std::vector<LookupVertex> &vertices ) override
+				const std::vector<LookupSurface> &surfaces, const std::vector<LookupVertex> &vertices, const std::vector<std::uint32_t> &slots ) override
 			{
 				std::vector<FloatTriangle> flat( triangles.size() );
 				for ( std::size_t t = 0; t < triangles.size(); t++ )
@@ -596,7 +600,7 @@ namespace gmxgpu
 					std::int32_t cell[3];
 					float corner[3];
 					Split( surface.corner, cell, corner );
-					lookupSurfaces.insert( lookupSurfaces.end(), { surface.lightOffset, surface.width, surface.height, surface.column ? 1u : 0u,
+					lookupSurfaces.insert( lookupSurfaces.end(), { surface.slotOffset, surface.width, surface.height, surface.column ? 1u : 0u,
 						Bits( corner[0] ), Bits( corner[1] ), Bits( corner[2] ), Bits( surface.luxelSize ),
 						Bits( cell[0] ), Bits( cell[1] ), Bits( cell[2] ), 0u,
 						Bits( surface.reflectivity[0] ), Bits( surface.reflectivity[1] ), Bits( surface.reflectivity[2] ), 0u } );
@@ -610,26 +614,34 @@ namespace gmxgpu
 				Put( LookupTriangles, lookupTriangles.data(), lookupTriangles.size() * sizeof( LookupTriangle ) );
 				Put( Surfaces, lookupSurfaces.data(), lookupSurfaces.size() * 4 );
 				Put( LookupVertices, lookupVertices.data(), lookupVertices.size() * sizeof( float ) );
+				Put( Slots, slots.data(), slots.size() * 4 );
 				lookupCount_ = (std::uint32_t)lookupTriangles.size();
 			}
 
-			void SetSamples( const std::vector<Sample> &samples ) override
+			void SetSamples( std::size_t count, std::function<Sample( std::size_t )> sampleAt ) override
 			{
 				// in blocks of neighbours, the blocks in no order: each submission gets as much of the slow parts as the rest
-				const std::size_t Block = 256;
-				std::vector<std::uint32_t> blocks( ( samples.size() + Block - 1 ) / Block );
-				for ( std::size_t b = 0; b < blocks.size(); b++ )
-					blocks[b] = (std::uint32_t)b;
+				blocks_.assign( ( count + SampleBlock - 1 ) / SampleBlock, 0 );
+				for ( std::size_t b = 0; b < blocks_.size(); b++ )
+					blocks_[b] = (std::uint32_t)b;
 				std::mt19937_64 random( 1 );
-				std::shuffle( blocks.begin(), blocks.end(), random );
-				order_.clear();
-				order_.reserve( samples.size() );
-				for ( auto b : blocks )
+				std::shuffle( blocks_.begin(), blocks_.end(), random );
+				blockFirst_.clear();
+				std::size_t first = 0;
+				for ( auto b : blocks_ )
 				{
-					for ( std::size_t i = b * Block; i < std::min( samples.size(), ( b + 1 ) * Block ); i++ )
-						order_.push_back( (std::uint32_t)i );
+					blockFirst_.push_back( first );
+					first += std::min( count, ( b + 1 ) * SampleBlock ) - b * SampleBlock;
 				}
-				samples_ = samples;
+				sampleCount_ = count;
+				sampleAt_ = std::move( sampleAt );
+			}
+
+			/// The sample at a place in the order they go up in
+			std::size_t SampleInOrder( std::size_t place ) const
+			{
+				auto block = std::upper_bound( blockFirst_.begin(), blockFirst_.end(), place ) - blockFirst_.begin() - 1;
+				return blocks_[block] * SampleBlock + ( place - blockFirst_[block] );
 			}
 
 			void SetLight( const std::vector<float> &light ) override
@@ -637,7 +649,8 @@ namespace gmxgpu
 				Put( LightBuffer, light.data(), light.size() * sizeof( float ) );
 			}
 
-			std::vector<float> Gather( const std::vector<float> &hemisphere, float nudge, float maxDistance ) override
+			void Gather( const std::vector<float> &hemisphere, float nudge, float maxDistance,
+				const std::function<void( std::size_t, const float * )> &gathered ) override
 			{
 				std::uint32_t rays = (std::uint32_t)( hemisphere.size() / 3 );
 				std::vector<float> directions;
@@ -651,8 +664,7 @@ namespace gmxgpu
 				Free( buffers_[Gathered] );
 				bound_ = false;
 				const std::size_t Segment = std::clamp<std::size_t>( (std::size_t)( Room() / 4 / 64 ), 1 << 16, 1 << 23 );
-				std::size_t count = samples_.size();
-				std::vector<float> light( count * 3 );
+				std::size_t count = sampleCount_;
 				std::vector<std::uint32_t> words;
 				std::vector<float> out;
 				for ( std::size_t start = 0; start < count; start += Segment )
@@ -662,7 +674,7 @@ namespace gmxgpu
 					words.reserve( segment * 12 );
 					for ( std::size_t i = start; i < start + segment; i++ )
 					{
-						const auto &sample = samples_[order_[i]];
+						const Sample sample = sampleAt_( SampleInOrder( i ) );
 						std::int32_t cell[3];
 						float local[3];
 						Split( sample.position, cell, local );
@@ -682,14 +694,8 @@ namespace gmxgpu
 					out.resize( segment * 4 );
 					Get( Gathered, out.data(), out.size() * sizeof( float ) );
 					for ( std::size_t i = 0; i < segment; i++ )
-					{
-						std::size_t sample = order_[start + i];
-						light[sample * 3] = out[i * 4];
-						light[sample * 3 + 1] = out[i * 4 + 1];
-						light[sample * 3 + 2] = out[i * 4 + 2];
-					}
+						gathered( SampleInOrder( start + i ), &out[i * 4] );
 				}
-				return light;
 			}
 
 			void SetLights( const std::vector<Light> &lights, const std::vector<float> &directions ) override
@@ -1035,10 +1041,12 @@ namespace gmxgpu
 			void *mapped_ = nullptr;
 			bool bound_ = false;
 			std::uint32_t lookupCount_ = 0;
-			/// The bounce's samples, sent up a segment at a time
-			std::vector<Sample> samples_;
-			/// The samples in the order they are on the GPU
-			std::vector<std::uint32_t> order_;
+			/// The bounce's samples, asked for a segment at a time as they're sent up
+			std::size_t sampleCount_ = 0;
+			std::function<Sample( std::size_t )> sampleAt_;
+			/// The samples go up in blocks of SampleBlock, the blocks in this order, and each block's first place in it
+			std::vector<std::uint32_t> blocks_;
+			std::vector<std::size_t> blockFirst_;
 			std::uint32_t lightCount_ = 0;
 			std::uint64_t raysPerSample_ = 0;
 			/// By pass: gather, direct, ambient

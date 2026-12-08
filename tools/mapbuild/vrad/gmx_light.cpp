@@ -54,7 +54,7 @@ namespace
 		std::uint32_t vertex[3];
 	};
 
-	// A column's lightmap or a mesh's chart, a sample per luxel
+	// A column's lightmap or a mesh's chart, and a sample for each of its luxels that a triangle covers
 	struct Surface
 	{
 		bool column = false;
@@ -66,21 +66,27 @@ namespace
 		Vector reflectivity;
 		// the corner its mesh's positions are from
 		DVector corner;
+		// by luxel, its sample or -1, and by sample, its luxel. Both empty when every luxel has the sample of its index
+		std::vector<std::int32_t> slots;
+		std::vector<std::int32_t> luxels;
+		int samples = 0;
+		// by sample
 		std::vector<DVector> positions;
 		std::vector<Vector> normals;
-		// three a luxel when bumped
+		// three a sample when bumped
 		std::vector<Vector> bumpNormals;
-		std::vector<char> covered;
-		// a column's luxels under a mesh lying on the ground (MarkBuried)
+		// a column's samples under a mesh lying on the ground (MarkBuried)
 		std::vector<char> buried;
-		// by style: per map, a light per luxel
+		// by style: per map, a light per sample
 		std::map<int, std::vector<Vector>> direct;
-		// flat, the latest bounce
+		// flat, the latest bounce, empty before the first
 		std::vector<Vector> bounced;
 		std::vector<Vector> gathered;
 
 		int Luxels() const { return width * height; }
 		int Maps() const { return bumped ? NUM_BUMP_VECTS + 1 : 1; }
+		int SlotOf( int luxel ) const { return slots.empty() ? luxel : slots[luxel]; }
+		int LuxelOf( int sample ) const { return luxels.empty() ? sample : luxels[sample]; }
 	};
 
 	struct InstanceModel
@@ -126,12 +132,29 @@ namespace
 		int bounceRays = BounceRays;
 		// cosine weighted directions about +z, the same for every point
 		std::vector<Vector> hemisphere;
-		// everything the ray tracer has, and by each its triangle in triangles or None for an instance's
-		std::vector<std::array<DVector, 3>> traced;
-		std::vector<std::uint32_t> tracedId;
+#ifdef GMX_VRAD_GPU
+		// everything the ray tracer has, for the GPU, each with its triangle in triangles or None for an instance's
+		std::vector<gmxgpu::Triangle> traced;
+#endif
 	};
 
 	World *g_pWorld = nullptr;
+
+	// Keeps a triangle the ray tracer has for the GPU, with its triangle in triangles or None
+	void TraceOnGpu( const DVector &a, const DVector &b, const DVector &c, std::uint32_t id )
+	{
+#ifdef GMX_VRAD_GPU
+		gmxgpu::Triangle triangle;
+		for ( int k = 0; k < 3; k++ )
+		{
+			triangle.a[k] = a[k];
+			triangle.b[k] = b[k];
+			triangle.c[k] = c[k];
+		}
+		triangle.id = id;
+		g_pWorld->traced.push_back( triangle );
+#endif
+	}
 
 	template <class T>
 	std::vector<T> Records( int lump )
@@ -240,23 +263,21 @@ namespace
 		return !( g_pWorld->materials[mesh.material].flags & ( gmxmap::MaterialTranslucent | gmxmap::MaterialWater | gmxmap::MaterialNoDraw ) );
 	}
 
-	void SetBumpNormals( Surface &surface, int luxel, const Vector &s, const Vector &t )
+	void SetBumpNormals( Surface &surface, int sample, const Vector &s, const Vector &t )
 	{
 		Vector bumps[NUM_BUMP_VECTS];
-		GetBumpNormals( s, t, surface.normals[luxel], surface.normals[luxel], bumps );
+		GetBumpNormals( s, t, surface.normals[sample], surface.normals[sample], bumps );
 		for ( int k = 0; k < NUM_BUMP_VECTS; k++ )
-			surface.bumpNormals[(std::size_t)luxel * NUM_BUMP_VECTS + k] = bumps[k];
+			surface.bumpNormals[(std::size_t)sample * NUM_BUMP_VECTS + k] = bumps[k];
 	}
 
-	void Allocate( Surface &surface )
+	void Allocate( Surface &surface, int samples )
 	{
-		std::size_t luxels = surface.Luxels();
-		surface.positions.assign( luxels, DVector( 0, 0, 0 ) );
-		surface.normals.assign( luxels, Vector( 0, 0, 1 ) );
-		surface.covered.assign( luxels, 0 );
+		surface.samples = samples;
+		surface.positions.assign( samples, DVector( 0, 0, 0 ) );
+		surface.normals.assign( samples, Vector( 0, 0, 1 ) );
 		if ( surface.bumped )
-			surface.bumpNormals.assign( luxels * NUM_BUMP_VECTS, Vector( 0, 0, 1 ) );
-		surface.bounced.assign( luxels, Vector( 0, 0, 0 ) );
+			surface.bumpNormals.assign( (std::size_t)samples * NUM_BUMP_VECTS, Vector( 0, 0, 1 ) );
 	}
 
 	void BuildColumnSurface( std::uint32_t c )
@@ -270,7 +291,7 @@ namespace
 		surface.bumped = Bumped( record.material );
 		surface.reflectivity = ReflectivityOf( record.material );
 		surface.corner = DVector( record.index[0] * world.tileSize, record.index[1] * world.tileSize, 0.0 );
-		Allocate( surface );
+		Allocate( surface, surface.Luxels() );
 		for ( int j = 0; j < surface.height; j++ )
 		{
 			for ( int i = 0; i < surface.width; i++ )
@@ -280,7 +301,6 @@ namespace
 				double y = surface.corner.y + j * g_pWorld->groundLuxelSize;
 				surface.positions[luxel] = DVector( x, y, HeightIn( c, x, y ) );
 				surface.normals[luxel] = GroundNormal( c, x, y );
-				surface.covered[luxel] = 1;
 				// the ground's texture runs along +x and -y
 				if ( surface.bumped )
 					SetBumpNormals( surface, luxel, Vector( 1, 0, 0 ), Vector( 0, -1, 0 ) );
@@ -310,19 +330,12 @@ namespace
 	}
 
 	// Each luxel whose centre a triangle covers takes its point there; luxels around the triangle up to a luxel away
-	// that nothing covers take the triangle's nearest point
-	void BuildMeshSurface( std::uint32_t m )
+	// that nothing covers take the triangle's nearest point. Into a surface with a sample for every luxel, and covered
+	// marking the ones that got one
+	void PlaceMeshSamples( Surface &surface, const gmxmap::Mesh &mesh, std::vector<char> &covered )
 	{
-		const auto &mesh = g_pWorld->meshes[m];
-		Surface surface;
-		surface.index = m;
-		surface.width = mesh.chartWidth;
-		surface.height = mesh.chartHeight;
-		surface.bumped = Bumped( mesh.material );
-		surface.reflectivity = ReflectivityOf( mesh.material );
-		surface.corner = TileCorner( g_pWorld->tiles[g_pWorld->meshTile[m]] );
-		Allocate( surface );
 		std::vector<float> distance( surface.Luxels(), 1e30f );
+		covered.assign( surface.Luxels(), 0 );
 		for ( std::uint32_t k = 0; k + 2 < mesh.indexCount; k += 3 )
 		{
 			const gmxmap::Vertex *v[3];
@@ -371,11 +384,51 @@ namespace
 					Vector normal = Unpacked( v[0]->normal ) * c0 + Unpacked( v[1]->normal ) * c1 + Unpacked( v[2]->normal ) * c2;
 					VectorNormalize( normal );
 					surface.normals[luxel] = normal;
-					surface.covered[luxel] = 1;
+					covered[luxel] = 1;
 					if ( surface.bumped )
 						SetBumpNormals( surface, luxel, s, t );
 				}
 			}
+		}
+	}
+
+	void BuildMeshSurface( std::uint32_t m )
+	{
+		const auto &mesh = g_pWorld->meshes[m];
+		Surface whole;
+		whole.width = mesh.chartWidth;
+		whole.height = mesh.chartHeight;
+		whole.bumped = Bumped( mesh.material );
+		whole.corner = TileCorner( g_pWorld->tiles[g_pWorld->meshTile[m]] );
+		Allocate( whole, whole.Luxels() );
+		std::vector<char> covered;
+		PlaceMeshSamples( whole, mesh, covered );
+
+		// only the covered luxels' samples are kept
+		Surface surface;
+		surface.index = m;
+		surface.width = whole.width;
+		surface.height = whole.height;
+		surface.bumped = whole.bumped;
+		surface.reflectivity = ReflectivityOf( mesh.material );
+		surface.corner = whole.corner;
+		surface.slots.assign( surface.Luxels(), -1 );
+		for ( int luxel = 0; luxel < surface.Luxels(); luxel++ )
+		{
+			if ( covered[luxel] )
+			{
+				surface.slots[luxel] = (std::int32_t)surface.luxels.size();
+				surface.luxels.push_back( luxel );
+			}
+		}
+		Allocate( surface, (int)surface.luxels.size() );
+		for ( int sample = 0; sample < surface.samples; sample++ )
+		{
+			int luxel = surface.luxels[sample];
+			surface.positions[sample] = whole.positions[luxel];
+			surface.normals[sample] = whole.normals[luxel];
+			for ( int k = 0; k < NUM_BUMP_VECTS && surface.bumped; k++ )
+				surface.bumpNormals[(std::size_t)sample * NUM_BUMP_VECTS + k] = whole.bumpNormals[(std::size_t)luxel * NUM_BUMP_VECTS + k];
 		}
 		g_pWorld->meshSurface[m] = (std::uint32_t)g_pWorld->surfaces.size();
 		g_pWorld->surfaces.push_back( std::move( surface ) );
@@ -383,12 +436,12 @@ namespace
 
 	// ---- reading light back where a ray lands
 
-	Vector TotalAt( const Surface &surface, int luxel )
+	Vector TotalAt( const Surface &surface, int sample )
 	{
 		auto found = surface.direct.find( 0 );
-		Vector light = surface.bounced[luxel];
+		Vector light = surface.bounced.empty() ? Vector( 0, 0, 0 ) : surface.bounced[sample];
 		if ( found != surface.direct.end() )
-			light += found->second[luxel];
+			light += found->second[sample];
 		return light;
 	}
 
@@ -406,11 +459,11 @@ namespace
 		for ( int k = 0; k < 4; k++ )
 		{
 			int x = (std::min)( i + ( k & 1 ), surface.width - 1 ), y = (std::min)( j + ( k >> 1 ), surface.height - 1 );
-			int luxel = y * surface.width + x;
-			if ( !surface.covered[luxel] )
+			int sample = surface.SlotOf( y * surface.width + x );
+			if ( sample < 0 )
 				continue;
 			double w = ( k & 1 ? fu : 1.0 - fu ) * ( k >> 1 ? fv : 1.0 - fv );
-			sum += TotalAt( surface, luxel ) * (float)w;
+			sum += TotalAt( surface, sample ) * (float)w;
 			weight += w;
 		}
 		return weight > 0.0 ? sum * (float)( 1.0 / weight ) : sum;
@@ -537,18 +590,18 @@ namespace
 
 	// ---- direct light
 
-	// Adds the lights' light on up to four of a surface's luxels, all in one frame
-	void LightLuxels( Surface &surface, const int *luxels, int count, int iThread )
+	// Adds the lights' light on up to four of a surface's samples, all in one frame
+	void LightSamples( Surface &surface, const int *samples, int count, int iThread )
 	{
-		DVector frame = FrameOrigin( surface.positions[luxels[0]] );
+		DVector frame = FrameOrigin( surface.positions[samples[0]] );
 		Vector points[4], normals[NUM_BUMP_VECTS + 1][4];
 		for ( int n = 0; n < 4; n++ )
 		{
-			int luxel = luxels[(std::min)( n, count - 1 )];
-			points[n] = ToLocal( surface.positions[luxel] + ToDVector( surface.normals[luxel] ) * SampleNudge, frame );
-			normals[0][n] = surface.normals[luxel];
+			int sample = samples[(std::min)( n, count - 1 )];
+			points[n] = ToLocal( surface.positions[sample] + ToDVector( surface.normals[sample] ) * SampleNudge, frame );
+			normals[0][n] = surface.normals[sample];
 			for ( int k = 0; k < NUM_BUMP_VECTS && surface.bumped; k++ )
-				normals[k + 1][n] = surface.bumpNormals[(std::size_t)luxel * NUM_BUMP_VECTS + k];
+				normals[k + 1][n] = surface.bumpNormals[(std::size_t)sample * NUM_BUMP_VECTS + k];
 		}
 		FourVectors position;
 		position.LoadAndSwizzle( points[0], points[1], points[2], points[3] );
@@ -563,12 +616,12 @@ namespace
 			GatherSampleLightSSE( frame, out, dl, -1, position, fourNormals, maps, iThread, 0, -1, 0.0f );
 			auto &light = surface.direct[dl->light.style];
 			if ( light.empty() )
-				light.assign( (std::size_t)surface.Luxels() * maps, Vector( 0, 0, 0 ) );
+				light.assign( (std::size_t)surface.samples * maps, Vector( 0, 0, 0 ) );
 			for ( int n = 0; n < count; n++ )
 			{
 				float falloff = SubFloat( out.m_flFalloff, n );
 				for ( int k = 0; k < maps; k++ )
-					light[(std::size_t)k * surface.Luxels() + luxels[n]] += dl->light.intensity * ( falloff * SubFloat( out.m_flDot[k], n ) );
+					light[(std::size_t)k * surface.samples + samples[n]] += dl->light.intensity * ( falloff * SubFloat( out.m_flDot[k], n ) );
 			}
 		}
 	}
@@ -579,32 +632,27 @@ namespace
 		int batch[4];
 		int count = 0;
 		DVector frame;
-		for ( int luxel = 0; luxel < surface.Luxels(); luxel++ )
+		for ( int sample = 0; sample < surface.samples; sample++ )
 		{
-			if ( !surface.covered[luxel] )
-				continue;
-			DVector at = FrameOrigin( surface.positions[luxel] );
+			DVector at = FrameOrigin( surface.positions[sample] );
 			if ( count > 0 && ( count == 4 || at != frame ) )
 			{
-				LightLuxels( surface, batch, count, iThread );
+				LightSamples( surface, batch, count, iThread );
 				count = 0;
 			}
 			frame = at;
-			batch[count++] = luxel;
+			batch[count++] = sample;
 		}
 		if ( count > 0 )
-			LightLuxels( surface, batch, count, iThread );
+			LightSamples( surface, batch, count, iThread );
 	}
 
 	void ThreadBounce( int iThread, int s )
 	{
 		Surface &surface = g_pWorld->surfaces[s];
-		surface.gathered.assign( surface.Luxels(), Vector( 0, 0, 0 ) );
-		for ( int luxel = 0; luxel < surface.Luxels(); luxel++ )
-		{
-			if ( surface.covered[luxel] )
-				surface.gathered[luxel] = GatherBounce( surface.positions[luxel], surface.normals[luxel] );
-		}
+		surface.gathered.assign( surface.samples, Vector( 0, 0, 0 ) );
+		for ( int sample = 0; sample < surface.samples; sample++ )
+			surface.gathered[sample] = GatherBounce( surface.positions[sample], surface.normals[sample] );
 	}
 
 #ifdef GMX_VRAD_GPU
@@ -613,12 +661,19 @@ namespace
 	struct Gpu
 	{
 		std::unique_ptr<gmxgpu::Tracer> tracer;
-		// by bounce sample, its surface and luxel
-		std::vector<std::pair<std::uint32_t, int>> luxels;
-		// by surface, its first luxel in the light buffer
+		// by bounce sample, its place in the light buffer, in order
+		std::vector<std::uint32_t> gathering;
+		// by surface, its first sample in the light buffer
 		std::vector<std::uint32_t> lightOffset;
-		std::size_t lightLuxels = 0;
+		std::size_t lightSamples = 0;
 		std::vector<float> hemisphere;
+
+		// The surface and sample at a place in the light buffer
+		std::pair<Surface *, int> Place( std::uint32_t at ) const
+		{
+			auto s = std::upper_bound( lightOffset.begin(), lightOffset.end(), at ) - lightOffset.begin() - 1;
+			return { &g_pWorld->surfaces[s], (int)( at - lightOffset[s] ) };
+		}
 	};
 
 	std::unique_ptr<Gpu> MakeGpu()
@@ -639,14 +694,6 @@ namespace
 				out[k] = p[k];
 		};
 
-		std::vector<gmxgpu::Triangle> triangles( world.traced.size() );
-		for ( std::size_t t = 0; t < world.traced.size(); t++ )
-		{
-			put( world.traced[t][0], triangles[t].a );
-			put( world.traced[t][1], triangles[t].b );
-			put( world.traced[t][2], triangles[t].c );
-			triangles[t].id = world.tracedId[t];
-		}
 		std::vector<gmxgpu::LookupTriangle> lookupTriangles( world.triangles.size() );
 		for ( std::size_t t = 0; t < world.triangles.size(); t++ )
 		{
@@ -655,13 +702,26 @@ namespace
 				lookupTriangles[t].vertex[n] = world.triangles[t].vertex[n];
 		}
 		std::vector<gmxgpu::LookupSurface> surfaces( world.surfaces.size() );
-		std::vector<gmxgpu::Sample> samples;
+		std::size_t chartLuxels = 0;
+		for ( const auto &surface : world.surfaces )
+		{
+			chartLuxels += surface.Luxels();
+			gpu->lightSamples += surface.samples;
+		}
+		if ( gpu->lightSamples > 0xFFFFFFFFull / 3 || chartLuxels >= 0xFFFFFFFFull )
+		{
+			Msg( "GMX: too many luxels for the GPU, lighting on the CPU\n" );
+			return nullptr;
+		}
+		std::vector<std::uint32_t> slots;
+		slots.reserve( chartLuxels );
 		std::size_t unplaced = 0;
+		std::uint32_t sampleOffset = 0;
 		for ( std::size_t s = 0; s < world.surfaces.size(); s++ )
 		{
 			const auto &surface = world.surfaces[s];
 			auto &out = surfaces[s];
-			out.lightOffset = (std::uint32_t)gpu->lightLuxels;
+			out.slotOffset = (std::uint32_t)slots.size();
 			out.width = surface.width;
 			out.height = surface.height;
 			out.column = surface.column;
@@ -669,33 +729,26 @@ namespace
 			out.luxelSize = (float)world.groundLuxelSize;
 			for ( int k = 0; k < 3; k++ )
 				out.reflectivity[k] = surface.reflectivity[k];
-			gpu->lightOffset.push_back( out.lightOffset );
-			gpu->lightLuxels += surface.Luxels();
 			for ( int luxel = 0; luxel < surface.Luxels(); luxel++ )
 			{
-				if ( !surface.covered[luxel] )
-					continue;
+				int sample = surface.SlotOf( luxel );
+				slots.push_back( sample < 0 ? gmxgpu::None : sampleOffset + (std::uint32_t)sample );
+			}
+			gpu->lightOffset.push_back( sampleOffset );
+			for ( int sample = 0; sample < surface.samples; sample++ )
+			{
 				// a ray from nowhere, or every way, would walk the whole scene
-				const DVector &position = surface.positions[luxel];
-				const Vector &normal = surface.normals[luxel];
+				const DVector &position = surface.positions[sample];
+				const Vector &normal = surface.normals[sample];
 				if ( !std::isfinite( position.x ) || !std::isfinite( position.y ) || !std::isfinite( position.z ) || !std::isfinite( normal.x ) ||
 					!std::isfinite( normal.y ) || !std::isfinite( normal.z ) || normal.LengthSqr() < 0.5f )
 				{
 					++unplaced;
 					continue;
 				}
-				gmxgpu::Sample sample;
-				put( surface.positions[luxel], sample.position );
-				for ( int k = 0; k < 3; k++ )
-					sample.normal[k] = surface.normals[luxel][k];
-				samples.push_back( sample );
-				gpu->luxels.push_back( { (std::uint32_t)s, luxel } );
+				gpu->gathering.push_back( sampleOffset + (std::uint32_t)sample );
 			}
-		}
-		if ( gpu->lightLuxels > 0xFFFFFFFFull / 3 )
-		{
-			Msg( "GMX: too many luxels for the GPU, lighting on the CPU\n" );
-			return nullptr;
+			sampleOffset += (std::uint32_t)surface.samples;
 		}
 		if ( unplaced )
 			Warning( "GMX: %zu luxels have no position or normal, and take no bounced light\n", unplaced );
@@ -712,9 +765,21 @@ namespace
 			gpu->hemisphere.insert( gpu->hemisphere.end(), { h.x, h.y, h.z } );
 		try
 		{
-			gpu->tracer->SetScene( triangles, lookupTriangles, surfaces, vertices );
+			gpu->tracer->SetScene( world.traced, lookupTriangles, surfaces, vertices, slots );
+			// the GPU holds them from here
+			world.traced = {};
 			if ( world.bounces > 0 )
-				gpu->tracer->SetSamples( samples );
+			{
+				const Gpu *at = gpu.get();
+				gpu->tracer->SetSamples( gpu->gathering.size(), [at, put]( std::size_t i ) {
+					auto [surface, sample] = at->Place( at->gathering[i] );
+					gmxgpu::Sample out;
+					put( surface->positions[sample], out.position );
+					for ( int k = 0; k < 3; k++ )
+						out.normal[k] = surface->normals[sample][k];
+					return out;
+				} );
+			}
 		}
 		catch ( const std::exception &e )
 		{
@@ -724,20 +789,18 @@ namespace
 		return gpu;
 	}
 
-	// A bounce on the GPU into each surface's gathered light. False when the GPU failed
-	// The light on every luxel, as the GPU reads it where rays land
+	// The light on every sample, as the GPU reads it where rays land
 	std::vector<float> GpuLight( const Gpu &gpu )
 	{
 		auto &world = *g_pWorld;
-		std::vector<float> light( gpu.lightLuxels * 3 );
+		std::vector<float> light( gpu.lightSamples * 3 );
 		for ( std::size_t s = 0; s < world.surfaces.size(); s++ )
 		{
 			const auto &surface = world.surfaces[s];
-			for ( int luxel = 0; luxel < surface.Luxels(); luxel++ )
+			for ( int sample = 0; sample < surface.samples; sample++ )
 			{
-				float *out = &light[( (std::size_t)gpu.lightOffset[s] + luxel ) * 3];
-				// uncovered
-				Vector total = surface.covered[luxel] ? TotalAt( surface, luxel ) : Vector( -1, 0, 0 );
+				float *out = &light[( (std::size_t)gpu.lightOffset[s] + sample ) * 3];
+				Vector total = TotalAt( surface, sample );
 				out[0] = total.x;
 				out[1] = total.y;
 				out[2] = total.z;
@@ -746,26 +809,24 @@ namespace
 		return light;
 	}
 
+	// A bounce on the GPU into each surface's gathered light. False when the GPU failed
 	bool GpuGather( Gpu &gpu )
 	{
 		auto &world = *g_pWorld;
-		std::vector<float> gathered;
+		for ( auto &surface : world.surfaces )
+			surface.gathered.assign( surface.samples, Vector( 0, 0, 0 ) );
 		try
 		{
 			gpu.tracer->SetLight( GpuLight( gpu ) );
-			gathered = gpu.tracer->Gather( gpu.hemisphere, (float)SampleNudge, MAX_TRACE_LENGTH );
+			gpu.tracer->Gather( gpu.hemisphere, (float)SampleNudge, MAX_TRACE_LENGTH, [&gpu]( std::size_t i, const float *light ) {
+				auto [surface, sample] = gpu.Place( gpu.gathering[i] );
+				surface->gathered[sample].Init( light[0], light[1], light[2] );
+			} );
 		}
 		catch ( const std::exception &e )
 		{
 			Msg( "GMX: the GPU failed (%s), lighting on the CPU\n", e.what() );
 			return false;
-		}
-		for ( auto &surface : world.surfaces )
-			surface.gathered.assign( surface.Luxels(), Vector( 0, 0, 0 ) );
-		for ( std::size_t i = 0; i < gpu.luxels.size(); i++ )
-		{
-			auto [s, luxel] = gpu.luxels[i];
-			world.surfaces[s].gathered[luxel].Init( gathered[i * 3], gathered[i * 3 + 1], gathered[i * 3 + 2] );
 		}
 		return true;
 	}
@@ -863,7 +924,7 @@ namespace
 		}
 	}
 
-	// Direct light on the GPU into each surface's direct light, a million or so luxels at a time. False when the GPU fails
+	// Direct light on the GPU into each surface's direct light, a million or so samples at a time. False when the GPU fails
 	bool GpuDirect( Gpu &gpu )
 	{
 		const std::size_t Batch = 1 << 20;
@@ -875,55 +936,53 @@ namespace
 		{
 			surface.direct.clear();
 			for ( const auto &style : lights )
-				surface.direct[style.first].assign( (std::size_t)surface.Luxels() * surface.Maps(), Vector( 0, 0, 0 ) );
+				surface.direct[style.first].assign( (std::size_t)surface.samples * surface.Maps(), Vector( 0, 0, 0 ) );
 		}
 
 		std::vector<gmxgpu::DirectSample> samples;
-		std::vector<std::pair<std::uint32_t, int>> luxels;
+		std::vector<std::pair<std::uint32_t, int>> placed;
 		auto flush = [&]() {
 			for ( const auto &style : lights )
 			{
 				gpu.tracer->SetLights( style.second, directions[style.first] );
 				auto lit = gpu.tracer->Direct( samples, g_bSoftenCosine, EQUAL_EPSILON, DIST_EPSILON );
-				for ( std::size_t i = 0; i < luxels.size(); i++ )
+				for ( std::size_t i = 0; i < placed.size(); i++ )
 				{
-					auto [s, luxel] = luxels[i];
+					auto [s, sample] = placed[i];
 					auto &surface = world.surfaces[s];
 					auto &light = surface.direct[style.first];
 					for ( int k = 0; k < surface.Maps(); k++ )
 					{
 						const float *c = &lit[i * 12 + k * 3];
-						light[(std::size_t)k * surface.Luxels() + luxel] += Vector( c[0], c[1], c[2] );
+						light[(std::size_t)k * surface.samples + sample] += Vector( c[0], c[1], c[2] );
 					}
 				}
 			}
 			samples.clear();
-			luxels.clear();
+			placed.clear();
 		};
 		try
 		{
 			for ( std::size_t s = 0; s < world.surfaces.size(); s++ )
 			{
 				const auto &surface = world.surfaces[s];
-				for ( int luxel = 0; luxel < surface.Luxels(); luxel++ )
+				for ( int index = 0; index < surface.samples; index++ )
 				{
-					if ( !surface.covered[luxel] )
-						continue;
 					gmxgpu::DirectSample sample{};
-					DVector at = surface.positions[luxel] + ToDVector( surface.normals[luxel] ) * SampleNudge;
+					DVector at = surface.positions[index] + ToDVector( surface.normals[index] ) * SampleNudge;
 					for ( int k = 0; k < 3; k++ )
 					{
 						sample.position[k] = at[k];
-						sample.normals[0][k] = surface.normals[luxel][k];
+						sample.normals[0][k] = surface.normals[index][k];
 					}
 					sample.maps = surface.Maps();
 					for ( int b = 0; b < NUM_BUMP_VECTS && surface.bumped; b++ )
 					{
 						for ( int k = 0; k < 3; k++ )
-							sample.normals[b + 1][k] = surface.bumpNormals[(std::size_t)luxel * NUM_BUMP_VECTS + b][k];
+							sample.normals[b + 1][k] = surface.bumpNormals[(std::size_t)index * NUM_BUMP_VECTS + b][k];
 					}
 					samples.push_back( sample );
-					luxels.push_back( { (std::uint32_t)s, luxel } );
+					placed.push_back( { (std::uint32_t)s, index } );
 					if ( samples.size() == Batch )
 						flush();
 				}
@@ -1054,8 +1113,7 @@ namespace
 								world[n] = origin + ToDVector( local );
 							}
 							g_TraceWorld.AddTriangle( TRACE_ID_STATICPROP | (int32)i, world[0], world[1], world[2], fullCoverage );
-							g_pWorld->traced.push_back( { world[0], world[1], world[2] } );
-							g_pWorld->tracedId.push_back( None );
+							TraceOnGpu( world[0], world[1], world[2], None );
 						}
 					}
 				}
@@ -1569,14 +1627,15 @@ namespace
 			auto found = surface.direct.find( styles[s] );
 			for ( int k = 0; k < surface.Maps(); k++ )
 			{
-				for ( int luxel = 0; luxel < luxels; luxel++ )
+				std::fill( light.begin(), light.end(), Vector( 0, 0, 0 ) );
+				for ( int sample = 0; sample < surface.samples; sample++ )
 				{
-					light[luxel].Init( 0, 0, 0 );
+					Vector &at = light[surface.LuxelOf( sample )];
 					if ( found != surface.direct.end() )
-						light[luxel] = found->second[(std::size_t)k * luxels + luxel];
+						at = found->second[(std::size_t)k * surface.samples + sample];
 					// bounced light falls the same way on every bump direction
-					if ( styles[s] == 0 )
-						light[luxel] += surface.bounced[luxel];
+					if ( styles[s] == 0 && !surface.bounced.empty() )
+						at += surface.bounced[sample];
 				}
 				FillBuried( fill, light );
 				for ( int luxel = 0; luxel < luxels; luxel++ )
@@ -1612,35 +1671,50 @@ namespace
 		return out;
 	}
 
+	// The map with its new lighting, written over the file. What's lit is let go as it's written
 	void Write()
 	{
 		auto &world = *g_pWorld;
-		gmxmap::Lightmaps lightmaps;
-		lightmaps.columns.resize( world.columns.size() );
-		lightmaps.meshes.resize( world.meshes.size() );
-		for ( const auto &surface : world.surfaces )
-			( surface.column ? lightmaps.columns : lightmaps.meshes )[surface.index] = LightmapOf( surface );
-		gmxmap::InstanceLight instanceLight( world.instances.size() );
-		for ( std::size_t i = 0; i < world.instances.size(); i++ )
-		{
-			for ( const auto &light : world.instanceLight[i] )
-				instanceLight[i].push_back( Packed( light ) );
-		}
-
-		auto lumps = world.map.lumps;
+		auto lumps = std::move( world.map.lumps );
 		bool compress = world.world.lightCompression == gmxmap::LzmaLight;
 		auto set = [&]( int ldr, int hdr, gmxmap::Bytes data ) {
 			auto &lump = lumps[g_bHDR ? hdr : ldr];
 			lump.data = std::move( data );
 			lump.compress = compress;
 		};
-		set( gmxmap::LightmapsLump, gmxmap::LightmapsHdrLump, gmxmap::WriteLightmaps( lightmaps ) );
+		{
+			gmxmap::Lightmaps lightmaps;
+			lightmaps.columns.resize( world.columns.size() );
+			lightmaps.meshes.resize( world.meshes.size() );
+			for ( auto &surface : world.surfaces )
+			{
+				( surface.column ? lightmaps.columns : lightmaps.meshes )[surface.index] = LightmapOf( surface );
+				surface = Surface();
+			}
+			world.surfaces = {};
+			set( gmxmap::LightmapsLump, gmxmap::LightmapsHdrLump, gmxmap::WriteLightmaps( lightmaps ) );
+		}
+		gmxmap::InstanceLight instanceLight( world.instances.size() );
+		for ( std::size_t i = 0; i < world.instances.size(); i++ )
+		{
+			for ( const auto &light : world.instanceLight[i] )
+				instanceLight[i].push_back( Packed( light ) );
+			world.instanceLight[i] = {};
+		}
 		set( gmxmap::InstanceLightLump, gmxmap::InstanceLightHdrLump, gmxmap::WriteInstanceLight( instanceLight ) );
+		instanceLight = {};
 		set( gmxmap::AmbientLump, gmxmap::AmbientHdrLump, gmxmap::WriteAmbient( world.ambient ) );
 		set( gmxmap::WorldLightsLump, gmxmap::WorldLightsHdrLump, gmxmap::BytesOf( WorldLights() ) );
 		// the other dynamic range's lumps stay as they were, packed again
 		for ( int lump = gmxmap::LightmapsLump; lump <= gmxmap::WorldLightsHdrLump; lump++ )
 			lumps[lump].compress = compress;
+		// the lumps hold all of this too
+		world.triangles = {};
+		world.vertices = {};
+		world.indices = {};
+		world.samples = {};
+		world.instanceModel = {};
+		world.instanceModels.clear();
 
 		gmxmap::Bytes out;
 		std::string error;
@@ -1745,8 +1819,7 @@ void GmxAddRayTraceGeometry()
 		if ( world.triangles.size() > (std::size_t)TriangleIdMask )
 			Error( "GMX: more than %d triangles to trace\n", TriangleIdMask );
 		g_TraceWorld.AddTriangle( (int32)world.triangles.size(), a, b, c, color );
-		world.traced.push_back( { a, b, c } );
-		world.tracedId.push_back( (std::uint32_t)world.triangles.size() );
+		TraceOnGpu( a, b, c, (std::uint32_t)world.triangles.size() );
 		world.triangles.push_back( triangle );
 	};
 
@@ -1881,6 +1954,10 @@ void GmxLightAndWrite()
 		RunThreadsOnIndividual( (int)g_AmbientPoints.size(), true, ThreadAmbient );
 	CollectAmbient();
 	Msg( "GMX: %d ambient samples in %.1f s\n", (int)world.ambient.samples.size(), Plat_FloatTime() - start );
+	g_AmbientPoints = {};
+#ifdef GMX_VRAD_GPU
+	gpu.reset();
+#endif
 
 	Write();
 }
