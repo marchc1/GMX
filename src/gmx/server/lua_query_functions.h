@@ -11,4 +11,6 @@
 namespace gmx::server
 {
 	std::expected<void, std::string> InstallQueryFunctions(const lua::Api& api, lua::lua_State* L);
+	/// util.IsInWorld false inside a GMX map's solid. Wraps what's already there, so it's installed last
+	std::expected<void, std::string> InstallWorldChecks(const lua::Api& api, lua::lua_State* L);
 }

@@ -67,6 +67,8 @@ namespace gmx::server
 				Log::Warning("lua: not wrapped: {}", stored.error());
 			if (auto anchored = lua::InstallAnchoredFunctions(*api, L, lua::SharedAnchoredFunctions()); !anchored)
 				Log::Warning("lua: not wrapped: {}", anchored.error());
+			if (auto world = InstallWorldChecks(*api, L); !world)
+				Log::Warning("lua: not wrapped: {}", world.error());
 			if (engine::WideOrigins())
 			{
 				if (auto net = lua::InstallWideNetVectors(*api, L); !net)

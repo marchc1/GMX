@@ -1,6 +1,7 @@
 #include "gmx/server/lua_query_functions.h"
 
 #include "gmx/engine/double_queries.h"
+#include "gmx/level/level_trace.h"
 #include "gmx/lua/userdata.h"
 #include "gmx/math/transform.h"
 #include "gmx/mirror/mirror.h"
@@ -313,6 +314,31 @@ namespace gmx::server
 			api.settop(L, 1);
 			return 1;
 		}
+	}
+
+	namespace
+	{
+		/// The engine's answer is a cluster that isn't -1, and on a GMX map that's everywhere. Stock says no inside solid
+		int UtilIsInWorld(lua_State* L)
+		{
+			const auto& api = Lua();
+			auto point = VectorArgument(L, 1);
+			auto level = level::CurrentLevel();
+			if (!point || !level)
+				return CallOriginal(L);
+			auto ground = level->GroundHeight(point->x, point->y);
+			if ((ground && point->z < *ground) || (level::PointContents(*level, *point) & gmxmap::ContentsSolid))
+			{
+				api.pushboolean(L, false);
+				return 1;
+			}
+			return CallOriginal(L);
+		}
+	}
+
+	std::expected<void, std::string> InstallWorldChecks(const lua::Api& api, lua_State* L)
+	{
+		return WrapLibrary(api, L, "util", "IsInWorld", UtilIsInWorld);
 	}
 
 	std::expected<void, std::string> InstallQueryFunctions(const lua::Api& api, lua_State* L)
