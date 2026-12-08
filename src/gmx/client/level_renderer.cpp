@@ -662,8 +662,9 @@ namespace gmx::client
 			graphics.drawn.push_back(drawn);
 		}
 
-		/// Light textures laid out in rows on pages, each copied where it's placed. A page is handed to filled once nothing
-		/// more goes on it: when the next one starts, and the last at Finish
+		/// Light textures laid out on pages, each copied where it's placed: as low on the page as it fits along the tops of
+		/// those placed before, the leftmost of those spots. A page is handed to filled once nothing more goes on it: when
+		/// the next one starts, and the last at Finish
 		class Pages
 		{
 		public:
@@ -679,13 +680,8 @@ namespace gmx::client
 
 			Place Add(const Page& texture)
 			{
-				if (pages.empty() || x_ + texture.width > pages.back().width)
-				{
-					x_ = 0;
-					y_ += rowHeight_;
-					rowHeight_ = 0;
-				}
-				if (pages.empty() || y_ + texture.height > pages.back().height)
+				auto spot = pages.empty() ? std::nullopt : Lowest(texture.width, texture.height);
+				if (!spot)
 				{
 					if (!pages.empty() && filled)
 						filled(pages.back());
@@ -693,19 +689,18 @@ namespace gmx::client
 					page.width = std::max(PageSize, texture.width);
 					page.height = std::max(PageSize, texture.height);
 					page.texels.assign(static_cast<std::size_t>(page.width) * page.height, math::Vector3f{});
-					x_ = y_ = rowHeight_ = 0;
+					skyline_ = {{0, 0, page.width}};
+					spot = Lowest(texture.width, texture.height);
 				}
 				auto& page = pages.back();
 				for (int row = 0; row < texture.height; ++row)
 				{
 					for (int column = 0; column < texture.width; ++column)
-						page.texels[static_cast<std::size_t>(y_ + row) * page.width + static_cast<std::size_t>(x_ + column)] =
+						page.texels[static_cast<std::size_t>(spot->y + row) * page.width + static_cast<std::size_t>(spot->x + column)] =
 							texture.texels[static_cast<std::size_t>(row) * texture.width + column];
 				}
-				Place place{pages.size() - 1, x_, y_};
-				x_ += texture.width;
-				rowHeight_ = std::max(rowHeight_, texture.height);
-				return place;
+				Raise(spot->x, texture.width, spot->y + texture.height);
+				return {pages.size() - 1, spot->x, spot->y};
 			}
 
 			void Finish()
@@ -715,9 +710,70 @@ namespace gmx::client
 			}
 
 		private:
-			int x_ = 0;
-			int y_ = 0;
-			int rowHeight_ = 0;
+			/// A stretch of the page's width and how high it's filled there, left to right, covering the page
+			struct Segment
+			{
+				int x = 0;
+				int y = 0;
+				int width = 0;
+			};
+			std::vector<Segment> skyline_;
+
+			struct Spot
+			{
+				int x = 0;
+				int y = 0;
+			};
+
+			/// The lowest spot on the last page a texture fits, the leftmost of those
+			std::optional<Spot> Lowest(int width, int height) const
+			{
+				const auto& page = pages.back();
+				std::optional<Spot> best;
+				for (std::size_t first = 0; first < skyline_.size(); ++first)
+				{
+					int x = skyline_[first].x;
+					if (x + width > page.width)
+						break;
+					int y = 0;
+					for (std::size_t i = first; i < skyline_.size() && skyline_[i].x < x + width; ++i)
+						y = std::max(y, skyline_[i].y);
+					if (y + height <= page.height && (!best || y < best->y))
+						best = Spot{x, y};
+				}
+				return best;
+			}
+
+			/// The skyline with x to x + width filled to top
+			void Raise(int x, int width, int top)
+			{
+				std::vector<Segment> next;
+				next.reserve(skyline_.size() + 2);
+				for (const auto& segment : skyline_)
+				{
+					int end = segment.x + segment.width;
+					if (end <= x || segment.x >= x + width)
+					{
+						next.push_back(segment);
+						continue;
+					}
+					if (segment.x < x)
+						next.push_back({segment.x, segment.y, x - segment.x});
+					if (segment.x <= x)
+						next.push_back({x, top, width});
+					if (end > x + width)
+						next.push_back({x + width, segment.y, end - x - width});
+				}
+				// neighbours as high as each other are one
+				skyline_.clear();
+				for (const auto& segment : next)
+				{
+					if (!skyline_.empty() && skyline_.back().y == segment.y)
+						skyline_.back().width += segment.width;
+					else
+						skyline_.push_back(segment);
+				}
+			}
 		};
 
 		/// A lightmap's light as a block of a page: its styles added up, each as the engine draws it while it's on, and a
