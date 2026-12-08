@@ -125,6 +125,11 @@ namespace gmx::client
 		// ITexture
 		constexpr int TextureAddRefSlot = 10;
 		constexpr int TextureReleaseSlot = 11;
+		/// ITexture::DeleteIfUnreferenced (materialsystem.dll 0x18003d400 in 2026.09.17). DecrementReferenceCount only
+		/// removes a texture made with flag 0x100000, so a released page stays without this
+		constexpr int TextureDeleteIfUnreferencedSlot = 25;
+		/// CTexture's reference count, as both of those read it
+		constexpr std::ptrdiff_t TextureCountOffset = 0x20;
 
 		constexpr int MaterialModel = 10;
 		constexpr int MaterialProjection = 1;
@@ -330,6 +335,8 @@ namespace gmx::client
 			std::shared_ptr<const level::Level> level;
 			std::unique_ptr<Graphics> graphics;
 			int uploads = 0;
+			/// Pages let go of, deleted once nothing else holds them: the render context keeps the one it bound last
+			std::vector<void*> releasedPages;
 			/// The device's resets when the graphics were made
 			int resets = 0;
 			/// The view whose depth was last split, by its frame, eye and projection: its later world lists are drawn
@@ -456,7 +463,7 @@ namespace gmx::client
 			if (texture && made && SUCCEEDED(made->GetLevelDesc(0, &desc)) && desc.Width == static_cast<UINT>(page.width) &&
 				desc.Height == static_cast<UINT>(page.height) && desc.Format == deviceFormat)
 			{
-				Virtual<void (*)(void*)>(texture, TextureAddRefSlot)(texture);
+				// it comes with a reference
 				made->AddRef();
 				auto rowBytes = bits.size() / static_cast<std::size_t>(page.height);
 				OnRenderThread([made, bits = std::move(bits), rowBytes, width = desc.Width, height = desc.Height, deviceFormat](IDirect3DDevice9& device) {
@@ -643,7 +650,10 @@ namespace gmx::client
 				ReleaseWaters(context ? *context : nullptr, node);
 			}
 			for (auto* page : state.graphics->pages)
+			{
 				Virtual<void (*)(void*)>(page, TextureReleaseSlot)(page);
+				state.releasedPages.push_back(page);
+			}
 			state.graphics.reset();
 		}
 
@@ -2314,6 +2324,12 @@ namespace gmx::client
 	{
 		ProfileFrame();
 		auto& state = Current();
+		std::erase_if(state.releasedPages, [](void* page) {
+			if (*reinterpret_cast<const int*>(static_cast<const std::byte*>(page) + TextureCountOffset) > 0)
+				return false;
+			Virtual<void (*)(void*)>(page, TextureDeleteIfUnreferencedSlot)(page);
+			return true;
+		});
 		auto level = level::CurrentLevel();
 		// the lightmap pages' render targets come back empty
 		if (state.graphics && state.resets != platform::DeviceResets())
