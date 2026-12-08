@@ -1,5 +1,6 @@
 #include "gmx/client/level_renderer.h"
 
+#include "gmx/client/frame_profile.h"
 #include "gmx/client/game_files.h"
 #include "gmx/client/render_thread.h"
 #include "gmx/client/static_props.h"
@@ -23,11 +24,13 @@
 #include <execution>
 #include <format>
 #include <functional>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 #include <windows.h>
@@ -110,7 +113,7 @@ namespace gmx::client
 		constexpr int TextureFlags = 0x4 | 0x8 | 0x100 | 0x200;
 		constexpr int SrgbFlag = 0x40;
 		/// Lightmap pages' size, or a lightmap's when it's bigger
-		constexpr int PageSize = 2048;
+		constexpr int PageSize = 4096;
 
 		// MeshDesc_t: per attribute a stride, then pointers; IndexDesc_t after
 		constexpr std::ptrdiff_t DescPositionSize = 0x00;
@@ -274,6 +277,8 @@ namespace gmx::client
 			std::vector<Drawn> drawn;
 			std::vector<PropPlacement> props;
 			std::vector<partition::Bounds> propBounds;
+			/// Each of the map's meshes, as drawn merged, for how near the view is to them
+			std::vector<partition::Bounds> meshBounds;
 			std::shared_ptr<const PropField> field;
 			Ground ground;
 		};
@@ -603,13 +608,11 @@ namespace gmx::client
 			state.graphics.reset();
 		}
 
-		void Add(State& state, Graphics& graphics, void* context, const std::string& materialName, std::vector<Vertex>& vertices,
-			const std::vector<std::uint16_t>& indices, int page, const math::Vector3d& corner)
+		void Add(Graphics& graphics, void* context, void* material, const std::vector<Vertex>& vertices, const std::vector<std::uint16_t>& indices,
+			int page, const math::Vector3d& corner)
 		{
-			auto* material = WorldMaterial(state, materialName);
-			if (!material || vertices.empty() || indices.empty())
+			if (vertices.empty() || indices.empty())
 				return;
-			Tangents(vertices, indices);
 			auto* mesh = MakeMesh(context, material, vertices, indices);
 			if (!mesh)
 				return;
@@ -711,8 +714,9 @@ namespace gmx::client
 			return low < sea.surface && sea.areaMin[0] < x1 && sea.areaMax[0] > x0 && sea.areaMin[1] < y1 && sea.areaMax[1] > y0;
 		}
 
-		/// Ground meshes made a frame, and kept at most
+		/// Ground meshes made a frame at most, and for how long, and kept at most
 		constexpr int GroundMeshesPerFrame = 48;
+		constexpr auto GroundMeshTime = std::chrono::milliseconds(4);
 		constexpr int GroundMeshesKept = 3072;
 		/// Nodes this many levels below the roots have their meshes from the start, and keep them
 		constexpr int GroundLevelsKept = 4;
@@ -843,6 +847,8 @@ namespace gmx::client
 				ground.nodes.push_back(node);
 			}
 			std::size_t levelStart = 0;
+			// the level below's light blocks, from levelStart: the columns' lightmaps under the first
+			std::vector<Page> below;
 			for (int levelIndex = 1;; ++levelIndex)
 			{
 				auto levelEnd = ground.nodes.size();
@@ -881,10 +887,46 @@ namespace gmx::client
 					}
 				}
 				// a coarser node's light without its bump maps: a bumped material reads the one map for each of them, as
-				// the map width is 0, which lights it as flat
+				// the map width is 0, which lights it as flat.
+				// Each vertex the level below's light around it, weighted 1 2 1 each way, as a mip is made: point samples of
+				// the ground under a road, in its shadow, would spread it over the coarse cells
 				if (baked)
 				{
 					auto cells = static_cast<int>(world.samplesPerColumn - 1);
+					int lower = levelIndex - 1;
+					double lowerSize = world.tileSize * static_cast<double>(1ll << lower);
+					double lowerCell = lowerSize / cells;
+					auto lightBelow = [&](double x, double y, math::Vector3d& out) {
+						if (lower == 0)
+						{
+							if (!level.ColumnAt(level.TileIndexOf(x), level.TileIndexOf(y)) &&
+								!level.ColumnAt(level.TileIndexOf(x - 1.0), level.TileIndexOf(y - 1.0)))
+								return false;
+							out = math::Vector3d(ColumnLightAt(level, columnLight, x, y, 0));
+							return true;
+						}
+						auto baseX = static_cast<std::int64_t>(std::floor(x / lowerSize)), baseY = static_cast<std::int64_t>(std::floor(y / lowerSize));
+						// a point on a node's edge is in either
+						for (int k = 0; k < 4; ++k)
+						{
+							auto nx = baseX - (k & 1), ny = baseY - (k >> 1);
+							double u = (x - static_cast<double>(nx) * lowerSize) / lowerCell, v = (y - static_cast<double>(ny) * lowerSize) / lowerCell;
+							if (u < 0.0 || v < 0.0 || u > cells || v > cells)
+								continue;
+							auto found = index.find(NodeKey(lower, static_cast<std::int32_t>(nx), static_cast<std::int32_t>(ny)));
+							if (found == index.end() || static_cast<std::size_t>(found->second) < levelStart)
+								continue;
+							const auto& block = below[static_cast<std::size_t>(found->second) - levelStart];
+							if (block.texels.empty())
+								continue;
+							int i = std::min(static_cast<int>(u), cells - 1), j = std::min(static_cast<int>(v), cells - 1);
+							double fu = u - i, fv = v - j;
+							auto at = [&](int a, int b) { return math::Vector3d(block.texels[static_cast<std::size_t>(b) * block.width + static_cast<std::size_t>(a)]); };
+							out = (at(i, j) * (1.0 - fu) + at(i + 1, j) * fu) * (1.0 - fv) + (at(i, j + 1) * (1.0 - fu) + at(i + 1, j + 1) * fu) * fv;
+							return true;
+						}
+						return false;
+					};
 					std::vector<Page> blocks(ground.nodes.size() - levelEnd);
 					std::vector<std::size_t> order(blocks.size());
 					std::iota(order.begin(), order.end(), std::size_t{0});
@@ -894,23 +936,41 @@ namespace gmx::client
 						double cell = size / cells;
 						Page block{cells + 1, cells + 1, {}};
 						block.texels.resize(static_cast<std::size_t>(block.width) * block.height);
+						constexpr double Weights[3] = {1.0, 2.0, 1.0};
 						for (int j = 0; j <= cells; ++j)
+						{
 							for (int i = 0; i <= cells; ++i)
-								block.texels[static_cast<std::size_t>(j) * block.width + static_cast<std::size_t>(i)] =
-									ColumnLightAt(level, columnLight, node.x * size + i * cell, node.y * size + j * cell, 0);
+							{
+								math::Vector3d sum{}, value{};
+								double weight = 0.0;
+								for (int dy = -1; dy <= 1; ++dy)
+								{
+									for (int dx = -1; dx <= 1; ++dx)
+									{
+										if (!lightBelow(node.x * size + i * cell + dx * lowerCell, node.y * size + j * cell + dy * lowerCell, value))
+											continue;
+										double w = Weights[dx + 1] * Weights[dy + 1];
+										sum += value * w;
+										weight += w;
+									}
+								}
+								if (weight > 0.0)
+									block.texels[static_cast<std::size_t>(j) * block.width + static_cast<std::size_t>(i)] = (sum / weight).ToFloat();
+							}
+						}
 						blocks[k] = std::move(block);
 					});
 					for (std::size_t k = 0; k < blocks.size(); ++k)
 					{
 						auto& node = ground.nodes[levelEnd + k];
 						auto place = packed.Add(blocks[k]);
-						blocks[k] = {};
 						node.lightPage = static_cast<int>(place.page);
 						node.lightX = place.x;
 						node.lightY = place.y;
 						node.lightSpacing = world.tileSize * static_cast<double>(1ll << node.level) / cells;
 						node.mapWidth = 0;
 					}
+					below = std::move(blocks);
 				}
 				levelStart = levelEnd;
 			}
@@ -1102,6 +1162,62 @@ namespace gmx::client
 			}
 		}
 
+		/// Tiles a side of the squares whose meshes are drawn together, a static mesh for each material and lightmap page
+		constexpr std::int64_t MergeTiles = 16;
+
+		struct MergeKey
+		{
+			std::int64_t x = 0;
+			std::int64_t y = 0;
+			std::int64_t z = 0;
+			void* material = nullptr;
+			int page = NoPage;
+
+			auto operator<=>(const MergeKey&) const = default;
+		};
+
+		/// A square's meshes of a material and page so far, from its corner
+		struct Merged
+		{
+			math::Vector3d corner;
+			std::vector<Vertex> vertices;
+			std::vector<std::uint16_t> indices;
+		};
+
+		/// A tile's mesh, from the tile's corner, into its square's batch. A batch that would pass 16 bit indices is made
+		/// into a mesh first
+		void Merge(State& state, Graphics& graphics, void* context, std::map<MergeKey, Merged>& batches, const level::Level& level,
+			const gmxmap::Tile& tile, const std::string& materialName, std::vector<Vertex>& vertices, const std::vector<std::uint16_t>& indices,
+			int page)
+		{
+			auto* material = WorldMaterial(state, materialName);
+			if (!material || vertices.empty() || indices.empty() || vertices.size() > MeshVertexLimit)
+				return;
+			Tangents(vertices, indices);
+			MergeKey key{FloorDivide(tile.index[0], MergeTiles), FloorDivide(tile.index[1], MergeTiles), FloorDivide(tile.index[2], MergeTiles),
+				material, page};
+			auto [found, added] = batches.try_emplace(key);
+			auto& batch = found->second;
+			if (added)
+				batch.corner = math::Vector3d{static_cast<double>(key.x), static_cast<double>(key.y), static_cast<double>(key.z)} *
+					(static_cast<double>(MergeTiles) * level.TileSize());
+			if (batch.vertices.size() + vertices.size() > MeshVertexLimit)
+			{
+				Add(graphics, context, material, batch.vertices, batch.indices, page, batch.corner);
+				batch.vertices.clear();
+				batch.indices.clear();
+			}
+			auto offset = (level.Corner(tile) - batch.corner).ToFloat();
+			auto first = static_cast<std::uint16_t>(batch.vertices.size());
+			for (auto vertex : vertices)
+			{
+				vertex.position = {vertex.position.x + offset.x, vertex.position.y + offset.y, vertex.position.z + offset.z};
+				batch.vertices.push_back(vertex);
+			}
+			for (auto index : indices)
+				batch.indices.push_back(static_cast<std::uint16_t>(first + index));
+		}
+
 		void Build(State& state, const level::Level& level)
 		{
 			auto started = std::chrono::steady_clock::now();
@@ -1124,9 +1240,18 @@ namespace gmx::client
 			}
 			std::vector<Vertex> vertices;
 			std::vector<std::uint16_t> indices;
+			std::map<MergeKey, Merged> batches;
+			// a square's tiles together, so its meshes' light shares pages
+			std::vector<const gmxmap::Tile*> tiles;
 			for (const auto& tile : level.tiles)
+				tiles.push_back(&tile);
+			auto square = [](const gmxmap::Tile* tile) {
+				return std::tuple(FloorDivide(tile->index[2], MergeTiles), FloorDivide(tile->index[1], MergeTiles), FloorDivide(tile->index[0], MergeTiles));
+			};
+			std::ranges::stable_sort(tiles, {}, square);
+			for (const auto* tilePointer : tiles)
 			{
-				auto corner = level.Corner(tile);
+				const auto& tile = *tilePointer;
 				for (std::uint32_t m = 0; m < tile.meshCount; ++m)
 				{
 					auto meshIndex = tile.meshFirst + m;
@@ -1166,10 +1291,18 @@ namespace gmx::client
 					}
 					for (std::uint32_t i = 0; i < mesh.indexCount; ++i)
 						indices.push_back(static_cast<std::uint16_t>(level.indices[mesh.indexFirst + i]));
-					Add(state, *graphics, *context, level.MaterialName(mesh.material), vertices, indices, place ? static_cast<int>(place->page) : NoPage,
-						corner);
+					Merge(state, *graphics, *context, batches, level, tile, level.MaterialName(mesh.material), vertices, indices,
+						place ? static_cast<int>(place->page) : NoPage);
+					auto corner = level.Corner(tile);
+					const auto& local = level.meshBounds[meshIndex];
+					graphics->meshBounds.push_back({local.min + corner, local.max + corner});
 				}
 			}
+			for (const auto& [key, batch] : batches)
+				Add(*graphics, *context, key.material, batch.vertices, batch.indices, key.page, batch.corner);
+			batches.clear();
+			// fewer material and page changes between draws
+			std::ranges::stable_sort(graphics->drawn, {}, [](const Drawn& drawn) { return std::tuple(drawn.material, drawn.page); });
 
 			// the ground's quadtree over the columns
 			if (!level.columns.empty() && GroundVertices(level.world.samplesPerColumn) > MeshVertexLimit)
@@ -1437,16 +1570,19 @@ namespace gmx::client
 			std::ranges::sort(ground.requests, [&](std::int32_t a, std::int32_t b) {
 				return ground.nodes[static_cast<std::size_t>(a)].level > ground.nodes[static_cast<std::size_t>(b)].level;
 			});
+			ProfileTimer timer(ProfilePart::GroundMeshes);
 			int made = 0;
+			auto started = std::chrono::steady_clock::now();
 			for (auto n : ground.requests)
 			{
 				auto& node = ground.nodes[static_cast<std::size_t>(n)];
 				if (node.mesh)
 					continue;
-				if (made++ >= GroundMeshesPerFrame)
+				if (made++ >= GroundMeshesPerFrame || (made > 1 && std::chrono::steady_clock::now() - started > GroundMeshTime))
 					break;
 				MakeGroundMesh(state, *context, *state.level, *state.graphics, node);
 				MakeSeaMeshes(state, *context, *state.level, node);
+				++timer.count;
 				if (node.mesh)
 					++ground.meshes;
 			}
@@ -1480,8 +1616,8 @@ namespace gmx::client
 		double Clearance(const State& state, const math::Vector3d& eye, double reach)
 		{
 			double nearest = reach;
-			for (const auto& drawn : state.graphics->drawn)
-				nearest = std::min(nearest, partition::DistanceTo(drawn.bounds, eye));
+			for (const auto& bounds : state.graphics->meshBounds)
+				nearest = std::min(nearest, partition::DistanceTo(bounds, eye));
 			for (const auto& bounds : state.graphics->propBounds)
 				nearest = std::min(nearest, partition::DistanceTo(bounds, eye));
 			for (const auto& sea : state.level->seas)
@@ -1557,17 +1693,38 @@ namespace gmx::client
 				Virtual<void (*)(void*, int, int)>(drawn.mesh, DrawSlot)(drawn.mesh, -1, 0);
 				Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
 			};
-			for (const auto& drawn : state.graphics->drawn)
+			bool meshes = !ProfileSkips(ProfilePart::Meshes);
 			{
-				if (!drawn.translucent && visible(drawn.bounds))
-					draw(drawn);
+				ProfileTimer timer(ProfilePart::Meshes);
+				for (const auto& drawn : state.graphics->drawn)
+				{
+					if (meshes && !drawn.translucent && visible(drawn.bounds))
+					{
+						draw(drawn);
+						++timer.count;
+					}
+				}
 			}
-			DrawGround(state, c, frame, eye, visible);
-			DrawPropField(state.graphics->field, (flags & ReflectionPass) != 0, side);
-			for (const auto& drawn : state.graphics->drawn)
 			{
-				if (drawn.translucent && visible(drawn.bounds))
-					draw(drawn);
+				ProfileTimer timer(ProfilePart::Ground);
+				if (!ProfileSkips(ProfilePart::Ground))
+					DrawGround(state, c, frame, eye, visible);
+			}
+			{
+				ProfileTimer timer(ProfilePart::Props);
+				if (!ProfileSkips(ProfilePart::Props))
+					DrawPropField(state.graphics->field, (flags & ReflectionPass) != 0, (flags & (ReflectionPass | RefractionPass)) != 0, side);
+			}
+			{
+				ProfileTimer timer(ProfilePart::Meshes);
+				for (const auto& drawn : state.graphics->drawn)
+				{
+					if (meshes && drawn.translucent && visible(drawn.bounds))
+					{
+						draw(drawn);
+						++timer.count;
+					}
+				}
 			}
 			// water's surface, not into its own reflection or refraction
 			if ((flags & WaterSurfacePass) && !(flags & (ReflectionPass | RefractionPass)))
@@ -1585,6 +1742,7 @@ namespace gmx::client
 
 	void UpdateLevelRenderer()
 	{
+		ProfileFrame();
 		auto& state = Current();
 		auto level = level::CurrentLevel();
 		// the lightmap pages' render targets come back empty

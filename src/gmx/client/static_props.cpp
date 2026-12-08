@@ -1,5 +1,6 @@
 #include "gmx/client/static_props.h"
 
+#include "gmx/client/frame_profile.h"
 #include "gmx/client/game_files.h"
 #include "gmx/client/level_renderer.h"
 #include "gmx/client/render_space.h"
@@ -107,6 +108,8 @@ namespace gmx::client
 		{
 			IDirect3DTexture9* albedo = nullptr;
 			IDirect3DTexture9* normal = nullptr;
+			/// Each view's part of its cell the model covers, from 0 to 1 across and down, for its quads to cover no more
+			std::vector<std::array<float, 4>> covers;
 			bool tried = false;
 		};
 
@@ -176,8 +179,10 @@ namespace gmx::client
 		constexpr int ImpostorCell = 128;
 		/// Down to views of 4 texels
 		constexpr int ImpostorMips = 6;
-		/// A prop smaller on screen than this many pixels across is drawn as its impostor
-		constexpr float ImpostorPixels = 48.0f;
+		/// A prop smaller on screen than this many pixels across is drawn as its impostor, a view's cell being 128
+		constexpr float ImpostorPixels = 120.0f;
+		/// The water's reflection and refraction leave props out from this many times ImpostorPixels
+		constexpr float WaterImpostorScale = 3.0f;
 
 		/// Texels a row of a props' light texture, a power of two so the shader's divide is exact
 		constexpr std::size_t LightTextureWidth = 4096;
@@ -729,6 +734,8 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 // -1 under, 0 all
 float4 impostorEye : register(c202);
 float4 impostorSide : register(c203);
+// each view's part of its cell the model covers: left, top, right and bottom from 0 to 1
+float4 impostorCovers[32] : register(c208);
 // a capture's model to clip space, rows
 float4 captureMatrix[4] : register(c204);
 
@@ -805,10 +812,13 @@ ImpostorOut ImpostorVs(ImpostorIn i)
 	// the model's axes are the columns
 	float3 rightSeen = right.x * axes0 + right.y * axes1 + right.z * axes2;
 	float3 upSeen = up.x * axes0 + up.y * axes1 + up.z * axes2;
-	float3 corner = middle + (i.corner.x * rightSeen + i.corner.y * upSeen) * radius;
+	// the corner in the cell, trimmed to where the model is
+	float4 cover = impostorCovers[(int)(row * 8.0 + column + 0.5)];
+	float2 inCell = lerp(cover.xy, cover.zw, float2(0.5 + 0.5 * i.corner.x, 0.5 - 0.5 * i.corner.y));
+	float3 corner = middle + ((2.0 * inCell.x - 1.0) * rightSeen + (1.0 - 2.0 * inCell.y) * upSeen) * radius;
 	float4 world = float4(corner, 1.0);
 	o.position = float4(dot(viewProjection[0], world), dot(viewProjection[1], world), dot(viewProjection[2], world), dot(viewProjection[3], world));
-	float2 uv = float2((column + 0.5 + 0.5 * i.corner.x) / 8.0, (row + 0.5 - 0.5 * i.corner.y) / 4.0);
+	float2 uv = float2((column + inCell.x) / 8.0, (row + inCell.y) / 4.0);
 	o.uvFog = float4(uv, o.position.z, corner.z);
 	o.light = float4(i.light.rgb, alpha);
 	o.axes0 = float4(axes0.x, axes1.x, axes2.x, i.light.w);
@@ -1521,6 +1531,10 @@ CaptureTargets CapturePs(CaptureOut i)
 			device.SetRenderState(D3DRS_STENCILENABLE, FALSE);
 			device.SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
 			device.SetRenderState(D3DRS_FOGENABLE, FALSE);
+			// a water view's clip plane, which shaders apply in clip space
+			device.SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+			device.SetRenderState(D3DRS_DEPTHBIAS, 0);
+			device.SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, 0);
 			device.SetRenderState(D3DRS_SRGBWRITEENABLE, TRUE);
 			device.SetRenderState(D3DRS_COLORWRITEENABLE, 0xf);
 			device.SetRenderState(D3DRS_COLORWRITEENABLE1, 0xf);
@@ -1596,6 +1610,29 @@ CaptureTargets CapturePs(CaptureOut i)
 			if (!albedo || !normal)
 				return false;
 
+			// each view's covered texels' bounds, a texel wider each way for filtering
+			impostor.covers.assign(ImpostorAzimuths * ImpostorElevations, {0.0f, 0.0f, 0.0f, 0.0f});
+			for (int view = 0; view < ImpostorAzimuths * ImpostorElevations; ++view)
+			{
+				int x0 = (view % ImpostorAzimuths) * ImpostorCell, y0 = (view / ImpostorAzimuths) * ImpostorCell;
+				int left = ImpostorCell, top = ImpostorCell, right = -1, bottom = -1;
+				for (int y = 0; y < ImpostorCell; ++y)
+				{
+					for (int x = 0; x < ImpostorCell; ++x)
+					{
+						if (Channel((*albedo)[static_cast<std::size_t>(y0 + y) * width + x0 + x], 24) < 128)
+							continue;
+						left = std::min(left, x);
+						right = std::max(right, x);
+						top = std::min(top, y);
+						bottom = std::max(bottom, y);
+					}
+				}
+				if (right < 0)
+					continue;
+				auto edge = [](int texel) { return std::clamp(static_cast<float>(texel) / ImpostorCell, 0.0f, 1.0f); };
+				impostor.covers[static_cast<std::size_t>(view)] = {edge(left - 1), edge(top - 1), edge(right + 2), edge(bottom + 2)};
+			}
 			Spread(*albedo, *normal, width, height);
 			std::vector<double> covered(ImpostorAzimuths * ImpostorElevations);
 			for (int view = 0; view < ImpostorAzimuths * ImpostorElevations; ++view)
@@ -2321,7 +2358,7 @@ CaptureTargets CapturePs(CaptureOut i)
 	namespace
 	{
 		/// Impostors made a pass at most, the rest drawn as models until theirs are made
-		constexpr int ImpostorsMadePerPass = 2;
+		constexpr int ImpostorsMadePerPass = 1;
 
 		/// A placement's props in the view's frame
 		Placed PlacedAt(const PropPlacement& placement, const math::Vector3d& frame)
@@ -2342,6 +2379,8 @@ CaptureTargets CapturePs(CaptureOut i)
 			std::uint32_t kind = 0;
 			std::uint32_t first = 0;
 			std::uint32_t count = 0;
+			/// To its node
+			double distance = 0.0;
 		};
 
 		bool BoxInView(const Seen& seen, const math::Vector3d& low, const math::Vector3d& high)
@@ -2356,10 +2395,12 @@ CaptureTargets CapturePs(CaptureOut i)
 		}
 
 		/// The field's nodes from the roots down. A node far enough off for a kind's largest to be under ImpostorPixels
-		/// draws all of that kind under it as impostors. A tile's other props are drawn as models. Render thread
+		/// draws all of that kind under it as impostors, and a water view leaves them out from WaterImpostorScale times
+		/// that. A tile's other props are drawn as models. Render thread
 		void Walk(Gpu& gpu, IDirect3DDevice9& device, const PropField& field, const math::Vector3d& frame, const std::array<float, 3>& eye,
-			const Seen& seen, const std::optional<WaterSide>& side, std::vector<Placed>& models, std::vector<FarDraw>& impostors)
+			const Seen& seen, const std::optional<WaterSide>& side, bool waterView, std::vector<Placed>& models, std::vector<FarDraw>& impostors)
 		{
+			float pixels = waterView ? ImpostorPixels * WaterImpostorScale : ImpostorPixels;
 			int made = 0;
 			auto ready = [&](std::uint32_t kind) {
 				const auto& k = field.kinds[kind];
@@ -2368,6 +2409,7 @@ CaptureTargets CapturePs(CaptureOut i)
 				if (made >= ImpostorsMadePerPass)
 					return false;
 				++made;
+				ProfileTimer timer(ProfilePart::ImpostorsMade, 1);
 				return MakeImpostor(gpu, device, *k.model, k.skin);
 			};
 			struct Visit
@@ -2400,9 +2442,11 @@ CaptureTargets CapturePs(CaptureOut i)
 						continue;
 					if (range.fadeSq >= 0.0f && distance * distance >= range.fadeSq)
 						done.push_back(range.kind);
-					else if (distance * ImpostorPixels >= range.radius * seen.pixelsAtOne && ready(range.kind))
+					// the water's reflection and refraction leave far props out
+					else if (distance * pixels >= range.radius * seen.pixelsAtOne && (waterView || ready(range.kind)))
 					{
-						impostors.push_back({&field.roots[node.root], range.kind, range.first, range.count});
+						if (!waterView)
+							impostors.push_back({&field.roots[node.root], range.kind, range.first, range.count, distance});
 						done.push_back(range.kind);
 					}
 				}
@@ -2496,6 +2540,7 @@ CaptureTargets CapturePs(CaptureOut i)
 				const auto& impostor = kind.model->impostors.at(kind.skin);
 				device.SetTexture(0, impostor.albedo);
 				device.SetTexture(1, impostor.normal);
+				device.SetVertexShaderConstantF(208, impostor.covers.front().data(), static_cast<UINT>(impostor.covers.size()));
 				device.SetStreamSource(1, buffer, draw.first * static_cast<UINT>(sizeof(ImpostorInstance)), sizeof(ImpostorInstance));
 				device.SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | draw.count);
 				device.SetStreamSourceFreq(1, D3DSTREAMSOURCE_INSTANCEDATA | 1u);
@@ -2507,7 +2552,7 @@ CaptureTargets CapturePs(CaptureOut i)
 		}
 	}
 
-	void DrawPropField(const std::shared_ptr<const PropField>& field, bool mirrored, std::optional<WaterSide> side)
+	void DrawPropField(const std::shared_ptr<const PropField>& field, bool mirrored, bool waterView, std::optional<WaterSide> side)
 	{
 		if (!field || field->placements.empty())
 			return;
@@ -2517,7 +2562,7 @@ CaptureTargets CapturePs(CaptureOut i)
 		auto frame = engine::ClientFrame().value_or(math::Vector3d{});
 		auto fog = FogConstants();
 		auto eye = CurrentEye().value_or(std::array<float, 3>{});
-		OnRenderThread([field, viewProjection = *viewProjection, frame, fog, eye, mirrored, side](IDirect3DDevice9& device) {
+		OnRenderThread([field, viewProjection = *viewProjection, frame, fog, eye, mirrored, waterView, side](IDirect3DDevice9& device) {
 			{
 				std::vector<IUnknown*> letGo;
 				{
@@ -2536,7 +2581,10 @@ CaptureTargets CapturePs(CaptureOut i)
 			// first, as making an impostor draws with its own state
 			std::vector<Placed> placed;
 			std::vector<FarDraw> impostors;
-			Walk(gpu, device, *field, frame, eye, seen, side, placed, impostors);
+			{
+				ProfileTimer timer(ProfilePart::PropWalk);
+				Walk(gpu, device, *field, frame, eye, seen, side, waterView, placed, impostors);
+			}
 			device.SetVertexDeclaration(gpu.declaration);
 			device.SetVertexShaderConstantF(0, viewProjection.data(), 4);
 			device.SetPixelShaderConstantF(2, fog.data(), 3);
@@ -2569,7 +2617,14 @@ CaptureTargets CapturePs(CaptureOut i)
 			device.SetSamplerState(D3DVERTEXTEXTURESAMPLER0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
 			device.SetSamplerState(D3DVERTEXTEXTURESAMPLER0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
 			device.SetSamplerState(D3DVERTEXTEXTURESAMPLER0, D3DSAMP_SRGBTEXTURE, FALSE);
-			auto batches = Choose(gpu, device, placed, seen, viewProjection, eye, side);
+			std::vector<Batch> batches;
+			{
+				ProfileTimer timer(ProfilePart::PropChoose);
+				batches = Choose(gpu, device, placed, seen, viewProjection, eye, side);
+				timer.count = static_cast<long long>(gpu.staged.size());
+			}
+			std::optional<ProfileTimer> modelsTimer;
+			modelsTimer.emplace(ProfilePart::PropModels);
 			if (batches.empty() || !Upload(gpu, device))
 				batches.clear();
 			const Placed* placedNow = nullptr;
@@ -2665,11 +2720,20 @@ CaptureTargets CapturePs(CaptureOut i)
 					device.DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, static_cast<UINT>(mesh.vertices.size()), 0,
 						static_cast<UINT>(mesh.indices.size() / 3));
 					++stats.draws;
+					++modelsTimer->count;
 				}
 			}
 			device.SetStreamSource(1, nullptr, 0, 0);
 			device.SetTexture(D3DVERTEXTEXTURESAMPLER0, nullptr);
-			DrawFar(gpu, device, *field, impostors, frame, eye, side);
+			modelsTimer.reset();
+			{
+				ProfileTimer timer(ProfilePart::PropImpostors);
+				// nearest first, which hides more of the rest from the pixel shader
+				std::ranges::sort(impostors, {}, &FarDraw::distance);
+				for (const auto& draw : impostors)
+					timer.count += draw.count;
+				DrawFar(gpu, device, *field, impostors, frame, eye, side);
+			}
 			if (stats.on && std::chrono::steady_clock::now() - stats.since > std::chrono::seconds(5))
 			{
 				double passes = static_cast<double>(std::max(stats.passes, 1ll));

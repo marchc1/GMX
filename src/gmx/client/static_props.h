@@ -25,8 +25,9 @@ namespace gmx::world
 // shaders take them. A prop with fade distances fades out by the engine's alpha, dithered rather than blended. Models,
 // materials and textures are read once and kept until the world changes.
 // The placements are kept in a quadtree of tiles (PropField). Where a node is far enough off that a model's largest props
-// there are under a few dozen pixels across, all of them are drawn as that model's impostor, a quad each in one draw: a
-// picture of LOD 0 from the nearest of 32 views around and above it, lit by its baked light shaped by its ambient cube.
+// there are under about a hundred pixels across, all of them are drawn as that model's impostor, a quad each in one draw:
+// a picture of LOD 0 from the nearest of 32 views around and above it, lit by its baked light shaped by its ambient cube.
+// The water's reflection and refraction leave such props out, from three times that size.
 // Not drawn yet: $phong, $envmap, $lod's replacement materials, r_lod, light styles, the level's and view's screen size
 // fades, zooming pushing fades further out
 
@@ -67,8 +68,9 @@ namespace gmx::client
 	std::shared_ptr<const PropField> PropFieldOf(std::span<const PropPlacement> placements, double tileSize);
 
 	/// The field's props in the view being drawn. mirrored for a view seen in a mirror, as water's reflection is, which
-	/// turns their faces inside out. Main thread
-	void DrawPropField(const std::shared_ptr<const PropField>& field, bool mirrored = false, std::optional<WaterSide> side = std::nullopt);
+	/// turns their faces inside out. waterView for the water's reflection or refraction. Main thread
+	void DrawPropField(const std::shared_ptr<const PropField>& field, bool mirrored = false, bool waterView = false,
+		std::optional<WaterSide> side = std::nullopt);
 
 	/// Lets every model, material and texture go, as when the world changes. Main thread
 	void ForgetStaticPropFiles();
