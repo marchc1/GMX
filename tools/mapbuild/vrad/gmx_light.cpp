@@ -71,6 +71,8 @@ namespace
 		// three a luxel when bumped
 		std::vector<Vector> bumpNormals;
 		std::vector<char> covered;
+		// a column's luxels under a mesh lying on the ground (MarkBuried)
+		std::vector<char> buried;
 		// by style: per map, a light per luxel
 		std::map<int, std::vector<Vector>> direct;
 		// flat, the latest bounce
@@ -1404,6 +1406,139 @@ namespace
 		}
 	}
 
+	// Up-facing mesh faces this close over the ground, as a road or a floor lies on it, shade the ground under them
+	constexpr double BuriedHeight = 64.0;
+
+	// The columns' luxels under such faces. The ground there is in their shade, and filtering spreads it past their edges,
+	// so these take their light from the nearest ones not under one (FillBuried)
+	void MarkBuried()
+	{
+		auto &world = *g_pWorld;
+		const double size = world.world.tileSize, step = world.groundLuxelSize;
+		for ( auto &surface : world.surfaces )
+		{
+			if ( surface.column )
+				surface.buried.assign( surface.Luxels(), 0 );
+		}
+		for ( std::uint32_t m = 0; m < world.meshes.size() && m < world.meshTile.size(); m++ )
+		{
+			const auto &mesh = world.meshes[m];
+			DVector corner = TileCorner( world.tiles[world.meshTile[m]] );
+			for ( std::uint32_t k = 0; k + 2 < mesh.indexCount; k += 3 )
+			{
+				DVector p[3];
+				for ( int n = 0; n < 3; n++ )
+				{
+					const auto &v = world.vertices[mesh.vertexFirst + world.indices[mesh.indexFirst + k + n]];
+					p[n] = corner + DVector( v.position[0], v.position[1], v.position[2] );
+				}
+				DVector e1 = p[1] - p[0], e2 = p[2] - p[0];
+				DVector normal( e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x );
+				double length = normal.Length();
+				if ( !( length > 0.0 ) || normal.z / length < 0.5 )
+					continue;
+				double denominator = ( p[1].y - p[2].y ) * ( p[0].x - p[2].x ) + ( p[2].x - p[1].x ) * ( p[0].y - p[2].y );
+				double minX = (std::min)( { p[0].x, p[1].x, p[2].x } ), maxX = (std::max)( { p[0].x, p[1].x, p[2].x } );
+				double minY = (std::min)( { p[0].y, p[1].y, p[2].y } ), maxY = (std::max)( { p[0].y, p[1].y, p[2].y } );
+				for ( int cy = (int)floor( minY / size ); cy <= (int)floor( maxY / size ); cy++ )
+				{
+					for ( int cx = (int)floor( minX / size ); cx <= (int)floor( maxX / size ); cx++ )
+					{
+						auto found = world.columnAt.find( { cx, cy } );
+						if ( found == world.columnAt.end() || world.columnSurface[found->second] == None )
+							continue;
+						auto &surface = world.surfaces[world.columnSurface[found->second]];
+						int i0 = (std::max)( (int)ceil( ( minX - surface.corner.x ) / step ), 0 );
+						int i1 = (std::min)( (int)floor( ( maxX - surface.corner.x ) / step ), surface.width - 1 );
+						int j0 = (std::max)( (int)ceil( ( minY - surface.corner.y ) / step ), 0 );
+						int j1 = (std::min)( (int)floor( ( maxY - surface.corner.y ) / step ), surface.height - 1 );
+						for ( int j = j0; j <= j1; j++ )
+						{
+							for ( int i = i0; i <= i1; i++ )
+							{
+								double x = surface.corner.x + i * step, y = surface.corner.y + j * step;
+								double w0 = ( ( p[1].y - p[2].y ) * ( x - p[2].x ) + ( p[2].x - p[1].x ) * ( y - p[2].y ) ) / denominator;
+								double w1 = ( ( p[2].y - p[0].y ) * ( x - p[2].x ) + ( p[0].x - p[2].x ) * ( y - p[2].y ) ) / denominator;
+								double w2 = 1.0 - w0 - w1;
+								if ( w0 < -1e-9 || w1 < -1e-9 || w2 < -1e-9 )
+									continue;
+								int luxel = j * surface.width + i;
+								double over = w0 * p[0].z + w1 * p[1].z + w2 * p[2].z - surface.positions[luxel].z;
+								if ( over >= -1.0 && over <= BuriedHeight )
+									surface.buried[luxel] = 1;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// A buried luxel and its neighbours one step nearer the luxels that aren't, in the order they're filled: outward from
+	// those, a ring at a time
+	std::vector<std::pair<int, std::vector<int>>> FillOrder( const Surface &surface )
+	{
+		std::vector<std::pair<int, std::vector<int>>> order;
+		if ( surface.buried.empty() )
+			return order;
+		int luxels = surface.Luxels();
+		std::vector<int> ring( luxels, -1 );
+		std::vector<int> frontier;
+		for ( int luxel = 0; luxel < luxels; luxel++ )
+		{
+			if ( !surface.buried[luxel] )
+			{
+				ring[luxel] = 0;
+				frontier.push_back( luxel );
+			}
+		}
+		const int steps[4][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
+		for ( int r = 1; !frontier.empty(); r++ )
+		{
+			std::vector<int> next;
+			for ( int from : frontier )
+			{
+				int x = from % surface.width, y = from / surface.width;
+				for ( const auto &step : steps )
+				{
+					int nx = x + step[0], ny = y + step[1];
+					if ( nx < 0 || ny < 0 || nx >= surface.width || ny >= surface.height )
+						continue;
+					int to = ny * surface.width + nx;
+					if ( ring[to] != -1 )
+						continue;
+					ring[to] = r;
+					next.push_back( to );
+				}
+			}
+			for ( int luxel : next )
+			{
+				std::vector<int> sources;
+				int x = luxel % surface.width, y = luxel / surface.width;
+				for ( const auto &step : steps )
+				{
+					int nx = x + step[0], ny = y + step[1];
+					if ( nx >= 0 && ny >= 0 && nx < surface.width && ny < surface.height && ring[ny * surface.width + nx] == r - 1 )
+						sources.push_back( ny * surface.width + nx );
+				}
+				order.push_back( { luxel, std::move( sources ) } );
+			}
+			frontier = std::move( next );
+		}
+		return order;
+	}
+
+	void FillBuried( const std::vector<std::pair<int, std::vector<int>>> &order, std::vector<Vector> &light )
+	{
+		for ( const auto &[luxel, sources] : order )
+		{
+			Vector sum( 0, 0, 0 );
+			for ( int source : sources )
+				sum += light[source];
+			light[luxel] = sum * ( 1.0f / (float)sources.size() );
+		}
+	}
+
 	// ---- writing
 
 	gmxmap::Lightmap LightmapOf( const Surface &surface )
@@ -1426,6 +1561,8 @@ namespace
 			styles.resize( MAXLIGHTMAPS );
 		}
 		int luxels = surface.Luxels();
+		auto fill = FillOrder( surface );
+		std::vector<Vector> light( luxels );
 		for ( std::size_t s = 0; s < styles.size(); s++ )
 		{
 			out.styles[s] = (std::uint8_t)styles[s];
@@ -1434,14 +1571,16 @@ namespace
 			{
 				for ( int luxel = 0; luxel < luxels; luxel++ )
 				{
-					Vector light( 0, 0, 0 );
+					light[luxel].Init( 0, 0, 0 );
 					if ( found != surface.direct.end() )
-						light = found->second[(std::size_t)k * luxels + luxel];
+						light[luxel] = found->second[(std::size_t)k * luxels + luxel];
 					// bounced light falls the same way on every bump direction
 					if ( styles[s] == 0 )
-						light += surface.bounced[luxel];
-					out.luxels.push_back( Packed( light ) );
+						light[luxel] += surface.bounced[luxel];
 				}
+				FillBuried( fill, light );
+				for ( int luxel = 0; luxel < luxels; luxel++ )
+					out.luxels.push_back( Packed( light[luxel] ) );
 			}
 		}
 		return out;
@@ -1599,6 +1738,7 @@ void GmxAddRayTraceGeometry()
 		if ( world.meshes[m].chartWidth > 0 && world.meshes[m].chartHeight > 0 && m < world.meshTile.size() )
 			BuildMeshSurface( m );
 	}
+	MarkBuried();
 
 	Vector color( 1, 1, 1 );
 	auto add = [&]( const Triangle &triangle, const DVector &a, const DVector &b, const DVector &c ) {
