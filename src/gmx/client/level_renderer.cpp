@@ -83,6 +83,9 @@ namespace gmx::client
 		/// DRAWWORLDLISTS_DRAW_SHADOWDEPTH and DRAWWORLDLISTS_DRAW_REFLECTION
 		constexpr unsigned long ShadowDepthPass = 0x40;
 		constexpr unsigned long ReflectionPass = 0x100;
+		/// DRAWWORLDLISTS_DRAW_STRICTLYABOVEWATER and _STRICTLYUNDERWATER
+		constexpr unsigned long AboveWater = 0x1;
+		constexpr unsigned long UnderWater = 0x2;
 		/// DRAWWORLDLISTS_DRAW_WATERSURFACE and DRAWWORLDLISTS_DRAW_REFRACTION
 		constexpr unsigned long WaterSurfacePass = 0x8;
 		constexpr unsigned long RefractionPass = 0x80;
@@ -258,6 +261,7 @@ namespace gmx::client
 			std::vector<Drawn> drawn;
 			std::vector<PropPlacement> props;
 			std::vector<partition::Bounds> propBounds;
+			std::shared_ptr<const PropField> field;
 			Ground ground;
 		};
 
@@ -1159,6 +1163,7 @@ namespace gmx::client
 				}
 			}
 
+			graphics->field = PropFieldOf(graphics->props, level.TileSize());
 			Log::Info("map {}: {} meshes, {} ground nodes ({} drawn from the start), {} lightmap pages and {} prop sets made in {:.0f} ms",
 				level.name, graphics->drawn.size(), ground.nodes.size(), ground.meshes, graphics->pages.size(), graphics->props.size(),
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
@@ -1421,7 +1426,16 @@ namespace gmx::client
 			if (!(flags & (ReflectionPass | RefractionPass)))
 				state.view = ViewClearance{view.ToFloat(), Clearance(state, eye, ViewClearanceReach)};
 			auto frustum = engine::ViewFrustum();
+			// one side of the view's water, as the engine draws its own leaves
+			std::optional<WaterSide> side;
+			if (((flags & AboveWater) != 0) != ((flags & UnderWater) != 0))
+			{
+				if (auto water = SeaSeenFrom(view))
+					side = WaterSide{water->height, (flags & AboveWater) != 0};
+			}
 			std::function<bool(const partition::Bounds&)> visible = [&](const partition::Bounds& bounds) {
+				if (side && (side->above ? bounds.max.z - frame.z < side->height : bounds.min.z - frame.z > side->height))
+					return false;
 				return !frustum || InView(*frustum, bounds.min - frame, bounds.max - frame);
 			};
 			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
@@ -1441,14 +1455,7 @@ namespace gmx::client
 					draw(drawn);
 			}
 			DrawGround(state, c, frame, eye, visible);
-			std::vector<PropPlacement> props;
-			for (std::size_t i = 0; i < state.graphics->props.size(); ++i)
-			{
-				if (visible(state.graphics->propBounds[i]))
-					props.push_back(state.graphics->props[i]);
-			}
-			if (!props.empty())
-				DrawStaticProps(props, (flags & ReflectionPass) != 0);
+			DrawPropField(state.graphics->field, (flags & ReflectionPass) != 0, side);
 			for (const auto& drawn : state.graphics->drawn)
 			{
 				if (drawn.translucent && visible(drawn.bounds))

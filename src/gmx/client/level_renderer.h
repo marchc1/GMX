@@ -11,7 +11,8 @@
 // columns: the nearer a node, the more it gives way to its children, each read from every 2^level-th sample. Node meshes
 // are made as they're needed, a few a frame, and the least recently drawn let go past a budget. A sea is a water quad over
 // each drawn node that dips under it, facing up or down by which side the eye is on, drawn in the view's water surface
-// pass. Tiles and nodes outside the view's frustum are skipped.
+// pass. Tiles and nodes outside the view's frustum are skipped, and in a view of one side of its water (the engine's
+// reflection and refraction), those wholly on the other side.
 // Light is what vrad baked into the map (level::Light), in the range the material system draws: the columns' lightmaps
 // and the meshes' charts packed into lightmap pages, a bumped one's four maps side by side as the engine lays them out,
 // and coarser ground nodes a luxel per vertex taken from the columns'. Light styles are added up, each as if it's on.
