@@ -1,9 +1,12 @@
 #include "gmxmaplib.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <execution>
+#include <numeric>
 
 // Valve's LZMA glue, as the stock lumps use it
 bool LZMA_Uncompress(unsigned char* pInBuffer, unsigned char** ppOutBuffer, unsigned int* pOutSize);
@@ -98,6 +101,77 @@ namespace gmxmap
 		return std::any_of(entries.begin(), entries.end(), [](const GameLumpEntry& entry) { return entry.id == DirectoryId; });
 	}
 
+	namespace
+	{
+		/// A LumpChunked lump's chunks, decompressed in parallel. False unless they fill fullLength exactly
+		bool LoadChunked(const std::uint8_t* raw, const DirectoryEntry& entry, Bytes& out)
+		{
+			ChunkedHeader header;
+			if (entry.length < sizeof(header))
+				return false;
+			std::memcpy(&header, raw, sizeof(header));
+			if (header.chunkLength == 0 || header.chunkCount != (entry.fullLength + header.chunkLength - 1) / header.chunkLength ||
+				(entry.length - sizeof(header)) / sizeof(std::uint64_t) < header.chunkCount)
+				return false;
+			std::vector<std::uint64_t> starts(header.chunkCount + 1);
+			starts[0] = sizeof(header) + header.chunkCount * sizeof(std::uint64_t);
+			for (std::uint64_t k = 0; k < header.chunkCount; ++k)
+			{
+				std::uint64_t length;
+				std::memcpy(&length, raw + sizeof(header) + k * sizeof(std::uint64_t), sizeof(length));
+				starts[k + 1] = starts[k] + length;
+				if (length > entry.length || starts[k + 1] > entry.length)
+					return false;
+			}
+			out.resize(entry.fullLength);
+			std::vector<std::uint64_t> order(header.chunkCount);
+			std::iota(order.begin(), order.end(), std::uint64_t{0});
+			std::atomic<bool> good = true;
+			std::for_each(std::execution::par, order.begin(), order.end(), [&](std::uint64_t k) {
+				Bytes in(raw + starts[k], raw + starts[k + 1]);
+				unsigned char* chunk = nullptr;
+				unsigned int chunkSize = 0;
+				auto first = k * header.chunkLength;
+				auto expected = std::min(header.chunkLength, entry.fullLength - first);
+				if (in.empty() || !LZMA_Uncompress(in.data(), &chunk, &chunkSize) || chunkSize != expected)
+					good = false;
+				else
+					std::memcpy(out.data() + first, chunk, chunkSize);
+				free(chunk);
+			});
+			return good;
+		}
+
+		/// data in LumpChunked's chunks, compressed in parallel. False when a chunk doesn't compress
+		bool WriteChunked(const Bytes& data, Bytes& out)
+		{
+			ChunkedHeader header{ChunkLength, (data.size() + ChunkLength - 1) / ChunkLength};
+			std::vector<Bytes> chunks(header.chunkCount);
+			std::vector<std::uint64_t> order(header.chunkCount);
+			std::iota(order.begin(), order.end(), std::uint64_t{0});
+			std::atomic<bool> good = true;
+			std::for_each(std::execution::par, order.begin(), order.end(), [&](std::uint64_t k) {
+				auto first = k * ChunkLength;
+				auto length = static_cast<unsigned int>(std::min<std::uint64_t>(ChunkLength, data.size() - first));
+				unsigned int packedSize = 0;
+				auto* packed = LZMA_Compress(const_cast<unsigned char*>(data.data() + first), length, &packedSize);
+				if (!packed)
+					good = false;
+				else
+					chunks[k].assign(packed, packed + packedSize);
+				free(packed);
+			});
+			if (!good)
+				return false;
+			Append(out, header);
+			for (const auto& chunk : chunks)
+				Append(out, static_cast<std::uint64_t>(chunk.size()));
+			for (const auto& chunk : chunks)
+				out.insert(out.end(), chunk.begin(), chunk.end());
+			return true;
+		}
+	}
+
 	bool Load(const std::uint8_t* data, std::size_t size, Map& map, std::string* error, const std::array<bool, LumpCount>* skip)
 	{
 		StockHeader header;
@@ -145,6 +219,12 @@ namespace gmxmap
 			if (!(entry.flags & LumpCompressed))
 			{
 				lump.data.assign(raw, raw + entry.length);
+				continue;
+			}
+			if (entry.flags & LumpChunked)
+			{
+				if (!LoadChunked(raw, entry, lump.data))
+					return Fail(error, "GMX lump %d's LZMA chunks don't decompress to its length", i);
 				continue;
 			}
 			Bytes in(raw, raw + entry.length);
@@ -251,22 +331,18 @@ namespace gmxmap
 				Align(out, 16);
 				entry.offset = out.size();
 				entry.fullLength = lumps[i].data.size();
-				unsigned int packedSize = 0;
-				unsigned char* packed = nullptr;
-				if (lumps[i].compress && lumps[i].data.size() <= 0xFFFFFFFFu)
-					packed = LZMA_Compress(const_cast<unsigned char*>(lumps[i].data.data()), static_cast<unsigned int>(lumps[i].data.size()), &packedSize);
-				if (packed && packedSize < lumps[i].data.size())
+				Bytes packed;
+				if (lumps[i].compress && WriteChunked(lumps[i].data, packed) && packed.size() < lumps[i].data.size())
 				{
-					entry.length = packedSize;
-					entry.flags |= LumpCompressed;
-					out.insert(out.end(), packed, packed + packedSize);
+					entry.length = packed.size();
+					entry.flags |= LumpCompressed | LumpChunked;
+					out.insert(out.end(), packed.begin(), packed.end());
 				}
 				else
 				{
 					entry.length = lumps[i].data.size();
 					out.insert(out.end(), lumps[i].data.begin(), lumps[i].data.end());
 				}
-				free(packed);
 			}
 			std::memcpy(out.data() + directoryAt, &directory, sizeof(Directory));
 			copyLump(StockPakfileLump);

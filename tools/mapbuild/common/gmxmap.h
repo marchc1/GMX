@@ -113,6 +113,20 @@ namespace gmxmap
 
 	/// DirectoryEntry::flags
 	inline constexpr std::uint32_t LumpCompressed = 1u << 0;
+	/// With LumpCompressed: the data cut into chunks, each its own LZMA stream, so they decompress apart. A ChunkedHeader,
+	/// each chunk's length in the file as a uint64_t, then the chunks
+	inline constexpr std::uint32_t LumpChunked = 1u << 1;
+
+	struct ChunkedHeader
+	{
+		/// Decompressed, the last one's shorter
+		std::uint64_t chunkLength;
+		std::uint64_t chunkCount;
+	};
+	static_assert(sizeof(ChunkedHeader) == 16);
+
+	/// How long the chunks Attach and Rewrite write are, decompressed
+	inline constexpr std::uint64_t ChunkLength = 16ull << 20;
 
 	struct Directory
 	{

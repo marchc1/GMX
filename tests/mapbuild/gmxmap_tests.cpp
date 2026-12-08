@@ -4,6 +4,7 @@
 
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -203,6 +204,65 @@ TEST(GmxMap, RewriteReplacesTheLumpsAndKeepsTheRest)
 	std::int32_t entries = 0;
 	std::memcpy(&entries, rewritten.data() + header.lumps[gmxmap::StockGameLump].offset, 4);
 	EXPECT_EQ(entries, 2);
+}
+
+TEST(GmxMap, ChunkedLumpsDecompress)
+{
+	// "abcdefghij" in chunks of 4, each LZMA as Valve's glue writes it
+	const std::vector<gmxmap::Bytes> chunks = {
+		{0x4c, 0x5a, 0x4d, 0x41, 0x04, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x5d, 0x00, 0x00, 0x00, 0x01, 0x00, 0x30, 0x98, 0x88, 0x98, 0x39,
+			0x96, 0x37, 0x53},
+		{0x4c, 0x5a, 0x4d, 0x41, 0x04, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x5d, 0x00, 0x00, 0x00, 0x01, 0x00, 0x32, 0x99, 0x89, 0x29, 0x3c,
+			0x06, 0x6c, 0x00},
+		{0x4c, 0x5a, 0x4d, 0x41, 0x02, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x5d, 0x00, 0x00, 0x00, 0x01, 0x00, 0x34, 0x9a, 0x7c, 0x00, 0x00,
+			0x00},
+	};
+	gmxmap::ChunkedHeader chunked{4, chunks.size()};
+	gmxmap::Bytes data(sizeof(chunked));
+	std::memcpy(data.data(), &chunked, sizeof(chunked));
+	for (const auto& chunk : chunks)
+	{
+		std::uint64_t length = chunk.size();
+		data.insert(data.end(), reinterpret_cast<const std::uint8_t*>(&length), reinterpret_cast<const std::uint8_t*>(&length) + sizeof(length));
+	}
+	for (const auto& chunk : chunks)
+		data.insert(data.end(), chunk.begin(), chunk.end());
+
+	// written as it is, then marked as chunks
+	std::array<gmxmap::Lump, gmxmap::LumpCount> lumps{};
+	lumps[gmxmap::LightmapsLump].data = data;
+	gmxmap::Bytes file;
+	std::string error;
+	ASSERT_TRUE(gmxmap::Attach(MakeStub(), lumps, file, &error)) << error;
+	auto header = HeaderOf(file);
+	auto gameAt = static_cast<std::size_t>(header.lumps[gmxmap::StockGameLump].offset);
+	std::int32_t count = 0;
+	std::memcpy(&count, file.data() + gameAt, 4);
+	std::size_t directoryAt = 0;
+	for (std::int32_t i = 0; i < count; ++i)
+	{
+		gmxmap::GameLumpEntry entry;
+		std::memcpy(&entry, file.data() + gameAt + 4 + i * sizeof(entry), sizeof(entry));
+		if (entry.id == gmxmap::DirectoryId)
+			directoryAt = static_cast<std::size_t>(entry.offset);
+	}
+	ASSERT_NE(directoryAt, 0u);
+	gmxmap::Directory directory;
+	std::memcpy(&directory, file.data() + directoryAt, sizeof(directory));
+	auto& entry = directory.lumps[gmxmap::LightmapsLump];
+	entry.flags |= gmxmap::LumpCompressed | gmxmap::LumpChunked;
+	entry.fullLength = 10;
+	std::memcpy(file.data() + directoryAt, &directory, sizeof(directory));
+
+	gmxmap::Map map;
+	ASSERT_TRUE(gmxmap::Load(file.data(), file.size(), map, &error)) << error;
+	const std::string expected = "abcdefghij";
+	EXPECT_EQ(map.lumps[gmxmap::LightmapsLump].data, gmxmap::Bytes(expected.begin(), expected.end()));
+
+	// a length the chunks don't fill
+	entry.fullLength = 11;
+	std::memcpy(file.data() + directoryAt, &directory, sizeof(directory));
+	EXPECT_FALSE(gmxmap::Load(file.data(), file.size(), map, &error));
 }
 
 TEST(GmxMap, LightmapsRoundTrip)

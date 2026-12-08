@@ -20,7 +20,8 @@ namespace gmxmap
 	{
 		Bytes data;
 		std::uint32_t version = 1;
-		/// Written LZMA compressed where that's smaller and the program has the encoder (the game doesn't)
+		/// Written LZMA compressed in chunks (LumpChunked) where that's smaller and the program has the encoder (the game
+		/// doesn't)
 		bool compress = false;
 	};
 
