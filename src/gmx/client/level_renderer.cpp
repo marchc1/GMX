@@ -1296,6 +1296,10 @@ namespace gmx::client
 			};
 
 			std::vector<Page> meshLight(light.Baked() ? level.meshes.size() : 0);
+			// held here while the pages are made, each let go of as it's converted
+			auto meshLightmaps = light.Baked() ? light.TakeMeshLightmaps() : std::vector<gmxmap::Lightmap>{};
+			if (meshLightmaps.size() != level.meshes.size())
+				meshLight.clear();
 			std::vector<Vertex> vertices;
 			std::vector<std::uint16_t> indices;
 			std::map<MergeKey, Merged> batches;
@@ -1320,8 +1324,11 @@ namespace gmx::client
 			auto lightAhead = [&] {
 				auto end = std::min(lightNext + LightBatch, meshLight.empty() ? std::size_t{0} : lightOrder.size());
 				std::for_each(std::execution::par, lightOrder.begin() + lightNext, lightOrder.begin() + end, [&](std::uint32_t m) {
-					if (!light.lightmaps.meshes[m].luxels.empty())
-						meshLight[m] = BlockOf(light.lightmaps.meshes[m]);
+					if (!meshLightmaps[m].luxels.empty())
+					{
+						meshLight[m] = BlockOf(meshLightmaps[m]);
+						std::vector<gmxmap::ColorRGBExp32>().swap(meshLightmaps[m].luxels);
+					}
 				});
 				lightNext = end;
 			};
@@ -1340,9 +1347,9 @@ namespace gmx::client
 					// its chart's lightmap, placed on a page
 					std::optional<Pages::Place> place;
 					int mapWidth = 0;
-					if (light.Baked() && !light.lightmaps.meshes[meshIndex].luxels.empty())
+					if (!meshLight.empty() && !meshLight[meshIndex].texels.empty())
 					{
-						const auto& lightmap = light.lightmaps.meshes[meshIndex];
+						const auto& lightmap = meshLightmaps[meshIndex];
 						place = packed.Add(meshLight[meshIndex]);
 						meshLight[meshIndex] = {};
 						mapWidth = lightmap.bumped ? lightmap.width : 0;

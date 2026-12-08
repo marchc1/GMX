@@ -42,6 +42,20 @@ namespace gmxmap
 	/// skip: lumps left empty, unread
 	bool Load(const std::uint8_t* data, std::size_t size, Map& map, std::string* error, const std::array<bool, LumpCount>* skip = nullptr);
 
+	/// A lump as the file stores it, packed or not
+	struct StoredLump
+	{
+		int lump = 0;
+		DirectoryEntry entry{};
+		Bytes data;
+	};
+
+	/// One lump of a GMX map's file as it's stored, to be read later with Unpack. Empty data for a lump the map doesn't have
+	bool StoredLumpOf(const std::uint8_t* data, std::size_t size, int lump, StoredLump& out, std::string* error);
+
+	/// A stored lump's data, as Load reads it
+	bool Unpack(const StoredLump& stored, Bytes& out, std::string* error);
+
 	/// stock with the lumps added: its game lump gets the directory, the GMX lumps' data goes before the pakfile, which
 	/// stays last. Empty lumps aren't written
 	bool Attach(const Bytes& stock, const std::array<Lump, LumpCount>& lumps, Bytes& out, std::string* error);

@@ -52,13 +52,21 @@ namespace gmx::level
 	struct Light
 	{
 		LightRange range = LightRange::None;
-		gmxmap::Lightmaps lightmaps;
+		/// The columns', and the meshes' until the renderer takes them (TakeMeshLightmaps)
+		mutable gmxmap::Lightmaps lightmaps;
 		gmxmap::InstanceLight instances;
 		gmxmap::Ambient ambient;
 		std::vector<gmxmap::WorldLight> worldLights;
-
+		/// LIGHTMAPS as the map stores it, for the meshes' lightmaps again once they're taken
+		gmxmap::StoredLump stored;
 		/// Whether the map has any: lightmaps for its columns and meshes
-		bool Baked() const { return !lightmaps.columns.empty() || !lightmaps.meshes.empty(); }
+		bool baked = false;
+
+		bool Baked() const { return baked; }
+
+		/// The meshes' lightmaps, out of lightmaps the first time and read from stored after. Empty when stored doesn't
+		/// read. Main thread
+		std::vector<gmxmap::Lightmap> TakeMeshLightmaps() const;
 	};
 
 	struct Level

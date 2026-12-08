@@ -6,6 +6,7 @@
 #include <cstring>
 #include <format>
 #include <numbers>
+#include <utility>
 
 namespace gmx::level
 {
@@ -46,6 +47,7 @@ namespace gmx::level
 				!gmxmap::ReadAmbient(map.lumps[hdr ? gmxmap::AmbientHdrLump : gmxmap::AmbientLump].data, light.ambient, &error) ||
 				!Read(map, hdr ? gmxmap::WorldLightsHdrLump : gmxmap::WorldLightsLump, light.worldLights, error))
 				return std::unexpected(error);
+			light.baked = !light.lightmaps.columns.empty() || !light.lightmaps.meshes.empty();
 			if (light.Baked() && (light.lightmaps.columns.size() != level.columns.size() || light.lightmaps.meshes.size() != level.meshes.size()))
 				return std::unexpected("its lightmaps don't match its columns and meshes");
 			if (!light.instances.empty() && light.instances.size() != level.instances.size())
@@ -59,6 +61,18 @@ namespace gmx::level
 			}
 			return {};
 		}
+	}
+
+	std::vector<gmxmap::Lightmap> Light::TakeMeshLightmaps() const
+	{
+		if (!lightmaps.meshes.empty())
+			return std::exchange(lightmaps.meshes, {});
+		gmxmap::Bytes lump;
+		gmxmap::Lightmaps read;
+		std::string error;
+		if (!gmxmap::Unpack(stored, lump, &error) || !gmxmap::ReadLightmaps(lump, read, &error))
+			return {};
+		return std::move(read.meshes);
 	}
 
 	void SetLightRangeSource(LightRange (*source)())
@@ -465,7 +479,7 @@ namespace gmx::level
 		for (const auto& colours : light.instances)
 			bytes += colours.size() * sizeof(gmxmap::ColorRGBExp32);
 		bytes += light.ambient.cells.size() * sizeof(gmxmap::AmbientCell) + light.ambient.samples.size() * sizeof(gmxmap::AmbientSample) +
-			light.worldLights.size() * sizeof(gmxmap::WorldLight);
+			light.worldLights.size() * sizeof(gmxmap::WorldLight) + light.stored.data.size();
 		return bytes;
 	}
 

@@ -262,6 +262,14 @@ TEST(GmxMap, ChunkedLumpsDecompress)
 	EXPECT_TRUE(map.lumps[gmxmap::LightmapsLump].compress);
 	EXPECT_FALSE(map.lumps[gmxmap::MaterialsLump].compress);
 
+	// kept as it's stored, it reads the same later
+	gmxmap::StoredLump stored;
+	ASSERT_TRUE(gmxmap::StoredLumpOf(file.data(), file.size(), gmxmap::LightmapsLump, stored, &error)) << error;
+	EXPECT_EQ(stored.data, data);
+	gmxmap::Bytes unpacked;
+	ASSERT_TRUE(gmxmap::Unpack(stored, unpacked, &error)) << error;
+	EXPECT_EQ(unpacked, gmxmap::Bytes(expected.begin(), expected.end()));
+
 	// a length the chunks don't fill
 	entry.fullLength = 11;
 	std::memcpy(file.data() + directoryAt, &directory, sizeof(directory));

@@ -58,6 +58,35 @@ TEST(LevelLight, LoadsTheRangeAskedFor)
 	EXPECT_FALSE((*none)->AmbientAt({100.0, 100.0, 0.0}));
 }
 
+TEST(LevelLight, MeshLightmapsComeBackFromTheStoredLump)
+{
+	gmxmap::Lightmaps lightmaps;
+	gmxmap::Lightmap mesh;
+	mesh.width = 2;
+	mesh.height = 3;
+	mesh.styles[0] = 0;
+	mesh.luxels.assign(6, {1, 2, 3, 0});
+	lightmaps.meshes.push_back(mesh);
+
+	gmx::level::Light light;
+	light.lightmaps = lightmaps;
+	light.stored.lump = gmxmap::LightmapsLump;
+	light.stored.data = gmxmap::WriteLightmaps(lightmaps);
+	light.stored.entry.length = light.stored.data.size();
+	light.stored.entry.fullLength = light.stored.data.size();
+
+	// the first time out of lightmaps, after that read again
+	for (int take = 0; take < 2; ++take)
+	{
+		auto meshes = light.TakeMeshLightmaps();
+		ASSERT_EQ(meshes.size(), 1u);
+		EXPECT_EQ(meshes[0].width, 2);
+		EXPECT_EQ(meshes[0].luxels.size(), 6u);
+		EXPECT_EQ(meshes[0].luxels[5].g, 2);
+		EXPECT_TRUE(light.lightmaps.meshes.empty());
+	}
+}
+
 TEST(LevelLight, LightmapsMustMatchTheColumns)
 {
 	EXPECT_FALSE(gmx::level::Level::Load("test", LitMap(3), LightRange::Ldr));

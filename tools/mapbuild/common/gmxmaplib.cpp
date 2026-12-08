@@ -172,30 +172,68 @@ namespace gmxmap
 		}
 	}
 
+	namespace
+	{
+		bool DirectoryOf(const std::uint8_t* data, std::size_t size, const StockHeader& header, Directory& directory, std::string* error)
+		{
+			std::vector<GameLumpEntry> entries;
+			if (!GameLumpEntries(data, size, header, entries))
+				return Fail(error, "the game lump is cut short");
+			const GameLumpEntry* found = nullptr;
+			for (const auto& entry : entries)
+			{
+				if (entry.id == DirectoryId)
+					found = &entry;
+			}
+			if (!found)
+				return Fail(error, "no GMX directory in the game lump");
+			if (found->length < static_cast<std::int32_t>(sizeof(Directory)) || !ReadAt(data, size, static_cast<std::size_t>(found->offset), directory))
+				return Fail(error, "the GMX directory is cut short");
+			if (directory.magic != DirectoryMagic)
+				return Fail(error, "the GMX directory's magic is wrong");
+			if (directory.version != DirectoryVersion || directory.lumpCount != LumpCount)
+				return Fail(error, "GMX directory version %u with %u lumps, this reads version %u with %d", directory.version,
+					directory.lumpCount, DirectoryVersion, LumpCount);
+			return true;
+		}
+
+		/// Lump i's data from how it's stored, raw: entry.length bytes
+		bool Decode(const std::uint8_t* raw, const DirectoryEntry& entry, int i, Bytes& out, std::string* error)
+		{
+			out.clear();
+			if (!(entry.flags & LumpCompressed))
+			{
+				out.assign(raw, raw + entry.length);
+				return true;
+			}
+			if (entry.flags & LumpChunked)
+			{
+				if (!LoadChunked(raw, entry, out))
+					return Fail(error, "GMX lump %d's LZMA chunks don't decompress to its length", i);
+				return true;
+			}
+			Bytes in(raw, raw + entry.length);
+			unsigned char* unpacked = nullptr;
+			unsigned int unpackedSize = 0;
+			if (!LZMA_Uncompress(in.data(), &unpacked, &unpackedSize))
+				return Fail(error, "GMX lump %d's LZMA data doesn't decompress", i);
+			out.assign(unpacked, unpacked + unpackedSize);
+			free(unpacked);
+			if (out.size() != entry.fullLength)
+				return Fail(error, "GMX lump %d is %zu bytes decompressed, its entry says %llu", i, out.size(),
+					static_cast<unsigned long long>(entry.fullLength));
+			return true;
+		}
+	}
+
 	bool Load(const std::uint8_t* data, std::size_t size, Map& map, std::string* error, const std::array<bool, LumpCount>* skip)
 	{
 		StockHeader header;
 		if (!StockHeaderOf(data, size, header))
 			return Fail(error, "not a BSP of version 19 to 21");
-		std::vector<GameLumpEntry> entries;
-		if (!GameLumpEntries(data, size, header, entries))
-			return Fail(error, "the game lump is cut short");
-		const GameLumpEntry* found = nullptr;
-		for (const auto& entry : entries)
-		{
-			if (entry.id == DirectoryId)
-				found = &entry;
-		}
-		if (!found)
-			return Fail(error, "no GMX directory in the game lump");
 		Directory directory;
-		if (found->length < static_cast<std::int32_t>(sizeof(Directory)) || !ReadAt(data, size, static_cast<std::size_t>(found->offset), directory))
-			return Fail(error, "the GMX directory is cut short");
-		if (directory.magic != DirectoryMagic)
-			return Fail(error, "the GMX directory's magic is wrong");
-		if (directory.version != DirectoryVersion || directory.lumpCount != LumpCount)
-			return Fail(error, "GMX directory version %u with %u lumps, this reads version %u with %d", directory.version,
-				directory.lumpCount, DirectoryVersion, LumpCount);
+		if (!DirectoryOf(data, size, header, directory, error))
+			return false;
 
 		const auto& entityLump = header.lumps[StockEntitiesLump];
 		if (entityLump.offset < 0 || entityLump.length < 0 ||
@@ -217,30 +255,42 @@ namespace gmxmap
 				continue;
 			if (entry.offset > size || size - entry.offset < entry.length)
 				return Fail(error, "GMX lump %d is cut short", i);
-			const auto* raw = data + entry.offset;
-			if (!(entry.flags & LumpCompressed))
-			{
-				lump.data.assign(raw, raw + entry.length);
-				continue;
-			}
-			if (entry.flags & LumpChunked)
-			{
-				if (!LoadChunked(raw, entry, lump.data))
-					return Fail(error, "GMX lump %d's LZMA chunks don't decompress to its length", i);
-				continue;
-			}
-			Bytes in(raw, raw + entry.length);
-			unsigned char* out = nullptr;
-			unsigned int outSize = 0;
-			if (!LZMA_Uncompress(in.data(), &out, &outSize))
-				return Fail(error, "GMX lump %d's LZMA data doesn't decompress", i);
-			lump.data.assign(out, out + outSize);
-			free(out);
-			if (lump.data.size() != entry.fullLength)
-				return Fail(error, "GMX lump %d is %zu bytes decompressed, its entry says %llu", i, lump.data.size(),
-					static_cast<unsigned long long>(entry.fullLength));
+			if (!Decode(data + entry.offset, entry, i, lump.data, error))
+				return false;
 		}
 		return true;
+	}
+
+	bool StoredLumpOf(const std::uint8_t* data, std::size_t size, int lump, StoredLump& out, std::string* error)
+	{
+		out = StoredLump{};
+		out.lump = lump;
+		StockHeader header;
+		if (!StockHeaderOf(data, size, header))
+			return Fail(error, "not a BSP of version 19 to 21");
+		Directory directory;
+		if (!DirectoryOf(data, size, header, directory, error))
+			return false;
+		if (lump < 0 || lump >= LumpCount)
+			return Fail(error, "there's no GMX lump %d", lump);
+		const auto& entry = directory.lumps[lump];
+		if (entry.length == 0)
+			return true;
+		if (entry.offset > size || size - entry.offset < entry.length)
+			return Fail(error, "GMX lump %d is cut short", lump);
+		out.entry = entry;
+		out.data.assign(data + entry.offset, data + entry.offset + entry.length);
+		return true;
+	}
+
+	bool Unpack(const StoredLump& stored, Bytes& out, std::string* error)
+	{
+		if (stored.data.empty())
+		{
+			out.clear();
+			return true;
+		}
+		return Decode(stored.data.data(), stored.entry, stored.lump, out, error);
 	}
 
 	namespace

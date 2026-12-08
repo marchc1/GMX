@@ -266,6 +266,12 @@ namespace gmx::engine
 			else
 			{
 				loaded = std::move(*made);
+				if (loaded->light.Baked())
+				{
+					int lump = range == level::LightRange::Hdr ? gmxmap::LightmapsHdrLump : gmxmap::LightmapsLump;
+					if (!gmxmap::StoredLumpOf(data.data(), data.size(), lump, loaded->light.stored, &error))
+						Log::Warning("map {}: its lightmaps can't be kept packed ({}), so they can't be made again", name, error);
+				}
 				if (const auto* props = vphysics::PhysicsInterfaces().surfaceProps)
 				{
 					loaded->ResolveSurfaces([props](const char* surface) {
