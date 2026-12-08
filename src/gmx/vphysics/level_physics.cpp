@@ -500,6 +500,22 @@ namespace gmx::vphysics
 		}
 	}
 
+	namespace
+	{
+		/// Whether an environment is still one of vphysics' own
+		bool Active(void* physics, void* environment)
+		{
+			for (int i = 0;; ++i)
+			{
+				auto* active = Virtual<GetEnvironmentFn>(physics, GetActiveEnvironmentByIndexSlot)(physics, i);
+				if (!active)
+					return false;
+				if (active == environment)
+					return true;
+			}
+		}
+	}
+
 	void UpdateLevelPhysics(const std::optional<math::Vector3d>& player)
 	{
 		auto& state = Current();
@@ -509,7 +525,21 @@ namespace gmx::vphysics
 		auto* environment = Virtual<GetEnvironmentFn>(interfaces.physics, GetActiveEnvironmentByIndexSlot)(interfaces.physics, 0);
 		if (environment != state.environment)
 		{
-			// a gone environment took its objects with it
+			// a gone environment took its objects with it, not the collides they were made from
+			if (state.environment && !Active(interfaces.physics, state.environment))
+			{
+				auto destroy = [&](void* collide) { Virtual<void (*)(void*, void*)>(interfaces.collision, DestroyCollideSlot)(interfaces.collision, collide); };
+				for (const auto& placement : state.placements)
+				{
+					if (placement.owned && placement.collide)
+						destroy(placement.collide);
+				}
+				for (const auto& retired : state.retired)
+				{
+					if (retired.owned && retired.collide)
+						destroy(retired.collide);
+				}
+			}
 			state.placements.clear();
 			state.placed = false;
 			state.retired.clear();
