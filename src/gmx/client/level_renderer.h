@@ -15,7 +15,8 @@
 // reflection and refraction), those wholly on the other side.
 // Light is what vrad baked into the map (level::Light), in the range the material system draws: the columns' lightmaps
 // and the meshes' charts packed into lightmap pages, a bumped one's four maps side by side as the engine lays them out,
-// and coarser ground nodes a luxel per vertex taken from the columns'. Light styles are added up, each as if it's on.
+// and coarser ground nodes a luxel per vertex taken from the columns', without bump maps. Light styles are added up, each
+// as if it's on.
 // Instances take the baked ambient light at the middle of their bounds. A map without baked light is drawn as the engine
 // draws an unlit map: the white lightmap pages, and the instances fullbright
 
