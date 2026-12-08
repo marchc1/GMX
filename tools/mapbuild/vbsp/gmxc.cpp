@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <functional>
 #include <map>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -65,37 +66,75 @@ namespace
 	const std::uint32_t OverlayMesh = 0x40000000u;
 	/// And this one for gmx_layers' meshes, which collide
 	const std::uint32_t LayerMesh = 0x20000000u;
-	/// Faces' lightmaps are laid out in rows this wide in a mesh's chart
+	/// Faces' lightmaps are laid out in rows at most this wide in a mesh's chart
 	const int ChartWidth = 512;
 
 	struct MeshBuild
 	{
 		std::vector<gmxmap::Vertex> vertices;
 		std::vector<std::uint32_t> indices;
-		// the chart: rows of faces' lightmaps, a luxel between them
-		int rowX = 0;
-		int rowY = 0;
-		int rowHeight = 0;
-		int chartWidth = 0;
 		float luxelSize = 0.0f;
 
-		/// Where a face's lightmap of w by h luxels goes
+		/// A face's lightmap, w by h luxels, and its vertices from first up to the next face's
+		struct Face
+		{
+			int w = 0;
+			int h = 0;
+			std::uint32_t first = 0;
+		};
+		std::vector<Face> faces;
+
+		/// Takes a face's lightmap of w by h luxels, whose vertices come next. Its vertices' luxels are from its own corner
+		/// (x and y are 0) until the chart is packed (PackChart)
 		void Place( int w, int h, int &x, int &y )
 		{
-			if ( rowX > 0 && rowX + w > ChartWidth )
+			faces.push_back( { w, h, (std::uint32_t)vertices.size() } );
+			x = y = 0;
+		}
+
+		/// The face a vertex is in
+		std::size_t FaceOf( std::uint32_t vertex ) const
+		{
+			auto after = std::upper_bound( faces.begin(), faces.end(), vertex, []( std::uint32_t v, const Face &face ) { return v < face.first; } );
+			return (std::size_t)( after - faces.begin() ) - 1;
+		}
+	};
+
+	/// Lays faces' lightmaps out in a chart: rows tallest first, a luxel between them. Each face's corner, and the chart's
+	/// width and height
+	void PackChart( const MeshBuild &mesh, const std::vector<std::size_t> &faces, std::vector<std::array<int, 2>> &corners, int &width,
+		int &height )
+	{
+		std::size_t area = 0;
+		int widest = 1;
+		for ( auto f : faces )
+		{
+			area += (std::size_t)( mesh.faces[f].w + 1 ) * ( mesh.faces[f].h + 1 );
+			widest = std::max( widest, mesh.faces[f].w );
+		}
+		int rowWidth = std::max( widest, std::min( ChartWidth, (int)ceil( sqrt( (double)area ) ) ) );
+		std::vector<std::size_t> order( faces.size() );
+		std::iota( order.begin(), order.end(), std::size_t{ 0 } );
+		std::stable_sort( order.begin(), order.end(), [&]( std::size_t a, std::size_t b ) { return mesh.faces[faces[a]].h > mesh.faces[faces[b]].h; } );
+		corners.assign( faces.size(), { 0, 0 } );
+		int x = 0, y = 0, rowHeight = 0;
+		width = 0;
+		for ( auto k : order )
+		{
+			const auto &face = mesh.faces[faces[k]];
+			if ( x > 0 && x + face.w > rowWidth )
 			{
-				rowY += rowHeight + 1;
-				rowX = 0;
+				y += rowHeight + 1;
+				x = 0;
 				rowHeight = 0;
 			}
-			x = rowX;
-			y = rowY;
-			rowX += w + 1;
-			rowHeight = std::max( rowHeight, h );
-			chartWidth = std::max( chartWidth, x + w );
+			corners[k] = { x, y };
+			x += face.w + 1;
+			rowHeight = std::max( rowHeight, face.h );
+			width = std::max( width, corners[k][0] + face.w );
 		}
-		int ChartHeight() const { return rowHeight ? rowY + rowHeight : rowY; }
-	};
+		height = y + rowHeight;
+	}
 
 	struct TileBuild
 	{
@@ -1820,6 +1859,72 @@ namespace
 		}
 	}
 
+	/// LuxelAxes, but a floor's turned about the vertical to the smallest rectangle around its points seen from above,
+	/// when that's clearly smaller. A road running across the world's axes gets a lightmap along it
+	void TightLuxelAxes( const DVector &normal, const std::vector<DVector> &points, DVector &u, DVector &v )
+	{
+		LuxelAxes( normal, u, v );
+		if ( !( fabs( normal.z ) >= fabs( normal.x ) && fabs( normal.z ) >= fabs( normal.y ) ) || points.size() < 3 )
+			return;
+		// the convex hull seen from above, by the monotone chain
+		std::vector<std::array<double, 2>> flat;
+		for ( const auto &p : points )
+			flat.push_back( { p.x, p.y } );
+		std::sort( flat.begin(), flat.end() );
+		flat.erase( std::unique( flat.begin(), flat.end() ), flat.end() );
+		if ( flat.size() < 3 )
+			return;
+		auto turn = []( const std::array<double, 2> &o, const std::array<double, 2> &a, const std::array<double, 2> &b ) {
+			return ( a[0] - o[0] ) * ( b[1] - o[1] ) - ( a[1] - o[1] ) * ( b[0] - o[0] );
+		};
+		std::vector<std::array<double, 2>> hull( flat.size() * 2 );
+		std::size_t k = 0;
+		for ( std::size_t i = 0; i < flat.size(); ++i )
+		{
+			while ( k >= 2 && turn( hull[k - 2], hull[k - 1], flat[i] ) <= 0.0 )
+				--k;
+			hull[k++] = flat[i];
+		}
+		for ( std::size_t i = flat.size() - 1, lower = k + 1; i-- > 0; )
+		{
+			while ( k >= lower && turn( hull[k - 2], hull[k - 1], flat[i] ) <= 0.0 )
+				--k;
+			hull[k++] = flat[i];
+		}
+		hull.resize( k - 1 );
+
+		auto area = [&]( double angle ) {
+			double c = cos( angle ), s = sin( angle );
+			double low[2] = { 1e300, 1e300 }, high[2] = { -1e300, -1e300 };
+			for ( const auto &p : hull )
+			{
+				double at[2] = { p[0] * c + p[1] * s, p[0] * s - p[1] * c };
+				for ( int axis = 0; axis < 2; ++axis )
+				{
+					low[axis] = std::min( low[axis], at[axis] );
+					high[axis] = std::max( high[axis], at[axis] );
+				}
+			}
+			return ( high[0] - low[0] ) * ( high[1] - low[1] );
+		};
+		double straight = area( 0.0 ), best = straight, bestAngle = 0.0;
+		for ( std::size_t i = 0; i < hull.size(); ++i )
+		{
+			const auto &a = hull[i], &b = hull[( i + 1 ) % hull.size()];
+			double angle = atan2( b[1] - a[1], b[0] - a[0] );
+			double turned = area( angle );
+			if ( turned < best )
+			{
+				best = turned;
+				bestAngle = angle;
+			}
+		}
+		if ( best > straight * 0.9 )
+			return;
+		u = DVector( cos( bestAngle ), sin( bestAngle ), 0.0 );
+		v = DVector( sin( bestAngle ), -cos( bestAngle ), 0.0 );
+	}
+
 	/// A gmx_layer's triangles as faces in their tiles' colliding meshes: the triangles that touch, share a material and lie
 	/// in one plane are a face, with a lightmap of its own in the mesh's chart
 	void AddLayerMesh( const gmxc::LayerOutput &out, const LayerStorage &storage )
@@ -1906,7 +2011,7 @@ namespace
 			const DVector &front = normals[triangles[0]];
 			FaceTexture texture;
 			texture.name = name;
-			LuxelAxes( front, texture.luxelU, texture.luxelV );
+			TightLuxelAxes( front, points, texture.luxelU, texture.luxelV );
 			texture.luxelSize = storage.luxelSize;
 			auto luxels = PlaceLuxels( mesh, texture, points.data(), (int)points.size() );
 			double originU = TextureOrigin( lowU, material.width );
@@ -2188,8 +2293,6 @@ void GmxcWrite()
 					record.flags |= gmxmap::MeshCollides;
 				if ( meshEntry.first & OverlayMesh )
 					record.flags |= gmxmap::MeshNoShadow;
-				record.chartWidth = (std::uint16_t)std::min( mesh.chartWidth, 65535 );
-				record.chartHeight = (std::uint16_t)std::min( mesh.ChartHeight(), 65535 );
 				record.luxelSize = mesh.luxelSize;
 				if ( info.flags & gmxmap::MaterialTranslucent )
 					record.flags |= gmxmap::MeshTranslucent;
@@ -2212,6 +2315,30 @@ void GmxcWrite()
 				}
 				record.vertexCount = (std::uint32_t)vertices.size() - record.vertexFirst;
 				record.indexCount = (std::uint32_t)indices.size() - record.indexFirst;
+
+				// its own chart, of the faces it has
+				std::vector<std::size_t> faces;
+				for ( const auto &[from, to] : remap )
+				{
+					if ( !mesh.faces.empty() )
+						faces.push_back( mesh.FaceOf( from ) );
+				}
+				std::sort( faces.begin(), faces.end() );
+				faces.erase( std::unique( faces.begin(), faces.end() ), faces.end() );
+				std::vector<std::array<int, 2>> corners;
+				int width = 0, height = 0;
+				PackChart( mesh, faces, corners, width, height );
+				for ( const auto &[from, to] : remap )
+				{
+					if ( faces.empty() )
+						break;
+					auto face = std::lower_bound( faces.begin(), faces.end(), mesh.FaceOf( from ) ) - faces.begin();
+					auto &vertex = vertices[record.vertexFirst + to];
+					vertex.luxel[0] += (float)corners[face][0];
+					vertex.luxel[1] += (float)corners[face][1];
+				}
+				record.chartWidth = (std::uint16_t)std::min( width, 65535 );
+				record.chartHeight = (std::uint16_t)std::min( height, 65535 );
 				meshes.push_back( record );
 			}
 		}
