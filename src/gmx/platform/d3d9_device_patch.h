@@ -2,7 +2,10 @@
 
 #include "gmx/patching/patch.h"
 
-// The game's D3D9 device, the one shaderapidx9 makes, from when it's made.
+#include <functional>
+
+// The game's D3D9 device, the one shaderapidx9 makes, from when it's made. Its resets are counted, and the textures it
+// makes on a thread can be watched.
 // With capture, for test runs of the game client in the background (-gmx_background): the window is off screen, so
 // nothing outside the game can see what it draws. When gmx_capture.request appears next to gmx.dll, the next frame's back
 // buffer is written as a BMP, to the path the request holds or gmx_capture.bmp beside it, and the request is deleted.
@@ -25,4 +28,11 @@ namespace gmx::platform
 
 	/// The game's IDirect3DDevice9, null until it's made. Any thread
 	void* GameDevice();
+
+	/// How many times the game's device has been reset, as a new video mode does, which remakes the render targets. Any
+	/// thread
+	int DeviceResets();
+
+	/// Calls make, passing each IDirect3DTexture9 the game's device makes meanwhile on this thread to seen. Any thread
+	void WatchTexturesMade(const std::function<void()>& make, const std::function<void(void* texture)>& seen);
 }

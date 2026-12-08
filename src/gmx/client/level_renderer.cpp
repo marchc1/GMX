@@ -1,6 +1,7 @@
 #include "gmx/client/level_renderer.h"
 
 #include "gmx/client/game_files.h"
+#include "gmx/client/render_thread.h"
 #include "gmx/client/static_props.h"
 #include "gmx/engine/client_view_patch.h"
 #include "gmx/engine/double_queries.h"
@@ -8,6 +9,7 @@
 #include "gmx/level/level_trace.h"
 #include "gmx/log.h"
 #include "gmx/memory/code.h"
+#include "gmx/platform/d3d9_device_patch.h"
 #include "gmx/platform/module.h"
 #include "gmx/world/generator.h"
 #include "gmx/world/model_lighting.h"
@@ -29,6 +31,7 @@
 #include <unordered_map>
 #include <vector>
 #include <windows.h>
+#include <d3d9.h>
 
 namespace gmx::client
 {
@@ -42,6 +45,12 @@ namespace gmx::client
 		constexpr int GetRenderContextSlot = 98;
 		/// CreateNamedTextureFromBitsEx(name, group, width, height, mips, format, size, bits, flags), which copies the bits
 		constexpr int CreateTextureFromBitsSlot = 127;
+		/// CreateNamedRenderTargetTextureEx(name, width, height, RenderTargetSizeMode_t, format, MaterialRenderTargetDepth_t,
+		/// texture flags, render target flags). Made 2048 square in 2026.09.17 as Steam updated it on 2026-12-03
+		constexpr int CreateRenderTargetSlot = 85;
+		/// RT_SIZE_NO_CHANGE and MATERIAL_RT_DEPTH_NONE
+		constexpr int RenderTargetSizeAsGiven = 0;
+		constexpr int RenderTargetNoDepth = 2;
 		// IMaterialSystemHardwareConfig
 		constexpr const char* HardwareConfigVersion = "MaterialSystemHardwareConfig012";
 		constexpr int GetHdrTypeSlot = 54;
@@ -94,6 +103,7 @@ namespace gmx::client
 		constexpr unsigned long RefractionPass = 0x80;
 		// ImageFormat
 		constexpr int Rgba8888 = 0;
+		constexpr int Bgra8888 = 12;
 		constexpr int Rgba16161616F = 24;
 		constexpr int Rgba16161616 = 25;
 		// TEXTUREFLAGS: clamped, no mips or LOD, and sRGB for LDR as the engine's own pages
@@ -283,6 +293,8 @@ namespace gmx::client
 			std::shared_ptr<const level::Level> level;
 			std::unique_ptr<Graphics> graphics;
 			int uploads = 0;
+			/// The device's resets when the graphics were made
+			int resets = 0;
 			std::optional<ViewClearance> view;
 		};
 
@@ -328,19 +340,20 @@ namespace gmx::client
 			return table[index];
 		}
 
-		/// The page as the engine fills its own: LDR through lineartolightmap, HDR integer scaled by 1/16, HDR float as it is
+		/// The page as the engine fills its own: LDR through lineartolightmap (blue first), HDR integer scaled by 1/16, HDR
+		/// float as it is
 		std::vector<std::byte> PageBits(const Page& page, int hdrType, int& format)
 		{
 			std::vector<std::byte> bits;
 			if (hdrType == 0)
 			{
-				format = Rgba8888;
+				format = Bgra8888;
 				bits.resize(page.texels.size() * 4);
 				for (std::size_t i = 0; i < page.texels.size(); ++i)
 				{
-					bits[i * 4 + 0] = LinearToLightmapByte(page.texels[i].x);
+					bits[i * 4 + 0] = LinearToLightmapByte(page.texels[i].z);
 					bits[i * 4 + 1] = LinearToLightmapByte(page.texels[i].y);
-					bits[i * 4 + 2] = LinearToLightmapByte(page.texels[i].z);
+					bits[i * 4 + 2] = LinearToLightmapByte(page.texels[i].x);
 					bits[i * 4 + 3] = std::byte{255};
 				}
 				return bits;
@@ -362,14 +375,73 @@ namespace gmx::client
 			return bits;
 		}
 
-		/// A lightmap page texture made through the material system from PageBits' bits, with a reference held. Null if it
-		/// can't be
+		/// The D3D format a page's ImageFormat is drawn from
+		D3DFORMAT DeviceFormatOf(int format)
+		{
+			return format == Bgra8888 ? D3DFMT_A8R8G8B8 : format == Rgba16161616F ? D3DFMT_A16B16G16R16F : D3DFMT_A16B16G16R16;
+		}
+
+		/// A lightmap page texture with PageBits' bits, with a reference held. Null if it can't be made.
+		/// A render target, which the material system keeps nothing more of than the device's texture, the bits copied into it
+		/// on the render thread. Made from the bits the material system copies where the device's texture isn't seen
 		void* MakePage(State& state, const Page& page, std::vector<std::byte>& bits, int format, int hdrType)
 		{
 			// every page its own name: one of the same name is found instead of made
 			auto name = std::format("gmx/level_lightmaps/{}", state.uploads++);
+			void* texture = nullptr;
+			IDirect3DTexture9* made = nullptr;
+			platform::WatchTexturesMade(
+				[&] {
+					texture = Virtual<void* (*)(void*, const char*, int, int, int, int, int, unsigned, unsigned)>(state.materials, CreateRenderTargetSlot)(
+						state.materials, name.c_str(), page.width, page.height, RenderTargetSizeAsGiven, format, RenderTargetNoDepth, TextureFlags, 0);
+				},
+				[&](void* seen) {
+					if (!made)
+						made = static_cast<IDirect3DTexture9*>(seen);
+				});
+			D3DSURFACE_DESC desc{};
+			auto deviceFormat = DeviceFormatOf(format);
+			if (texture && made && SUCCEEDED(made->GetLevelDesc(0, &desc)) && desc.Width == static_cast<UINT>(page.width) &&
+				desc.Height == static_cast<UINT>(page.height) && desc.Format == deviceFormat)
+			{
+				Virtual<void (*)(void*)>(texture, TextureAddRefSlot)(texture);
+				made->AddRef();
+				auto rowBytes = bits.size() / static_cast<std::size_t>(page.height);
+				OnRenderThread([made, bits = std::move(bits), rowBytes, width = desc.Width, height = desc.Height, deviceFormat](IDirect3DDevice9& device) {
+					IDirect3DSurface9* staging = nullptr;
+					if (SUCCEEDED(device.CreateOffscreenPlainSurface(width, height, deviceFormat, D3DPOOL_SYSTEMMEM, &staging, nullptr)))
+					{
+						D3DLOCKED_RECT rect{};
+						if (SUCCEEDED(staging->LockRect(&rect, nullptr, 0)))
+						{
+							for (UINT row = 0; row < height; ++row)
+								std::memcpy(static_cast<std::byte*>(rect.pBits) + static_cast<std::size_t>(row) * static_cast<std::size_t>(rect.Pitch),
+									bits.data() + row * rowBytes, rowBytes);
+							staging->UnlockRect();
+							IDirect3DSurface9* target = nullptr;
+							if (SUCCEEDED(made->GetSurfaceLevel(0, &target)))
+							{
+								device.UpdateSurface(staging, nullptr, target, nullptr);
+								target->Release();
+							}
+						}
+						staging->Release();
+					}
+					made->Release();
+				});
+				return texture;
+			}
+			if (texture)
+				Log::Warning("lightmap page {}: its render target's texture wasn't seen made, the material system keeps a copy of it", name);
+			if (format == Bgra8888)
+			{
+				for (std::size_t i = 0; i + 3 < bits.size(); i += 4)
+					std::swap(bits[i], bits[i + 2]);
+				format = Rgba8888;
+			}
+			name += "_bits";
 			int flags = TextureFlags | (hdrType == 0 ? SrgbFlag : 0);
-			auto* texture = Virtual<void* (*)(void*, const char*, const char*, int, int, int, int, int, std::byte*, int)>(state.materials,
+			texture = Virtual<void* (*)(void*, const char*, const char*, int, int, int, int, int, std::byte*, int)>(state.materials,
 				CreateTextureFromBitsSlot)(state.materials, name.c_str(), "Lightmaps", page.width, page.height, 1, format,
 				static_cast<int>(bits.size()), bits.data(), flags);
 			if (texture)
@@ -1033,6 +1105,7 @@ namespace gmx::client
 		void Build(State& state, const level::Level& level)
 		{
 			auto started = std::chrono::steady_clock::now();
+			state.resets = platform::DeviceResets();
 			RenderContext context(state.materials);
 			if (!context)
 				return;
@@ -1514,6 +1587,13 @@ namespace gmx::client
 	{
 		auto& state = Current();
 		auto level = level::CurrentLevel();
+		// the lightmap pages' render targets come back empty
+		if (state.graphics && state.resets != platform::DeviceResets())
+		{
+			Log::Info("map {}: the device was reset, its graphics are made again", state.level ? state.level->name : "");
+			Release(state);
+			state.level = nullptr;
+		}
 		if (level == state.level)
 			return UpdateGround(state);
 		if (!state.materials)

@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -22,11 +23,14 @@ namespace gmx::platform
 	namespace
 	{
 		// vtable slots: IDirect3D9::CreateDevice, IDirect3D9Ex::CreateDeviceEx, IDirect3DDevice9::Present,
-		// IDirect3DDevice9Ex::PresentEx
+		// IDirect3DDevice9Ex::PresentEx, IDirect3DDevice9::Reset and CreateTexture, IDirect3DDevice9Ex::ResetEx
 		constexpr int CreateDeviceSlot = 16;
 		constexpr int CreateDeviceExSlot = 20;
 		constexpr int PresentSlot = 17;
 		constexpr int PresentExSlot = 121;
+		constexpr int ResetSlot = 16;
+		constexpr int CreateTextureSlot = 23;
+		constexpr int ResetExSlot = 132;
 
 		// how often to look for a request
 		constexpr int FramesPerCheck = 30;
@@ -39,6 +43,10 @@ namespace gmx::platform
 			D3DDISPLAYMODEEX*, IDirect3DDevice9Ex**);
 		using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
 		using PresentExFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9Ex*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD);
+		using ResetFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+		using ResetExFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9Ex*, D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*);
+		using CreateTextureFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL, IDirect3DTexture9**,
+			HANDLE*);
 
 		struct State
 		{
@@ -51,7 +59,11 @@ namespace gmx::platform
 			std::atomic<int> frames = 0;
 			std::atomic<IDirect3DDevice9*> device = nullptr;
 			bool capture = false;
+			std::atomic<int> resets = 0;
 		};
+
+		/// What WatchTexturesMade passes the textures made on this thread to
+		thread_local const std::function<void(void* texture)>* textureWatch = nullptr;
 
 		State& Current()
 		{
@@ -223,9 +235,34 @@ namespace gmx::platform
 			return OriginalOf<PresentExFn>(device, PresentExSlot)(device, source, destination, window, dirty, flags);
 		}
 
+		HRESULT STDMETHODCALLTYPE ResetHook(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* parameters)
+		{
+			++Current().resets;
+			return OriginalOf<ResetFn>(device, ResetSlot)(device, parameters);
+		}
+
+		HRESULT STDMETHODCALLTYPE ResetExHook(IDirect3DDevice9Ex* device, D3DPRESENT_PARAMETERS* parameters, D3DDISPLAYMODEEX* mode)
+		{
+			++Current().resets;
+			return OriginalOf<ResetExFn>(device, ResetExSlot)(device, parameters, mode);
+		}
+
+		HRESULT STDMETHODCALLTYPE CreateTextureHook(IDirect3DDevice9* device, UINT width, UINT height, UINT levels, DWORD usage, D3DFORMAT format,
+			D3DPOOL pool, IDirect3DTexture9** texture, HANDLE* shared)
+		{
+			auto result = OriginalOf<CreateTextureFn>(device, CreateTextureSlot)(device, width, height, levels, usage, format, pool, texture, shared);
+			if (SUCCEEDED(result) && texture && *texture && textureWatch)
+				(*textureWatch)(*texture);
+			return result;
+		}
+
 		void WatchDevice(IDirect3DDevice9* device, bool ex)
 		{
 			Current().device = device;
+			HookOnce(device, ResetSlot, reinterpret_cast<void*>(&ResetHook));
+			HookOnce(device, CreateTextureSlot, reinterpret_cast<void*>(&CreateTextureHook));
+			if (ex)
+				HookOnce(device, ResetExSlot, reinterpret_cast<void*>(&ResetExHook));
 			if (!Current().capture)
 				return;
 			HookOnce(device, PresentSlot, reinterpret_cast<void*>(&PresentHook));
@@ -274,6 +311,19 @@ namespace gmx::platform
 	void* GameDevice()
 	{
 		return Current().device.load();
+	}
+
+	int DeviceResets()
+	{
+		return Current().resets.load();
+	}
+
+	void WatchTexturesMade(const std::function<void()>& make, const std::function<void(void* texture)>& seen)
+	{
+		auto* outer = textureWatch;
+		textureWatch = &seen;
+		make();
+		textureWatch = outer;
 	}
 
 	std::expected<void, std::string> D3D9DevicePatch::Apply(const ModuleImage& image)
