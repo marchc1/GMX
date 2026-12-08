@@ -389,32 +389,40 @@ namespace gmx::client
 		std::vector<std::byte> PageBits(const Page& page, int hdrType, int& format)
 		{
 			std::vector<std::byte> bits;
+			// a row of the page at a time, the rows on all threads
+			std::vector<int> rows(static_cast<std::size_t>(page.height));
+			std::iota(rows.begin(), rows.end(), 0);
+			auto width = static_cast<std::size_t>(page.width);
 			if (hdrType == 0)
 			{
 				format = Bgra8888;
 				bits.resize(page.texels.size() * 4);
-				for (std::size_t i = 0; i < page.texels.size(); ++i)
-				{
-					bits[i * 4 + 0] = LinearToLightmapByte(page.texels[i].z);
-					bits[i * 4 + 1] = LinearToLightmapByte(page.texels[i].y);
-					bits[i * 4 + 2] = LinearToLightmapByte(page.texels[i].x);
-					bits[i * 4 + 3] = std::byte{255};
-				}
+				std::for_each(std::execution::par, rows.begin(), rows.end(), [&](int row) {
+					for (std::size_t i = row * width; i < (row + 1) * width; ++i)
+					{
+						bits[i * 4 + 0] = LinearToLightmapByte(page.texels[i].z);
+						bits[i * 4 + 1] = LinearToLightmapByte(page.texels[i].y);
+						bits[i * 4 + 2] = LinearToLightmapByte(page.texels[i].x);
+						bits[i * 4 + 3] = std::byte{255};
+					}
+				});
 				return bits;
 			}
 			bits.resize(page.texels.size() * 8);
 			auto* out = reinterpret_cast<std::uint16_t*>(bits.data());
-			for (std::size_t i = 0; i < page.texels.size(); ++i)
-			{
-				const auto& texel = page.texels[i];
-				const float channels[3] = {texel.x, texel.y, texel.z};
-				for (std::size_t c = 0; c < 3; ++c)
+			std::for_each(std::execution::par, rows.begin(), rows.end(), [&](int row) {
+				for (std::size_t i = row * width; i < (row + 1) * width; ++i)
 				{
-					auto linear = channels[c];
-					out[i * 4 + c] = hdrType == 1 ? static_cast<std::uint16_t>(std::clamp(linear * 4096.0f, 0.0f, 65535.0f)) : Half(linear);
+					const auto& texel = page.texels[i];
+					const float channels[3] = {texel.x, texel.y, texel.z};
+					for (std::size_t c = 0; c < 3; ++c)
+					{
+						auto linear = channels[c];
+						out[i * 4 + c] = hdrType == 1 ? static_cast<std::uint16_t>(std::clamp(linear * 4096.0f, 0.0f, 65535.0f)) : Half(linear);
+					}
+					out[i * 4 + 3] = hdrType == 1 ? std::uint16_t{65535} : Half(1.0f);
 				}
-				out[i * 4 + 3] = hdrType == 1 ? std::uint16_t{65535} : Half(1.0f);
-			}
+			});
 			format = hdrType == 1 ? Rgba16161616 : Rgba16161616F;
 			return bits;
 		}
@@ -654,11 +662,13 @@ namespace gmx::client
 			graphics.drawn.push_back(drawn);
 		}
 
-		/// Light textures laid out in rows on pages, each copied where it's placed
+		/// Light textures laid out in rows on pages, each copied where it's placed. A page is handed to filled once nothing
+		/// more goes on it: when the next one starts, and the last at Finish
 		class Pages
 		{
 		public:
 			std::vector<Page> pages;
+			std::function<void(Page&)> filled;
 
 			struct Place
 			{
@@ -677,6 +687,8 @@ namespace gmx::client
 				}
 				if (pages.empty() || y_ + texture.height > pages.back().height)
 				{
+					if (!pages.empty() && filled)
+						filled(pages.back());
 					auto& page = pages.emplace_back();
 					page.width = std::max(PageSize, texture.width);
 					page.height = std::max(PageSize, texture.height);
@@ -694,6 +706,12 @@ namespace gmx::client
 				x_ += texture.width;
 				rowHeight_ = std::max(rowHeight_, texture.height);
 				return place;
+			}
+
+			void Finish()
+			{
+				if (!pages.empty() && filled)
+					filled(pages.back());
 			}
 
 		private:
@@ -1258,17 +1276,26 @@ namespace gmx::client
 				return;
 			auto graphics = std::make_unique<Graphics>();
 			const auto& light = level.light;
+			int hdrType = HdrType(state);
+			// each page made as soon as it's filled, so only the one being filled is held as floats
 			Pages packed;
+			bool pagesMade = true;
+			packed.filled = [&](Page& page) {
+				int format = Rgba8888;
+				auto bits = PageBits(page, hdrType, format);
+				page.texels = std::vector<math::Vector3f>();
+				auto* texture = pagesMade ? MakePage(state, page, bits, format, hdrType) : nullptr;
+				if (!texture)
+				{
+					pagesMade = false;
+					return;
+				}
+				graphics->pages.push_back(texture);
+				graphics->pageSizes.emplace_back(page.width, page.height);
+				graphics->light.pageSizes.emplace_back(page.width, page.height);
+			};
 
 			std::vector<Page> meshLight(light.Baked() ? level.meshes.size() : 0);
-			{
-				std::vector<std::size_t> order(meshLight.size());
-				std::iota(order.begin(), order.end(), std::size_t{0});
-				std::for_each(std::execution::par, order.begin(), order.end(), [&](std::size_t m) {
-					if (!light.lightmaps.meshes[m].luxels.empty())
-						meshLight[m] = BlockOf(light.lightmaps.meshes[m]);
-				});
-			}
 			std::vector<Vertex> vertices;
 			std::vector<std::uint16_t> indices;
 			std::map<MergeKey, Merged> batches;
@@ -1281,12 +1308,32 @@ namespace gmx::client
 				return std::tuple(FloorDivide(tile->index[2], MergeTiles), FloorDivide(tile->index[1], MergeTiles), FloorDivide(tile->index[0], MergeTiles));
 			};
 			std::ranges::stable_sort(tiles, {}, square);
+			// the meshes' light a batch at a time, ahead of the meshes being placed
+			std::vector<std::uint32_t> lightOrder;
+			for (const auto* tile : tiles)
+			{
+				for (std::uint32_t m = 0; m < tile->meshCount; ++m)
+					lightOrder.push_back(tile->meshFirst + m);
+			}
+			std::size_t lightNext = 0;
+			constexpr std::size_t LightBatch = 256;
+			auto lightAhead = [&] {
+				auto end = std::min(lightNext + LightBatch, meshLight.empty() ? std::size_t{0} : lightOrder.size());
+				std::for_each(std::execution::par, lightOrder.begin() + lightNext, lightOrder.begin() + end, [&](std::uint32_t m) {
+					if (!light.lightmaps.meshes[m].luxels.empty())
+						meshLight[m] = BlockOf(light.lightmaps.meshes[m]);
+				});
+				lightNext = end;
+			};
+			std::size_t placed = 0;
 			for (const auto* tilePointer : tiles)
 			{
 				const auto& tile = *tilePointer;
 				for (std::uint32_t m = 0; m < tile.meshCount; ++m)
 				{
 					auto meshIndex = tile.meshFirst + m;
+					if (placed++ == lightNext)
+						lightAhead();
 					const auto& mesh = level.meshes[meshIndex];
 					vertices.clear();
 					indices.clear();
@@ -1351,36 +1398,13 @@ namespace gmx::client
 				graphics->light.columns.push_back({node.lightPage, node.lightX, node.lightY, node.mapWidth});
 			}
 
-			int hdrType = HdrType(state);
-			// converted a batch at a time, the bits of all of them at once being as big as the pages
-			std::size_t batch = std::max<std::size_t>(std::thread::hardware_concurrency(), 1);
-			for (std::size_t first = 0; first < packed.pages.size(); first += batch)
+			packed.Finish();
+			if (!pagesMade)
 			{
-				auto count = std::min(batch, packed.pages.size() - first);
-				std::vector<std::vector<std::byte>> bits(count);
-				std::vector<int> formats(count, Rgba8888);
-				std::vector<std::size_t> order(count);
-				std::iota(order.begin(), order.end(), std::size_t{0});
-				std::for_each(std::execution::par, order.begin(), order.end(), [&](std::size_t k) {
-					bits[k] = PageBits(packed.pages[first + k], hdrType, formats[k]);
-					packed.pages[first + k].texels = std::vector<math::Vector3f>();
-				});
-				for (std::size_t k = 0; k < count; ++k)
-				{
-					const auto& page = packed.pages[first + k];
-					auto* texture = MakePage(state, page, bits[k], formats[k], hdrType);
-					bits[k] = std::vector<std::byte>();
-					if (!texture)
-					{
-						Log::Error("map {}: a lightmap page wasn't made, its world isn't drawn", level.name);
-						state.graphics = std::move(graphics);
-						Release(state);
-						return;
-					}
-					graphics->pages.push_back(texture);
-					graphics->pageSizes.emplace_back(page.width, page.height);
-					graphics->light.pageSizes.emplace_back(page.width, page.height);
-				}
+				Log::Error("map {}: a lightmap page wasn't made, its world isn't drawn", level.name);
+				state.graphics = std::move(graphics);
+				Release(state);
+				return;
 			}
 
 			// the coarsest levels, made up front and kept
