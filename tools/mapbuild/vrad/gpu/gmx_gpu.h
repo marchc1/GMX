@@ -139,8 +139,9 @@ namespace gmxgpu
 
 		/// Ambient light at points, as vrad's ComputeAmbientFromSphericalSamples takes it: what a ray in each direction
 		/// (directions, 3 floats each) brings back as Gather's do, or the sky's light where it leaves the scene, weighed
-		/// into a cube's faces. 6 faces of 3 floats a point: +x, -x, +y, -y, +z, -z
+		/// into a cube's faces. 6 faces of 3 floats a point: +x, -x, +y, -y, +z, -z. By point, inside: whether it's in
+		/// something as vrad's InSolid has it, more than two of six rays along the axes landing on backs. Those get no cube
 		virtual std::vector<float> Ambient( const std::vector<std::array<double, 3>> &points, const std::vector<float> &directions,
-			const float sky[3], float maxDistance ) = 0;
+			const float sky[3], float maxDistance, std::vector<char> &inside ) = 0;
 	};
 }

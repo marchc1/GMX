@@ -2271,12 +2271,15 @@ void VRAD_LoadBSP( char const *pFilename )
 	if ( g_bDumpRtEnv )
 		WriteRTEnv("trace.txt");
 
-	// Build acceleration structure
-	printf ( "Setting up ray-trace acceleration structure... ");
-	float start = Plat_FloatTime();
-	g_TraceWorld.SetupAccelerationStructure();
-	float end = Plat_FloatTime();
-	printf ( "Done (%.2f seconds)\n", end-start );
+	// Build acceleration structure. A GMX map builds its own the first time it traces on the CPU
+	if ( !GmxIsMap() )
+	{
+		printf ( "Setting up ray-trace acceleration structure... ");
+		float start = Plat_FloatTime();
+		g_TraceWorld.SetupAccelerationStructure();
+		float end = Plat_FloatTime();
+		printf ( "Done (%.2f seconds)\n", end-start );
+	}
 
 #if 0  // To test only k-d build
 	exit(0);

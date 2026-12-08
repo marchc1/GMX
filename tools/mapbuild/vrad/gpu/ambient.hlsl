@@ -1,5 +1,6 @@
 // vrad's ambient samples, as ComputeAmbientFromSphericalSamples takes them: what rays in each of the 162 anorms
-// directions bring back (the sky's ambient light where they leave the scene), into a cube. gmx_gpu.h has the buffers
+// directions bring back (the sky's ambient light where they leave the scene), into a cube. A point inside something, as
+// vrad's InSolid has it, gets an empty cube with w 1 on its first face. gmx_gpu.h has the buffers
 #include "landing.hlsli"
 
 struct AmbientPoint
@@ -34,6 +35,22 @@ void main(uint3 id : SV_DispatchThreadID)
 	uint index = push.first + id.x;
 	AmbientPoint at = points[index];
 	int3 cell = at.cell.xyz;
+	// inside: more than two of six rays along the axes land on the backs of surfaces
+	const float3 axes[6] = { float3(1, 0, 0), float3(-1, 0, 0), float3(0, 1, 0), float3(0, -1, 0), float3(0, 0, 1), float3(0, 0, -1) };
+	uint backs = 0;
+	for (uint a = 0; a < 6; ++a)
+	{
+		float3 brought;
+		bool back;
+		LandedOn(cell, at.p.xyz, axes[a], push.sky.w, push.lookupCount, brought, back);
+		backs += back ? 1 : 0;
+	}
+	if (backs > 2)
+	{
+		for (uint j = 0; j < 6; ++j)
+			cubes[index * 6 + j] = float4(0, 0, 0, j == 0 ? 1.0 : 0.0);
+		return;
+	}
 	float3 sum[6] = { float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0) };
 	float total[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
 	for (uint r = 0; r < push.rays; ++r)

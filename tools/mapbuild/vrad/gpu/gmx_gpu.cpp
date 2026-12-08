@@ -766,7 +766,7 @@ namespace gmxgpu
 			}
 
 			std::vector<float> Ambient( const std::vector<std::array<double, 3>> &points, const std::vector<float> &directions, const float sky[3],
-				float maxDistance ) override
+				float maxDistance, std::vector<char> &inside ) override
 			{
 				std::uint32_t rays = (std::uint32_t)( directions.size() / 3 );
 				std::vector<float> ways;
@@ -803,6 +803,9 @@ namespace gmxgpu
 					cubes[i * 3 + 1] = out[i * 4 + 1];
 					cubes[i * 3 + 2] = out[i * 4 + 2];
 				}
+				inside.resize( points.size() );
+				for ( std::size_t i = 0; i < points.size(); i++ )
+					inside[i] = out[i * 24 + 3] != 0.0f;
 				return cubes;
 			}
 

@@ -147,6 +147,8 @@ namespace
 
 	World *g_pWorld = nullptr;
 
+	void NeedCpuTracer();
+
 	// Keeps a triangle the ray tracer has for the GPU, with its triangle in triangles or None
 	void TraceOnGpu( const DVector &a, const DVector &b, const DVector &c, std::uint32_t id )
 	{
@@ -1169,6 +1171,7 @@ namespace
 			gpu.reset();
 		}
 #endif
+		NeedCpuTracer();
 		g_BatchFirst = first;
 		RunQuietly( (int)( last - first ), ThreadDirect );
 	}
@@ -1245,7 +1248,9 @@ namespace
 		}
 	}
 
-	void AddInstanceTriangles( std::uint32_t i )
+	// Hands add each of an instance's triangles in the world, when it casts shadows
+	template <class F>
+	void InstanceTriangles( std::uint32_t i, F add )
 	{
 		const auto &instance = g_pWorld->instances[i];
 		InstanceModel *model = g_pWorld->instanceModel[i];
@@ -1256,7 +1261,6 @@ namespace
 		for ( int r = 0; r < 3; r++ )
 			m[r][3] = 0.0f;
 		OptimizedModel::FileHeader_t *vtx = (OptimizedModel::FileHeader_t *)model->vtx.Base();
-		Vector fullCoverage( 1, 0, 0 );
 		for ( int body = 0; body < model->hdr->numbodyparts; body++ )
 		{
 			OptimizedModel::BodyPartHeader_t *vtxPart = vtx->pBodyPart( body );
@@ -1284,8 +1288,7 @@ namespace
 								VectorTransform( *data->Position( group->pVertex( index )->origMeshVertID ), m, local );
 								world[n] = origin + ToDVector( local );
 							}
-							g_TraceWorld.AddTriangle( TRACE_ID_STATICPROP | (int32)i, world[0], world[1], world[2], fullCoverage );
-							TraceOnGpu( world[0], world[1], world[2], None );
+							add( world[0], world[1], world[2] );
 						}
 					}
 				}
@@ -1548,15 +1551,8 @@ namespace
 		}
 	}
 
-	void ThreadAmbientSolid( int iThread, int s )
-	{
-		AmbientPoint &ambient = g_AmbientPoints[s];
-		if ( InSolid( ambient.position ) )
-			ambient.position.z = -1e300;
-	}
-
 #ifdef GMX_VRAD_GPU
-	// ThreadAmbient on the GPU, after ThreadAmbientSolid and GpuSetLight. False when the GPU fails
+	// ThreadAmbient on the GPU, after GpuSetLight. False when the GPU fails
 	bool GpuAmbient( Gpu &gpu )
 	{
 		std::vector<std::array<double, 3>> points;
@@ -1574,9 +1570,10 @@ namespace
 			directions.insert( directions.end(), { g_anorms[k].x, g_anorms[k].y, g_anorms[k].z } );
 		const float sky[3] = { g_pWorld->skyAmbient.x, g_pWorld->skyAmbient.y, g_pWorld->skyAmbient.z };
 		std::vector<float> cubes;
+		std::vector<char> inside;
 		try
 		{
-			cubes = gpu.tracer->Ambient( points, directions, sky, MAX_TRACE_LENGTH );
+			cubes = gpu.tracer->Ambient( points, directions, sky, MAX_TRACE_LENGTH, inside );
 		}
 		catch ( const std::exception &e )
 		{
@@ -1586,6 +1583,8 @@ namespace
 		for ( std::size_t i = 0; i < which.size(); i++ )
 		{
 			auto &ambient = g_AmbientPoints[which[i]];
+			if ( inside[i] )
+				ambient.position.z = -1e300;
 			for ( int j = 0; j < 6; j++ )
 				ambient.cube[j].Init( cubes[i * 18 + j * 3], cubes[i * 18 + j * 3 + 1], cubes[i * 18 + j * 3 + 2] );
 		}
@@ -1771,6 +1770,89 @@ namespace
 				sum += light[source];
 			light[luxel] = sum * ( 1.0f / (float)sources.size() );
 		}
+	}
+
+	// Hands add each triangle that blocks light, with its id and colour for the ray tracer: the ground's and the tiles'
+	// meshes', each with its Triangle, then the instances', without
+	template <class F>
+	void ForEachBlocker( F add )
+	{
+		auto &world = *g_pWorld;
+		const Vector color( 1, 1, 1 ), fullCoverage( 1, 0, 0 );
+		int32 id = 0;
+
+		// the ground, its holes left out
+		const auto &w = world.world;
+		for ( std::uint32_t c = 0; c < world.columns.size(); c++ )
+		{
+			const auto &record = world.columns[c];
+			int cells = (int)w.samplesPerColumn - 1;
+			Triangle triangle{ world.columnSurface[c], { None, None, None } };
+			auto at = [&]( int i, int j ) {
+				return DVector( record.index[0] * w.tileSize + i * w.heightSpacing, record.index[1] * w.tileSize + j * w.heightSpacing,
+					SampleHeight( c, i, j ) );
+			};
+			for ( int j = 0; j < cells; j++ )
+			{
+				for ( int i = 0; i < cells; i++ )
+				{
+					if ( IsHole( c, i, j ) )
+						continue;
+					add( &triangle, id++, at( i, j ), at( i + 1, j ), at( i + 1, j + 1 ), color );
+					add( &triangle, id++, at( i, j ), at( i + 1, j + 1 ), at( i, j + 1 ), color );
+				}
+			}
+		}
+
+		// the tiles' meshes that block light
+		for ( std::uint32_t t = 0; t < world.tiles.size(); t++ )
+		{
+			const auto &tile = world.tiles[t];
+			DVector corner = TileCorner( tile );
+			for ( std::uint32_t m = tile.meshFirst; m < tile.meshFirst + tile.meshCount; m++ )
+			{
+				const auto &mesh = world.meshes[m];
+				if ( !BlocksLight( mesh ) )
+					continue;
+				for ( std::uint32_t k = 0; k + 2 < mesh.indexCount; k += 3 )
+				{
+					Triangle triangle{ world.meshSurface[m], {} };
+					DVector p[3];
+					for ( int n = 0; n < 3; n++ )
+					{
+						triangle.vertex[n] = mesh.vertexFirst + world.indices[mesh.indexFirst + k + n];
+						const auto &v = world.vertices[triangle.vertex[n]];
+						p[n] = corner + DVector( v.position[0], v.position[1], v.position[2] );
+					}
+					add( &triangle, id++, p[0], p[1], p[2], color );
+				}
+			}
+		}
+
+		// the instances, by their models' root LOD
+		for ( std::uint32_t i = 0; i < world.instances.size(); i++ )
+		{
+			InstanceTriangles( i, [&]( const DVector &a, const DVector &b, const DVector &c ) {
+				add( nullptr, TRACE_ID_STATICPROP | (int32)i, a, b, c, fullCoverage );
+			} );
+		}
+	}
+
+	bool g_bCpuTracer = false;
+
+	// The CPU's ray tracer, built the first time anything traces on the CPU
+	void NeedCpuTracer()
+	{
+		if ( g_bCpuTracer )
+			return;
+		g_bCpuTracer = true;
+		ForEachBlocker( []( const Triangle *, int32 id, const DVector &a, const DVector &b, const DVector &c, const Vector &color ) {
+			g_TraceWorld.AddTriangle( id, a, b, c, color );
+		} );
+		Msg( "Setting up ray-trace acceleration structure... " );
+		double start = Plat_FloatTime();
+		g_TraceWorld.SetupAccelerationStructure();
+		Msg( "Done (%.2f seconds)\n", Plat_FloatTime() - start );
 	}
 
 	// ---- writing
@@ -1987,70 +2069,21 @@ void GmxAddRayTraceGeometry()
 	RunThreadsOnIndividual( (int)world.surfaces.size(), true, ThreadMeasure );
 	MarkBuried();
 
-	Vector color( 1, 1, 1 );
-	auto add = [&]( const Triangle &triangle, const DVector &a, const DVector &b, const DVector &c ) {
-		if ( world.triangles.size() > (std::size_t)TriangleIdMask )
-			Error( "GMX: more than %d triangles to trace\n", TriangleIdMask );
-		g_TraceWorld.AddTriangle( (int32)world.triangles.size(), a, b, c, color );
-		TraceOnGpu( a, b, c, (std::uint32_t)world.triangles.size() );
-		world.triangles.push_back( triangle );
-	};
-
-	// the ground, its holes left out
-	const auto &w = world.world;
-	for ( std::uint32_t c = 0; c < world.columns.size(); c++ )
-	{
-		const auto &record = world.columns[c];
-		int cells = (int)w.samplesPerColumn - 1;
-		Triangle triangle{ world.columnSurface[c], { None, None, None } };
-		auto at = [&]( int i, int j ) {
-			return DVector( record.index[0] * w.tileSize + i * w.heightSpacing, record.index[1] * w.tileSize + j * w.heightSpacing,
-				SampleHeight( c, i, j ) );
-		};
-		for ( int j = 0; j < cells; j++ )
-		{
-			for ( int i = 0; i < cells; i++ )
-			{
-				if ( IsHole( c, i, j ) )
-					continue;
-				add( triangle, at( i, j ), at( i + 1, j ), at( i + 1, j + 1 ) );
-				add( triangle, at( i, j ), at( i + 1, j + 1 ), at( i, j + 1 ) );
-			}
-		}
-	}
-
-	// the tiles' meshes that block light
-	for ( std::uint32_t t = 0; t < world.tiles.size(); t++ )
-	{
-		const auto &tile = world.tiles[t];
-		DVector corner = TileCorner( tile );
-		for ( std::uint32_t m = tile.meshFirst; m < tile.meshFirst + tile.meshCount; m++ )
-		{
-			const auto &mesh = world.meshes[m];
-			if ( !BlocksLight( mesh ) )
-				continue;
-			for ( std::uint32_t k = 0; k + 2 < mesh.indexCount; k += 3 )
-			{
-				Triangle triangle{ world.meshSurface[m], {} };
-				DVector p[3];
-				for ( int n = 0; n < 3; n++ )
-				{
-					triangle.vertex[n] = mesh.vertexFirst + world.indices[mesh.indexFirst + k + n];
-					const auto &v = world.vertices[triangle.vertex[n]];
-					p[n] = corner + DVector( v.position[0], v.position[1], v.position[2] );
-				}
-				add( triangle, p[0], p[1], p[2] );
-			}
-		}
-	}
-
-	// the instances, by their models' root LOD
 	world.instanceModel.assign( world.instances.size(), nullptr );
 	world.instanceLight.assign( world.instances.size(), {} );
 	for ( std::uint32_t i = 0; i < world.instances.size(); i++ )
 		world.instanceModel[i] = ModelOf( world.instances[i].model );
-	for ( std::uint32_t i = 0; i < world.instances.size(); i++ )
-		AddInstanceTriangles( i );
+	ForEachBlocker( [&world]( const Triangle *triangle, int32 id, const DVector &a, const DVector &b, const DVector &c, const Vector & ) {
+		if ( !triangle )
+		{
+			TraceOnGpu( a, b, c, None );
+			return;
+		}
+		if ( world.triangles.size() > (std::size_t)TriangleIdMask )
+			Error( "GMX: more than %d triangles to trace\n", TriangleIdMask );
+		TraceOnGpu( a, b, c, (std::uint32_t)id );
+		world.triangles.push_back( *triangle );
+	} );
 
 	Msg( "GMX: %d surfaces, %d triangles to trace\n", (int)world.surfaces.size(), (int)world.triangles.size() );
 }
@@ -2101,6 +2134,7 @@ void GmxLightAndWrite()
 #endif
 		if ( !gpu )
 		{
+			NeedCpuTracer();
 			InBatches( "Bounce:", []( std::size_t first, std::size_t last ) {
 				g_BatchFirst = first;
 				RunQuietly( (int)( last - first ), ThreadBounce );
@@ -2126,6 +2160,14 @@ void GmxLightAndWrite()
 	}
 
 	start = Plat_FloatTime();
+	for ( std::uint32_t i = 0; i < world.instances.size(); i++ )
+	{
+		if ( world.instanceModel[i] && !( world.instances[i].flags & gmxmap::InstanceNoVertexLight ) )
+		{
+			NeedCpuTracer();
+			break;
+		}
+	}
 	RunThreadsOnIndividual( (int)world.instances.size(), true, ThreadInstance );
 	Msg( "GMX: instances in %.1f s\n", Plat_FloatTime() - start );
 
@@ -2157,14 +2199,16 @@ void GmxLightAndWrite()
 #ifdef GMX_VRAD_GPU
 		if ( gpu )
 		{
-			RunQuietly( (int)count, ThreadAmbientSolid );
 			lit = GpuAmbient( *gpu );
 			if ( !lit )
 				gpu.reset();
 		}
 #endif
 		if ( !lit )
+		{
+			NeedCpuTracer();
 			RunQuietly( (int)count, ThreadAmbient );
+		}
 		CollectAmbient( cells );
 		progress.To( (double)( first + count ) / places.size() );
 	}

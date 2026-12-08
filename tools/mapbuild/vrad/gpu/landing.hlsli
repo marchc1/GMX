@@ -64,11 +64,12 @@ float3 LightAtLuxel(Surface surface, float u, float v)
 }
 
 // The light a ray brings back: the light where it lands times that surface's reflectivity. False when it leaves the
-// scene. Nothing when it lands on the back of a surface, or on a triangle with no light: an instance's, or one at or past
-// lookupCount
-bool Landed(int3 cell, float3 start, float3 direction, float maxDistance, uint lookupCount, out float3 brought)
+// scene. Nothing when it lands on the back of a surface (back), or on a triangle with no light: an instance's, or one at
+// or past lookupCount
+bool LandedOn(int3 cell, float3 start, float3 direction, float maxDistance, uint lookupCount, out float3 brought, out bool back)
 {
 	brought = float3(0, 0, 0);
+	back = false;
 	float distance;
 	uint hit;
 	float2 uv;
@@ -107,7 +108,14 @@ bool Landed(int3 cell, float3 start, float3 direction, float maxDistance, uint l
 		seen = LightAtLuxel(surface, luxel.x, luxel.y);
 		facing = normalize(a.normal.xyz * w0 + b.normal.xyz * uv.x + c.normal.xyz * uv.y);
 	}
-	if (dot(facing, direction) <= 0.0)
+	back = dot(facing, direction) > 0.0;
+	if (!back)
 		brought = seen * surface.reflectivity.xyz;
 	return true;
+}
+
+bool Landed(int3 cell, float3 start, float3 direction, float maxDistance, uint lookupCount, out float3 brought)
+{
+	bool back;
+	return LandedOn(cell, start, direction, maxDistance, lookupCount, brought, back);
 }
