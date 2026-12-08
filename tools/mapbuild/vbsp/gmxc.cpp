@@ -2277,6 +2277,9 @@ void GmxcWrite()
 	lumps[gmxmap::MaterialsLump].data = gmxmap::BytesOf( builder.materials );
 	// last: MaterialOf adds strings
 	lumps[gmxmap::StringsLump].data = builder.strings.Write();
+	// LZMA where it's smaller, as the lighting is
+	for ( auto &lump : lumps )
+		lump.compress = true;
 
 	char fileName[1024];
 	V_strncpy( fileName, source, sizeof( fileName ) );

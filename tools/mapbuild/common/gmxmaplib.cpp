@@ -211,6 +211,8 @@ namespace gmxmap
 			auto& lump = map.lumps[i];
 			lump.version = entry.version;
 			lump.data.clear();
+			// written again as it came, packed or not
+			lump.compress = (entry.flags & LumpCompressed) != 0;
 			if (entry.length == 0 || (skip && (*skip)[i]))
 				continue;
 			if (entry.offset > size || size - entry.offset < entry.length)

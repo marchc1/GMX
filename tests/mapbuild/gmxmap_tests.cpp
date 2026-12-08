@@ -258,6 +258,9 @@ TEST(GmxMap, ChunkedLumpsDecompress)
 	ASSERT_TRUE(gmxmap::Load(file.data(), file.size(), map, &error)) << error;
 	const std::string expected = "abcdefghij";
 	EXPECT_EQ(map.lumps[gmxmap::LightmapsLump].data, gmxmap::Bytes(expected.begin(), expected.end()));
+	// a rewrite packs it again, and leaves the rest as they came
+	EXPECT_TRUE(map.lumps[gmxmap::LightmapsLump].compress);
+	EXPECT_FALSE(map.lumps[gmxmap::MaterialsLump].compress);
 
 	// a length the chunks don't fill
 	entry.fullLength = 11;
