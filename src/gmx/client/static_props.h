@@ -3,7 +3,9 @@
 #include "gmx/math/vector.h"
 #include "gmx/world/model_lighting.h"
 
+#include <array>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -68,9 +70,12 @@ namespace gmx::client
 	std::shared_ptr<const PropField> PropFieldOf(std::span<const PropPlacement> placements, double tileSize);
 
 	/// The field's props in the view being drawn. mirrored for a view seen in a mirror, as water's reflection is, which
-	/// turns their faces inside out. waterView for the water's reflection or refraction. Main thread
+	/// turns their faces inside out. waterView for the water's reflection or refraction. clip: a plane in clip space they're
+	/// cut by, what's on its negative side left out, reach: how far from the eye props are drawn, and from: how far
+	/// something has to reach to be drawn. depthOnly writes no colour. Main thread
 	void DrawPropField(const std::shared_ptr<const PropField>& field, bool mirrored = false, bool waterView = false,
-		std::optional<WaterSide> side = std::nullopt);
+		std::optional<WaterSide> side = std::nullopt, std::optional<std::array<float, 4>> clip = std::nullopt,
+		double reach = std::numeric_limits<double>::infinity(), double from = 0.0, bool depthOnly = false);
 
 	/// Lets every model, material and texture go, as when the world changes. Main thread
 	void ForgetStaticPropFiles();

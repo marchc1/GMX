@@ -2,8 +2,12 @@
 
 #include "gmx/client/frame_profile.h"
 #include "gmx/client/game_files.h"
+#include "gmx/client/mesh_desc.h"
+#include "gmx/client/render_space.h"
 #include "gmx/client/render_thread.h"
 #include "gmx/client/static_props.h"
+#include "gmx/client/world_effects_patch.h"
+#include "gmx/client/world_overlays.h"
 #include "gmx/engine/client_view_patch.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/level/level.h"
@@ -24,8 +28,10 @@
 #include <execution>
 #include <format>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
+#include <numbers>
 #include <numeric>
 #include <optional>
 #include <string_view>
@@ -62,18 +68,46 @@ namespace gmx::client
 		constexpr int EndRenderSlot = 1;
 		constexpr int BindSlot = 7;
 		constexpr int BindLightmapPageSlot = 8;
+		/// ClearBuffers(color, depth, stencil): the render target's size, then IShaderAPI +0x320 (materialsystem.dll
+		/// 0x180034c50 in 2026.09.17 as Steam updated it on 2026-12-03)
+		constexpr int ClearBuffersSlot = 10;
 		constexpr int MatrixModeSlot = 18;
 		constexpr int PushMatrixSlot = 19;
 		constexpr int PopMatrixSlot = 20;
+		/// LoadMatrix(const VMatrix&), and GetMatrix(mode, VMatrix*), which copies the stack's top (0x1800377e0)
+		constexpr int LoadMatrixSlot = 22;
+		constexpr int GetMatrixSlot = 28;
 		constexpr int TranslateSlot = 34;
 		constexpr int CreateStaticMeshSlot = 52;
 		constexpr int DestroyStaticMeshSlot = 53;
 		/// Binds the texture as lightmap page -3, the user's
 		constexpr int BindLightmapTextureSlot = 108;
-		// IMesh
-		constexpr int DrawSlot = 13;
-		constexpr int LockMeshSlot = 18;
-		constexpr int UnlockMeshSlot = 21;
+		/// PushCustomClipPlane(const float plane[4]) and PopCustomClipPlane, as Lua's render.PushCustomClipPlane calls them
+		/// (+0x3e8 and +0x3f0 from client.dll 0x1800c0540 and 0x1800c0280): what's on the plane's front, normal . point at
+		/// least its distance, is kept
+		constexpr int PushCustomClipPlaneSlot = 125;
+		constexpr int PopCustomClipPlaneSlot = 126;
+		/// EnableClipping(bool), which gives back what it was, as render.EnableClipping calls it (+0x440 from client.dll
+		/// 0x1800bef60)
+		constexpr int EnableClippingSlot = 136;
+		/// OverrideAlphaWriteEnable and OverrideColorWriteEnable(override, enable), as render.OverrideAlphaWriteEnable and
+		/// render.OverrideColorWriteEnable call them (+0x5f8 and +0x600 from client.dll 0x1800bffe0 and 0x1800c00e0)
+		constexpr int OverrideAlphaWriteSlot = 191;
+		constexpr int OverrideColorWriteSlot = 192;
+		/// DepthRange(near, far) and GetViewport(x, y, width, height)
+		constexpr int DepthRangeSlot = 9;
+		constexpr int GetViewportSlot = 37;
+		/// The light passes' depth range: about 16 of the depth buffer's 24 bit steps nearer at the far end
+		constexpr float LightPassDepth = 1.0f - 1.0f / (1 << 20);
+		/// SetFlashlightMode(bool) and SetFlashlightStateEx(state, worldToTexture, depth texture)
+		constexpr int SetFlashlightModeSlot = 81;
+		constexpr int SetFlashlightStateExSlot = 133;
+		/// SetScissorRect(left, top, right, bottom, enable), as render.SetScissorRect calls it (+0x4e0 from client.dll
+		/// 0x1800c1790)
+		constexpr int SetScissorRectSlot = 156;
+		using mesh_desc::DrawSlot;
+		using mesh_desc::LockMeshSlot;
+		using mesh_desc::UnlockMeshSlot;
 		// IMaterial
 		constexpr int MappingWidthSlot = 4;
 		constexpr int MappingHeightSlot = 5;
@@ -92,9 +126,25 @@ namespace gmx::client
 		constexpr int TextureReleaseSlot = 11;
 
 		constexpr int MaterialModel = 10;
+		constexpr int MaterialProjection = 1;
+		/// View depth the main view's is split at: GMX's world past it is drawn first, with the near plane there, then the
+		/// depth buffer is cleared and what's nearer drawn as the engine projects it. Its 24 bits are then about 0.3 units apart
+		/// at the split with a near plane of 3, and 0.6 units 200,000 units away.
+		/// What's past it then goes in the depth buffer again as the engine projects it, depth only, so the engine's own
+		/// entities out there are hidden behind it
+		constexpr double DepthSplit = 4096.0;
+
+		/// Rows, for column vectors
+		struct ViewMatrix
+		{
+			float m[4][4];
+
+			bool operator==(const ViewMatrix&) const = default;
+		};
 		/// VERTEX_FORMAT_COMPRESSED, which WorldStaticMeshCreate clears
 		constexpr std::uint64_t CompressedVertices = 0x400;
 		constexpr std::uint64_t VertexPosition = 0x1;
+		constexpr std::uint64_t VertexNormal = 0x2;
 		/// DRAWWORLDLISTS_DRAW_SHADOWDEPTH and DRAWWORLDLISTS_DRAW_REFLECTION
 		constexpr unsigned long ShadowDepthPass = 0x40;
 		constexpr unsigned long ReflectionPass = 0x100;
@@ -114,26 +164,6 @@ namespace gmx::client
 		constexpr int SrgbFlag = 0x40;
 		/// Lightmap pages' size, or a lightmap's when it's bigger
 		constexpr int PageSize = 4096;
-
-		// MeshDesc_t: per attribute a stride, then pointers; IndexDesc_t after
-		constexpr std::ptrdiff_t DescPositionSize = 0x00;
-		constexpr std::ptrdiff_t DescNormalSize = 0x0c;
-		constexpr std::ptrdiff_t DescColorSize = 0x10;
-		constexpr std::ptrdiff_t DescSpecularSize = 0x14;
-		constexpr std::ptrdiff_t DescTexCoordSize = 0x18;
-		constexpr std::ptrdiff_t DescTangentSSize = 0x38;
-		constexpr std::ptrdiff_t DescTangentTSize = 0x3c;
-		constexpr std::ptrdiff_t DescPosition = 0x58;
-		constexpr std::ptrdiff_t DescNormal = 0x70;
-		constexpr std::ptrdiff_t DescColor = 0x78;
-		constexpr std::ptrdiff_t DescSpecular = 0x80;
-		constexpr std::ptrdiff_t DescTexCoord = 0x88;
-		constexpr std::ptrdiff_t DescTangentS = 0xc8;
-		constexpr std::ptrdiff_t DescTangentT = 0xd0;
-		constexpr std::ptrdiff_t DescFirstVertex = 0xe8;
-		constexpr std::ptrdiff_t DescIndices = 0xf0;
-		constexpr std::ptrdiff_t DescIndexSize = 0x100;
-		constexpr std::size_t DescSize = 0x108;
 
 		template <class Fn>
 		Fn Virtual(void* object, int slot)
@@ -281,6 +311,7 @@ namespace gmx::client
 			std::vector<partition::Bounds> meshBounds;
 			std::shared_ptr<const PropField> field;
 			Ground ground;
+			level::LightLayout light;
 		};
 
 		/// ConVar::SetValue(int)
@@ -300,7 +331,14 @@ namespace gmx::client
 			int uploads = 0;
 			/// The device's resets when the graphics were made
 			int resets = 0;
+			/// The view whose depth was last split, by its frame, eye and projection: its later world lists are drawn
+			/// nearer than the split only
+			std::uint64_t splitFrame = 0;
+			math::Vector3d splitEye;
+			ViewMatrix splitProjection{};
 			std::optional<ViewClearance> view;
+			/// The dynamic lights' texture, kept from the first
+			void* cookie = nullptr;
 		};
 
 		State& Current()
@@ -512,7 +550,9 @@ namespace gmx::client
 			// the mapping size precaches the material, which its vertex format needs
 			float width = static_cast<float>(std::max(1, Virtual<int (*)(void*)>(material, MappingWidthSlot)(material)));
 			float height = static_cast<float>(std::max(1, Virtual<int (*)(void*)>(material, MappingHeightSlot)(material)));
-			auto format = Virtual<std::uint64_t (*)(void*)>(material, VertexFormatSlot)(material) & ~CompressedVertices;
+			// with normals whether the material needs them or not, as the engine makes the world's: lit by a flashlight
+			// it does
+			auto format = (Virtual<std::uint64_t (*)(void*)>(material, VertexFormatSlot)(material) & ~CompressedVertices) | VertexNormal;
 			if (!(format & VertexPosition))
 				return nullptr;
 			auto* mesh = Virtual<void* (*)(void*, std::uint64_t, const char*, void*)>(context, CreateStaticMeshSlot)(context, format,
@@ -521,43 +561,33 @@ namespace gmx::client
 				return nullptr;
 			auto vertexCount = static_cast<int>(vertices.size());
 			auto indexCount = static_cast<int>(indices.size());
-			alignas(16) std::byte desc[DescSize]{};
+			alignas(16) std::byte desc[mesh_desc::Size]{};
 			Virtual<void (*)(void*, int, int, void*)>(mesh, LockMeshSlot)(mesh, vertexCount, indexCount, desc);
-			// a missing attribute has stride 0 and points at a scratch buffer
-			auto attribute = [&](std::ptrdiff_t sizeAt, std::ptrdiff_t pointerAt, int vertex) -> std::byte* {
-				auto stride = Get<int>(desc, sizeAt);
-				auto* pointer = Get<std::byte*>(desc, pointerAt);
-				return stride > 0 && pointer ? pointer + static_cast<std::ptrdiff_t>(vertex) * stride : nullptr;
-			};
 			for (int v = 0; v < vertexCount; ++v)
 			{
 				const auto& vertex = vertices[static_cast<std::size_t>(v)];
-				if (auto* at = attribute(DescPositionSize, DescPosition, v))
+				if (auto* at = mesh_desc::Attribute(desc, mesh_desc::PositionSize, mesh_desc::Position, v))
 					std::memcpy(at, &vertex.position, sizeof(vertex.position));
-				if (auto* at = attribute(DescNormalSize, DescNormal, v))
+				if (auto* at = mesh_desc::Attribute(desc, mesh_desc::NormalSize, mesh_desc::Normal, v))
 					std::memcpy(at, &vertex.normal, sizeof(vertex.normal));
-				if (auto* at = attribute(DescColorSize, DescColor, v))
+				if (auto* at = mesh_desc::Attribute(desc, mesh_desc::ColorSize, mesh_desc::Color, v))
 					std::memcpy(at, &vertex.color, sizeof(vertex.color));
-				if (auto* at = attribute(DescSpecularSize, DescSpecular, v))
+				if (auto* at = mesh_desc::Attribute(desc, mesh_desc::SpecularSize, mesh_desc::Specular, v))
 					std::memcpy(at, &vertex.specular, sizeof(vertex.specular));
 				float base[2] = {vertex.base[0] / width, vertex.base[1] / height};
 				float bump[2] = {vertex.lightmapOffset, 0.0f};
 				const float* coords[3] = {base, vertex.lightmap, bump};
 				for (int i = 0; i < 3; ++i)
 				{
-					if (auto* at = attribute(DescTexCoordSize + i * 4, DescTexCoord + i * 8, v))
+					if (auto* at = mesh_desc::TexCoordAt(desc, i, v))
 						std::memcpy(at, coords[i], sizeof(float) * 2);
 				}
-				if (auto* at = attribute(DescTangentSSize, DescTangentS, v))
+				if (auto* at = mesh_desc::Attribute(desc, mesh_desc::TangentSSize, mesh_desc::TangentS, v))
 					std::memcpy(at, &vertex.tangentS, sizeof(vertex.tangentS));
-				if (auto* at = attribute(DescTangentTSize, DescTangentT, v))
+				if (auto* at = mesh_desc::Attribute(desc, mesh_desc::TangentTSize, mesh_desc::TangentT, v))
 					std::memcpy(at, &vertex.tangentT, sizeof(vertex.tangentT));
 			}
-			auto first = Get<int>(desc, DescFirstVertex);
-			auto* out = Get<std::uint16_t*>(desc, DescIndices);
-			auto indexStride = static_cast<int>(Get<std::uint8_t>(desc, DescIndexSize));
-			for (int i = 0; out && indexStride > 0 && i < indexCount; ++i)
-				out[i * indexStride] = static_cast<std::uint16_t>(indices[static_cast<std::size_t>(i)] + first);
+			mesh_desc::WriteIndices(desc, indices.data(), indexCount);
 			Virtual<void (*)(void*, int, int, void*)>(mesh, UnlockMeshSlot)(mesh, vertexCount, indexCount, desc);
 			return mesh;
 		}
@@ -1241,6 +1271,7 @@ namespace gmx::client
 			std::vector<Vertex> vertices;
 			std::vector<std::uint16_t> indices;
 			std::map<MergeKey, Merged> batches;
+			graphics->light.meshes.assign(level.meshes.size(), {});
 			// a square's tiles together, so its meshes' light shares pages
 			std::vector<const gmxmap::Tile*> tiles;
 			for (const auto& tile : level.tiles)
@@ -1267,6 +1298,8 @@ namespace gmx::client
 						place = packed.Add(meshLight[meshIndex]);
 						meshLight[meshIndex] = {};
 						mapWidth = lightmap.bumped ? lightmap.width : 0;
+						graphics->light.meshes[meshIndex] = {static_cast<int>(place->page), static_cast<double>(place->x),
+							static_cast<double>(place->y), mapWidth};
 					}
 					for (std::uint32_t v = 0; v < mesh.vertexCount; ++v)
 					{
@@ -1309,6 +1342,13 @@ namespace gmx::client
 				Log::Error("map {}: its ground columns have {} samples a side, more than a mesh holds, so the ground isn't drawn", level.name,
 					level.world.samplesPerColumn);
 			BuildGround(level, packed, graphics->ground);
+			// the columns are the ground's first nodes
+			graphics->light.groundSpacing = GroundLuxelSize(level);
+			for (std::size_t c = 0; c < level.columns.size() && c < graphics->ground.nodes.size(); ++c)
+			{
+				const auto& node = graphics->ground.nodes[c];
+				graphics->light.columns.push_back({node.lightPage, node.lightX, node.lightY, node.mapWidth});
+			}
 
 			int hdrType = HdrType(state);
 			// converted a batch at a time, the bits of all of them at once being as big as the pages
@@ -1338,6 +1378,7 @@ namespace gmx::client
 					}
 					graphics->pages.push_back(texture);
 					graphics->pageSizes.emplace_back(page.width, page.height);
+					graphics->light.pageSizes.emplace_back(page.width, page.height);
 				}
 			}
 
@@ -1472,6 +1513,15 @@ namespace gmx::client
 				Virtual<void (*)(void*, void*)>(c, BindLightmapTextureSlot)(c, state.graphics->pages[static_cast<std::size_t>(page)]);
 			else
 				Virtual<void (*)(void*, int)>(c, BindLightmapPageSlot)(c, WhitePageOf(material));
+		}
+
+		/// From a point to the farthest corner of a box
+		double FarthestDistance(const partition::Bounds& bounds, const math::Vector3d& point)
+		{
+			math::Vector3d corner;
+			for (std::size_t axis = 0; axis < 3; ++axis)
+				corner[axis] = std::max(std::abs(bounds.min[axis] - point[axis]), std::abs(bounds.max[axis] - point[axis]));
+			return math::Length(corner);
 		}
 
 		/// Whether any of the box is inside every plane
@@ -1650,6 +1700,362 @@ namespace gmx::client
 			return nearest;
 		}
 
+		/// A view's depth split: the projection that draws what's past DepthSplit (only in the view's first world lists),
+		/// the view's own, and the plane nearer than the split, in the world for the material system and in clip space for
+		/// the props
+		struct DepthSplitView
+		{
+			std::optional<ViewMatrix> beyond;
+			ViewMatrix projection{};
+			std::array<float, 4> nearPlane{};
+			std::array<float, 4> nearClip{};
+		};
+
+		/// Nullopt for a view the split can't be made in: no perspective, or a far plane before the split
+		std::optional<DepthSplitView> SplitDepth(State& state, void* c, const math::Vector3d& view)
+		{
+			DepthSplitView split;
+			Virtual<void (*)(void*, int, ViewMatrix*)>(c, GetMatrixSlot)(c, MaterialProjection, &split.projection);
+			const auto& p = split.projection.m;
+			// m[2][2] = far / (near - far), m[2][3] = near * far / (near - far), m[3][2] = -1
+			if (p[3][2] != -1.0f || p[2][2] == 0.0f || p[2][2] == -1.0f)
+				return std::nullopt;
+			double nearZ = static_cast<double>(p[2][3]) / p[2][2];
+			double farZ = static_cast<double>(p[2][3]) / (p[2][2] + 1.0);
+			if (!(nearZ > 0.0) || !(farZ > DepthSplit * 2.0) || nearZ >= DepthSplit)
+				return std::nullopt;
+			auto viewProjection = CurrentViewProjection();
+			if (!viewProjection)
+				return std::nullopt;
+			// the view's depth of a point is the view-projection's last row with it
+			const auto& m = *viewProjection;
+			double length = std::sqrt(double(m[12]) * m[12] + double(m[13]) * m[13] + double(m[14]) * m[14]);
+			if (!(length > 0.0))
+				return std::nullopt;
+			split.nearPlane = {static_cast<float>(-m[12] / length), static_cast<float>(-m[13] / length), static_cast<float>(-m[14] / length),
+				static_cast<float>((m[15] - DepthSplit) / length)};
+			// in clip space: z over w at the split's depth or less
+			double zAtSplit = (static_cast<double>(p[2][2]) * -DepthSplit + p[2][3]) / DepthSplit;
+			split.nearClip = {0.0f, 0.0f, -1.0f, static_cast<float>(zAtSplit)};
+			auto frame = state.graphics->ground.frame;
+			if (frame != state.splitFrame || view != state.splitEye || !(split.projection == state.splitProjection))
+			{
+				state.splitFrame = frame;
+				state.splitEye = view;
+				state.splitProjection = split.projection;
+				// a little nearer than the split, which the nearer part is cut at
+				double from = DepthSplit * 0.98;
+				auto beyond = split.projection;
+				beyond.m[2][2] = static_cast<float>(farZ / (from - farZ));
+				beyond.m[2][3] = static_cast<float>(from * farZ / (from - farZ));
+				split.beyond = beyond;
+			}
+			return split;
+		}
+
+		/// Inverts a 4x4 matrix by Gauss-Jordan. False when it's singular
+		bool Invert(const std::array<double, 16>& in, std::array<double, 16>& out)
+		{
+			double m[4][8];
+			for (int r = 0; r < 4; ++r)
+			{
+				for (int c = 0; c < 4; ++c)
+				{
+					m[r][c] = in[static_cast<std::size_t>(r * 4 + c)];
+					m[r][c + 4] = r == c ? 1.0 : 0.0;
+				}
+			}
+			for (int c = 0; c < 4; ++c)
+			{
+				int pivot = c;
+				for (int r = c + 1; r < 4; ++r)
+				{
+					if (std::abs(m[r][c]) > std::abs(m[pivot][c]))
+						pivot = r;
+				}
+				if (std::abs(m[pivot][c]) < 1e-12)
+					return false;
+				std::swap(m[c], m[pivot]);
+				double scale = 1.0 / m[c][c];
+				for (double& value : m[c])
+					value *= scale;
+				for (int r = 0; r < 4; ++r)
+				{
+					if (r == c)
+						continue;
+					double factor = m[r][c];
+					for (int k = 0; k < 8; ++k)
+						m[r][k] -= factor * m[c][k];
+				}
+			}
+			for (int r = 0; r < 4; ++r)
+				for (int c = 0; c < 4; ++c)
+					out[static_cast<std::size_t>(r * 4 + c)] = m[r][c + 4];
+			return true;
+		}
+
+		/// What a world to texture matrix in the frame projects onto its texture, 0 to 1 deep: a box in the world
+		std::optional<partition::Bounds> ProjectedBounds(const std::array<float, 16>& worldToTexture, const math::Vector3d& frame)
+		{
+			std::array<double, 16> m{}, inverse{};
+			for (std::size_t k = 0; k < 16; ++k)
+				m[k] = worldToTexture[k];
+			if (!Invert(m, inverse))
+				return std::nullopt;
+			partition::Bounds box{{1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
+			for (int corner = 0; corner < 8; ++corner)
+			{
+				// the corner's texture coordinates times w: x / w and y / w 0 or 1, z / w 0 or 1, w 1
+				double p[4] = {corner & 1 ? 1.0 : 0.0, corner & 2 ? 1.0 : 0.0, corner & 4 ? 1.0 : 0.0, 1.0};
+				double world[4] = {};
+				for (int r = 0; r < 4; ++r)
+					for (int c = 0; c < 4; ++c)
+						world[r] += inverse[static_cast<std::size_t>(r * 4 + c)] * p[c];
+				if (std::abs(world[3]) < 1e-12)
+					return std::nullopt;
+				for (std::size_t axis = 0; axis < 3; ++axis)
+				{
+					double at = world[axis] / world[3] + frame[axis];
+					box.min[axis] = std::min(box.min[axis], at);
+					box.max[axis] = std::max(box.max[axis], at);
+				}
+			}
+			return box;
+		}
+
+		/// GMod's FlashlightState_t: 0x98 bytes as CShadowMgr::UpdateFlashlightState copies it (engine.dll 0x180151977 in
+		/// 2026.09.17). Up to the shadow quality it's the SDK's, at the offsets ProjectedTexture's setters write (8 into
+		/// the object, as SetNearZ writes +0x24 at client.dll 0x18010a204). Past it are GMod's orthographic projection and
+		/// scissor, off when zero
+		struct FlashlightState
+		{
+			float origin[3];
+			float orientation[4];
+			float nearZ;
+			float farZ;
+			float horizontalFov;
+			float verticalFov;
+			float quadraticAtten;
+			float linearAtten;
+			float constantAtten;
+			float color[4];
+			void* texture;
+			int textureFrame;
+			bool enableShadows;
+			bool drawShadowFrustum;
+			float shadowMapResolution;
+			float shadowFilterSize;
+			float shadowSlopeScaleDepthBias;
+			float shadowDepthBias;
+			float shadowJitterSeed;
+			float shadowAtten;
+			int shadowQuality;
+			std::byte gmod[0x98 - 0x74];
+		};
+		static_assert(sizeof(FlashlightState) == 0x98 && offsetof(FlashlightState, nearZ) == 0x1c && offsetof(FlashlightState, texture) == 0x48 &&
+			offsetof(FlashlightState, shadowFilterSize) == 0x5c && offsetof(FlashlightState, shadowQuality) == 0x70);
+
+		/// A dynamic light's cookie: white with a black edge, so a face lights nothing past its own quarter of the view
+		constexpr int CookieSize = 32;
+		/// Its face's field of view: 90 degrees across the white
+		double CookieFov()
+		{
+			return 2.0 * std::atan(0.5 / (0.5 - 1.0 / CookieSize)) * 180.0 / std::numbers::pi;
+		}
+
+		/// MIN_LIGHTING_VALUE, the least minlight the engine gives a dynamic light on the world
+		constexpr float LeastMinLight = 20.0f / 256.0f;
+
+		void* LightCookie(State& state)
+		{
+			if (state.cookie)
+				return state.cookie;
+			std::vector<std::byte> bits(static_cast<std::size_t>(CookieSize) * CookieSize * 4, std::byte{0});
+			for (int y = 1; y + 1 < CookieSize; ++y)
+			{
+				for (int x = 1; x + 1 < CookieSize; ++x)
+				{
+					auto* texel = bits.data() + (static_cast<std::size_t>(y) * CookieSize + x) * 4;
+					std::fill(texel, texel + 4, std::byte{0xff});
+				}
+			}
+			state.cookie = Virtual<void* (*)(void*, const char*, const char*, int, int, int, int, int, std::byte*, int)>(state.materials,
+				CreateTextureFromBitsSlot)(state.materials, "_rt_gmx_light_cookie", "Other textures", CookieSize, CookieSize, 1, Rgba8888,
+				static_cast<int>(bits.size()), bits.data(), TextureFlags);
+			return state.cookie;
+		}
+
+		/// A face of a point light, or a spotlight: the state and its world to texture matrix, in the frame
+		std::pair<FlashlightState, ViewMatrix> LightFace(const WorldLight& light, const math::Vector3d& origin, const math::Vector3d& forward,
+			double fov, void* cookie)
+		{
+			FlashlightState state{};
+			state.origin[0] = static_cast<float>(origin.x);
+			state.origin[1] = static_cast<float>(origin.y);
+			state.origin[2] = static_cast<float>(origin.z);
+			state.orientation[3] = 1.0f;
+			state.nearZ = 1.0f;
+			state.farZ = static_cast<float>(light.radius);
+			state.horizontalFov = state.verticalFov = static_cast<float>(fov);
+			float minLight = std::max(light.minLight, LeastMinLight);
+			state.constantAtten = -minLight;
+			state.quadraticAtten = static_cast<float>(minLight * light.radius * light.radius);
+			state.color[0] = light.color.x;
+			state.color[1] = light.color.y;
+			state.color[2] = light.color.z;
+			state.texture = cookie;
+			state.shadowMapResolution = 1024.0f;
+			state.shadowFilterSize = 3.0f;
+
+			// rows left, up and forward from the light (CClientShadowMgr::BuildWorldToShadowMatrix), then
+			// MatrixBuildPerspective's: x and y negated, then shifted and halved into 0 to 1
+			math::Vector3d up = std::abs(forward.z) < 0.9 ? math::Vector3d{0.0, 0.0, 1.0} : math::Vector3d{1.0, 0.0, 0.0};
+			auto left = math::Normalized(math::Cross(up, forward));
+			up = math::Cross(forward, left);
+			double k = 1.0 / std::tan(fov * std::numbers::pi / 360.0);
+			double n = state.nearZ, f = state.farZ;
+			const math::Vector3d* rows[3] = {&left, &up, &forward};
+			double view[3][4];
+			for (int r = 0; r < 3; ++r)
+			{
+				view[r][0] = rows[r]->x;
+				view[r][1] = rows[r]->y;
+				view[r][2] = rows[r]->z;
+				view[r][3] = -math::Dot(*rows[r], origin);
+			}
+			ViewMatrix out{};
+			for (int c = 0; c < 4; ++c)
+			{
+				out.m[0][c] = static_cast<float>(-0.5 * k * view[0][c] + 0.5 * view[2][c]);
+				out.m[1][c] = static_cast<float>(-0.5 * k * view[1][c] + 0.5 * view[2][c]);
+				out.m[2][c] = static_cast<float>(f / (f - n) * view[2][c] + (c == 3 ? n * f / (n - f) : 0.0));
+				out.m[3][c] = static_cast<float>(view[2][c]);
+			}
+			return {state, out};
+		}
+
+		/// The view's pixels a box in the world can cover, as SetScissorRect takes them. Nullopt for all of them
+		std::optional<std::array<int, 4>> ScreenRect(void* c, const partition::Bounds& box, const math::Vector3d& frame)
+		{
+			auto viewProjection = CurrentViewProjection();
+			if (!viewProjection)
+				return std::nullopt;
+			int x = 0, y = 0, width = 0, height = 0;
+			Virtual<void (*)(void*, int&, int&, int&, int&)>(c, GetViewportSlot)(c, x, y, width, height);
+			if (width <= 0 || height <= 0)
+				return std::nullopt;
+			const auto& m = *viewProjection;
+			double left = 1.0, right = -1.0, top = 1.0, bottom = -1.0;
+			for (int corner = 0; corner < 8; ++corner)
+			{
+				math::Vector3d p{corner & 1 ? box.max.x : box.min.x, corner & 2 ? box.max.y : box.min.y, corner & 4 ? box.max.z : box.min.z};
+				p -= frame;
+				double clip[4];
+				for (int r = 0; r < 4; ++r)
+					clip[r] = m[static_cast<std::size_t>(r * 4)] * p.x + m[static_cast<std::size_t>(r * 4 + 1)] * p.y +
+						m[static_cast<std::size_t>(r * 4 + 2)] * p.z + m[static_cast<std::size_t>(r * 4 + 3)];
+				// behind the eye, it can reach any pixel
+				if (clip[3] <= 1e-3)
+					return std::nullopt;
+				left = std::min(left, clip[0] / clip[3]);
+				right = std::max(right, clip[0] / clip[3]);
+				bottom = std::min(bottom, clip[1] / clip[3]);
+				top = std::max(top, clip[1] / clip[3]);
+			}
+			auto pixelX = [&](double ndc) { return x + static_cast<int>(std::floor((std::clamp(ndc, -1.0, 1.0) + 1.0) * 0.5 * width)); };
+			auto pixelY = [&](double ndc) { return y + static_cast<int>(std::floor((1.0 - std::clamp(ndc, -1.0, 1.0)) * 0.5 * height)); };
+			return std::array{pixelX(left), pixelY(top), pixelX(right) + 1, pixelY(bottom) + 1};
+		}
+
+		/// What the flashlights and dynamic lights reach, drawn again in flashlight mode, each light's pass scissored to
+		/// where it can be seen
+		void DrawLights(State& state, void* c, const math::Vector3d& frame, const math::Vector3d& eye,
+			const std::function<bool(const partition::Bounds&)>& visible)
+		{
+			// what's behind a light's near plane is left out: the projection would mirror it back onto the cookie. From the
+			// world to texture matrix's depth row, in the frame
+			auto nearPlane = [](const float (&row)[4]) {
+				double length = std::sqrt(double(row[0]) * row[0] + double(row[1]) * row[1] + double(row[2]) * row[2]);
+				return std::array<float, 4>{static_cast<float>(row[0] / length), static_cast<float>(row[1] / length), static_cast<float>(row[2] / length),
+					static_cast<float>(-row[3] / length)};
+			};
+			auto pass = [&](const partition::Bounds& reach, const std::array<float, 4>& clip, auto&& setState) {
+				if (!visible(reach))
+					return;
+				auto within = [&](const partition::Bounds& bounds) { return partition::Overlaps(bounds, reach) && visible(bounds); };
+				auto rect = ScreenRect(c, reach, frame);
+				if (rect)
+					Virtual<void (*)(void*, int, int, int, int, bool)>(c, SetScissorRectSlot)(c, (*rect)[0], (*rect)[1], (*rect)[2], (*rect)[3], true);
+				bool clipping = Virtual<bool (*)(void*, bool)>(c, EnableClippingSlot)(c, true);
+				Virtual<void (*)(void*, const float*)>(c, PushCustomClipPlaneSlot)(c, clip.data());
+				// a hair nearer, or with the extra clip plane it fights the surfaces it lights for their depth
+				Virtual<void (*)(void*, float, float)>(c, DepthRangeSlot)(c, 0.0f, LightPassDepth);
+				Virtual<void (*)(void*, bool)>(c, SetFlashlightModeSlot)(c, true);
+				setState();
+				Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
+				for (const auto& drawn : state.graphics->drawn)
+				{
+					if (drawn.translucent || !within(drawn.bounds))
+						continue;
+					Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, drawn.material, nullptr);
+					BindLight(state, c, drawn.material, drawn.page);
+					auto offset = drawn.corner - frame;
+					Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
+					Virtual<void (*)(void*, float, float, float)>(c, TranslateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
+						static_cast<float>(offset.z));
+					Virtual<void (*)(void*, int, int)>(drawn.mesh, DrawSlot)(drawn.mesh, -1, 0);
+					Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
+				}
+				DrawGround(state, c, frame, eye, within);
+				Virtual<void (*)(void*, bool)>(c, SetFlashlightModeSlot)(c, false);
+				Virtual<void (*)(void*, float, float)>(c, DepthRangeSlot)(c, 0.0f, 1.0f);
+				Virtual<void (*)(void*)>(c, PopCustomClipPlaneSlot)(c);
+				Virtual<bool (*)(void*, bool)>(c, EnableClippingSlot)(c, clipping);
+				if (rect)
+					Virtual<void (*)(void*, int, int, int, int, bool)>(c, SetScissorRectSlot)(c, 0, 0, 0, 0, false);
+			};
+
+			for (const auto& [handle, shadow] : WorldShadows())
+			{
+				if (!shadow.flashlight || !shadow.enabled || !shadow.projections)
+					continue;
+				auto reach = ProjectedBounds(shadow.worldToTexture, shadow.frame);
+				if (!reach)
+					continue;
+				// projected in the frame it was then
+				float depth[4] = {shadow.worldToTexture[8], shadow.worldToTexture[9], shadow.worldToTexture[10], shadow.worldToTexture[11]};
+				auto clip = nearPlane(depth);
+				auto moved = shadow.frame - frame;
+				clip[3] += static_cast<float>(clip[0] * moved.x + clip[1] * moved.y + clip[2] * moved.z);
+				pass(*reach, clip, [&, handle] { SetFlashlightRenderState(handle); });
+			}
+
+			auto lights = ActiveWorldLights();
+			if (lights.empty() || !LightCookie(state))
+				return;
+			for (const auto& light : lights)
+			{
+				auto origin = light.origin - frame;
+				math::Vector3d extent{light.radius, light.radius, light.radius};
+				partition::Bounds reach{light.origin - extent, light.origin + extent};
+				auto face = [&](const math::Vector3d& forward, double fov) {
+					auto [lightState, worldToTexture] = LightFace(light, origin, forward, fov, state.cookie);
+					pass(reach, nearPlane(worldToTexture.m[2]), [&] {
+						Virtual<void (*)(void*, const FlashlightState&, const ViewMatrix&, void*)>(c, SetFlashlightStateExSlot)(c, lightState,
+							worldToTexture, nullptr);
+					});
+				};
+				if (light.outerAngle > 0.0f)
+				{
+					face(math::Normalized(math::Vector3d(light.direction)), std::min(2.0 * light.outerAngle, 170.0));
+					continue;
+				}
+				for (const auto& forward : {math::Vector3d{1, 0, 0}, math::Vector3d{-1, 0, 0}, math::Vector3d{0, 1, 0}, math::Vector3d{0, -1, 0},
+						 math::Vector3d{0, 0, 1}, math::Vector3d{0, 0, -1}})
+					face(forward, CookieFov());
+			}
+		}
+
 		void Draw(unsigned long flags, const math::Vector3d& view)
 		{
 			auto& state = Current();
@@ -1677,8 +2083,12 @@ namespace gmx::client
 				if (auto water = SeaSeenFrom(view))
 					side = WaterSide{water->height, (flags & AboveWater) != 0};
 			}
+			// in a split view, how far from the eye the section being drawn reaches
+			double nearest = 0.0, farthest = std::numeric_limits<double>::infinity();
 			std::function<bool(const partition::Bounds&)> visible = [&](const partition::Bounds& bounds) {
 				if (side && (side->above ? bounds.max.z - frame.z < side->height : bounds.min.z - frame.z > side->height))
+					return false;
+				if (partition::DistanceTo(bounds, eye) > farthest || FarthestDistance(bounds, eye) < nearest)
 					return false;
 				return !frustum || InView(*frustum, bounds.min - frame, bounds.max - frame);
 			};
@@ -1693,42 +2103,98 @@ namespace gmx::client
 				Virtual<void (*)(void*, int, int)>(drawn.mesh, DrawSlot)(drawn.mesh, -1, 0);
 				Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
 			};
+			bool waterView = (flags & (ReflectionPass | RefractionPass)) != 0;
 			bool meshes = !ProfileSkips(ProfilePart::Meshes);
-			{
-				ProfileTimer timer(ProfilePart::Meshes);
-				for (const auto& drawn : state.graphics->drawn)
+			auto drawOpaque = [&](std::optional<std::array<float, 4>> propClip, bool depthOnly) {
 				{
-					if (meshes && !drawn.translucent && visible(drawn.bounds))
+					ProfileTimer timer(ProfilePart::Meshes);
+					for (const auto& drawn : state.graphics->drawn)
 					{
-						draw(drawn);
-						++timer.count;
+						if (meshes && !drawn.translucent && visible(drawn.bounds))
+						{
+							draw(drawn);
+							++timer.count;
+						}
 					}
 				}
-			}
-			{
-				ProfileTimer timer(ProfilePart::Ground);
-				if (!ProfileSkips(ProfilePart::Ground))
-					DrawGround(state, c, frame, eye, visible);
-			}
-			{
-				ProfileTimer timer(ProfilePart::Props);
-				if (!ProfileSkips(ProfilePart::Props))
-					DrawPropField(state.graphics->field, (flags & ReflectionPass) != 0, (flags & (ReflectionPass | RefractionPass)) != 0, side);
-			}
-			{
-				ProfileTimer timer(ProfilePart::Meshes);
-				for (const auto& drawn : state.graphics->drawn)
 				{
-					if (meshes && drawn.translucent && visible(drawn.bounds))
+					ProfileTimer timer(ProfilePart::Ground);
+					if (!ProfileSkips(ProfilePart::Ground))
+						DrawGround(state, c, frame, eye, visible);
+				}
+				{
+					ProfileTimer timer(ProfilePart::Props);
+					if (!ProfileSkips(ProfilePart::Props))
+						DrawPropField(state.graphics->field, (flags & ReflectionPass) != 0, waterView, side, propClip, farthest, nearest, depthOnly);
+				}
+			};
+			auto drawWorld = [&](bool waters, std::optional<std::array<float, 4>> propClip) {
+				drawOpaque(propClip, false);
+				{
+					ProfileTimer timer(ProfilePart::Meshes);
+					for (const auto& drawn : state.graphics->drawn)
 					{
-						draw(drawn);
-						++timer.count;
+						if (meshes && drawn.translucent && visible(drawn.bounds))
+						{
+							draw(drawn);
+							++timer.count;
+						}
 					}
 				}
-			}
+				if (waters)
+					DrawWaters(state, c, frame, eye);
+			};
 			// water's surface, not into its own reflection or refraction
-			if ((flags & WaterSurfacePass) && !(flags & (ReflectionPass | RefractionPass)))
-				DrawWaters(state, c, frame, eye);
+			bool waters = (flags & WaterSurfacePass) && !waterView;
+			// decals, shadows and lights, not in the water's views
+			auto drawOver = [&] {
+				if (waterView)
+					return;
+				{
+					ProfileTimer timer(ProfilePart::Overlays);
+					DrawWorldOverlays(c, frame, visible);
+				}
+				ProfileTimer timer(ProfilePart::Lights);
+				DrawLights(state, c, frame, eye, visible);
+			};
+			auto split = waterView ? std::nullopt : SplitDepth(state, c, view);
+			if (!split)
+			{
+				drawWorld(waters, std::nullopt);
+				drawOver();
+				return;
+			}
+			if (split->beyond)
+			{
+				// what's past the split, the sea's surface with it, then the depth buffer for what's nearer
+				Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialProjection);
+				Virtual<void (*)(void*, const ViewMatrix*)>(c, LoadMatrixSlot)(c, &*split->beyond);
+				Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
+				nearest = DepthSplit * 0.98;
+				drawWorld(true, std::nullopt);
+				nearest = 0.0;
+				Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialProjection);
+				Virtual<void (*)(void*, const ViewMatrix*)>(c, LoadMatrixSlot)(c, &split->projection);
+				Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
+				Virtual<void (*)(void*, bool, bool, bool)>(c, ClearBuffersSlot)(c, false, true, false);
+			}
+			bool clipping = Virtual<bool (*)(void*, bool)>(c, EnableClippingSlot)(c, true);
+			Virtual<void (*)(void*, const float*)>(c, PushCustomClipPlaneSlot)(c, split->nearPlane.data());
+			farthest = DepthSplit;
+			drawWorld(waters, split->nearClip);
+			drawOver();
+			Virtual<void (*)(void*)>(c, PopCustomClipPlaneSlot)(c);
+			Virtual<bool (*)(void*, bool)>(c, EnableClippingSlot)(c, clipping);
+			if (split->beyond)
+			{
+				Virtual<void (*)(void*, bool, bool)>(c, OverrideColorWriteSlot)(c, true, false);
+				Virtual<void (*)(void*, bool, bool)>(c, OverrideAlphaWriteSlot)(c, true, false);
+				nearest = DepthSplit * 0.98;
+				farthest = std::numeric_limits<double>::infinity();
+				drawOpaque(std::nullopt, true);
+				Virtual<void (*)(void*, bool, bool)>(c, OverrideAlphaWriteSlot)(c, false, true);
+				Virtual<void (*)(void*, bool, bool)>(c, OverrideColorWriteSlot)(c, false, true);
+			}
 		}
 	}
 
@@ -1773,6 +2239,21 @@ namespace gmx::client
 	std::optional<ViewClearance> LastViewClearance()
 	{
 		return Current().view;
+	}
+
+	const level::LightLayout* CurrentLightLayout()
+	{
+		const auto& state = Current();
+		return state.graphics ? &state.graphics->light : nullptr;
+	}
+
+	void BindLightPage(void* context, void* material, int page)
+	{
+		const auto& state = Current();
+		if (state.graphics && page >= 0 && static_cast<std::size_t>(page) < state.graphics->pages.size())
+			BindLight(state, context, material, page);
+		else
+			BindLight(state, context, material, NoPage);
 	}
 
 	int CurrentHdrType()

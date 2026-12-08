@@ -15,7 +15,9 @@ add_library(gmx STATIC
 	gmx/client/level_renderer.cpp
 	gmx/client/model_lighting_patch.cpp
 	gmx/client/render_space.cpp
+	gmx/client/world_effects_patch.cpp
 	gmx/client/world_objects.cpp
+	gmx/client/world_overlays.cpp
 	gmx/client/showpos_patch.cpp
 	gmx/engine/partition_binary.cpp
 	gmx/engine/client_view_patch.cpp
@@ -32,6 +34,7 @@ add_library(gmx STATIC
 	gmx/log.cpp
 	gmx/level/level.cpp
 	gmx/level/level_trace.cpp
+	gmx/level/surface_patches.cpp
 	gmx/lua/lua_api.cpp
 	gmx/lua/anchored_functions.cpp
 	gmx/lua/addon_fixes.cpp

@@ -19,6 +19,7 @@ add_executable(gmx_tests
 	signature_tests.cpp
 	level/level_light_tests.cpp
 	level/level_trace_tests.cpp
+	level/surface_patches_tests.cpp
 	lua/addon_fixes_tests.cpp
 	mapbuild/gmxbsp_layout_tests.cpp
 	mapbuild/gmxmap_tests.cpp

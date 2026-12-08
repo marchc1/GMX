@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gmx/level/surface_patches.h"
 #include "gmx/math/vector.h"
 
 #include <expected>
@@ -18,7 +19,11 @@
 // and the meshes' charts packed into lightmap pages, a bumped one's four maps side by side as the engine lays them out,
 // and coarser ground nodes a luxel per vertex, the level below's light filtered as a mip is, without bump maps. Light
 // styles are added up, each as if it's on. Instances take the baked ambient light at the middle of their bounds. A map without baked light
-// is drawn as the engine draws an unlit map: the white lightmap pages, and the instances fullbright
+// is drawn as the engine draws an unlit map: the white lightmap pages, and the instances fullbright.
+// Decals and shadows go over the surfaces (client/world_overlays.h). Flashlights, projected textures and the dynamic
+// lights that light the world light them as the engine lights a BSP's: the meshes and ground they reach drawn again in
+// the material system's flashlight mode, a dynamic light as six flashlights from its middle with the engine's falloff,
+// constant -minlight and quadratic minlight * radius^2
 
 namespace gmx::client
 {
@@ -44,6 +49,12 @@ namespace gmx::client
 
 	/// Main thread
 	std::optional<ViewClearance> LastViewClearance();
+
+	/// Where the current map's light is on its lightmap pages. Null before its graphics are made. Main thread
+	const level::LightLayout* CurrentLightLayout();
+
+	/// Binds a lightmap page for what's drawn next with material, the engine's white page for page -1. Main thread
+	void BindLightPage(void* context, void* material, int page);
 
 	/// The GMX map's seas as the view's water (client/sea_water.h), from this id up
 	inline constexpr int SeaWaterIds = 1 << 20;

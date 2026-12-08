@@ -2398,7 +2398,8 @@ CaptureTargets CapturePs(CaptureOut i)
 		/// draws all of that kind under it as impostors, and a water view leaves them out from WaterImpostorScale times
 		/// that. A tile's other props are drawn as models. Render thread
 		void Walk(Gpu& gpu, IDirect3DDevice9& device, const PropField& field, const math::Vector3d& frame, const std::array<float, 3>& eye,
-			const Seen& seen, const std::optional<WaterSide>& side, bool waterView, std::vector<Placed>& models, std::vector<FarDraw>& impostors)
+			const Seen& seen, const std::optional<WaterSide>& side, bool waterView, double reach, double from, std::vector<Placed>& models,
+			std::vector<FarDraw>& impostors)
 		{
 			float pixels = waterView ? ImpostorPixels * WaterImpostorScale : ImpostorPixels;
 			int made = 0;
@@ -2435,6 +2436,10 @@ CaptureTargets CapturePs(CaptureOut i)
 					continue;
 				math::Vector3d nearest{std::clamp(at.x, low.x, high.x), std::clamp(at.y, low.y, high.y), std::clamp(at.z, low.z, high.z)};
 				double distance = math::Length(nearest - at);
+				math::Vector3d farthest{std::max(at.x - low.x, high.x - at.x), std::max(at.y - low.y, high.y - at.y),
+					std::max(at.z - low.z, high.z - at.z)};
+				if (distance > reach || math::Length(farthest) < from)
+					continue;
 				auto& done = visit.done;
 				for (const auto& range : node.ranges)
 				{
@@ -2552,7 +2557,8 @@ CaptureTargets CapturePs(CaptureOut i)
 		}
 	}
 
-	void DrawPropField(const std::shared_ptr<const PropField>& field, bool mirrored, bool waterView, std::optional<WaterSide> side)
+	void DrawPropField(const std::shared_ptr<const PropField>& field, bool mirrored, bool waterView, std::optional<WaterSide> side,
+		std::optional<std::array<float, 4>> clip, double reach, double from, bool depthOnly)
 	{
 		if (!field || field->placements.empty())
 			return;
@@ -2562,7 +2568,8 @@ CaptureTargets CapturePs(CaptureOut i)
 		auto frame = engine::ClientFrame().value_or(math::Vector3d{});
 		auto fog = FogConstants();
 		auto eye = CurrentEye().value_or(std::array<float, 3>{});
-		OnRenderThread([field, viewProjection = *viewProjection, frame, fog, eye, mirrored, waterView, side](IDirect3DDevice9& device) {
+		OnRenderThread([field, viewProjection = *viewProjection, frame, fog, eye, mirrored, waterView, side, clip, reach, from,
+						   depthOnly](IDirect3DDevice9& device) {
 			{
 				std::vector<IUnknown*> letGo;
 				{
@@ -2583,7 +2590,12 @@ CaptureTargets CapturePs(CaptureOut i)
 			std::vector<FarDraw> impostors;
 			{
 				ProfileTimer timer(ProfilePart::PropWalk);
-				Walk(gpu, device, *field, frame, eye, seen, side, waterView, placed, impostors);
+				Walk(gpu, device, *field, frame, eye, seen, side, waterView, reach, from, placed, impostors);
+			}
+			if (clip)
+			{
+				device.SetClipPlane(0, clip->data());
+				device.SetRenderState(D3DRS_CLIPPLANEENABLE, D3DCLIPPLANE0);
 			}
 			device.SetVertexDeclaration(gpu.declaration);
 			device.SetVertexShaderConstantF(0, viewProjection.data(), 4);
@@ -2600,7 +2612,7 @@ CaptureTargets CapturePs(CaptureOut i)
 			device.SetRenderState(D3DRS_FOGENABLE, FALSE);
 			// lit in linear space like VertexLitGeneric: sRGB base reads and writes, the rest read as they are
 			device.SetRenderState(D3DRS_SRGBWRITEENABLE, TRUE);
-			device.SetRenderState(D3DRS_COLORWRITEENABLE, 0xf);
+			device.SetRenderState(D3DRS_COLORWRITEENABLE, depthOnly ? 0 : 0xf);
 			for (DWORD sampler = 0; sampler < 4; ++sampler)
 			{
 				device.SetSamplerState(sampler, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
