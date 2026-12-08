@@ -1,12 +1,16 @@
 #include "gmx/client/client_frame_patch.h"
 
 #include "gmx/client/client_binary.h"
+#include "gmx/client/detail_objects.h"
 #include "gmx/client/level_renderer.h"
 #include "gmx/client/model_lighting_patch.h"
 #include "gmx/client/sea_water.h"
 #include "gmx/vphysics/level_physics.h"
 #include "gmx/engine/double_queries.h"
+#include "gmx/engine/handshake_patch.h"
 #include "gmx/engine/map_bounds.h"
+#include "gmx/engine/map_files_patch.h"
+#include "gmx/level/level.h"
 #include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
@@ -19,6 +23,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <memory>
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
@@ -77,6 +82,7 @@ namespace gmx::client
 
 		using FrameStageFn = void (*)(void* self, int stage);
 		using LevelInitFn = void (*)(void* self, const char* map);
+		using LevelShutdownFn = void (*)(void* self);
 		using GetMapFn = std::byte* (*)(void* entity);
 		using GetObjectListFn = void* const* (*)(void* environment, int* count);
 		using GetPositionFn = void (*)(void* object, math::Vector3f* position, float* angles);
@@ -98,6 +104,10 @@ namespace gmx::client
 			FrameStageFn frameStage = nullptr;
 			std::optional<Detour> levelDetour;
 			LevelInitFn levelInit = nullptr;
+			std::optional<Detour> shutdownDetour;
+			LevelShutdownFn levelShutdown = nullptr;
+			/// The GMX level played last on a remote server, which nothing in this process needs once it's left
+			std::weak_ptr<const level::Level> remoteLevel;
 			std::ptrdiff_t history = -1;
 			std::ptrdiff_t ropeNodes = -1;
 			/// C_SpriteTrail's ring of steps: where, how many, how far apart
@@ -408,7 +418,18 @@ namespace gmx::client
 			}
 			auto* player = reinterpret_cast<GetLocalPlayerFn>(state.binary.getLocalPlayer)();
 			if (!player)
+			{
+				// out of a game, what the level it forgot left behind goes
+				if (!level::CurrentLevel())
+				{
+					vphysics::UpdateLevelPhysics();
+					UpdateLevelRenderer();
+					UpdateModelLighting();
+				}
 				return;
+			}
+			if (engine::CurrentServer().kind != engine::ServerKind::Local)
+				state.remoteLevel = level::CurrentLevel();
 			auto* abs = Virtual<GetAbsOriginFn>(player, GetAbsOriginSlot)(player);
 			auto position = math::Vector3d(*abs) + *frame;
 			state.player = position;
@@ -435,6 +456,28 @@ namespace gmx::client
 			engine::ForgetReceived();
 			state.player.reset();
 			state.levelInit(self, map);
+		}
+
+		/// A remote server's level goes with the client's. A local server's stays until the next map: the server uses it
+		/// too. Not one a new map has put in its place already
+		void LevelShutdownHook(void* self)
+		{
+			auto& state = Current();
+			state.levelShutdown(self);
+			auto played = state.remoteLevel.lock();
+			state.remoteLevel.reset();
+			if (!played)
+				return;
+			if (played == level::CurrentLevel())
+				engine::ForgetMapBounds();
+			engine::ForgetLevel(played.get());
+			played.reset();
+			if (level::CurrentLevel())
+				return;
+			ReleaseDetailObjects();
+			vphysics::UpdateLevelPhysics();
+			UpdateLevelRenderer();
+			UpdateModelLighting();
 		}
 
 		void FrameStageHook(void* self, int stage)
@@ -528,6 +571,14 @@ namespace gmx::client
 		if (auto enabled = level->Enable(); !enabled)
 			return enabled;
 		state.levelDetour = std::move(*level);
+
+		auto shutdown = Detour::Create(reinterpret_cast<void*>(binary->levelShutdown), reinterpret_cast<void*>(&LevelShutdownHook));
+		if (!shutdown)
+			return std::unexpected(shutdown.error());
+		state.levelShutdown = shutdown->Original<LevelShutdownFn>();
+		if (auto enabled = shutdown->Enable(); !enabled)
+			return enabled;
+		state.shutdownDetour = std::move(*shutdown);
 
 		auto detour = Detour::Create(reinterpret_cast<void*>(binary->frameStageNotify), reinterpret_cast<void*>(&FrameStageHook));
 		if (!detour)

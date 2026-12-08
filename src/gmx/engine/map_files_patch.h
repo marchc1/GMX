@@ -34,6 +34,9 @@ namespace gmx::engine
 	/// map it is, and GMX reads its world when it's opened
 	std::shared_ptr<const level::Level> LastOpenedLevel();
 
+	/// Lets go of a level once its map is over: it's read again the next time its map is opened
+	void ForgetLevel(const level::Level* level);
+
 	class MapFilesPatch final : public Patch
 	{
 	public:

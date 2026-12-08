@@ -463,6 +463,15 @@ namespace gmx::engine
 		--raw;
 	}
 
+	void ForgetLevel(const level::Level* level)
+	{
+		auto& state = Current();
+		std::scoped_lock lock(state.mutex);
+		std::erase_if(state.levels, [level](const auto& entry) { return entry.second.level.get() == level; });
+		if (state.lastOpenedLevel.get() == level)
+			state.lastOpenedLevel.reset();
+	}
+
 	std::shared_ptr<const level::Level> LastOpenedLevel()
 	{
 		auto& state = Current();

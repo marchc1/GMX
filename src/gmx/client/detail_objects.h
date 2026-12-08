@@ -24,4 +24,7 @@ namespace gmx::client
 	/// In a view of the map, after its opaque surfaces. eye is in the world, visible whether a box in the world is in the
 	/// view. Main thread
 	void DrawDetailObjects(const math::Vector3d& frame, const math::Vector3d& eye, const std::function<bool(const partition::Bounds&)>& visible);
+
+	/// Lets go of the sprites and the level they're for. Main thread
+	void ReleaseDetailObjects();
 }

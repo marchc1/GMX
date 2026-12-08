@@ -12,9 +12,10 @@ namespace gmx::client
 {
 	struct ClientBinary
 	{
-		/// CHLClient::FrameStageNotify, LevelInitPreEntity
+		/// CHLClient::FrameStageNotify, LevelInitPreEntity, LevelShutdown
 		std::uintptr_t frameStageNotify = 0;
 		std::uintptr_t levelInitPreEntity = 0;
+		std::uintptr_t levelShutdown = 0;
 		/// C_BaseEntity::SetLocalOrigin
 		std::uintptr_t setLocalOrigin = 0;
 		/// C_BasePlayer::GetLocalPlayer

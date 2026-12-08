@@ -18,6 +18,10 @@ namespace gmx::client
 		constexpr const char* FrameStageNotifyPattern = "48 83 EC 28 89 15 ?? ?? ?? ?? 83 FA 06";
 		constexpr int LevelInitPreEntitySlot = 5;
 		constexpr const char* LevelInitPreEntityPattern = "40 53 48 83 EC 40 80 3D ?? ?? ?? ?? 00 48 8B DA";
+		/// client.dll 0x180208740 in 2026.09.17: returns at once unless the level-initialised flag LevelInitPreEntity checks
+		/// is set, then clears it
+		constexpr int LevelShutdownSlot = 7;
+		constexpr const char* LevelShutdownPattern = "40 57 48 83 EC 20 80 3D ?? ?? ?? ?? 00 48 8B F9 0F 84";
 
 		// Entity:SetLocalPos: GetEntity(1), GetVector(2), then SetLocalOrigin(entity, vector)
 		constexpr const char* SetLocalPosCallPattern = "B9 02 00 00 00 E8 ?? ?? ?? ?? 48 8B D0 48 8B CB E8";
@@ -378,6 +382,9 @@ namespace gmx::client
 		binary.levelInitPreEntity = (*client)[LevelInitPreEntitySlot];
 		if (!StartsWith(binary.levelInitPreEntity, LevelInitPreEntityPattern))
 			return std::unexpected("CHLClient::LevelInitPreEntity doesn't look as expected");
+		binary.levelShutdown = (*client)[LevelShutdownSlot];
+		if (!StartsWith(binary.levelShutdown, LevelShutdownPattern))
+			return std::unexpected("CHLClient::LevelShutdown doesn't look as expected");
 
 		if (auto found = FindSetLocalOrigin(image, binary); !found)
 			return std::unexpected(found.error());

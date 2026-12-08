@@ -931,6 +931,11 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 		}
 	}
 
+	void ReleaseDetailObjects()
+	{
+		Setup(Current(), nullptr);
+	}
+
 	void DrawDetailObjects(const math::Vector3d& frame, const math::Vector3d& eye, const std::function<bool(const partition::Bounds&)>& visible)
 	{
 		auto& state = Current();
