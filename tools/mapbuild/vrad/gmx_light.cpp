@@ -32,9 +32,23 @@ bool g_bGmxNoGpu = false;
 
 namespace
 {
-	// A ground or mesh triangle's ray id is its index in World::triangles; an instance's is TRACE_ID_STATICPROP and the
+	// A ground or mesh triangle's ray id is its index in World::triangles, its low 24 bits as they are and the rest from
+	// bit 27 up, past TRACE_ID_SKY, TRACE_ID_OPAQUE and TRACE_ID_STATICPROP. An instance's is TRACE_ID_STATICPROP and the
 	// instance's index
-	const int32 TriangleIdMask = 0x00FFFFFF;
+	const std::uint32_t TriangleIdLow = 0x00FFFFFF;
+	const int TriangleIdHighShift = 27;
+	// up to the sign bit
+	const std::size_t MaxTriangles = std::size_t( 1 ) << ( 24 + 31 - TriangleIdHighShift );
+
+	int32 RayIdOf( std::uint32_t triangle )
+	{
+		return (int32)( ( triangle & TriangleIdLow ) | ( ( triangle >> 24 ) << TriangleIdHighShift ) );
+	}
+
+	std::uint32_t TriangleOfRayId( int32 id )
+	{
+		return ( (std::uint32_t)id & TriangleIdLow ) | ( ( (std::uint32_t)id >> TriangleIdHighShift ) << 24 );
+	}
 	const std::uint32_t None = 0xFFFFFFFFu;
 
 	// how far a sample sits off its surface
@@ -663,7 +677,7 @@ namespace
 			int32 id = result.m_pEnv[k]->OptimizedTriangleList[result.m_Result.HitIds[k]].m_Data.m_IntersectData.m_nTriangleID;
 			if ( id & TRACE_ID_STATICPROP )
 				continue;
-			const Triangle &triangle = g_pWorld->triangles[id & TriangleIdMask];
+			const Triangle &triangle = g_pWorld->triangles[TriangleOfRayId( id )];
 			Vector direction = rays.direction.Vec( k );
 			float distance = SubFloat( result.m_Result.HitDistance, k );
 			if ( distances )
@@ -1853,8 +1867,8 @@ namespace
 		if ( g_bCpuTracer )
 			return;
 		g_bCpuTracer = true;
-		ForEachBlocker( []( const Triangle *, int32 id, const DVector &a, const DVector &b, const DVector &c, const Vector &color ) {
-			g_TraceWorld.AddTriangle( id, a, b, c, color );
+		ForEachBlocker( []( const Triangle *triangle, int32 id, const DVector &a, const DVector &b, const DVector &c, const Vector &color ) {
+			g_TraceWorld.AddTriangle( triangle ? RayIdOf( (std::uint32_t)id ) : id, a, b, c, color );
 		} );
 		Msg( "Setting up ray-trace acceleration structure... " );
 		double start = Plat_FloatTime();
@@ -2086,8 +2100,8 @@ void GmxAddRayTraceGeometry()
 			TraceOnGpu( a, b, c, None );
 			return;
 		}
-		if ( world.triangles.size() > (std::size_t)TriangleIdMask )
-			Error( "GMX: more than %d triangles to trace\n", TriangleIdMask );
+		if ( world.triangles.size() >= MaxTriangles )
+			Error( "GMX: more than %zu triangles to trace\n", MaxTriangles );
 		TraceOnGpu( a, b, c, (std::uint32_t)id );
 		world.triangles.push_back( *triangle );
 	} );
