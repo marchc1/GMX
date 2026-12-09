@@ -93,6 +93,9 @@ namespace gmx::level
 		std::vector<gmxmap::Piece> pieces;
 		std::vector<gmxmap::Instance> instances;
 		std::vector<gmxmap::Sea> seas;
+		/// The LOD tree, the root first (gmxmap::LodNode), and its nodes' meshes. Empty for a map without one
+		std::vector<gmxmap::LodNode> lodNodes;
+		std::vector<gmxmap::Mesh> lodMeshes;
 		Light light;
 		/// Each hull's bounds, in its own coordinates
 		std::vector<partition::Bounds> hullBounds;

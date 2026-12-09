@@ -11,7 +11,9 @@
 // static meshes, one for each material and lightmap page in a square of tiles, and the instances as static props
 // (client/static_props.h). The heightfield is a quadtree over its columns: the nearer a node, the more it gives way to
 // its children, each read from every 2^level-th sample. Node meshes are made as they're needed, a few a frame, and the
-// least recently drawn let go past a budget. A sea is a water quad over each drawn node that dips under it, facing up
+// least recently drawn let go past a budget. A map with a LOD tree (gmxmap::LodNode) draws a node as its own simplified
+// meshes once the eye is past its switch distance, and its children nearer, its tiles' meshes batched by level 1 node.
+// Water's reflections and refractions switch sooner. A sea is a water quad over each drawn node that dips under it, facing up
 // or down by which side the eye is on, drawn in the view's water surface pass. Tiles and nodes outside the view's
 // frustum are skipped, and in a view of one side of its water (the engine's reflection and refraction), those wholly on
 // the other side.

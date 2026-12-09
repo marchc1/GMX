@@ -48,14 +48,21 @@ namespace gmx::level
 				!Read(map, hdr ? gmxmap::WorldLightsHdrLump : gmxmap::WorldLightsLump, light.worldLights, error))
 				return std::unexpected(error);
 			light.baked = !light.lightmaps.columns.empty() || !light.lightmaps.meshes.empty();
-			if (light.Baked() && (light.lightmaps.columns.size() != level.columns.size() || light.lightmaps.meshes.size() != level.meshes.size()))
+			// lit before it had a LOD tree: the tree goes, as it has no light
+			if (light.Baked() && !level.lodMeshes.empty() && light.lightmaps.meshes.size() == level.meshes.size())
+			{
+				level.lodNodes.clear();
+				level.lodMeshes.clear();
+			}
+			if (light.Baked() && (light.lightmaps.columns.size() != level.columns.size() ||
+				light.lightmaps.meshes.size() != level.meshes.size() + level.lodMeshes.size()))
 				return std::unexpected("its lightmaps don't match its columns and meshes");
 			if (!light.instances.empty() && light.instances.size() != level.instances.size())
 				return std::unexpected("its instance light doesn't match its instances");
 			for (std::size_t m = 0; m < light.lightmaps.meshes.size(); ++m)
 			{
 				const auto& lightmap = light.lightmaps.meshes[m];
-				const auto& mesh = level.meshes[m];
+				const auto& mesh = m < level.meshes.size() ? level.meshes[m] : level.lodMeshes[m - level.meshes.size()];
 				if (!lightmap.luxels.empty() && (lightmap.width != mesh.chartWidth || lightmap.height != mesh.chartHeight))
 					return std::unexpected("a mesh's lightmap isn't its chart's size");
 			}
@@ -124,7 +131,8 @@ namespace gmx::level
 			!Read(map, gmxmap::ModelMeshesLump, level->modelMeshes, error) || !Read(map, gmxmap::HullsLump, level->hulls, error) ||
 			!gmxmap::ReadHullData(map.lumps[gmxmap::HullDataLump].data, level->hullData, &error) ||
 			!Read(map, gmxmap::PiecesLump, level->pieces, error) || !Read(map, gmxmap::InstancesLump, level->instances, error) ||
-			!Read(map, gmxmap::SeasLump, level->seas, error))
+			!Read(map, gmxmap::SeasLump, level->seas, error) || !Read(map, gmxmap::LodNodesLump, level->lodNodes, error) ||
+			!Read(map, gmxmap::LodMeshesLump, level->lodMeshes, error))
 			return std::unexpected(error);
 		if (level->tiles.size() != world.tileCount || level->seas.size() != world.seaCount)
 			return std::unexpected("its counts don't match WORLD's");
@@ -158,6 +166,22 @@ namespace gmx::level
 		{
 			if (!meshFits(mesh))
 				return std::unexpected("a model mesh's ranges are past their lumps");
+		}
+		for (const auto& mesh : level->lodMeshes)
+		{
+			if (!meshFits(mesh))
+				return std::unexpected("a LOD mesh's ranges are past their lumps");
+		}
+		for (const auto& node : level->lodNodes)
+		{
+			if ((node.childCount && !within(node.firstChild, node.childCount, level->lodNodes.size())) ||
+				!within(node.meshFirst, node.meshCount, level->lodMeshes.size()))
+				return std::unexpected("a LOD node's ranges are past their lumps");
+		}
+		for (const auto& tile : level->tiles)
+		{
+			if (!level->lodNodes.empty() && tile.lodNode != gmxmap::NoIndex && tile.lodNode >= level->lodNodes.size())
+				return std::unexpected("a tile's LOD node is past LOD_NODES");
 		}
 		for (const auto& model : level->models)
 		{
@@ -466,7 +490,8 @@ namespace gmx::level
 			vertices.size() * sizeof(gmxmap::Vertex) + indices.size() * 4 + (meshes.size() + modelMeshes.size()) * sizeof(gmxmap::Mesh) +
 			models.size() * sizeof(gmxmap::Model) + hulls.size() * (sizeof(gmxmap::Hull) + sizeof(partition::Bounds)) +
 			hullData.vertices.size() * sizeof(gmxmap::HullVertex) + hullData.planes.size() * sizeof(gmxmap::HullPlane) +
-			pieces.size() * sizeof(gmxmap::Piece) + instances.size() * sizeof(gmxmap::Instance);
+			pieces.size() * sizeof(gmxmap::Piece) + instances.size() * sizeof(gmxmap::Instance) + lodNodes.size() * sizeof(gmxmap::LodNode) +
+			lodMeshes.size() * sizeof(gmxmap::Mesh);
 		for (const auto& text : strings)
 			bytes += text.size() + sizeof(std::string);
 		for (const auto& column : columns)

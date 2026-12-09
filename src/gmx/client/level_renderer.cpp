@@ -26,6 +26,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <execution>
 #include <format>
@@ -240,6 +241,7 @@ namespace gmx::client
 
 		/// No page: drawn with the engine's white page
 		constexpr int NoPage = -1;
+		constexpr std::uint32_t NoNode = 0xFFFFFFFFu;
 
 		/// Linear light, as luxels hold it: r, g and b times 2^exponent, over 255
 		struct Page
@@ -257,6 +259,18 @@ namespace gmx::client
 			bool translucent = false;
 			math::Vector3d corner;
 			/// In the world
+			partition::Bounds bounds;
+			/// With a LOD tree: the node it's drawn for, as its own simplified meshes (lod) or its tiles' (a level 1 node's)
+			std::uint32_t node = NoNode;
+			bool lod = false;
+		};
+
+		/// A LOD node's draws (level::Level::lodNodes): its own, and a level 1 node's tiles', and its bounds in the world with
+		/// its children's
+		struct LodDraw
+		{
+			std::vector<std::uint32_t> own;
+			std::vector<std::uint32_t> detail;
 			partition::Bounds bounds;
 		};
 
@@ -315,6 +329,8 @@ namespace gmx::client
 			std::vector<void*> pages;
 			std::vector<std::pair<int, int>> pageSizes;
 			std::vector<Drawn> drawn;
+			/// By LOD node, empty without a tree
+			std::vector<LodDraw> lod;
 			std::vector<PropPlacement> props;
 			std::vector<partition::Bounds> propBounds;
 			/// Each of the map's meshes, as drawn merged, for how near the view is to them
@@ -801,7 +817,7 @@ namespace gmx::client
 		}
 
 		void Add(Graphics& graphics, void* context, void* material, const std::vector<Vertex>& vertices, const std::vector<std::uint16_t>& indices,
-			int page, const math::Vector3d& corner)
+			int page, const math::Vector3d& corner, std::uint32_t node = NoNode, bool lod = false)
 		{
 			if (vertices.empty() || indices.empty())
 				return;
@@ -809,7 +825,7 @@ namespace gmx::client
 			if (!mesh)
 				return;
 			Virtual<void (*)(void*)>(material, MaterialAddRefSlot)(material);
-			Drawn drawn{mesh, material, page, Virtual<bool (*)(void*)>(material, IsTranslucentSlot)(material), corner, Empty};
+			Drawn drawn{mesh, material, page, Virtual<bool (*)(void*)>(material, IsTranslucentSlot)(material), corner, Empty, node, lod};
 			for (const auto& vertex : vertices)
 				Grow(drawn.bounds, corner + math::Vector3d(vertex.position));
 			graphics.drawn.push_back(drawn);
@@ -1420,6 +1436,62 @@ namespace gmx::client
 			}
 		}
 
+		/// -gmx_lod_scale: how many times further than built for the LOD's nodes switch to their children. 1 by default
+		double LodScale()
+		{
+			static const double scale = [] {
+				auto value = platform::LaunchOptionValue("-gmx_lod_scale");
+				double parsed = value ? std::atof(value->c_str()) : 0.0;
+				return parsed > 0.0 ? parsed : 1.0;
+			}();
+			return scale;
+		}
+
+		/// Water's reflections and refractions switch to coarser nodes at this share of the distance
+		constexpr double WaterLodScale = 0.25;
+
+		double BoxDistance(const math::Vector3d& point, const partition::Bounds& box)
+		{
+			double sum = 0.0;
+			for (std::size_t axis = 0; axis < 3; ++axis)
+			{
+				double outside = std::max({box.min[axis] - point[axis], 0.0, point[axis] - box.max[axis]});
+				sum += outside * outside;
+			}
+			return std::sqrt(sum);
+		}
+
+		/// The world's opaque meshes by the LOD tree, from its root: a node as its own meshes once the eye is further than its
+		/// switch distance times scale from it, else its children, and a level 1 node's tiles near the eye
+		void DrawLod(const level::Level& level, const Graphics& graphics, const math::Vector3d& eye, double scale,
+			const std::function<bool(const partition::Bounds&)>& visible, const std::function<void(const Drawn&)>& draw)
+		{
+			std::vector<std::uint32_t> stack{0};
+			while (!stack.empty())
+			{
+				auto n = stack.back();
+				stack.pop_back();
+				const auto& lod = graphics.lod[n];
+				const auto& node = level.lodNodes[n];
+				if (lod.bounds.min.x > lod.bounds.max.x || !visible(lod.bounds))
+					continue;
+				if (!lod.own.empty() && BoxDistance(eye, lod.bounds) > node.switchDistance * scale)
+				{
+					for (auto i : lod.own)
+						draw(graphics.drawn[i]);
+					continue;
+				}
+				if (node.level <= 1)
+				{
+					for (auto i : lod.detail)
+						draw(graphics.drawn[i]);
+					continue;
+				}
+				for (std::uint32_t c = 0; c < node.childCount; ++c)
+					stack.push_back(node.firstChild + c);
+			}
+		}
+
 		/// Tiles a side of the squares whose meshes are drawn together, a static mesh for each material and lightmap page
 		constexpr std::int64_t MergeTiles = 16;
 
@@ -1430,6 +1502,8 @@ namespace gmx::client
 			std::int64_t z = 0;
 			void* material = nullptr;
 			int page = NoPage;
+			std::uint32_t node = NoNode;
+			bool lod = false;
 
 			auto operator<=>(const MergeKey&) const = default;
 		};
@@ -1442,30 +1516,29 @@ namespace gmx::client
 			std::vector<std::uint16_t> indices;
 		};
 
-		/// A tile's mesh, from the tile's corner, into its square's batch. A batch that would pass 16 bit indices is made
-		/// into a mesh first
-		void Merge(State& state, Graphics& graphics, void* context, std::map<MergeKey, Merged>& batches, const level::Level& level,
-			const gmxmap::Tile& tile, const std::string& materialName, std::vector<Vertex>& vertices, const std::vector<std::uint16_t>& indices,
-			int page)
+		/// A mesh, from corner, into the batch of its key (but its material and page) from keyCorner. A batch that would pass
+		/// 16 bit indices is made into a mesh first
+		void Merge(State& state, Graphics& graphics, void* context, std::map<MergeKey, Merged>& batches, MergeKey key,
+			const math::Vector3d& keyCorner, const math::Vector3d& corner, const std::string& materialName, std::vector<Vertex>& vertices,
+			const std::vector<std::uint16_t>& indices, int page)
 		{
 			auto* material = WorldMaterial(state, materialName);
 			if (!material || vertices.empty() || indices.empty() || vertices.size() > MeshVertexLimit)
 				return;
 			Tangents(vertices, indices);
-			MergeKey key{FloorDivide(tile.index[0], MergeTiles), FloorDivide(tile.index[1], MergeTiles), FloorDivide(tile.index[2], MergeTiles),
-				material, page};
+			key.material = material;
+			key.page = page;
 			auto [found, added] = batches.try_emplace(key);
 			auto& batch = found->second;
 			if (added)
-				batch.corner = math::Vector3d{static_cast<double>(key.x), static_cast<double>(key.y), static_cast<double>(key.z)} *
-					(static_cast<double>(MergeTiles) * level.TileSize());
+				batch.corner = keyCorner;
 			if (batch.vertices.size() + vertices.size() > MeshVertexLimit)
 			{
-				Add(graphics, context, material, batch.vertices, batch.indices, page, batch.corner);
+				Add(graphics, context, material, batch.vertices, batch.indices, page, batch.corner, key.node, key.lod);
 				batch.vertices.clear();
 				batch.indices.clear();
 			}
-			auto offset = (level.Corner(tile) - batch.corner).ToFloat();
+			auto offset = (corner - batch.corner).ToFloat();
 			auto first = static_cast<std::uint16_t>(batch.vertices.size());
 			for (auto vertex : vertices)
 			{
@@ -1512,11 +1585,64 @@ namespace gmx::client
 			std::vector<Page> meshLight(light.Baked() ? level.meshes.size() : 0);
 			// held here while the pages are made, each let go of as it's converted
 			auto meshLightmaps = light.Baked() ? light.TakeMeshLightmaps() : std::vector<gmxmap::Lightmap>{};
-			if (meshLightmaps.size() != level.meshes.size())
+			if (meshLightmaps.size() != level.meshes.size() + level.lodMeshes.size())
 				meshLight.clear();
 			std::vector<Vertex> vertices;
 			std::vector<std::uint16_t> indices;
 			std::map<MergeKey, Merged> batches;
+			// with a LOD tree, tiles' meshes are batched by their level 1 node, which a node further up can be drawn instead of
+			bool tree = level.lodNodes.size() > 1;
+			std::vector<std::uint32_t> parent(level.lodNodes.size(), NoNode);
+			for (std::uint32_t n = 0; n < level.lodNodes.size(); ++n)
+			{
+				for (std::uint32_t c = 0; c < level.lodNodes[n].childCount; ++c)
+					parent[level.lodNodes[n].firstChild + c] = n;
+			}
+			auto nodeCorner = [&](std::uint32_t n) {
+				const auto& node = level.lodNodes[n];
+				double width = std::ldexp(level.TileSize(), static_cast<int>(node.level));
+				return math::Vector3d{node.index[0] * width, node.index[1] * width, node.index[2] * width};
+			};
+			auto tileKey = [&](const gmxmap::Tile& tile, math::Vector3d& corner) {
+				if (tree && tile.lodNode < parent.size() && parent[tile.lodNode] != NoNode)
+				{
+					auto node = parent[tile.lodNode];
+					corner = nodeCorner(node);
+					return MergeKey{.node = node};
+				}
+				MergeKey key{FloorDivide(tile.index[0], MergeTiles), FloorDivide(tile.index[1], MergeTiles), FloorDivide(tile.index[2], MergeTiles)};
+				corner = math::Vector3d{static_cast<double>(key.x), static_cast<double>(key.y), static_cast<double>(key.z)} *
+					(static_cast<double>(MergeTiles) * level.TileSize());
+				return key;
+			};
+			// a mesh's vertices and indices as drawn, its light where place put it
+			auto convert = [&](const gmxmap::Mesh& mesh, const std::optional<Pages::Place>& place, int mapWidth) {
+				vertices.clear();
+				indices.clear();
+				for (std::uint32_t v = 0; v < mesh.vertexCount; ++v)
+				{
+					const auto& in = level.vertices[mesh.vertexFirst + v];
+					Vertex out;
+					out.position = {in.position[0], in.position[1], in.position[2]};
+					float nx = 0, ny = 0, nz = 0;
+					gmxmap::UnpackNormal(in.normal, nx, ny, nz);
+					out.normal = math::Normalized(math::Vector3d{nx, ny, nz}).ToFloat();
+					out.base[0] = in.uv[0];
+					out.base[1] = in.uv[1];
+					out.color = in.colour;
+					out.specular = in.blend;
+					if (place)
+					{
+						const auto& page = packed.pages[place->page];
+						out.lightmap[0] = (static_cast<float>(place->x) + in.luxel[0]) / static_cast<float>(page.width);
+						out.lightmap[1] = (static_cast<float>(place->y) + in.luxel[1]) / static_cast<float>(page.height);
+						out.lightmapOffset = static_cast<float>(mapWidth) / static_cast<float>(page.width);
+					}
+					vertices.push_back(out);
+				}
+				for (std::uint32_t i = 0; i < mesh.indexCount; ++i)
+					indices.push_back(static_cast<std::uint16_t>(level.indices[mesh.indexFirst + i]));
+			};
 			graphics->light.meshes.assign(level.meshes.size(), {});
 			// a square's tiles together, so its meshes' light shares pages
 			std::vector<const gmxmap::Tile*> tiles;
@@ -1556,8 +1682,6 @@ namespace gmx::client
 					if (placed++ == lightNext)
 						lightAhead();
 					const auto& mesh = level.meshes[meshIndex];
-					vertices.clear();
-					indices.clear();
 					// its chart's lightmap, placed on a page
 					std::optional<Pages::Place> place;
 					int mapWidth = 0;
@@ -1570,41 +1694,67 @@ namespace gmx::client
 						graphics->light.meshes[meshIndex] = {static_cast<int>(place->page), static_cast<double>(place->x),
 							static_cast<double>(place->y), mapWidth};
 					}
-					for (std::uint32_t v = 0; v < mesh.vertexCount; ++v)
-					{
-						const auto& in = level.vertices[mesh.vertexFirst + v];
-						Vertex out;
-						out.position = {in.position[0], in.position[1], in.position[2]};
-						float nx = 0, ny = 0, nz = 0;
-						gmxmap::UnpackNormal(in.normal, nx, ny, nz);
-						out.normal = math::Normalized(math::Vector3d{nx, ny, nz}).ToFloat();
-						out.base[0] = in.uv[0];
-						out.base[1] = in.uv[1];
-						out.color = in.colour;
-						out.specular = in.blend;
-						if (place)
-						{
-							const auto& page = packed.pages[place->page];
-							out.lightmap[0] = (static_cast<float>(place->x) + in.luxel[0]) / static_cast<float>(page.width);
-							out.lightmap[1] = (static_cast<float>(place->y) + in.luxel[1]) / static_cast<float>(page.height);
-							out.lightmapOffset = static_cast<float>(mapWidth) / static_cast<float>(page.width);
-						}
-						vertices.push_back(out);
-					}
-					for (std::uint32_t i = 0; i < mesh.indexCount; ++i)
-						indices.push_back(static_cast<std::uint16_t>(level.indices[mesh.indexFirst + i]));
-					Merge(state, *graphics, *context, batches, level, tile, level.MaterialName(mesh.material), vertices, indices,
-						place ? static_cast<int>(place->page) : NoPage);
+					convert(mesh, place, mapWidth);
+					math::Vector3d keyCorner;
+					auto key = tileKey(tile, keyCorner);
 					auto corner = level.Corner(tile);
+					Merge(state, *graphics, *context, batches, key, keyCorner, corner, level.MaterialName(mesh.material), vertices, indices,
+						place ? static_cast<int>(place->page) : NoPage);
 					const auto& local = level.meshBounds[meshIndex];
 					graphics->meshBounds.push_back({local.min + corner, local.max + corner});
 				}
 			}
+			// the LOD nodes' own meshes, each node's batched together
+			for (std::uint32_t n = 0; tree && n < level.lodNodes.size(); ++n)
+			{
+				const auto& node = level.lodNodes[n];
+				auto corner = nodeCorner(n);
+				for (std::uint32_t m = node.meshFirst; m < node.meshFirst + node.meshCount; ++m)
+				{
+					const auto& mesh = level.lodMeshes[m];
+					std::optional<Pages::Place> place;
+					int mapWidth = 0;
+					auto lightIndex = level.meshes.size() + m;
+					if (!meshLight.empty() && !meshLightmaps[lightIndex].luxels.empty())
+					{
+						const auto& lightmap = meshLightmaps[lightIndex];
+						place = packed.Add(BlockOf(lightmap));
+						mapWidth = lightmap.bumped ? lightmap.width : 0;
+						std::vector<gmxmap::ColorRGBExp32>().swap(meshLightmaps[lightIndex].luxels);
+					}
+					convert(mesh, place, mapWidth);
+					Merge(state, *graphics, *context, batches, MergeKey{.node = n, .lod = true}, corner, corner, level.MaterialName(mesh.material),
+						vertices, indices, place ? static_cast<int>(place->page) : NoPage);
+				}
+			}
 			for (const auto& [key, batch] : batches)
-				Add(*graphics, *context, key.material, batch.vertices, batch.indices, key.page, batch.corner);
+				Add(*graphics, *context, key.material, batch.vertices, batch.indices, key.page, batch.corner, key.node, key.lod);
 			batches.clear();
 			// fewer material and page changes between draws
 			std::ranges::stable_sort(graphics->drawn, {}, [](const Drawn& drawn) { return std::tuple(drawn.material, drawn.page); });
+			if (tree)
+			{
+				graphics->lod.assign(level.lodNodes.size(), LodDraw{{}, {}, Empty});
+				for (std::uint32_t i = 0; i < graphics->drawn.size(); ++i)
+				{
+					const auto& drawn = graphics->drawn[i];
+					if (drawn.node == NoNode || drawn.translucent)
+						continue;
+					auto& draw = graphics->lod[drawn.node];
+					(drawn.lod ? draw.own : draw.detail).push_back(i);
+					Grow(draw.bounds, drawn.bounds.min);
+					Grow(draw.bounds, drawn.bounds.max);
+				}
+				// children come after their parents
+				for (auto n = level.lodNodes.size(); n-- > 1;)
+				{
+					if (parent[n] != NoNode && graphics->lod[n].bounds.min.x <= graphics->lod[n].bounds.max.x)
+					{
+						Grow(graphics->lod[parent[n]].bounds, graphics->lod[n].bounds.min);
+						Grow(graphics->lod[parent[n]].bounds, graphics->lod[n].bounds.max);
+					}
+				}
+			}
 
 			// the ground's quadtree over the columns
 			if (!level.columns.empty() && GroundVertices(level.world.samplesPerColumn) > MeshVertexLimit)
@@ -2528,12 +2678,21 @@ namespace gmx::client
 			auto drawOpaque = [&](std::optional<std::array<float, 4>> propClip, bool depthOnly) {
 				{
 					ProfileTimer timer(ProfilePart::Meshes);
-					for (const auto& drawn : state.graphics->drawn)
-					{
-						if (meshes && !drawn.translucent && visible(drawn.bounds))
+					auto drawSeen = [&](const Drawn& drawn) {
+						if (visible(drawn.bounds))
 						{
 							draw(drawn, depthOnly);
 							++timer.count;
+						}
+					};
+					if (meshes && !state.graphics->lod.empty())
+						DrawLod(*state.level, *state.graphics, eye, LodScale() * (waterView ? WaterLodScale : 1.0), visible, drawSeen);
+					else if (meshes)
+					{
+						for (const auto& drawn : state.graphics->drawn)
+						{
+							if (!drawn.translucent)
+								drawSeen(drawn);
 						}
 					}
 				}
