@@ -46,6 +46,7 @@ add_library(gmx STATIC
 	gmx/lua/matrix_library.cpp
 	gmx/lua/menu_status_patch.cpp
 	gmx/lua/net_vectors.cpp
+	gmx/lua/networked_vectors_patch.cpp
 	gmx/lua/precision_tracer.cpp
 	gmx/lua/userdata.cpp
 	gmx/lua/userdata_patch.cpp

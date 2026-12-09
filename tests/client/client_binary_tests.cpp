@@ -1,5 +1,6 @@
 #include "gmx/client/client_binary.h"
 #include "gmx/client/client_frame_patch.h"
+#include "gmx/lua/networked_vectors_patch.h"
 #include "gmx/platform/windows/pe_image.h"
 
 #include <gtest/gtest.h>
@@ -36,6 +37,15 @@ namespace
 		HMODULE module_ = nullptr;
 		gmx::ModuleImage image_;
 	};
+}
+
+TEST_F(ShippedClient, FindsHowNetworkedVarsAreRead)
+{
+	auto sites = gmx::lua::NetworkedVarClientSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(Rva(sites->handler), 0x9F580u);
+	EXPECT_EQ(Rva(sites->readVector), 0x524C70u);
+	EXPECT_EQ(Rva(sites->pushVector), 0x14F880u);
 }
 
 TEST_F(ShippedClient, FindsTheEntityLayout)

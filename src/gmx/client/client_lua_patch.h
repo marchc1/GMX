@@ -13,8 +13,16 @@
 // PlayerFootstep, DrawPhysgunBeam), not when Lua runs them itself.
 // Off GMX servers nothing is installed
 
+namespace gmx::lua
+{
+	struct lua_State;
+}
+
 namespace gmx::client
 {
+	/// The client's Lua state while it's on a GMX server, else null
+	lua::lua_State* ClientLuaState();
+
 	class ClientLuaPatch final : public Patch
 	{
 	public:

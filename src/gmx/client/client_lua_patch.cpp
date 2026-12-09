@@ -870,6 +870,11 @@ namespace gmx::client
 		}
 	}
 
+	lua::lua_State* ClientLuaState()
+	{
+		return Current().client.load();
+	}
+
 	std::expected<void, std::string> ClientLuaPatch::Apply(const ModuleImage& image)
 	{
 		auto binary = ClientBinary::Shared(image);

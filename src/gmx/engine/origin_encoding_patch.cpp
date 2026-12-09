@@ -1,6 +1,7 @@
 #include "gmx/engine/origin_encoding_patch.h"
 
 #include "gmx/activation.h"
+#include "gmx/engine/bit_buffer.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/log.h"
 #include "gmx/mirror/mirror.h"
@@ -75,12 +76,6 @@ namespace gmx::engine
 		constexpr std::ptrdiff_t DecodeIn = 0x40;
 		// RecvProp: its proxy
 		constexpr std::ptrdiff_t RecvPropProxy = 0x30;
-
-		// bf_write and bf_read: data, bytes, bits, current bit, overflowed
-		constexpr std::ptrdiff_t BufferData = 0x0;
-		constexpr std::ptrdiff_t BufferBits = 0xC;
-		constexpr std::ptrdiff_t BufferCurrent = 0x10;
-		constexpr std::ptrdiff_t BufferOverflow = 0x14;
 
 		constexpr int AxisBits = 64;
 		/// Server doubles for positions it sent lately, by their floats
@@ -187,48 +182,6 @@ namespace gmx::engine
 		int AxisOf(Kind kind)
 		{
 			return static_cast<int>(kind) - static_cast<int>(Kind::Axis0);
-		}
-
-		/// Fails like the engine does: past the end, the buffer overflows and stays at its end
-		bool Room(std::byte* buffer, int bits)
-		{
-			auto& current = At<int>(buffer, BufferCurrent);
-			if (current < 0 || current + bits > At<int>(buffer, BufferBits))
-			{
-				current = At<int>(buffer, BufferBits);
-				At<bool>(buffer, BufferOverflow) = true;
-				return false;
-			}
-			return true;
-		}
-
-		/// Bits go least significant first, as bf_write lays them out in its little endian words
-		void WriteBits(std::byte* out, std::uint64_t value, int bits)
-		{
-			if (!Room(out, bits))
-				return;
-			auto* data = At<std::uint8_t*>(out, BufferData);
-			auto& current = At<int>(out, BufferCurrent);
-			for (int i = 0; i < bits; ++i, ++current)
-			{
-				std::uint8_t mask = static_cast<std::uint8_t>(1u << (current & 7));
-				if ((value >> i) & 1)
-					data[current >> 3] |= mask;
-				else
-					data[current >> 3] &= static_cast<std::uint8_t>(~mask);
-			}
-		}
-
-		std::uint64_t ReadBits(std::byte* in, int bits)
-		{
-			if (!Room(in, bits))
-				return 0;
-			const auto* data = At<const std::uint8_t*>(in, BufferData);
-			auto& current = At<int>(in, BufferCurrent);
-			std::uint64_t value = 0;
-			for (int i = 0; i < bits; ++i, ++current)
-				value |= static_cast<std::uint64_t>((data[current >> 3] >> (current & 7)) & 1) << i;
-			return value;
 		}
 
 		constexpr int Axes(Row row)

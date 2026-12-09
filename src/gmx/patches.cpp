@@ -21,6 +21,7 @@
 #include "gmx/lua/coordinate_enums_patch.h"
 #include "gmx/lua/lua_calls_patch.h"
 #include "gmx/lua/menu_status_patch.h"
+#include "gmx/lua/networked_vectors_patch.h"
 #include "gmx/lua/userdata_patch.h"
 #include "gmx/platform/background_window.h"
 #include "gmx/platform/d3d9_device_patch.h"
@@ -81,6 +82,7 @@ namespace gmx
 			registry.Add(std::make_unique<lua::LuaCallsPatch>());
 			registry.Add(std::make_unique<lua::CoordinateEnumsPatch>(true));
 			registry.Add(std::make_unique<lua::MenuStatusPatch>());
+			registry.Add(std::make_unique<lua::NetworkedVectorsClientPatch>());
 			registry.Add(std::make_unique<platform::D3D9DevicePatch>(platform::HasLaunchOption(platform::BackgroundOption)));
 			return;
 		}
@@ -118,5 +120,6 @@ namespace gmx
 		registry.Add(std::make_unique<lua::UserdataPatch>());
 		registry.Add(std::make_unique<lua::LuaCallsPatch>());
 		registry.Add(std::make_unique<lua::CoordinateEnumsPatch>(false));
+		registry.Add(std::make_unique<lua::NetworkedVectorsServerPatch>());
 	}
 }

@@ -1,3 +1,4 @@
+#include "gmx/lua/networked_vectors_patch.h"
 #include "gmx/platform/windows/pe_image.h"
 #include "gmx/server/collision_property_patch.h"
 #include "gmx/server/constraint_sources_patch.h"
@@ -112,6 +113,15 @@ TEST_F(ShippedServer, FindsWhereMovementRuns)
 	EXPECT_EQ(sites->processMovement - image_.base, 0x37C550u);
 	EXPECT_EQ(sites->moveOrigin, 0x98);
 	EXPECT_EQ(sites->playStepSound - image_.base, 0x3012E0u);
+}
+
+TEST_F(ShippedServer, FindsHowNetworkedVarsAreSent)
+{
+	auto sites = gmx::lua::NetworkedVarServerSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(Rva(sites->send), 0x119ED0u);
+	EXPECT_EQ(Rva(sites->writeVector), 0x3755A0u);
+	EXPECT_EQ(Rva(sites->messageBuffer), 0xE6C5A0u);
 }
 
 TEST_F(ShippedServer, FindsWherePlayerPhysicsMovesThePlayer)
