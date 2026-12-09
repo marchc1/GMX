@@ -79,4 +79,10 @@ namespace gmxc
 	std::string RunLayers( const std::vector<LayerSettings> &layers, const GroundSource &ground, double tileSize, std::uint64_t seed,
 		const std::function<bool( const std::string &name, std::vector<std::uint8_t> &out )> &readFile,
 		const std::function<void( const LayerOutput & )> &made );
+
+	/// The triangles left of a mesh simplified to within error of its surface, in world units, on its own vertices (they keep
+	/// their material), and the error reached. Vertices on a line x or y = a multiple of grid stay, so meshes cut on that grid
+	/// still meet (gmx/world/mesh_simplify.h)
+	double SimplifyMesh( const std::vector<LayerVertex> &vertices, const std::vector<LayerTriangle> &triangles, double error, double grid,
+		std::vector<LayerTriangle> &kept );
 }

@@ -265,6 +265,9 @@ namespace gmxmap
 	inline constexpr std::uint32_t MeshNoShadow = 1u << 3;
 	/// Collides as a triangle soup: ground that isn't heightfield, roads
 	inline constexpr std::uint32_t MeshCollides = 1u << 4;
+	/// Its vertices' colours are baked into its lightmap by vrad, and it's drawn with a white material: far LOD meshes, a
+	/// material's average colour each
+	inline constexpr std::uint32_t MeshColourInLight = 1u << 5;
 
 	enum ModelKind : std::uint32_t
 	{
@@ -368,20 +371,25 @@ namespace gmxmap
 	};
 	static_assert(sizeof(Sea) == 64);
 
+	/// LOD_NODES: the root first, over every tile, and each node's children together. A tile is a level 0 node, drawn
+	/// with its own meshes. A node above is its children's meshes simplified, with lightmaps of their own
 	struct LodNode
 	{
 		/// 0 is one tile, n is 2^n tiles on a side
 		std::uint32_t level;
 		/// In 2^level tiles
 		std::int32_t index[3];
+		/// LOD_NODES. None for a tile's
 		std::uint32_t firstChild, childCount;
-		/// LOD_MESHES, from the node's corner
+		/// LOD_MESHES, from the node's corner. Their vertices and indices are in VERTICES and INDICES, after the tiles'
 		std::uint32_t meshFirst, meshCount;
 		/// LOD_ATLAS, or none
 		std::uint32_t atlas;
 		/// Past this from the eye, it's drawn instead of its children
 		float switchDistance;
-		float reserved[2];
+		/// The most its surface is from the full detail one
+		float error;
+		float reserved;
 	};
 	static_assert(sizeof(LodNode) == 48);
 
@@ -412,8 +420,8 @@ namespace gmxmap
 	/// A light style that isn't there
 	inline constexpr std::uint8_t NoStyle = 255;
 
-	/// LIGHTMAPS and LIGHTMAPS_HDR: this, then an entry per column (COLUMNS' order), then one per MESHES record, then the
-	/// luxels. A column's lightmap is a luxel every groundLuxelSize units with one on each edge, rows south to north, each
+	/// LIGHTMAPS and LIGHTMAPS_HDR: this, then an entry per column (COLUMNS' order), then one per MESHES record and one per
+	/// LOD_MESHES record after them, then the luxels. A column's lightmap is a luxel every groundLuxelSize units with one on each edge, rows south to north, each
 	/// west to east, its edges the same luxels as its neighbours'. A mesh's is its chart
 	struct LightmapsHeader
 	{

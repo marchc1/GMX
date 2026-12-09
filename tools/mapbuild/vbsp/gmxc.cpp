@@ -24,9 +24,12 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <execution>
+#include <atomic>
 #include <functional>
 #include <map>
 #include <numeric>
+#include <tuple>
 #include <string>
 #include <vector>
 
@@ -68,6 +71,9 @@ namespace
 	const std::uint32_t LayerMesh = 0x20000000u;
 	/// Faces' lightmaps are laid out in rows at most this wide in a mesh's chart
 	const int ChartWidth = 512;
+	/// The white material far LOD meshes are drawn with (LodFlatLevel), in the map's pakfile
+	const char *const LodFlatMaterial = "gmx/lod_flat";
+	const char *const LodFlatVmt = "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"lights/white\"\n}\n";
 
 	struct MeshBuild
 	{
@@ -2162,6 +2168,7 @@ void GmxcWorldBounds( DVector &mins, DVector &maxs )
 
 void GmxcCollect()
 {
+	AddBufferToPak( GetPakFile(), ( std::string( "materials/" ) + LodFlatMaterial + ".vmt" ).c_str(), (void *)LodFlatVmt, (int)strlen( LodFlatVmt ), true );
 	g_Builder = new Builder();
 	auto &builder = *g_Builder;
 
@@ -2239,6 +2246,534 @@ void GmxcCollect()
 		Warning( "gmxc: %d overlays left out\n", builder.removedOverlays );
 }
 
+namespace
+{
+	/// A mesh build's records: split for 16 bit indices when drawn, each with its own chart of the faces it has. key: its
+	/// tile's key for it, its material and kind
+	void WriteMesh( std::uint32_t key, const MeshBuild &mesh, std::vector<gmxmap::Mesh> &meshes, std::vector<gmxmap::Vertex> &vertices,
+		std::vector<std::uint32_t> &indices, std::uint32_t flags = 0 )
+	{
+		const auto &builder = *g_Builder;
+		size_t triangle = 0;
+		while ( triangle * 3 < mesh.indices.size() )
+		{
+			gmxmap::Mesh record{};
+			record.material = key & ~( DisplacementMesh | OverlayMesh | LayerMesh );
+			record.vertexFirst = (std::uint32_t)vertices.size();
+			record.indexFirst = (std::uint32_t)indices.size();
+			const auto &info = builder.materials[record.material];
+			record.flags = gmxmap::MeshLightmapped | flags;
+			if ( key & ( DisplacementMesh | LayerMesh ) )
+				record.flags |= gmxmap::MeshCollides;
+			if ( key & OverlayMesh )
+				record.flags |= gmxmap::MeshNoShadow;
+			record.luxelSize = mesh.luxelSize;
+			if ( info.flags & gmxmap::MaterialTranslucent )
+				record.flags |= gmxmap::MeshTranslucent;
+			std::map<std::uint32_t, std::uint32_t> remap;
+			for ( ; triangle * 3 < mesh.indices.size(); ++triangle )
+			{
+				if ( remap.size() + 3 > 65535 )
+					break;
+				for ( int k = 0; k < 3; ++k )
+				{
+					auto from = mesh.indices[triangle * 3 + k];
+					auto found = remap.find( from );
+					if ( found == remap.end() )
+					{
+						found = remap.emplace( from, (std::uint32_t)( vertices.size() - record.vertexFirst ) ).first;
+						vertices.push_back( mesh.vertices[from] );
+					}
+					indices.push_back( found->second );
+				}
+			}
+			record.vertexCount = (std::uint32_t)vertices.size() - record.vertexFirst;
+			record.indexCount = (std::uint32_t)indices.size() - record.indexFirst;
+
+			// its own chart, of the faces it has
+			std::vector<std::size_t> faces;
+			for ( const auto &[from, to] : remap )
+			{
+				if ( !mesh.faces.empty() )
+					faces.push_back( mesh.FaceOf( from ) );
+			}
+			std::sort( faces.begin(), faces.end() );
+			faces.erase( std::unique( faces.begin(), faces.end() ), faces.end() );
+			std::vector<std::array<int, 2>> corners;
+			int width = 0, height = 0;
+			PackChart( mesh, faces, corners, width, height );
+			for ( const auto &[from, to] : remap )
+			{
+				if ( faces.empty() )
+					break;
+				auto face = std::lower_bound( faces.begin(), faces.end(), mesh.FaceOf( from ) ) - faces.begin();
+				auto &vertex = vertices[record.vertexFirst + to];
+				vertex.luxel[0] += (float)corners[face][0];
+				vertex.luxel[1] += (float)corners[face][1];
+			}
+			record.chartWidth = (std::uint16_t)std::min( width, 65535 );
+			record.chartHeight = (std::uint16_t)std::min( height, 65535 );
+			meshes.push_back( record );
+		}
+	}
+
+	// ---- LOD: a tree over the tiles, a node 2^level tiles on a side, each node's content its children's simplified
+
+	/// A node's simplification moves its surface at most its width times this
+	const double LodErrorShare = 1.0 / 1024.0;
+	/// A unit this far off is a pixel across a 90 degree view 1920 pixels wide
+	const double LodPixelDistance = 960.0;
+	/// A node's luxels are its width over this apart, and stay under LodLuxelPixels pixels where it's drawn
+	const double LodLuxelsAcross = 128.0;
+	const double LodLuxelPixels = 8.0;
+	/// Triangles facing within this of a face's first one join its lightmap
+	const double LodFaceNormalDot = 0.95;
+	/// From this level up, a node's meshes are drawn in their materials' average colours, all in one white material: by
+	/// then a texture's detail, as windows, is under a pixel
+	const int LodFlatLevel = 3;
+
+	/// LodFlatMaterial in MATERIALS, added the first time
+	std::uint32_t FlatMaterial()
+	{
+		auto &builder = *g_Builder;
+		auto found = builder.materialInfo.find( LodFlatMaterial );
+		if ( found != builder.materialInfo.end() )
+			return found->second.index;
+		gmxmap::Material material{};
+		material.name = builder.strings.Add( LodFlatMaterial );
+		material.surfaceProp = gmxmap::NoIndex;
+		material.reflectivity[0] = material.reflectivity[1] = material.reflectivity[2] = 1.0f;
+		MaterialInfo info;
+		info.index = (std::uint32_t)builder.materials.size();
+		builder.materials.push_back( material );
+		builder.materialInfo.emplace( LodFlatMaterial, info );
+		return info.index;
+	}
+
+	/// A material's average colour as a vertex's, 0xAARRGGBB, linear
+	std::uint32_t AverageColour( std::uint32_t material )
+	{
+		const auto &reflectivity = g_Builder->materials[material].reflectivity;
+		std::uint32_t colour = 0xFF000000u;
+		for ( int k = 0; k < 3; ++k )
+			colour |= (std::uint32_t)std::clamp( (int)std::lround( reflectivity[k] * 255.0f ), 0, 255 ) << ( 16 - 8 * k );
+		return colour;
+	}
+
+	/// What a node holds, in the world, for the node above it
+	struct LodContent
+	{
+		std::vector<gmxmap::Vertex> vertices;
+		std::vector<DVector> positions;
+		std::vector<std::uint32_t> indices;
+		/// By triangle, in MATERIALS
+		std::vector<std::uint32_t> materials;
+		/// The most its surface is from the full detail one
+		double error = 0.0;
+	};
+
+	struct LodBuild
+	{
+		gmxmap::LodNode node{};
+		/// In the level below
+		std::vector<std::uint32_t> children;
+		LodContent content;
+		std::map<std::uint32_t, MeshBuild> meshes;
+	};
+
+	/// Whether a tile's mesh goes into the LOD: drawn opaque, not an overlay
+	bool InLod( std::uint32_t key )
+	{
+		if ( key & OverlayMesh )
+			return false;
+		auto material = key & ~( DisplacementMesh | OverlayMesh | LayerMesh );
+		return !( g_Builder->materials[material].flags & ( gmxmap::MaterialTranslucent | gmxmap::MaterialWater | gmxmap::MaterialNoDraw ) );
+	}
+
+	void AddTileContent( LodContent &content, const TileBuild &tile )
+	{
+		for ( const auto &entry : tile.meshes )
+		{
+			if ( !InLod( entry.first ) )
+				continue;
+			const auto &mesh = entry.second;
+			auto material = entry.first & ~( DisplacementMesh | OverlayMesh | LayerMesh );
+			auto base = (std::uint32_t)content.vertices.size();
+			for ( const auto &vertex : mesh.vertices )
+			{
+				content.vertices.push_back( vertex );
+				content.positions.push_back( tile.corner + DVector( vertex.position[0], vertex.position[1], vertex.position[2] ) );
+			}
+			for ( auto index : mesh.indices )
+				content.indices.push_back( base + index );
+			content.materials.insert( content.materials.end(), mesh.indices.size() / 3, material );
+		}
+	}
+
+	/// By material, its texture's size in texels
+	std::vector<std::array<double, 2>> g_lodTextureSize;
+
+	/// A face's texels are from its own origin, a whole number of textures from its neighbours'. Faces of a material that
+	/// meet where their textures run on are moved to one origin, so the simplifier sees one surface
+	void ContinueTextures( std::vector<gmxc::LayerVertex> &vertices, const std::vector<gmxc::LayerTriangle> &triangles )
+	{
+		// faces: triangles sharing vertices
+		std::vector<std::uint32_t> parent( vertices.size() );
+		std::iota( parent.begin(), parent.end(), 0u );
+		auto root = [&]( std::uint32_t v ) {
+			while ( parent[v] != v )
+				v = parent[v] = parent[parent[v]];
+			return v;
+		};
+		std::vector<std::uint32_t> material( vertices.size(), gmxmap::NoIndex );
+		for ( const auto &triangle : triangles )
+		{
+			for ( int k = 0; k < 3; ++k )
+			{
+				material[triangle.vertices[k]] = triangle.material;
+				parent[root( triangle.vertices[k] )] = root( triangle.vertices[0] );
+			}
+		}
+		std::map<std::uint32_t, std::vector<std::uint32_t>> faces;
+		std::map<std::tuple<double, double, double, std::uint32_t>, std::vector<std::uint32_t>> at;
+		for ( std::uint32_t v = 0; v < vertices.size(); ++v )
+		{
+			if ( material[v] == gmxmap::NoIndex )
+				continue;
+			faces[root( v )].push_back( v );
+			at[{ vertices[v].position[0], vertices[v].position[1], vertices[v].position[2], material[v] }].push_back( v );
+		}
+		std::map<std::uint32_t, std::array<double, 2>> moved;
+		std::vector<std::uint32_t> queue;
+		for ( const auto &start : faces )
+		{
+			if ( moved.count( start.first ) )
+				continue;
+			moved[start.first] = { 0.0, 0.0 };
+			queue.assign( 1, start.first );
+			for ( std::size_t i = 0; i < queue.size(); ++i )
+			{
+				auto face = queue[i];
+				auto by = moved[face];
+				for ( auto v : faces[face] )
+				{
+					const auto &size = g_lodTextureSize[material[v]];
+					for ( auto w : at[{ vertices[v].position[0], vertices[v].position[1], vertices[v].position[2], material[v] }] )
+					{
+						auto other = root( w );
+						if ( moved.count( other ) )
+							continue;
+						std::array<double, 2> step;
+						bool runsOn = true;
+						for ( int k = 0; k < 2; ++k )
+						{
+							double d = vertices[v].texel[k] + by[k] - vertices[w].texel[k];
+							step[k] = std::round( d / size[k] ) * size[k];
+							runsOn = runsOn && std::abs( d - step[k] ) < 0.05;
+						}
+						if ( !runsOn )
+							continue;
+						moved[other] = step;
+						queue.push_back( other );
+					}
+				}
+			}
+		}
+		for ( std::uint32_t v = 0; v < vertices.size(); ++v )
+		{
+			if ( material[v] == gmxmap::NoIndex )
+				continue;
+			const auto &by = moved[root( v )];
+			vertices[v].texel[0] += by[0];
+			vertices[v].texel[1] += by[1];
+		}
+	}
+
+	/// Parts' content together, simplified to within error of the full detail surface: what's left of error after theirs.
+	/// Vertices on the lines of grid stay
+	LodContent SimplifiedContent( const std::vector<const LodContent *> &parts, double error, double grid )
+	{
+		std::vector<gmxc::LayerVertex> vertices;
+		std::vector<gmxc::LayerTriangle> triangles;
+		std::vector<std::pair<const LodContent *, std::uint32_t>> from;
+		double below = 0.0;
+		for ( const auto *part : parts )
+		{
+			below = std::max( below, part->error );
+			auto base = (std::uint32_t)vertices.size();
+			for ( std::uint32_t v = 0; v < part->vertices.size(); ++v )
+			{
+				gmxc::LayerVertex vertex{};
+				for ( int axis = 0; axis < 3; ++axis )
+					vertex.position[axis] = part->positions[v][axis];
+				vertex.texel[0] = part->vertices[v].uv[0];
+				vertex.texel[1] = part->vertices[v].uv[1];
+				vertices.push_back( vertex );
+				from.push_back( { part, v } );
+			}
+			for ( std::size_t t = 0; t < part->materials.size(); ++t )
+			{
+				gmxc::LayerTriangle triangle{};
+				for ( int k = 0; k < 3; ++k )
+					triangle.vertices[k] = base + part->indices[t * 3 + k];
+				triangle.material = part->materials[t];
+				triangles.push_back( triangle );
+			}
+		}
+		ContinueTextures( vertices, triangles );
+		LodContent out;
+		std::vector<gmxc::LayerTriangle> kept;
+		out.error = below + gmxc::SimplifyMesh( vertices, triangles, std::max( error - below, 0.0 ), grid, kept );
+		std::vector<std::uint32_t> placed( vertices.size(), gmxmap::NoIndex );
+		for ( const auto &triangle : kept )
+		{
+			for ( auto v : triangle.vertices )
+			{
+				if ( placed[v] == gmxmap::NoIndex )
+				{
+					placed[v] = (std::uint32_t)out.vertices.size();
+					out.vertices.push_back( from[v].first->vertices[from[v].second] );
+					out.vertices.back().uv[0] = (float)vertices[v].texel[0];
+					out.vertices.back().uv[1] = (float)vertices[v].texel[1];
+					out.positions.push_back( from[v].first->positions[from[v].second] );
+				}
+				out.indices.push_back( placed[v] );
+			}
+			out.materials.push_back( triangle.material );
+		}
+		return out;
+	}
+
+	/// A node's content as meshes from its corner, one a material. Triangles touching and facing near one way make a face,
+	/// with its own lightmap of luxels luxelSize apart
+	std::map<std::uint32_t, MeshBuild> LodMeshes( const LodContent &content, const DVector &corner, double luxelSize, std::uint32_t flat )
+	{
+		std::map<std::uint32_t, MeshBuild> meshes;
+		std::size_t count = content.materials.size();
+		std::vector<DVector> normals( count );
+		std::map<std::array<double, 3>, std::vector<std::uint32_t>> touching;
+		for ( std::size_t t = 0; t < count; ++t )
+		{
+			const DVector &a = content.positions[content.indices[t * 3]];
+			const DVector &b = content.positions[content.indices[t * 3 + 1]];
+			const DVector &c = content.positions[content.indices[t * 3 + 2]];
+			// clockwise seen from the front
+			DVector normal = CrossProduct( c - a, b - a );
+			double length = VectorLength( normal );
+			normals[t] = length > 1e-9 ? normal * ( 1.0 / length ) : DVector( 0, 0, 0 );
+			for ( int k = 0; k < 3; ++k )
+			{
+				const DVector &p = content.positions[content.indices[t * 3 + k]];
+				touching[{ p.x, p.y, p.z }].push_back( (std::uint32_t)t );
+			}
+		}
+		std::vector<bool> taken( count );
+		std::vector<std::uint32_t> face;
+		for ( std::size_t seed = 0; seed < count; ++seed )
+		{
+			if ( taken[seed] )
+				continue;
+			// the seed's neighbours facing near its way, and theirs
+			face.assign( 1, (std::uint32_t)seed );
+			taken[seed] = true;
+			const DVector front = normals[seed];
+			bool flat = VectorLength( front ) > 0.5;
+			for ( std::size_t i = 0; i < face.size() && flat; ++i )
+			{
+				auto t = face[i];
+				for ( int k = 0; k < 3; ++k )
+				{
+					const DVector &p = content.positions[content.indices[t * 3 + k]];
+					for ( auto other : touching[{ p.x, p.y, p.z }] )
+					{
+						if ( taken[other] || content.materials[other] != content.materials[seed] || DotProduct( normals[other], front ) < LodFaceNormalDot )
+							continue;
+						taken[other] = true;
+						face.push_back( other );
+					}
+				}
+			}
+
+			std::map<std::uint32_t, std::uint32_t> local;
+			std::vector<std::uint32_t> order;
+			std::vector<DVector> points;
+			for ( auto t : face )
+			{
+				for ( int k = 0; k < 3; ++k )
+				{
+					auto v = content.indices[t * 3 + k];
+					if ( local.emplace( v, (std::uint32_t)order.size() ).second )
+					{
+						order.push_back( v );
+						points.push_back( content.positions[v] );
+					}
+				}
+			}
+			auto &mesh = meshes[flat != gmxmap::NoIndex ? flat : content.materials[seed]];
+			FaceTexture texture;
+			TightLuxelAxes( flat ? front : DVector( 0, 0, 1 ), points, texture.luxelU, texture.luxelV );
+			texture.luxelSize = luxelSize;
+			auto luxels = PlaceLuxels( mesh, texture, points.data(), (int)points.size() );
+			auto base = (std::uint32_t)mesh.vertices.size();
+			for ( std::size_t i = 0; i < order.size(); ++i )
+			{
+				gmxmap::Vertex vertex = content.vertices[order[i]];
+				if ( flat != gmxmap::NoIndex )
+					vertex.colour = AverageColour( content.materials[seed] );
+				for ( int axis = 0; axis < 3; ++axis )
+					vertex.position[axis] = (float)( points[i][axis] - corner[axis] );
+				luxels.Set( vertex, points[i] );
+				mesh.vertices.push_back( vertex );
+			}
+			for ( auto t : face )
+			{
+				for ( int k = 0; k < 3; ++k )
+					mesh.indices.push_back( base + local[content.indices[t * 3 + k]] );
+			}
+		}
+		return meshes;
+	}
+
+	/// Index halved toward minus infinity: the node of the level above it's in
+	int LodParentIndex( int index )
+	{
+		return index >= 0 ? index / 2 : -( ( -index + 1 ) / 2 );
+	}
+
+	/// The LOD tree over tiles, each tile's leaf set. Its nodes' meshes go in lodMeshes, their vertices and indices after
+	/// the tiles'. The root is first and a node's children are together
+	void WriteLod( std::vector<gmxmap::Tile> &tiles, std::vector<gmxmap::LodNode> &nodes, std::vector<gmxmap::Mesh> &lodMeshes,
+		std::vector<gmxmap::Vertex> &vertices, std::vector<std::uint32_t> &indices )
+	{
+		auto &builder = *g_Builder;
+		double tileSize = builder.tileSize;
+		std::uint32_t flatMaterial = FlatMaterial();
+		g_lodTextureSize.assign( builder.materials.size(), { 1.0, 1.0 } );
+		for ( const auto &entry : builder.materialInfo )
+		{
+			if ( entry.second.index < g_lodTextureSize.size() )
+				g_lodTextureSize[entry.second.index] = { (double)std::max( entry.second.width, 1 ), (double)std::max( entry.second.height, 1 ) };
+		}
+		std::vector<const TileBuild *> tileBuilds;
+		std::vector<std::vector<LodBuild>> levels( 1 );
+		for ( const auto &entry : builder.tiles )
+		{
+			LodBuild leaf;
+			leaf.node.index[0] = entry.first.x;
+			leaf.node.index[1] = entry.first.y;
+			leaf.node.index[2] = entry.first.z;
+			leaf.node.firstChild = gmxmap::NoIndex;
+			leaf.node.atlas = gmxmap::NoIndex;
+			levels[0].push_back( std::move( leaf ) );
+			tileBuilds.push_back( &entry.second );
+		}
+		int triangles = 0;
+		while ( levels.back().size() > 1 )
+		{
+			int level = (int)levels.size();
+			auto &below = levels.back();
+			std::map<std::array<int, 3>, std::uint32_t> placed;
+			std::vector<LodBuild> above;
+			for ( std::uint32_t i = 0; i < below.size(); ++i )
+			{
+				std::array<int, 3> key;
+				for ( int axis = 0; axis < 3; ++axis )
+					key[axis] = LodParentIndex( below[i].node.index[axis] );
+				auto found = placed.emplace( key, (std::uint32_t)above.size() );
+				if ( found.second )
+				{
+					LodBuild node;
+					node.node.level = (std::uint32_t)level;
+					for ( int axis = 0; axis < 3; ++axis )
+						node.node.index[axis] = key[axis];
+					node.node.atlas = gmxmap::NoIndex;
+					above.push_back( std::move( node ) );
+				}
+				above[found.first->second].children.push_back( i );
+			}
+			// nodes either side of 0 on an axis never share a parent: one root over what's left, its corner the origin
+			bool root = above.size() == below.size();
+			if ( root )
+			{
+				above.assign( 1, LodBuild() );
+				above[0].node.level = (std::uint32_t)level;
+				above[0].node.atlas = gmxmap::NoIndex;
+				above[0].children.resize( below.size() );
+				std::iota( above[0].children.begin(), above[0].children.end(), 0u );
+			}
+
+			double width = ldexp( tileSize, level );
+			double luxelSize = width / LodLuxelsAcross;
+			std::atomic<long long> in{ 0 };
+			std::vector<std::uint32_t> order( above.size() );
+			std::iota( order.begin(), order.end(), 0u );
+			std::for_each( std::execution::par, order.begin(), order.end(), [&]( std::uint32_t n ) {
+				auto &node = above[n];
+				std::vector<const LodContent *> parts;
+				LodContent tilesContent;
+				if ( level == 1 )
+				{
+					for ( auto child : node.children )
+						AddTileContent( tilesContent, *tileBuilds[child] );
+					parts.push_back( &tilesContent );
+				}
+				else
+				{
+					for ( auto child : node.children )
+						parts.push_back( &below[child].content );
+				}
+				for ( const auto *part : parts )
+					in += (long long)part->materials.size();
+				node.content = SimplifiedContent( parts, width * LodErrorShare, root ? 0.0 : width );
+				node.node.error = (float)node.content.error;
+				node.node.switchDistance = (float)std::max( node.content.error * LodPixelDistance, luxelSize * LodPixelDistance / LodLuxelPixels );
+				DVector corner( node.node.index[0] * width, node.node.index[1] * width, node.node.index[2] * width );
+				node.meshes = LodMeshes( node.content, corner, luxelSize, level >= LodFlatLevel ? flatMaterial : gmxmap::NoIndex );
+			} );
+			for ( auto &node : below )
+				node.content = LodContent();
+			long long out = 0;
+			double worst = 0.0;
+			for ( const auto &node : above )
+			{
+				triangles += (int)node.content.materials.size();
+				out += (long long)node.content.materials.size();
+				worst = std::max( worst, node.content.error );
+			}
+			Msg( "LOD level %d: %lld triangles from %lld, error at most %.2f of %.2f\n", level, out, in.load(), worst, width * LodErrorShare );
+			levels.push_back( std::move( above ) );
+		}
+
+		// root first, then each node's children together
+		std::vector<std::pair<int, std::uint32_t>> order;
+		std::map<std::pair<int, std::uint32_t>, std::uint32_t> at;
+		for ( std::uint32_t i = 0; i < levels.back().size(); ++i )
+			order.push_back( { (int)levels.size() - 1, i } );
+		for ( std::size_t k = 0; k < order.size(); ++k )
+		{
+			auto [level, i] = order[k];
+			auto &build = levels[level][i];
+			at[order[k]] = (std::uint32_t)k;
+			if ( level > 0 )
+			{
+				build.node.firstChild = (std::uint32_t)order.size();
+				build.node.childCount = (std::uint32_t)build.children.size();
+				for ( auto child : build.children )
+					order.push_back( { level - 1, child } );
+			}
+			build.node.meshFirst = (std::uint32_t)lodMeshes.size();
+			for ( const auto &entry : build.meshes )
+				WriteMesh( entry.first, entry.second, lodMeshes, vertices, indices, entry.first == flatMaterial ? gmxmap::MeshColourInLight : 0 );
+			build.node.meshCount = (std::uint32_t)lodMeshes.size() - build.node.meshFirst;
+			build.meshes.clear();
+			nodes.push_back( build.node );
+		}
+		for ( std::uint32_t t = 0; t < tiles.size(); ++t )
+			tiles[t].lodNode = at[{ 0, t }];
+		Msg( "gmxc: LOD of %d levels, %d nodes, %d meshes, %d triangles\n", (int)levels.size(), (int)nodes.size(), (int)lodMeshes.size(), triangles );
+	}
+}
+
 void GmxcWrite()
 {
 	auto &builder = *g_Builder;
@@ -2277,71 +2812,7 @@ void GmxcWrite()
 		out.lodNode = gmxmap::NoIndex;
 		out.meshFirst = (std::uint32_t)meshes.size();
 		for ( auto &meshEntry : tile.meshes )
-		{
-			// 16 bit indices when drawn
-			auto &mesh = meshEntry.second;
-			size_t triangle = 0;
-			while ( triangle * 3 < mesh.indices.size() )
-			{
-				gmxmap::Mesh record{};
-				record.material = meshEntry.first & ~( DisplacementMesh | OverlayMesh | LayerMesh );
-				record.vertexFirst = (std::uint32_t)vertices.size();
-				record.indexFirst = (std::uint32_t)indices.size();
-				const auto &info = builder.materials[record.material];
-				record.flags = gmxmap::MeshLightmapped;
-				if ( meshEntry.first & ( DisplacementMesh | LayerMesh ) )
-					record.flags |= gmxmap::MeshCollides;
-				if ( meshEntry.first & OverlayMesh )
-					record.flags |= gmxmap::MeshNoShadow;
-				record.luxelSize = mesh.luxelSize;
-				if ( info.flags & gmxmap::MaterialTranslucent )
-					record.flags |= gmxmap::MeshTranslucent;
-				std::map<std::uint32_t, std::uint32_t> remap;
-				for ( ; triangle * 3 < mesh.indices.size(); ++triangle )
-				{
-					if ( remap.size() + 3 > 65535 )
-						break;
-					for ( int k = 0; k < 3; ++k )
-					{
-						auto from = mesh.indices[triangle * 3 + k];
-						auto found = remap.find( from );
-						if ( found == remap.end() )
-						{
-							found = remap.emplace( from, (std::uint32_t)( vertices.size() - record.vertexFirst ) ).first;
-							vertices.push_back( mesh.vertices[from] );
-						}
-						indices.push_back( found->second );
-					}
-				}
-				record.vertexCount = (std::uint32_t)vertices.size() - record.vertexFirst;
-				record.indexCount = (std::uint32_t)indices.size() - record.indexFirst;
-
-				// its own chart, of the faces it has
-				std::vector<std::size_t> faces;
-				for ( const auto &[from, to] : remap )
-				{
-					if ( !mesh.faces.empty() )
-						faces.push_back( mesh.FaceOf( from ) );
-				}
-				std::sort( faces.begin(), faces.end() );
-				faces.erase( std::unique( faces.begin(), faces.end() ), faces.end() );
-				std::vector<std::array<int, 2>> corners;
-				int width = 0, height = 0;
-				PackChart( mesh, faces, corners, width, height );
-				for ( const auto &[from, to] : remap )
-				{
-					if ( faces.empty() )
-						break;
-					auto face = std::lower_bound( faces.begin(), faces.end(), mesh.FaceOf( from ) ) - faces.begin();
-					auto &vertex = vertices[record.vertexFirst + to];
-					vertex.luxel[0] += (float)corners[face][0];
-					vertex.luxel[1] += (float)corners[face][1];
-				}
-				record.chartWidth = (std::uint16_t)std::min( width, 65535 );
-				record.chartHeight = (std::uint16_t)std::min( height, 65535 );
-				meshes.push_back( record );
-			}
-		}
+			WriteMesh( meshEntry.first, meshEntry.second, meshes, vertices, indices );
 		out.meshCount = (std::uint32_t)meshes.size() - out.meshFirst;
 		out.instanceFirst = (std::uint32_t)instances.size();
 		instances.insert( instances.end(), tile.instances.begin(), tile.instances.end() );
@@ -2364,6 +2835,9 @@ void GmxcWrite()
 		for ( int i = 0; i < 3; ++i )
 			world.tileMin[i] = world.tileMax[i] = 0;
 	}
+	std::vector<gmxmap::LodNode> lodNodes;
+	std::vector<gmxmap::Mesh> lodMeshes;
+	WriteLod( tiles, lodNodes, lodMeshes, vertices, indices );
 	world.tileCount = (std::uint32_t)tiles.size();
 	world.columnCount = (std::uint32_t)columns.size();
 
@@ -2395,6 +2869,8 @@ void GmxcWrite()
 	lumps[gmxmap::VerticesLump].data = gmxmap::BytesOf( vertices );
 	lumps[gmxmap::IndicesLump].data = gmxmap::BytesOf( indices );
 	lumps[gmxmap::MeshesLump].data = gmxmap::BytesOf( meshes );
+	lumps[gmxmap::LodNodesLump].data = gmxmap::BytesOf( lodNodes );
+	lumps[gmxmap::LodMeshesLump].data = gmxmap::BytesOf( lodMeshes );
 	lumps[gmxmap::ModelsLump].data = gmxmap::BytesOf( builder.models );
 	lumps[gmxmap::HullsLump].data = gmxmap::BytesOf( builder.hulls );
 	lumps[gmxmap::HullDataLump].data = gmxmap::WriteHullData( builder.hullData );

@@ -38,6 +38,9 @@ add_library(gmxc_layers STATIC
 	${GMX_SRC}/gmx/world/grid_ground.cpp
 	${GMX_SRC}/gmx/world/heightmap_ground.cpp
 	${GMX_SRC}/gmx/world/keyvalue_text.cpp
+	${GMX_SRC}/gmx/world/mesh_simplify.cpp
+	${GMX_MESHOPT_DIR}/simplifier.cpp
+	${GMX_MESHOPT_DIR}/allocator.cpp
 	${GMX_SRC}/gmx/world/noise_ground.cpp
 	${GMX_SRC}/gmx/world/paths.cpp
 	${GMX_SRC}/gmx/world/scatter.cpp
@@ -51,7 +54,7 @@ set_target_properties(gmxc_layers PROPERTIES
 	MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 	FOLDER mapbuild
 )
-target_include_directories(gmxc_layers PRIVATE ${GMX_SRC})
+target_include_directories(gmxc_layers PRIVATE ${GMX_SRC} ${GMX_MESHOPT_DIR})
 target_compile_definitions(gmxc_layers PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(gmxc_layers PRIVATE /permissive- /utf-8 /Zc:__cplusplus)
 
