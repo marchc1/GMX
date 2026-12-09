@@ -76,6 +76,11 @@ namespace gmx::client
 	/// The sea an eye in the frame is in, else the nearest. Main thread
 	std::optional<SeenWater> SeaSeenFrom(const math::Vector3d& eye);
 	std::optional<SeenWater> SeaById(int id);
+	/// How far an eye can be from the last view's and still go by what that view saw of the seas
+	inline constexpr double SeaSightMove = 512.0;
+	/// False when the last view the map was drawn into, from near an eye in the frame, had no sea's surface in or near
+	/// it. Main thread
+	bool SeaMaybeInView(const math::Vector3d& eye);
 	/// Whether a box in the frame reaches into that sea, under its surface. Main thread
 	bool BoxInSea(int id, const math::Vector3d& mins, const math::Vector3d& maxs);
 }

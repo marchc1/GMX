@@ -104,7 +104,8 @@ namespace gmx::client
 		bool SeenFrom(const math::Vector3d& eye, engine::ViewWater& out)
 		{
 			auto water = SeaSeenFrom(eye);
-			if (!water)
+			// the engine draws a reflection for any water it's told of that's near enough or $forceexpensive
+			if (!water || (!water->eyeIn && !SeaMaybeInView(eye)))
 				return false;
 			const auto& material = Seen(water->material, water->eyeIn);
 			if (!material.material)

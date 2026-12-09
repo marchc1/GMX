@@ -346,6 +346,14 @@ namespace gmx::client
 			math::Vector3d splitEye;
 			ViewMatrix splitProjection{};
 			std::optional<ViewClearance> view;
+			/// Whether a sea's surface was in or near that view, from where (in the world) and in which ground frame
+			struct SeaSight
+			{
+				math::Vector3d eye;
+				std::uint64_t frame = 0;
+				bool seen = true;
+			};
+			std::optional<SeaSight> seaSight;
 			/// The dynamic lights' texture, kept from the first
 			void* cookie = nullptr;
 		};
@@ -1826,6 +1834,58 @@ namespace gmx::client
 			}
 		}
 
+		/// How far past the view's edges SeaNearView looks, as the sine of the angle
+		const double SeaSightMargin = std::sin(15.0 * std::numbers::pi / 180.0);
+
+		/// Whether the surface of a sea over a ground node DrawGround would draw is in the view, widened by SeaSightMargin
+		bool SeaNearView(const State& state, const std::array<engine::FrustumPlane, 6>& frustum, const math::Vector3d& frame, const math::Vector3d& eye)
+		{
+			const auto& ground = state.graphics->ground;
+			const auto& level = *state.level;
+			auto inView = [&](const math::Vector3d& low, const math::Vector3d& high) {
+				math::Vector3d farthest{std::max(std::abs(low.x - eye.x), std::abs(high.x - eye.x)), std::max(std::abs(low.y - eye.y), std::abs(high.y - eye.y)),
+					std::max(std::abs(low.z - eye.z), std::abs(high.z - eye.z))};
+				double slack = SeaSightMargin * math::Length(farthest);
+				for (const auto& plane : frustum)
+				{
+					math::Vector3d corner{plane.normal.x >= 0.0f ? high.x : low.x, plane.normal.y >= 0.0f ? high.y : low.y, plane.normal.z >= 0.0f ? high.z : low.z};
+					if (math::Dot(math::Vector3d(plane.normal), corner - frame) < plane.distance - slack)
+						return false;
+				}
+				return true;
+			};
+			std::vector<std::int32_t> stack(ground.roots.begin(), ground.roots.end());
+			while (!stack.empty())
+			{
+				const auto& node = ground.nodes[static_cast<std::size_t>(stack.back())];
+				stack.pop_back();
+				double size = level.world.tileSize * static_cast<double>(1ll << node.level);
+				math::Vector3d corner{node.x * size, node.y * size, 0.0};
+				bool seen = false;
+				for (const auto& sea : level.seas)
+				{
+					if (!SeaOver(sea, corner.x, corner.y, corner.x + size, corner.y + size, node.bounds.min.z))
+						continue;
+					math::Vector3d low{std::max(corner.x, sea.areaMin[0]), std::max(corner.y, sea.areaMin[1]), sea.surface};
+					math::Vector3d high{std::min(corner.x + size, sea.areaMax[0]), std::min(corner.y + size, sea.areaMax[1]), sea.surface};
+					seen = seen || inView(low, high);
+				}
+				if (!seen)
+					continue;
+				math::Vector3d nearest{std::clamp(eye.x, node.bounds.min.x, node.bounds.max.x), std::clamp(eye.y, node.bounds.min.y, node.bounds.max.y),
+					std::clamp(eye.z, node.bounds.min.z, node.bounds.max.z)};
+				bool split = node.level > 0 && math::Length(nearest - eye) < GroundSplit * size;
+				if (!split)
+					return true;
+				for (auto child : node.children)
+				{
+					if (child >= 0)
+						stack.push_back(child);
+				}
+			}
+			return false;
+		}
+
 		/// The asked for nodes' meshes, coarsest first, a few a frame. Past the budget the least recently drawn are let go
 		void UpdateGround(State& state)
 		{
@@ -2297,9 +2357,12 @@ namespace gmx::client
 			auto* c = *context;
 			auto frame = engine::ClientFrame().value_or(math::Vector3d{});
 			auto eye = view + frame;
-			if (!(flags & (ReflectionPass | RefractionPass)))
-				state.view = ViewClearance{view.ToFloat(), Clearance(state, eye, ViewClearanceReach)};
 			auto frustum = engine::ViewFrustum();
+			if (!(flags & (ReflectionPass | RefractionPass)))
+			{
+				state.view = ViewClearance{view.ToFloat(), Clearance(state, eye, ViewClearanceReach)};
+				state.seaSight = State::SeaSight{eye, state.graphics->ground.frame, !frustum || SeaNearView(state, *frustum, frame, eye)};
+			}
 			// one side of the view's water, as the engine draws its own leaves
 			std::optional<WaterSide> side;
 			if (((flags & AboveWater) != 0) != ((flags & UnderWater) != 0))
@@ -2469,6 +2532,7 @@ namespace gmx::client
 		}
 		Release(state);
 		state.view.reset();
+		state.seaSight.reset();
 		state.level = level;
 		if (level)
 			Build(state, *level);
@@ -2528,6 +2592,18 @@ namespace gmx::client
 			best = SeenWater{SeaWaterIds + static_cast<int>(i), inside, distance, sea.surface - frame.z, level.MaterialName(sea.surfaceMaterial)};
 		}
 		return best;
+	}
+
+	bool SeaMaybeInView(const math::Vector3d& eye)
+	{
+		const auto& state = Current();
+		if (!state.seaSight || !state.graphics)
+			return true;
+		const auto& sight = *state.seaSight;
+		auto at = eye + engine::ClientFrame().value_or(math::Vector3d{});
+		if (sight.frame + 1 < state.graphics->ground.frame || math::Length(at - sight.eye) > SeaSightMove)
+			return true;
+		return sight.seen;
 	}
 
 	std::optional<SeenWater> SeaById(int id)
