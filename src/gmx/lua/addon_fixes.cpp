@@ -59,12 +59,25 @@ namespace gmx::lua
 				"local Pos = Vector(net.ReadDouble(), net.ReadDouble(), net.ReadDouble())"},
 		};
 
+		// The point clicked goes to the owner as floats: written by the tool, read by its panel. Both or neither
+		constexpr std::array PrecisionAlignTool{
+			SourceEdit{"net.WriteFloat( point.x )", "net.WriteDouble( point.x )"},
+			SourceEdit{"net.WriteFloat( point.y )", "net.WriteDouble( point.y )"},
+			SourceEdit{"net.WriteFloat( point.z )", "net.WriteDouble( point.z )"},
+		};
+		constexpr std::array PrecisionAlignPanel{
+			SourceEdit{"local point = Vector(net.ReadFloat(), net.ReadFloat(), net.ReadFloat())",
+				"local point = Vector(net.ReadDouble(), net.ReadDouble(), net.ReadDouble())"},
+		};
+
 		constexpr std::array Fixes{
 			AddonFix{"Wiremod", "lua/wire/wireshared.lua", WireShared},
 			AddonFix{"Wiremod", "lua/entities/gmod_wire_cameracontroller.lua", WireCameraController},
 			AddonFix{"Wiremod", "lua/entities/gmod_wire_egp/lib/objects/3dtracker.lua", EgpTracker},
 			AddonFix{"StarfallEx", "lua/starfall/sflib.lua", StarfallLib},
 			AddonFix{"Improved Clipping", "lua/weapons/gmod_tool/stools/improved_clipping.lua", ImprovedClipping},
+			AddonFix{"Precision Alignment", "lua/weapons/gmod_tool/stools/precision_align.lua", PrecisionAlignTool},
+			AddonFix{"Precision Alignment", "lua/weapons/gmod_tool/stools/precision_align/ui.lua", PrecisionAlignPanel},
 		};
 
 		std::size_t Count(std::string_view source, std::string_view text)
