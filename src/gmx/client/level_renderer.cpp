@@ -53,6 +53,8 @@ namespace gmx::client
 		// IMaterialSystem
 		constexpr const char* MaterialSystemVersion = "VMaterialSystem080";
 		constexpr int FindMaterialSlot = 71;
+		/// The engine's depth only material (WriteZ_DX9), which writes no colour
+		constexpr const char* WriteZMaterial = "engine/writez";
 		constexpr int GetRenderContextSlot = 98;
 		/// CreateNamedTextureFromBitsEx(name, group, width, height, mips, format, size, bits, flags), which copies the bits
 		constexpr int CreateTextureFromBitsSlot = 127;
@@ -116,6 +118,7 @@ namespace gmx::client
 		constexpr int MaterialAddRefSlot = 12;
 		constexpr int MaterialReleaseSlot = 13;
 		constexpr int IsTranslucentSlot = 17;
+		constexpr int IsAlphaTestedSlot = 18;
 		constexpr int VertexFormatSlot = 20;
 		constexpr int GetPropertyFlagSlot = 32;
 		/// MATERIAL_PROPERTY_NEEDS_BUMPED_LIGHTMAPS
@@ -324,6 +327,19 @@ namespace gmx::client
 		/// ConVar::SetValue(int)
 		using SetIntValueFn = void (*)(void* convar, int value);
 
+		/// A sea's surface over a square in the world
+		struct SeaArea
+		{
+			double x0 = 0.0;
+			double y0 = 0.0;
+			double x1 = 0.0;
+			double y1 = 0.0;
+			double surface = 0.0;
+		};
+
+		/// Squares SeaNearView gives at most
+		constexpr std::size_t SeaAreasKept = 64;
+
 		struct State
 		{
 			/// mat_fullbright and its SetValue(int), as the engine sets it for an unlit level
@@ -346,14 +362,18 @@ namespace gmx::client
 			math::Vector3d splitEye;
 			ViewMatrix splitProjection{};
 			std::optional<ViewClearance> view;
-			/// Whether a sea's surface was in or near that view, from where (in the world) and in which ground frame
+			/// The seas' surfaces in or near that view (SeaNearView), from where (in the world) and in which ground frame.
+			/// Unknown without the view's frustum
 			struct SeaSight
 			{
 				math::Vector3d eye;
 				std::uint64_t frame = 0;
-				bool seen = true;
+				bool known = false;
+				std::vector<SeaArea> areas;
 			};
 			std::optional<SeaSight> seaSight;
+			/// WriteZMaterial, kept from the first
+			void* writeZ = nullptr;
 			/// The dynamic lights' texture, kept from the first
 			void* cookie = nullptr;
 		};
@@ -1837,8 +1857,10 @@ namespace gmx::client
 		/// How far past the view's edges SeaNearView looks, as the sine of the angle
 		const double SeaSightMargin = std::sin(15.0 * std::numbers::pi / 180.0);
 
-		/// Whether the surface of a sea over a ground node DrawGround would draw is in the view, widened by SeaSightMargin
-		bool SeaNearView(const State& state, const std::array<engine::FrustumPlane, 6>& frustum, const math::Vector3d& frame, const math::Vector3d& eye)
+		/// The surfaces of the seas over the ground nodes DrawGround would draw that are in the view, widened by
+		/// SeaSightMargin, as squares. Past SeaAreasKept they're merged into squares of a grid over them all
+		std::vector<SeaArea> SeaNearView(const State& state, const std::array<engine::FrustumPlane, 6>& frustum, const math::Vector3d& frame,
+			const math::Vector3d& eye)
 		{
 			const auto& ground = state.graphics->ground;
 			const auto& level = *state.level;
@@ -1854,6 +1876,7 @@ namespace gmx::client
 				}
 				return true;
 			};
+			std::vector<SeaArea> areas;
 			std::vector<std::int32_t> stack(ground.roots.begin(), ground.roots.end());
 			while (!stack.empty())
 			{
@@ -1861,27 +1884,98 @@ namespace gmx::client
 				stack.pop_back();
 				double size = level.world.tileSize * static_cast<double>(1ll << node.level);
 				math::Vector3d corner{node.x * size, node.y * size, 0.0};
+				math::Vector3d nearest{std::clamp(eye.x, node.bounds.min.x, node.bounds.max.x), std::clamp(eye.y, node.bounds.min.y, node.bounds.max.y),
+					std::clamp(eye.z, node.bounds.min.z, node.bounds.max.z)};
+				bool split = node.level > 0 && math::Length(nearest - eye) < GroundSplit * size;
 				bool seen = false;
 				for (const auto& sea : level.seas)
 				{
 					if (!SeaOver(sea, corner.x, corner.y, corner.x + size, corner.y + size, node.bounds.min.z))
 						continue;
-					math::Vector3d low{std::max(corner.x, sea.areaMin[0]), std::max(corner.y, sea.areaMin[1]), sea.surface};
-					math::Vector3d high{std::min(corner.x + size, sea.areaMax[0]), std::min(corner.y + size, sea.areaMax[1]), sea.surface};
-					seen = seen || inView(low, high);
+					SeaArea area{std::max(corner.x, sea.areaMin[0]), std::max(corner.y, sea.areaMin[1]), std::min(corner.x + size, sea.areaMax[0]),
+						std::min(corner.y + size, sea.areaMax[1]), sea.surface};
+					if (!inView({area.x0, area.y0, area.surface}, {area.x1, area.y1, area.surface}))
+						continue;
+					seen = true;
+					if (!split)
+						areas.push_back(area);
 				}
-				if (!seen)
+				if (!seen || !split)
 					continue;
-				math::Vector3d nearest{std::clamp(eye.x, node.bounds.min.x, node.bounds.max.x), std::clamp(eye.y, node.bounds.min.y, node.bounds.max.y),
-					std::clamp(eye.z, node.bounds.min.z, node.bounds.max.z)};
-				bool split = node.level > 0 && math::Length(nearest - eye) < GroundSplit * size;
-				if (!split)
-					return true;
 				for (auto child : node.children)
 				{
 					if (child >= 0)
 						stack.push_back(child);
 				}
+			}
+			if (areas.size() <= SeaAreasKept)
+				return areas;
+			// a grid of SeaAreasKept squares over them, by surface height
+			std::map<double, std::vector<SeaArea>> bySurface;
+			for (const auto& area : areas)
+				bySurface[area.surface].push_back(area);
+			std::vector<SeaArea> merged;
+			const int cells = static_cast<int>(std::sqrt(static_cast<double>(SeaAreasKept) / static_cast<double>(bySurface.size())));
+			for (const auto& [surface, list] : bySurface)
+			{
+				SeaArea all{1e300, 1e300, -1e300, -1e300, surface};
+				for (const auto& area : list)
+					all = {std::min(all.x0, area.x0), std::min(all.y0, area.y0), std::max(all.x1, area.x1), std::max(all.y1, area.y1), surface};
+				if (cells < 2)
+				{
+					merged.push_back(all);
+					continue;
+				}
+				double w = (all.x1 - all.x0) / cells, h = (all.y1 - all.y0) / cells;
+				std::vector<SeaArea> grid(static_cast<std::size_t>(cells * cells), SeaArea{1e300, 1e300, -1e300, -1e300, surface});
+				for (const auto& area : list)
+				{
+					int cx0 = std::clamp(static_cast<int>((area.x0 - all.x0) / w), 0, cells - 1), cx1 = std::clamp(static_cast<int>((area.x1 - all.x0) / w), 0, cells - 1);
+					int cy0 = std::clamp(static_cast<int>((area.y0 - all.y0) / h), 0, cells - 1), cy1 = std::clamp(static_cast<int>((area.y1 - all.y0) / h), 0, cells - 1);
+					for (int cy = cy0; cy <= cy1; ++cy)
+						for (int cx = cx0; cx <= cx1; ++cx)
+						{
+							auto& cell = grid[static_cast<std::size_t>(cy * cells + cx)];
+							cell = {std::min(cell.x0, area.x0), std::min(cell.y0, area.y0), std::max(cell.x1, area.x1), std::max(cell.y1, area.y1), surface};
+						}
+				}
+				for (const auto& cell : grid)
+				{
+					if (cell.x0 <= cell.x1)
+						merged.push_back(cell);
+				}
+			}
+			return merged;
+		}
+
+		/// Whether a box in the world can be seen from an eye through the sea areas: its reflection when the eye is under
+		/// their surface (a reflection's eye is the view's mirrored), what's under them when it's over
+		bool SeenThroughSeas(const std::vector<SeaArea>& areas, const math::Vector3d& eye, const partition::Bounds& bounds)
+		{
+			for (const auto& area : areas)
+			{
+				double h = area.surface;
+				if (std::abs(eye.z - h) < 1.0)
+					return true;
+				bool under = eye.z < h;
+				// the part of the box past the surface, seen from the eye's side of it
+				double low = under ? std::max(bounds.min.z, h + 1.0) : bounds.min.z, high = under ? bounds.max.z : std::min(bounds.max.z, h - 1.0);
+				if (low > high)
+					continue;
+				// where each corner's line from the eye crosses the surface: a box's are a convex shape the squares meet or don't
+				double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+				for (int corner = 0; corner < 8; ++corner)
+				{
+					math::Vector3d p{corner & 1 ? bounds.max.x : bounds.min.x, corner & 2 ? bounds.max.y : bounds.min.y, corner & 4 ? high : low};
+					double t = (h - eye.z) / (p.z - eye.z);
+					double x = eye.x + (p.x - eye.x) * t, y = eye.y + (p.y - eye.y) * t;
+					x0 = std::min(x0, x);
+					y0 = std::min(y0, y);
+					x1 = std::max(x1, x);
+					y1 = std::max(y1, y);
+				}
+				if (x0 <= area.x1 && x1 >= area.x0 && y0 <= area.y1 && y1 >= area.y0)
+					return true;
 			}
 			return false;
 		}
@@ -2361,7 +2455,11 @@ namespace gmx::client
 			if (!(flags & (ReflectionPass | RefractionPass)))
 			{
 				state.view = ViewClearance{view.ToFloat(), Clearance(state, eye, ViewClearanceReach)};
-				state.seaSight = State::SeaSight{eye, state.graphics->ground.frame, !frustum || SeaNearView(state, *frustum, frame, eye)};
+				if (!state.seaSight || state.seaSight->frame != state.graphics->ground.frame || state.seaSight->eye != eye)
+				{
+					state.seaSight = State::SeaSight{eye, state.graphics->ground.frame, frustum.has_value(),
+						frustum ? SeaNearView(state, *frustum, frame, eye) : std::vector<SeaArea>{}};
+				}
 			}
 			// one side of the view's water, as the engine draws its own leaves
 			std::optional<WaterSide> side;
@@ -2370,11 +2468,26 @@ namespace gmx::client
 				if (auto water = SeaSeenFrom(view))
 					side = WaterSide{water->height, (flags & AboveWater) != 0};
 			}
+			bool waterView = (flags & (ReflectionPass | RefractionPass)) != 0;
+			// in the water's reflection and refraction, what shows through the seas the view saw. A reflection's eye is under
+			// the surface
+			const std::vector<SeaArea>* through = nullptr;
+			if (waterView && side && state.seaSight && state.seaSight->known && state.seaSight->frame + 1 >= state.graphics->ground.frame)
+			{
+				const auto& sight = *state.seaSight;
+				double surface = side->height + frame.z;
+				double seenFrom = (flags & ReflectionPass) ? 2.0 * surface - eye.z : eye.z;
+				bool eyeSide = (flags & ReflectionPass) == 0 || eye.z < surface;
+				if (eyeSide && std::hypot(eye.x - sight.eye.x, eye.y - sight.eye.y) <= SeaSightMove && std::abs(seenFrom - sight.eye.z) <= SeaSightMove)
+					through = &sight.areas;
+			}
 			// in a split view, the depths the section being drawn reaches
 			double nearest = 0.0, farthest = std::numeric_limits<double>::infinity();
 			std::optional<std::array<double, 4>> depth;
 			std::function<bool(const partition::Bounds&)> visible = [&](const partition::Bounds& bounds) {
 				if (side && (side->above ? bounds.max.z - frame.z < side->height : bounds.min.z - frame.z > side->height))
+					return false;
+				if (through && !SeenThroughSeas(*through, eye, bounds))
 					return false;
 				if (depth)
 				{
@@ -2385,9 +2498,25 @@ namespace gmx::client
 				return !frustum || InView(*frustum, bounds.min - frame, bounds.max - frame);
 			};
 			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
-			auto draw = [&](const Drawn& drawn) {
-				Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, drawn.material, nullptr);
-				BindLight(state, c, drawn.material, drawn.page);
+			if (!state.writeZ)
+			{
+				state.writeZ = Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(state.materials, FindMaterialSlot)(state.materials,
+					WriteZMaterial, "Other textures", true, nullptr);
+				if (state.writeZ)
+					Virtual<void (*)(void*)>(state.writeZ, MaterialAddRefSlot)(state.writeZ);
+			}
+			void* bound = nullptr;
+			auto draw = [&](const Drawn& drawn, bool depthOnly = false) {
+				// depth only, a mesh needs its own material just for alpha testing
+				auto* material = depthOnly && state.writeZ && !Virtual<bool (*)(void*)>(drawn.material, IsAlphaTestedSlot)(drawn.material) ? state.writeZ
+																																			  : drawn.material;
+				if (material != bound)
+				{
+					Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, material, nullptr);
+					bound = material;
+				}
+				if (material == drawn.material)
+					BindLight(state, c, drawn.material, drawn.page);
 				auto offset = drawn.corner - frame;
 				Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
 				Virtual<void (*)(void*, float, float, float)>(c, TranslateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
@@ -2395,7 +2524,6 @@ namespace gmx::client
 				Virtual<void (*)(void*, int, int)>(drawn.mesh, DrawSlot)(drawn.mesh, -1, 0);
 				Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
 			};
-			bool waterView = (flags & (ReflectionPass | RefractionPass)) != 0;
 			bool meshes = !ProfileSkips(ProfilePart::Meshes);
 			auto drawOpaque = [&](std::optional<std::array<float, 4>> propClip, bool depthOnly) {
 				{
@@ -2404,7 +2532,7 @@ namespace gmx::client
 					{
 						if (meshes && !drawn.translucent && visible(drawn.bounds))
 						{
-							draw(drawn);
+							draw(drawn, depthOnly);
 							++timer.count;
 						}
 					}
@@ -2413,6 +2541,7 @@ namespace gmx::client
 					ProfileTimer timer(ProfilePart::Ground);
 					if (!ProfileSkips(ProfilePart::Ground))
 						DrawGround(state, c, frame, eye, visible);
+					bound = nullptr;
 				}
 				{
 					ProfileTimer timer(ProfilePart::Props);
@@ -2603,7 +2732,7 @@ namespace gmx::client
 		auto at = eye + engine::ClientFrame().value_or(math::Vector3d{});
 		if (sight.frame + 1 < state.graphics->ground.frame || math::Length(at - sight.eye) > SeaSightMove)
 			return true;
-		return sight.seen;
+		return !sight.known || !sight.areas.empty();
 	}
 
 	std::optional<SeenWater> SeaById(int id)
