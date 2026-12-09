@@ -2399,44 +2399,45 @@ CaptureTargets CapturePs(CaptureOut i)
 
 		/// The field's nodes from the roots down. A node far enough off for a kind's largest to be under ImpostorPixels
 		/// draws all of that kind under it as impostors, and a water view leaves them out from WaterImpostorScale times
-		/// that. A tile's other props are drawn as models. Render thread
-		void Walk(Gpu& gpu, IDirect3DDevice9& device, const PropField& field, const math::Vector3d& frame, const std::array<float, 3>& eye,
+		/// that. A tile's other props are drawn as models. Returns the nodes looked at. Render thread
+		long long Walk(Gpu& gpu, IDirect3DDevice9& device, const PropField& field, const math::Vector3d& frame, const std::array<float, 3>& eye,
 			const Seen& seen, const std::optional<WaterSide>& side, bool waterView, double reach, double from, std::vector<Placed>& models,
 			std::vector<FarDraw>& impostors)
 		{
 			float pixels = waterView ? ImpostorPixels * WaterImpostorScale : ImpostorPixels;
 			int made = 0;
+			// by kind: 0 not looked at this pass, 1 has an impostor, 2 has none yet
+			std::vector<std::uint8_t> impostorOf(field.kinds.size());
 			auto ready = [&](std::uint32_t kind) {
+				if (impostorOf[kind] != 0)
+					return impostorOf[kind] == 1;
 				const auto& k = field.kinds[kind];
+				bool has = false;
 				if (auto found = k.model->impostors.find(k.skin); found != k.model->impostors.end() && found->second.tried)
-					return found->second.albedo != nullptr;
-				if (made >= ImpostorsMadePerPass)
+					has = found->second.albedo != nullptr;
+				else if (made < ImpostorsMadePerPass)
+				{
+					++made;
+					ProfileTimer timer(ProfilePart::ImpostorsMade, 1);
+					has = MakeImpostor(gpu, device, *k.model, k.skin);
+				}
+				else
 					return false;
-				++made;
-				ProfileTimer timer(ProfilePart::ImpostorsMade, 1);
-				return MakeImpostor(gpu, device, *k.model, k.skin);
+				impostorOf[kind] = has ? 1 : 2;
+				return has;
 			};
-			struct Visit
-			{
-				std::int32_t node = -1;
-				/// Kinds an ancestor drew or left out
-				std::vector<std::uint32_t> done;
-			};
-			std::vector<Visit> stack;
-			for (const auto& root : field.roots)
-			{
-				if (root.node >= 0)
-					stack.push_back({root.node, {}});
-			}
+			// by kind, whether the node being looked at or one above it drew them as impostors or left them out
+			std::vector<std::uint8_t> done(field.kinds.size());
+			// the kinds marked done, the deepest node's last
+			std::vector<std::uint32_t> marked;
 			math::Vector3d at{eye[0], eye[1], eye[2]};
-			while (!stack.empty())
-			{
-				auto visit = std::move(stack.back());
-				stack.pop_back();
-				const auto& node = field.nodes[static_cast<std::size_t>(visit.node)];
+			long long looked = 0;
+			auto visit = [&](this auto& self, std::int32_t index) -> void {
+				++looked;
+				const auto& node = field.nodes[static_cast<std::size_t>(index)];
 				auto low = node.min - frame, high = node.max - frame;
 				if (!BoxInView(seen, low, high) || (side && (side->above ? high.z < side->height : low.z > side->height)))
-					continue;
+					return;
 				math::Vector3d nearest{std::clamp(at.x, low.x, high.x), std::clamp(at.y, low.y, high.y), std::clamp(at.z, low.z, high.z)};
 				double distance = math::Length(nearest - at);
 				double middle = seen.depth[3], spread = 0.0;
@@ -2446,49 +2447,64 @@ CaptureTargets CapturePs(CaptureOut i)
 					spread += std::abs(seen.depth[axis]) * (high[axis] - low[axis]) * 0.5;
 				}
 				if (middle - spread > reach || middle + spread < from)
-					continue;
-				auto& done = visit.done;
+					return;
+				auto mark = marked.size();
+				// a child only has kinds its parent has
+				bool left = false;
 				for (const auto& range : node.ranges)
 				{
-					if (std::ranges::find(done, range.kind) != done.end())
+					if (done[range.kind])
 						continue;
 					if (range.fadeSq >= 0.0f && distance * distance >= range.fadeSq)
-						done.push_back(range.kind);
+						marked.push_back(range.kind);
 					// the water's reflection and refraction leave far props out
 					else if (distance * pixels >= range.radius * seen.pixelsAtOne && (waterView || ready(range.kind)))
 					{
 						if (!waterView)
 							impostors.push_back({&field.roots[node.root], range.kind, range.first, range.count, distance});
-						done.push_back(range.kind);
+						marked.push_back(range.kind);
 					}
+					else
+						left = true;
 				}
-				if (!node.leaf)
+				for (auto k = mark; k < marked.size(); ++k)
+					done[marked[k]] = 1;
+				if (left && !node.leaf)
 				{
 					for (auto child : node.children)
 					{
 						if (child >= 0)
-							stack.push_back({child, done});
+							self(child);
 					}
-					continue;
 				}
-				for (auto p : node.placements)
+				else if (left)
 				{
-					auto placed = PlacedAt(field.placements[p], frame);
-					const auto& kinds = field.kindsOf[p];
-					bool any = done.empty();
-					if (!any)
+					for (auto p : node.placements)
 					{
+						const auto& kinds = field.kindsOf[p];
+						std::size_t skipped = 0;
+						for (auto kind : kinds)
+							skipped += done[kind];
+						if (skipped == kinds.size())
+							continue;
+						auto& placed = models.emplace_back(PlacedAt(field.placements[p], frame));
+						if (skipped == 0)
+							continue;
 						placed.skip.resize(kinds.size());
 						for (std::size_t g = 0; g < kinds.size(); ++g)
-						{
-							placed.skip[g] = std::ranges::find(done, kinds[g]) != done.end();
-							any = any || !placed.skip[g];
-						}
+							placed.skip[g] = static_cast<char>(done[kinds[g]]);
 					}
-					if (any)
-						models.push_back(std::move(placed));
 				}
+				for (auto k = mark; k < marked.size(); ++k)
+					done[marked[k]] = 0;
+				marked.resize(mark);
+			};
+			for (const auto& root : field.roots)
+			{
+				if (root.node >= 0)
+					visit(root.node);
 			}
+			return looked;
 		}
 
 		/// A root's impostor buffers, made the first time it's drawn. Render thread
@@ -2597,7 +2613,7 @@ CaptureTargets CapturePs(CaptureOut i)
 			std::vector<FarDraw> impostors;
 			{
 				ProfileTimer timer(ProfilePart::PropWalk);
-				Walk(gpu, device, *field, frame, eye, seen, side, waterView, reach, from, placed, impostors);
+				timer.count = Walk(gpu, device, *field, frame, eye, seen, side, waterView, reach, from, placed, impostors);
 			}
 			if (clip)
 			{
