@@ -9,7 +9,7 @@
 // Player movement works on CMoveData's float origin: at 2^33 a player can't move off a 1024-unit step.
 // Far out, a player's movement runs in a frame at its double origin: the move's origin starts at 0, every engine
 // query movement makes is taken relative to the frame, and what comes back is relative to it. The new origin is
-// the frame's plus where movement left it, and becomes the player's double
+// the frame's plus where movement left it, and becomes the player's double. Footsteps it plays go back to the world
 
 namespace gmx::server
 {
@@ -26,6 +26,8 @@ namespace gmx::server
 		std::uintptr_t processMovement = 0;
 		/// CMoveData::m_vecAbsOrigin
 		std::ptrdiff_t moveOrigin = 0;
+		/// CBasePlayer::PlayStepSound
+		std::uintptr_t playStepSound = 0;
 
 		static std::expected<MovementSites, std::string> Locate(const ModuleImage& image);
 	};

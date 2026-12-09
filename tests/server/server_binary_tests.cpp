@@ -111,6 +111,7 @@ TEST_F(ShippedServer, FindsWhereMovementRuns)
 	ASSERT_TRUE(sites) << sites.error();
 	EXPECT_EQ(sites->processMovement - image_.base, 0x37C550u);
 	EXPECT_EQ(sites->moveOrigin, 0x98);
+	EXPECT_EQ(sites->playStepSound - image_.base, 0x3012E0u);
 }
 
 TEST_F(ShippedServer, FindsWherePlayerPhysicsMovesThePlayer)

@@ -34,7 +34,15 @@ namespace gmx::server
 		constexpr const char* PushOriginPattern = "48 8B 01 FF 90 F0 02 00 00 33 C0 48 83 C4 28 C3 48 8D 88 ?? ?? ?? ?? E8";
 		constexpr std::size_t PushOriginField = 19;
 
+		// CBasePlayer::PlayStepSound(origin, surface, volume, force) on CGMOD_Player (server.dll 0x1803012E0 in 2026.12.03).
+		// CGameMovement passes it &mv->m_vecAbsOrigin
+		constexpr int PlayStepSoundSlot = 0xD40 / 8;
+		constexpr const char* PlayStepSoundPattern =
+			"48 89 5C 24 20 55 56 57 48 8D AC 24 70 FF FF FF 48 81 EC 90 01 00 00 48 8B 05 ?? ?? ?? ?? 49 8B F8 "
+			"0F 29 B4 24 80 01 00 00 48 8B F2 0F 28 F3 48 8B D9 83 78 1C 01";
+
 		using ProcessMovementFn = void (*)(void* self, std::byte* player, std::byte* move);
+		using PlayStepSoundFn = void (*)(std::byte* player, math::Vector3f* origin, void* surface, float volume, bool force);
 
 		struct Known
 		{
@@ -47,6 +55,8 @@ namespace gmx::server
 			std::ptrdiff_t moveOrigin = 0;
 			std::optional<Detour> detour;
 			ProcessMovementFn original = nullptr;
+			std::optional<Detour> stepDetour;
+			PlayStepSoundFn originalStep = nullptr;
 			std::mutex mutex;
 			std::unordered_map<const void*, Known> origins;
 		};
@@ -104,6 +114,17 @@ namespace gmx::server
 			SetMoveOrigin(move, moved);
 			// FinishMove sets the player's origin from the move's float
 			entities->ExpectOrigin(player, moved);
+		}
+
+		/// A footstep in a far move: the sound, who hears it and Lua's PlayerFootstep get the world position
+		void PlayStepSoundHook(std::byte* player, math::Vector3f* origin, void* surface, float volume, bool force)
+		{
+			auto& state = Current();
+			if (!frame || !origin)
+				return state.originalStep(player, origin, surface, volume, force);
+			auto world = mirror::Narrow(frame->origin + math::Vector3d(*origin));
+			engine::AbsoluteQueries absolute;
+			state.originalStep(player, &world, surface, volume, force);
 		}
 
 		/// Where a whole NUL-terminated string sits in the image
@@ -206,7 +227,15 @@ namespace gmx::server
 		auto origin = FindMoveOrigin(image);
 		if (!origin)
 			return std::unexpected(origin.error());
-		return MovementSites{.processMovement = function, .moveOrigin = *origin};
+
+		auto player = platform::FindVTable(image, "CGMOD_Player");
+		if (!player)
+			return std::unexpected(player.error());
+		auto playStepSound = (*player)[PlayStepSoundSlot];
+		auto stepPattern = Signature::Parse(PlayStepSoundPattern);
+		if (!stepPattern || !stepPattern->MatchesStartOf({reinterpret_cast<const std::byte*>(playStepSound), 0x40}))
+			return std::unexpected("CBasePlayer::PlayStepSound doesn't look as expected");
+		return MovementSites{.processMovement = function, .moveOrigin = *origin, .playStepSound = playStepSound};
 	}
 
 	std::expected<void, std::string> MovementPatch::Apply(const ModuleImage& image)
@@ -219,9 +248,17 @@ namespace gmx::server
 		if (!detour)
 			return std::unexpected(detour.error());
 
+		auto step = Detour::Create(reinterpret_cast<void*>(sites->playStepSound), reinterpret_cast<void*>(&PlayStepSoundHook));
+		if (!step)
+			return std::unexpected(step.error());
+
 		auto& state = Current();
 		state.moveOrigin = sites->moveOrigin;
 		state.original = detour->Original<ProcessMovementFn>();
+		state.originalStep = step->Original<PlayStepSoundFn>();
+		if (auto enabled = step->Enable(); !enabled)
+			return enabled;
+		state.stepDetour.emplace(std::move(*step));
 		if (auto enabled = detour->Enable(); !enabled)
 			return enabled;
 		state.detour.emplace(std::move(*detour));
