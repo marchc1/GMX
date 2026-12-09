@@ -1,7 +1,9 @@
 #pragma once
 
 #include <filesystem>
+#include <cstddef>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -21,4 +23,7 @@ namespace gmx::platform
 
 	/// srcds, as opposed to the game client
 	bool IsDedicatedServer();
+
+	/// Overwrites a loaded module's code. False if its pages can't be made writable
+	bool WriteCode(void* address, std::span<const std::byte> bytes);
 }

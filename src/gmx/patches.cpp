@@ -46,6 +46,7 @@
 #include "gmx/vphysics/hull_patch.h"
 #include "gmx/vphysics/impact_patch.h"
 #include "gmx/vphysics/mindist_patch.h"
+#include "gmx/vphysics/polysoup_patch.h"
 #include "gmx/vphysics/sleep_patch.h"
 #include "gmx/vphysics/vehicle_patch.h"
 #include "gmx/vphysics/vphysics_patch.h"
@@ -59,6 +60,7 @@ namespace gmx
 		registry.Add(std::make_unique<engine::MapFilesPatch>());
 		registry.Add(std::make_unique<lua::ChunkLoaderPatch>());
 		registry.Add(std::make_unique<lua::AddonFixesPatch>());
+		registry.Add(std::make_unique<vphysics::PolysoupPatch>());
 		if (host == Host::Client)
 		{
 			registry.Add(std::make_unique<engine::HandshakePatch>());

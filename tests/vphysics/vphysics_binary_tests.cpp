@@ -7,6 +7,7 @@
 #include "gmx/vphysics/hull_patch.h"
 #include "gmx/vphysics/impact_patch.h"
 #include "gmx/vphysics/mindist_patch.h"
+#include "gmx/vphysics/polysoup_patch.h"
 #include "gmx/vphysics/shadow_patch.h"
 #include "gmx/vphysics/sleep_patch.h"
 #include "gmx/vphysics/vehicle_patch.h"
@@ -154,6 +155,13 @@ TEST_F(ShippedVPhysics, LocatesTheMindistSearches)
 	EXPECT_EQ(sites->recalc - image_.base, 0x95AD0u);
 	EXPECT_EQ(sites->recalcExact - image_.base, 0x95CB0u);
 	EXPECT_EQ(sites->getCacheObject - image_.base, 0x94680u);
+}
+
+TEST_F(ShippedVPhysics, LocatesThePolysoupMaterialSearch)
+{
+	auto sites = gmx::vphysics::PolysoupSites::Locate(image_);
+	ASSERT_TRUE(sites) << sites.error();
+	EXPECT_EQ(sites->search - image_.base, 0x9C1Du);
 }
 
 TEST_F(ShippedVPhysics, LocatesTheShadowControllerUpdate)

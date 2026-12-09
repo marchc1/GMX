@@ -1,6 +1,7 @@
 #include "gmx/platform/process.h"
 
 #include <array>
+#include <cstring>
 #include <cwctype>
 #include <string>
 #include <windows.h>
@@ -38,6 +39,17 @@ namespace gmx::platform
 		for (auto& c : name)
 			c = static_cast<wchar_t>(std::towlower(c));
 		return name.starts_with(L"srcds");
+	}
+
+	bool WriteCode(void* address, std::span<const std::byte> bytes)
+	{
+		DWORD protection = 0;
+		if (!VirtualProtect(address, bytes.size(), PAGE_EXECUTE_READWRITE, &protection))
+			return false;
+		std::memcpy(address, bytes.data(), bytes.size());
+		VirtualProtect(address, bytes.size(), protection, &protection);
+		FlushInstructionCache(GetCurrentProcess(), address, bytes.size());
+		return true;
 	}
 
 	bool HasLaunchOption(std::string_view option)

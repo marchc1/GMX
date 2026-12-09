@@ -94,6 +94,7 @@ add_library(gmx STATIC
 	gmx/vphysics/physics_object_double.cpp
 	gmx/vphysics/constraint_solver_patch.cpp
 	gmx/vphysics/mindist_patch.cpp
+	gmx/vphysics/polysoup_patch.cpp
 	gmx/vphysics/position_patch.cpp
 	gmx/vphysics/pulley_points.cpp
 	gmx/vphysics/shadow_patch.cpp
