@@ -122,7 +122,7 @@ namespace gmx::server
 				else if (Largest(position) == 0.0 || Largest(position) <= Largest(origin) * 0.5)
 					return;
 				floats = mirror::Narrow(position - origin);
-				// util.BlastDamage reports the centre, which the frame is at
+				// a position at the centre, where the frame is
 				frame_.SetDamageAtOrigin(reported, floats.x == 0.0f && floats.y == 0.0f && floats.z == 0.0f);
 			}
 
