@@ -372,7 +372,8 @@ namespace gmxmap
 	static_assert(sizeof(Sea) == 64);
 
 	/// LOD_NODES: the root first, over every tile, and each node's children together. A tile is a level 0 node, drawn
-	/// with its own meshes. A node above is its children's meshes simplified, with lightmaps of their own
+	/// with its own meshes. A node above is its children's meshes simplified, with lightmaps of their own, or has no meshes
+	/// when that saves too little, and its children are drawn
 	struct LodNode
 	{
 		/// 0 is one tile, n is 2^n tiles on a side

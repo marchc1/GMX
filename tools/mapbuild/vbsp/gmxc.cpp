@@ -2331,6 +2331,11 @@ namespace
 	/// From this level up, a node's meshes are drawn in their materials' average colours, all in one white material: by
 	/// then a texture's detail, as windows, is under a pixel
 	const int LodFlatLevel = 3;
+	/// A node gets meshes of its own only with at most this share of the triangles drawn in its place, else its children
+	/// are drawn
+	const double LodKeepShare = 0.5;
+	/// Flat colour channels the same to this are one colour, so their materials simplify as one surface
+	const double LodColourStep = 1.0 / 32.0;
 
 	/// LodFlatMaterial in MATERIALS, added the first time
 	std::uint32_t FlatMaterial()
@@ -2360,6 +2365,23 @@ namespace
 		return colour;
 	}
 
+	/// By material, the first material of its flat colour (LodColourStep)
+	std::vector<std::uint32_t> g_lodColourOf;
+
+	void FindLodColours()
+	{
+		const auto &materials = g_Builder->materials;
+		std::map<std::array<long, 3>, std::uint32_t> first;
+		g_lodColourOf.resize( materials.size() );
+		for ( std::uint32_t m = 0; m < materials.size(); ++m )
+		{
+			std::array<long, 3> key;
+			for ( int k = 0; k < 3; ++k )
+				key[k] = std::lround( materials[m].reflectivity[k] / LodColourStep );
+			g_lodColourOf[m] = first.emplace( key, m ).first->second;
+		}
+	}
+
 	/// What a node holds, in the world, for the node above it
 	struct LodContent
 	{
@@ -2379,6 +2401,8 @@ namespace
 		std::vector<std::uint32_t> children;
 		LodContent content;
 		std::map<std::uint32_t, MeshBuild> meshes;
+		/// Triangles drawn in its place: its own, or its children's
+		long long drawn = 0;
 	};
 
 	/// Whether a tile's mesh goes into the LOD: drawn opaque, not an overlay
@@ -2490,8 +2514,8 @@ namespace
 	}
 
 	/// Parts' content together, simplified to within error of the full detail surface: what's left of error after theirs.
-	/// Vertices on the lines of grid stay
-	LodContent SimplifiedContent( const std::vector<const LodContent *> &parts, double error, double grid )
+	/// Vertices on the lines of grid stay. Flat, textures don't count and materials of one flat colour are one
+	LodContent SimplifiedContent( const std::vector<const LodContent *> &parts, double error, double grid, bool flat )
 	{
 		std::vector<gmxc::LayerVertex> vertices;
 		std::vector<gmxc::LayerTriangle> triangles;
@@ -2506,8 +2530,11 @@ namespace
 				gmxc::LayerVertex vertex{};
 				for ( int axis = 0; axis < 3; ++axis )
 					vertex.position[axis] = part->positions[v][axis];
-				vertex.texel[0] = part->vertices[v].uv[0];
-				vertex.texel[1] = part->vertices[v].uv[1];
+				if ( !flat )
+				{
+					vertex.texel[0] = part->vertices[v].uv[0];
+					vertex.texel[1] = part->vertices[v].uv[1];
+				}
 				vertices.push_back( vertex );
 				from.push_back( { part, v } );
 			}
@@ -2516,11 +2543,12 @@ namespace
 				gmxc::LayerTriangle triangle{};
 				for ( int k = 0; k < 3; ++k )
 					triangle.vertices[k] = base + part->indices[t * 3 + k];
-				triangle.material = part->materials[t];
+				triangle.material = flat ? g_lodColourOf[part->materials[t]] : part->materials[t];
 				triangles.push_back( triangle );
 			}
 		}
-		ContinueTextures( vertices, triangles );
+		if ( !flat )
+			ContinueTextures( vertices, triangles );
 		LodContent out;
 		std::vector<gmxc::LayerTriangle> kept;
 		out.error = below + gmxc::SimplifyMesh( vertices, triangles, std::max( error - below, 0.0 ), grid, kept );
@@ -2648,6 +2676,7 @@ namespace
 		auto &builder = *g_Builder;
 		double tileSize = builder.tileSize;
 		std::uint32_t flatMaterial = FlatMaterial();
+		FindLodColours();
 		g_lodTextureSize.assign( builder.materials.size(), { 1.0, 1.0 } );
 		for ( const auto &entry : builder.materialInfo )
 		{
@@ -2664,6 +2693,11 @@ namespace
 			leaf.node.index[2] = entry.first.z;
 			leaf.node.firstChild = gmxmap::NoIndex;
 			leaf.node.atlas = gmxmap::NoIndex;
+			for ( const auto &mesh : entry.second.meshes )
+			{
+				if ( InLod( mesh.first ) )
+					leaf.drawn += (long long)mesh.second.indices.size() / 3;
+			}
 			levels[0].push_back( std::move( leaf ) );
 			tileBuilds.push_back( &entry.second );
 		}
@@ -2724,23 +2758,39 @@ namespace
 				}
 				for ( const auto *part : parts )
 					in += (long long)part->materials.size();
-				node.content = SimplifiedContent( parts, width * LodErrorShare, root ? 0.0 : width );
+				long long instead = 0;
+				for ( auto child : node.children )
+					instead += below[child].drawn;
+				node.content = SimplifiedContent( parts, width * LodErrorShare, root ? 0.0 : width, level >= LodFlatLevel );
 				node.node.error = (float)node.content.error;
 				node.node.switchDistance = (float)std::max( node.content.error * LodPixelDistance, luxelSize * LodPixelDistance / LodLuxelPixels );
+				node.drawn = (long long)node.content.materials.size();
+				if ( node.drawn > instead * LodKeepShare )
+				{
+					node.drawn = instead;
+					return;
+				}
 				DVector corner( node.node.index[0] * width, node.node.index[1] * width, node.node.index[2] * width );
 				node.meshes = LodMeshes( node.content, corner, luxelSize, level >= LodFlatLevel ? flatMaterial : gmxmap::NoIndex );
 			} );
 			for ( auto &node : below )
 				node.content = LodContent();
-			long long out = 0;
+			long long out = 0, kept = 0;
+			int keptNodes = 0;
 			double worst = 0.0;
 			for ( const auto &node : above )
 			{
-				triangles += (int)node.content.materials.size();
 				out += (long long)node.content.materials.size();
 				worst = std::max( worst, node.content.error );
+				if ( !node.meshes.empty() )
+				{
+					kept += (long long)node.content.materials.size();
+					++keptNodes;
+				}
 			}
-			Msg( "LOD level %d: %lld triangles from %lld, error at most %.2f of %.2f\n", level, out, in.load(), worst, width * LodErrorShare );
+			triangles += (int)kept;
+			Msg( "LOD level %d: %lld triangles from %lld, error at most %.2f of %.2f, %d of %d nodes kept with %lld\n", level, out, in.load(), worst,
+				width * LodErrorShare, keptNodes, (int)above.size(), kept );
 			levels.push_back( std::move( above ) );
 		}
 
