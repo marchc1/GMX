@@ -21,6 +21,8 @@ namespace gmx::client
 		constexpr std::size_t MaxEntities = 4096;
 		/// matrix3x4_t: three rows of four, the translation last in each
 		constexpr std::size_t BoneFloats = 12;
+		/// C_BaseEntity::m_pMoveChild, the handle after m_pMoveParent (client.dll 2026.12.03)
+		constexpr std::ptrdiff_t MoveChildAfterParent = 4;
 
 		using SetupBonesFn = bool (*)(void* renderable, float* out, int maxBones, int mask, double time);
 		using GetAbsOriginFn = const math::Vector3f* (*)(void* entity);
@@ -94,7 +96,8 @@ namespace gmx::client
 			const auto& b = state.binary;
 			auto* entity = static_cast<std::byte*>(renderable) - b.renderable;
 			auto frame = engine::ClientFrame();
-			if (!frame || Field<std::uint32_t>(entity, b.moveParent) != InvalidHandle || Field<bool>(entity, b.renderOriginSet) ||
+			if (!frame || Field<std::uint32_t>(entity, b.moveParent) != InvalidHandle ||
+				Field<std::uint32_t>(entity, b.moveParent + MoveChildAfterParent) != InvalidHandle || Field<bool>(entity, b.renderOriginSet) ||
 				Field<void*>(entity, b.ik))
 				return state.original(renderable, out, maxBones, mask, time);
 			auto* abs = (*reinterpret_cast<GetAbsOriginFn**>(entity))[GetAbsOriginSlot](entity);
@@ -118,9 +121,7 @@ namespace gmx::client
 			}
 
 			auto origin = ExactOrigin(handle, local, *frame);
-			// Written as they are, with the transform already worked out. SetLocalOrigin would mark the children's
-			// transforms dirty, and a child at one of its attachments works its position out from these bones: it
-			// would set them up again, without end
+			// Written as they are, with the transform already worked out. SetLocalOrigin would mark it dirty
 			auto& localOrigin = Field<math::Vector3f>(entity, b.localOrigin);
 			auto& absOrigin = Field<math::Vector3f>(entity, b.absOrigin);
 			auto savedLocal = localOrigin;
