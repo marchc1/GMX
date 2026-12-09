@@ -114,6 +114,11 @@ namespace gmx::client
 			{"CNewParticleEffect", "SetSortOrigin", Takes(At(2))},
 			{"ProjectedTexture", "SetPos", Takes(At(2))},
 			{"ProjectedTexture", "GetPos", Gives(At(1))},
+			// prediction moves the local player in the frame
+			{"CMoveData", "GetOrigin", Gives(At(1))},
+			{"CMoveData", "SetOrigin", Takes(At(2))},
+			{"CMoveData", "GetConstraintCenter", Gives(At(1))},
+			{"CMoveData", "SetConstraintCenter", Takes(At(2))},
 		};
 
 		/// Libraries, then globals (no table)
@@ -160,6 +165,7 @@ namespace gmx::client
 			{"cam", "PushModelMatrix", {.space = Space::View3D, .matrixArguments = At(1), .relativeWhen = 2}},
 			{"cam", "GetModelMatrix", {.space = Space::Model, .matrixResults = At(1)}},
 			{"render", "RenderView", View},
+			{"render", "GetViewSetup", {.resultFields = {"origin"}}},
 			{"ents", "FindInSphere", Takes(At(1))},
 			{"ents", "FindInBox", Takes(At(1) | At(2))},
 			{"ents", "FindInCone", Takes(At(1))},
