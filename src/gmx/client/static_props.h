@@ -41,8 +41,11 @@ namespace gmx::client
 	/// The ambient light at a point, in the props' coordinates
 	using AmbientFn = std::function<world::LightCube(const math::Vector3d& point)>;
 
+	/// Loads a model for StaticPropsOf ahead of it. Main thread
+	void LoadPropModel(std::string_view name);
+
 	/// Props placed in a tile, in its coordinates, each lit by its baked vertex light or the ambient light at the middle of
-	/// its bounds. Null when there are none. Main thread
+	/// its bounds. Null when there are none. Main thread, or any thread when LoadPropModel has had each of their models
 	std::shared_ptr<const StaticProps> StaticPropsOf(std::span<const world::Prop> placed, const AmbientFn& ambientAt);
 
 	std::size_t PropCount(const StaticProps& props);

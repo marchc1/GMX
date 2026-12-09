@@ -2203,6 +2203,11 @@ CaptureTargets CapturePs(CaptureOut i)
 		}
 	}
 
+	void LoadPropModel(std::string_view name)
+	{
+		LoadModel(name);
+	}
+
 	std::shared_ptr<const StaticProps> StaticPropsOf(std::span<const world::Prop> placed, const AmbientFn& ambientAt)
 	{
 		if (placed.empty())
