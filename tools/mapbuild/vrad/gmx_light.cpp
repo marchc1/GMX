@@ -94,6 +94,9 @@ namespace
 		std::vector<Vector> normals;
 		// three a sample when bumped
 		std::vector<Vector> bumpNormals;
+		// a MeshColourInLight mesh's: its vertices' colours there, which its lightmap takes on
+		bool colourInLight = false;
+		std::vector<Vector> colours;
 		// a column's luxels under a mesh lying on the ground (MarkBuried)
 		std::vector<char> buried;
 		// by style: per map, a light per sample. Only while it's lit for writing
@@ -134,8 +137,12 @@ namespace
 		std::vector<gmxmap::Model> models;
 		std::vector<gmxmap::Instance> instances;
 		std::vector<gmxmap::Material> materials;
-		// by mesh, its tile
-		std::vector<std::uint32_t> meshTile;
+		// MESHES then LOD_MESHES, the first tileMeshes MESHES'
+		std::uint32_t tileMeshes = 0;
+		// by mesh, the corner its positions are from: its tile's or its LOD node's
+		std::vector<DVector> meshCorner;
+		// by mesh, how far its samples sit out from its surface: a LOD mesh's error, as it can be that far inside what it stands for
+		std::vector<float> meshLift;
 		std::map<std::pair<int, int>, std::uint32_t> columnAt;
 		double groundLuxelSize = gmxmap::DefaultGroundLuxelSize;
 
@@ -308,6 +315,14 @@ namespace
 		surface.normals.assign( samples, Vector( 0, 0, 1 ) );
 		if ( surface.bumped )
 			surface.bumpNormals.assign( (std::size_t)samples * NUM_BUMP_VECTS, Vector( 0, 0, 1 ) );
+		if ( surface.colourInLight )
+			surface.colours.assign( samples, Vector( 1, 1, 1 ) );
+	}
+
+	// 0xAARRGGBB, 0 to 1
+	Vector ColourOf( std::uint32_t colour )
+	{
+		return Vector( ( ( colour >> 16 ) & 255 ) / 255.0f, ( ( colour >> 8 ) & 255 ) / 255.0f, ( colour & 255 ) / 255.0f );
 	}
 
 	Surface ColumnSurface( std::uint32_t c )
@@ -419,6 +434,8 @@ namespace
 					Vector normal = Unpacked( v[0]->normal ) * c0 + Unpacked( v[1]->normal ) * c1 + Unpacked( v[2]->normal ) * c2;
 					VectorNormalize( normal );
 					surface.normals[luxel] = normal;
+					if ( surface.colourInLight )
+						surface.colours[luxel] = ColourOf( v[0]->colour ) * c0 + ColourOf( v[1]->colour ) * c1 + ColourOf( v[2]->colour ) * c2;
 					covered[luxel] = 1;
 					if ( surface.bumped )
 						SetBumpNormals( surface, luxel, s, t );
@@ -436,8 +453,9 @@ namespace
 		surface.width = mesh.chartWidth;
 		surface.height = mesh.chartHeight;
 		surface.bumped = Bumped( mesh.material );
+		surface.colourInLight = ( mesh.flags & gmxmap::MeshColourInLight ) != 0;
 		surface.reflectivity = ReflectivityOf( mesh.material );
-		surface.corner = TileCorner( g_pWorld->tiles[g_pWorld->meshTile[m]] );
+		surface.corner = g_pWorld->meshCorner[m];
 		return surface;
 	}
 
@@ -447,6 +465,7 @@ namespace
 		whole.width = surface.width;
 		whole.height = surface.height;
 		whole.bumped = surface.bumped;
+		whole.colourInLight = surface.colourInLight;
 		whole.corner = surface.corner;
 		Allocate( whole, whole.Luxels() );
 		std::vector<char> covered;
@@ -466,11 +485,14 @@ namespace
 			}
 		}
 		Allocate( surface, (int)surface.luxels.size() );
+		double lift = g_pWorld->meshLift[surface.index];
 		for ( int sample = 0; sample < surface.samples; sample++ )
 		{
 			int luxel = surface.luxels[sample];
-			surface.positions[sample] = whole.positions[luxel];
+			surface.positions[sample] = whole.positions[luxel] + ToDVector( whole.normals[luxel] ) * lift;
 			surface.normals[sample] = whole.normals[luxel];
+			if ( surface.colourInLight )
+				surface.colours[sample] = whole.colours[luxel];
 			for ( int k = 0; k < NUM_BUMP_VECTS && surface.bumped; k++ )
 				surface.bumpNormals[(std::size_t)sample * NUM_BUMP_VECTS + k] = whole.bumpNormals[(std::size_t)luxel * NUM_BUMP_VECTS + k];
 		}
@@ -490,6 +512,7 @@ namespace
 		Drop( surface.positions );
 		Drop( surface.normals );
 		Drop( surface.bumpNormals );
+		Drop( surface.colours );
 	}
 
 	// Places a surface once, for the luxels its triangles cover and its stray samples
@@ -1674,10 +1697,10 @@ namespace
 			if ( surface.column )
 				surface.buried.assign( surface.Luxels(), 0 );
 		}
-		for ( std::uint32_t m = 0; m < world.meshes.size() && m < world.meshTile.size(); m++ )
+		for ( std::uint32_t m = 0; m < world.tileMeshes; m++ )
 		{
 			const auto &mesh = world.meshes[m];
-			DVector corner = TileCorner( world.tiles[world.meshTile[m]] );
+			DVector corner = world.meshCorner[m];
 			for ( std::uint32_t k = 0; k + 2 < mesh.indexCount; k += 3 )
 			{
 				DVector p[3];
@@ -1915,6 +1938,8 @@ namespace
 					// bounced light falls the same way on every bump direction
 					if ( styles[s] == 0 && !surface.bounced.empty() )
 						at += surface.bounced[sample];
+					if ( surface.colourInLight )
+						at *= surface.colours[sample];
 				}
 				FillBuried( fill, light );
 				for ( int luxel = 0; luxel < luxels; luxel++ )
@@ -2049,11 +2074,25 @@ bool GmxLoadMap( const char *pFilename )
 		world.columnAt[{ world.columns[c].index[0], world.columns[c].index[1] }] = c;
 	}
 
-	world.meshTile.assign( world.meshes.size(), 0 );
+	world.tileMeshes = (std::uint32_t)world.meshes.size();
+	world.meshCorner.assign( world.meshes.size(), DVector( 0, 0, 0 ) );
+	world.meshLift.assign( world.meshes.size(), 0.0f );
 	for ( std::uint32_t t = 0; t < world.tiles.size(); t++ )
 	{
-		for ( std::uint32_t m = 0; m < world.tiles[t].meshCount; m++ )
-			world.meshTile[world.tiles[t].meshFirst + m] = t;
+		for ( std::uint32_t m = 0; m < world.tiles[t].meshCount && world.tiles[t].meshFirst + m < world.meshes.size(); m++ )
+			world.meshCorner[world.tiles[t].meshFirst + m] = TileCorner( world.tiles[t] );
+	}
+	// the LOD nodes' meshes, lit like the tiles' and never traced: they stand for them
+	auto lodMeshes = Records<gmxmap::Mesh>( gmxmap::LodMeshesLump );
+	for ( const auto &node : Records<gmxmap::LodNode>( gmxmap::LodNodesLump ) )
+	{
+		double width = ldexp( world.world.tileSize, (int)node.level );
+		for ( std::uint32_t m = node.meshFirst; m < node.meshFirst + node.meshCount && m < lodMeshes.size(); m++ )
+		{
+			world.meshes.push_back( lodMeshes[m] );
+			world.meshCorner.push_back( DVector( node.index[0] * width, node.index[1] * width, node.index[2] * width ) );
+			world.meshLift.push_back( node.error );
+		}
 	}
 
 	world.bounces = (int)(std::min)( numbounce, MaxBounces );
@@ -2081,7 +2120,7 @@ void GmxAddRayTraceGeometry()
 	}
 	for ( std::uint32_t m = 0; m < world.meshes.size(); m++ )
 	{
-		if ( world.meshes[m].chartWidth > 0 && world.meshes[m].chartHeight > 0 && m < world.meshTile.size() )
+		if ( world.meshes[m].chartWidth > 0 && world.meshes[m].chartHeight > 0 )
 		{
 			world.meshSurface[m] = (std::uint32_t)world.surfaces.size();
 			world.surfaces.push_back( MeshSurface( m ) );
