@@ -116,6 +116,8 @@ namespace gmxmap
 	/// With LumpCompressed: the data cut into chunks, each its own LZMA stream, so they decompress apart. A ChunkedHeader,
 	/// each chunk's length in the file as a uint64_t, then the chunks
 	inline constexpr std::uint32_t LumpChunked = 1u << 1;
+	/// With LumpChunked: each chunk is a Zstandard frame instead
+	inline constexpr std::uint32_t LumpZstd = 1u << 2;
 
 	struct ChunkedHeader
 	{

@@ -185,7 +185,7 @@ TEST(GmxMap, RewriteReplacesTheLumpsAndKeepsTheRest)
 
 	lumps[gmxmap::PvsLump].data = {4, 5};
 	lumps[gmxmap::LightmapsLump].data = {6, 7, 8};
-	// the game has no LZMA encoder: the lump goes in as it is
+	// too short to pack smaller: it goes in as it is
 	lumps[gmxmap::LightmapsLump].compress = true;
 	gmxmap::Bytes rewritten;
 	ASSERT_TRUE(gmxmap::Rewrite(file, lumps, rewritten, &error)) << error;
@@ -274,6 +274,28 @@ TEST(GmxMap, ChunkedLumpsDecompress)
 	entry.fullLength = 11;
 	std::memcpy(file.data() + directoryAt, &directory, sizeof(directory));
 	EXPECT_FALSE(gmxmap::Load(file.data(), file.size(), map, &error));
+}
+
+TEST(GmxMap, PackedLumpsRoundTrip)
+{
+	// two chunks, the second short
+	gmxmap::Bytes data(gmxmap::ChunkLength + 1000);
+	for (std::size_t i = 0; i < data.size(); ++i)
+		data[i] = static_cast<std::uint8_t>(i * 7 % 251);
+	std::array<gmxmap::Lump, gmxmap::LumpCount> lumps{};
+	lumps[gmxmap::VerticesLump].data = data;
+	lumps[gmxmap::VerticesLump].compress = true;
+	gmxmap::Bytes file;
+	std::string error;
+	ASSERT_TRUE(gmxmap::Attach(MakeStub(), lumps, file, &error)) << error;
+	EXPECT_LT(file.size(), data.size() / 10);
+
+	gmxmap::StoredLump stored;
+	ASSERT_TRUE(gmxmap::StoredLumpOf(file.data(), file.size(), gmxmap::VerticesLump, stored, &error)) << error;
+	EXPECT_EQ(stored.entry.flags, gmxmap::LumpCompressed | gmxmap::LumpChunked | gmxmap::LumpZstd);
+	gmxmap::Map map;
+	ASSERT_TRUE(gmxmap::Load(file.data(), file.size(), map, &error)) << error;
+	EXPECT_TRUE(map.lumps[gmxmap::VerticesLump].data == data);
 }
 
 TEST(GmxMap, LightmapsRoundTrip)

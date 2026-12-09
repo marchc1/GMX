@@ -29,6 +29,19 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(meshoptimizer)
 set(GMX_MESHOPT_DIR ${meshoptimizer_SOURCE_DIR}/src PARENT_SCOPE)
 
+# Zstandard, which GMX map lumps are packed with. Its sources are built into each target that reads or writes maps, as the
+# map tools use a different C runtime
+FetchContent_Declare(
+	zstd
+	GIT_REPOSITORY https://github.com/facebook/zstd.git
+	GIT_TAG 794ea1b0afca0f020f4e57b6732332231fb23c70
+	SOURCE_SUBDIR do-not-use-upstream-cmake
+)
+FetchContent_MakeAvailable(zstd)
+file(GLOB GMX_ZSTD_SOURCES ${zstd_SOURCE_DIR}/lib/common/*.c ${zstd_SOURCE_DIR}/lib/compress/*.c ${zstd_SOURCE_DIR}/lib/decompress/*.c)
+set(GMX_ZSTD_SOURCES ${GMX_ZSTD_SOURCES} PARENT_SCOPE)
+set(GMX_ZSTD_DIR ${zstd_SOURCE_DIR}/lib PARENT_SCOPE)
+
 if(GMX_BUILD_TESTS)
 	add_subdirectory(sourcesdk)
 endif()

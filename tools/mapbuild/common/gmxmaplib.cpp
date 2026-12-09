@@ -8,6 +8,8 @@
 #include <execution>
 #include <numeric>
 
+#include <zstd.h>
+
 // Valve's LZMA glue, as the stock lumps use it
 bool LZMA_Uncompress(unsigned char* pInBuffer, unsigned char** ppOutBuffer, unsigned int* pOutSize);
 unsigned char* LZMA_Compress(unsigned char* pInput, unsigned int inputSize, unsigned int* pOutputSize);
@@ -103,6 +105,9 @@ namespace gmxmap
 
 	namespace
 	{
+		/// Zstandard's level for the chunks written
+		constexpr int ZstdLevel = 19;
+
 		/// A LumpChunked lump's chunks, decompressed in parallel. False unless they fill fullLength exactly
 		bool LoadChunked(const std::uint8_t* raw, const DirectoryEntry& entry, Bytes& out)
 		{
@@ -127,13 +132,26 @@ namespace gmxmap
 			std::vector<std::uint64_t> order(header.chunkCount);
 			std::iota(order.begin(), order.end(), std::uint64_t{0});
 			std::atomic<bool> good = true;
+			bool zstd = (entry.flags & LumpZstd) != 0;
 			std::for_each(std::execution::par, order.begin(), order.end(), [&](std::uint64_t k) {
+				auto first = k * header.chunkLength;
+				auto expected = std::min(header.chunkLength, entry.fullLength - first);
+				if (starts[k + 1] == starts[k])
+				{
+					good = false;
+					return;
+				}
+				if (zstd)
+				{
+					auto made = ZSTD_decompress(out.data() + first, expected, raw + starts[k], starts[k + 1] - starts[k]);
+					if (ZSTD_isError(made) || made != expected)
+						good = false;
+					return;
+				}
 				Bytes in(raw + starts[k], raw + starts[k + 1]);
 				unsigned char* chunk = nullptr;
 				unsigned int chunkSize = 0;
-				auto first = k * header.chunkLength;
-				auto expected = std::min(header.chunkLength, entry.fullLength - first);
-				if (in.empty() || !LZMA_Uncompress(in.data(), &chunk, &chunkSize) || chunkSize != expected)
+				if (!LZMA_Uncompress(in.data(), &chunk, &chunkSize) || chunkSize != expected)
 					good = false;
 				else
 					std::memcpy(out.data() + first, chunk, chunkSize);
@@ -142,7 +160,7 @@ namespace gmxmap
 			return good;
 		}
 
-		/// data in LumpChunked's chunks, compressed in parallel. False when a chunk doesn't compress
+		/// data in LumpChunked's chunks, Zstandard frames compressed in parallel. False when a chunk doesn't compress
 		bool WriteChunked(const Bytes& data, Bytes& out)
 		{
 			ChunkedHeader header{ChunkLength, (data.size() + ChunkLength - 1) / ChunkLength};
@@ -152,14 +170,13 @@ namespace gmxmap
 			std::atomic<bool> good = true;
 			std::for_each(std::execution::par, order.begin(), order.end(), [&](std::uint64_t k) {
 				auto first = k * ChunkLength;
-				auto length = static_cast<unsigned int>(std::min<std::uint64_t>(ChunkLength, data.size() - first));
-				unsigned int packedSize = 0;
-				auto* packed = LZMA_Compress(const_cast<unsigned char*>(data.data() + first), length, &packedSize);
-				if (!packed)
+				auto length = static_cast<std::size_t>(std::min<std::uint64_t>(ChunkLength, data.size() - first));
+				chunks[k].resize(ZSTD_compressBound(length));
+				auto packed = ZSTD_compress(chunks[k].data(), chunks[k].size(), data.data() + first, length, ZstdLevel);
+				if (ZSTD_isError(packed))
 					good = false;
 				else
-					chunks[k].assign(packed, packed + packedSize);
-				free(packed);
+					chunks[k].resize(packed);
 			});
 			if (!good)
 				return false;
@@ -209,7 +226,7 @@ namespace gmxmap
 			if (entry.flags & LumpChunked)
 			{
 				if (!LoadChunked(raw, entry, out))
-					return Fail(error, "GMX lump %d's LZMA chunks don't decompress to its length", i);
+					return Fail(error, "GMX lump %d's chunks don't decompress to its length", i);
 				return true;
 			}
 			Bytes in(raw, raw + entry.length);
@@ -387,7 +404,7 @@ namespace gmxmap
 				if (lumps[i].compress && WriteChunked(lumps[i].data, packed) && packed.size() < lumps[i].data.size())
 				{
 					entry.length = packed.size();
-					entry.flags |= LumpCompressed | LumpChunked;
+					entry.flags |= LumpCompressed | LumpChunked | LumpZstd;
 					out.insert(out.end(), packed.begin(), packed.end());
 				}
 				else

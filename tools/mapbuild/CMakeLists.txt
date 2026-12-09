@@ -91,6 +91,12 @@ mb_sdk2013(mb_lzma)
 target_compile_definitions(mb_lzma PRIVATE _7ZIP_ST)
 target_include_directories(mb_lzma PRIVATE ${MB}/common/lzma)
 
+# Zstandard, which gmxmaplib packs GMX lumps with
+add_library(mb_zstd STATIC ${GMX_ZSTD_SOURCES})
+set_target_properties(mb_zstd PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>" FOLDER mapbuild)
+target_compile_definitions(mb_zstd PRIVATE ZSTD_DISABLE_ASM)
+target_include_directories(mb_zstd PUBLIC ${GMX_ZSTD_DIR})
+
 add_library(mb_fgdlib STATIC
 	${MB}/common/fgdlib/gamedata.cpp ${MB}/common/fgdlib/gdclass.cpp ${MB}/common/fgdlib/gdvar.cpp
 	${MB}/common/fgdlib/inputoutput.cpp ${MB}/common/fgdlib/wckeyvalues.cpp

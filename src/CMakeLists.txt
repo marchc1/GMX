@@ -157,8 +157,11 @@ add_library(gmx_bsp STATIC
 	${GMX_MAPBUILD_COMMON}/gmxmaplib.cpp
 	${GMX_MAPBUILD_COMMON}/lzma/C/LzmaDec.c
 	gmxbsp/lzma.cpp
+	${GMX_ZSTD_SOURCES}
 )
 target_include_directories(gmx_bsp PUBLIC ${GMX_MAPBUILD_COMMON})
+target_include_directories(gmx_bsp PRIVATE ${GMX_ZSTD_DIR})
+target_compile_definitions(gmx_bsp PRIVATE ZSTD_DISABLE_ASM)
 target_include_directories(gmx_bsp PRIVATE ${GMX_MAPBUILD_COMMON}/lzma/C)
 target_compile_definitions(gmx_bsp PRIVATE _7ZIP_ST _CRT_SECURE_NO_WARNINGS)
 if(MSVC)

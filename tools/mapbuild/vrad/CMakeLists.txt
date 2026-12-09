@@ -24,7 +24,7 @@ add_library(vrad_dll SHARED
 )
 mb_tool(vrad_dll)
 target_compile_definitions(vrad_dll PRIVATE VRAD DLLNAME=vrad_dll _USRDLL)
-target_link_libraries(vrad_dll PRIVATE mb_raytrace mb_vtf mb_bitmap)
+target_link_libraries(vrad_dll PRIVATE mb_raytrace mb_vtf mb_bitmap mb_zstd)
 
 # GMX lighting on the GPU, with the Vulkan SDK's headers and dxc. Without them vrad lights on the CPU only
 set(GMX_VULKAN_SDK "" CACHE PATH "The Vulkan SDK, for lighting GMX maps on the GPU. Empty for VULKAN_SDK")
