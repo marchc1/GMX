@@ -18,6 +18,17 @@ add_library(minhook STATIC
 target_include_directories(minhook PUBLIC ${minhook_SOURCE_DIR}/include)
 target_include_directories(minhook PRIVATE ${minhook_SOURCE_DIR}/src ${minhook_SOURCE_DIR}/src/hde)
 
+# Mesh simplification for the map tools' LOD. Its sources are built into each target that uses it, as the map tools and the
+# tests use different C runtimes
+FetchContent_Declare(
+	meshoptimizer
+	GIT_REPOSITORY https://github.com/zeux/meshoptimizer.git
+	GIT_TAG 6daea4695c48338363b08022d2fb15deaef6ac09
+	SOURCE_SUBDIR do-not-use-upstream-cmake
+)
+FetchContent_MakeAvailable(meshoptimizer)
+set(GMX_MESHOPT_DIR ${meshoptimizer_SOURCE_DIR}/src PARENT_SCOPE)
+
 if(GMX_BUILD_TESTS)
 	add_subdirectory(sourcesdk)
 endif()
