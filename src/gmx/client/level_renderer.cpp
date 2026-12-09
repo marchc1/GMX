@@ -1449,6 +1449,8 @@ namespace gmx::client
 
 		/// Water's reflections and refractions switch to coarser nodes at this share of the distance
 		constexpr double WaterLodScale = 0.25;
+		/// and the depth past the split, which only hides the engine's entities out there
+		constexpr double DepthLodScale = 0.25;
 
 		double BoxDistance(const math::Vector3d& point, const partition::Bounds& box)
 		{
@@ -2686,7 +2688,8 @@ namespace gmx::client
 						}
 					};
 					if (meshes && !state.graphics->lod.empty())
-						DrawLod(*state.level, *state.graphics, eye, LodScale() * (waterView ? WaterLodScale : 1.0), visible, drawSeen);
+						DrawLod(*state.level, *state.graphics, eye, LodScale() * (waterView ? WaterLodScale : depthOnly ? DepthLodScale : 1.0), visible,
+								drawSeen);
 					else if (meshes)
 					{
 						for (const auto& drawn : state.graphics->drawn)
