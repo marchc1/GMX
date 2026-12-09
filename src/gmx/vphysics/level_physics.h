@@ -8,7 +8,8 @@
 #include <optional>
 #include <vector>
 
-// A GMX map's world (level/level.h) in this process's physics environment, made once when the map's environment is: its
+// A GMX map's world (level/level.h) in this process's physics environment, each object's collision made the first time
+// it's placed and kept until the map's environment goes: its
 // pieces as convex hulls, one static object per tile, contents and surface, its colliding meshes as a triangle soup per tile
 // and surface, and its heightfield as a triangle soup per column, every few samples where it's deep under a sea. Each
 // object is made at its tile's corner, so its shapes are small floats.

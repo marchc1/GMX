@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <format>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string_view>
@@ -75,6 +76,8 @@ namespace gmx::vphysics
 		struct Placement
 		{
 			void* collide = nullptr;
+			/// Makes collide the first time it's placed, when there's none yet
+			std::function<void*()> make;
 			/// Destroyed with the map. Instances' are their shapes'
 			bool owned = true;
 			int surface = 0;
@@ -250,6 +253,13 @@ namespace gmx::vphysics
 		void Place(State& state, Placement& placement)
 		{
 			auto* environment = state.environment;
+			if (placement.make)
+			{
+				placement.collide = placement.make();
+				placement.make = nullptr;
+			}
+			if (!placement.collide)
+				return;
 			// a client's physics is in its frame, and moves with it
 			auto frame = engine::ClientFrame().value_or(math::Vector3d{});
 			auto origin = placement.corner - frame;
@@ -344,6 +354,14 @@ namespace gmx::vphysics
 			state.placements.push_back(placement);
 		}
 
+		/// As Add, the collide made by make when it's first placed
+		void AddLater(State& state, std::function<void*()> make, int surface, unsigned contents, const math::Vector3d& corner, double x0, double y0,
+			double x1, double y1, const char* name)
+		{
+			Add(state, nullptr, surface, contents, corner, x0, y0, x1, y1, name);
+			state.placements.back().make = std::move(make);
+		}
+
 		/// Each sea as boxes of water from its bottom to its surface, over the parts of its rectangle the ground dips under,
 		/// floating what's in them. The number of boxes
 		int MakeSeas(State& state, const level::Level& level)
@@ -426,7 +444,6 @@ namespace gmx::vphysics
 
 		void Make(State& state, const level::Level& level)
 		{
-			auto* collision = PhysicsInterfaces().collision;
 			auto start = std::chrono::steady_clock::now();
 			int hullCount = 0, meshCount = 0;
 			for (const auto& tile : level.tiles)
@@ -444,10 +461,8 @@ namespace gmx::vphysics
 				for (const auto& [key, hulls] : groups)
 				{
 					auto [contents, surface] = key;
-					auto* collide = HullsCollide(collision, level, hulls);
-					if (!collide)
-						continue;
-					Add(state, collide, surface, contents, corner, bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y, "gmx world");
+					AddLater(state, [&level, hulls] { return HullsCollide(PhysicsInterfaces().collision, level, hulls); }, surface, contents, corner,
+						bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y, "gmx world");
 					hullCount += static_cast<int>(hulls.size());
 				}
 				std::map<int, std::vector<std::uint32_t>> colliding;
@@ -459,10 +474,8 @@ namespace gmx::vphysics
 				}
 				for (const auto& [surface, meshes] : colliding)
 				{
-					auto* collide = MeshesCollide(collision, level, meshes);
-					if (!collide)
-						continue;
-					Add(state, collide, surface, gmxmap::ContentsSolid, corner, bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y, "gmx mesh");
+					AddLater(state, [&level, meshes] { return MeshesCollide(PhysicsInterfaces().collision, level, meshes); }, surface,
+						gmxmap::ContentsSolid, corner, bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y, "gmx mesh");
 					meshCount += static_cast<int>(meshes.size());
 				}
 			}
@@ -470,11 +483,9 @@ namespace gmx::vphysics
 			for (const auto& column : level.columns)
 			{
 				math::Vector3d corner{column.record.index[0] * level.world.tileSize, column.record.index[1] * level.world.tileSize, 0.0};
-				auto* collide = ColumnCollide(collision, level, column, corner);
-				if (!collide)
-					continue;
-				Add(state, collide, SurfaceOf(level, column.record.material), gmxmap::ContentsSolid, corner, corner.x, corner.y,
-					corner.x + level.world.tileSize, corner.y + level.world.tileSize, "gmx ground");
+				AddLater(state, [&level, &column, corner] { return ColumnCollide(PhysicsInterfaces().collision, level, column, corner); },
+					SurfaceOf(level, column.record.material), gmxmap::ContentsSolid, corner, corner.x, corner.y, corner.x + level.world.tileSize,
+					corner.y + level.world.tileSize, "gmx ground");
 				++columns;
 			}
 			int instances = 0;
@@ -569,7 +580,8 @@ namespace gmx::vphysics
 		for (auto& placement : state.placements)
 		{
 			Unplace(state, placement);
-			state.retired.push_back({placement.collide, placement.owned, placement.owned ? nullptr : state.shapes});
+			if (placement.collide)
+				state.retired.push_back({placement.collide, placement.owned, placement.owned ? nullptr : state.shapes});
 		}
 		state.placements.clear();
 		state.placed = false;
