@@ -71,7 +71,7 @@ namespace gmx::server
 			{.meta = "CLuaLocomotion", .name = "JumpAcrossGap", .points = Args({2, 3}), .locomotion = true},
 			{.meta = "NextBot", .name = "GetRangeTo", .points = Arg(2), .entities = Arg(2)},
 			{.meta = "NextBot", .name = "GetRangeSquaredTo", .points = Arg(2), .entities = Arg(2)},
-			{.library = "util", .name = "BlastDamage", .points = Arg(3), .atSelf = false},
+			{.library = "util", .name = "BlastDamage", .points = Arg(3), .atSelf = false, .reportsOrigin = true},
 			{.library = "util", .name = "BlastDamageInfo", .points = Arg(2), .atSelf = false},
 			{.library = "util", .name = "DistanceToLine", .points = Args({1, 2, 3}), .results = Arg(2), .atSelf = false},
 			{.library = "util", .name = "IntersectRayWithOBB", .points = Args({1, 3}), .results = Arg(1), .atSelf = false},
@@ -232,7 +232,10 @@ namespace gmx::server
 				std::optional<EntityFrame> own;
 				EntityFrame* frame = active;
 				if (!frame)
+				{
 					frame = &own.emplace(*entities, *origin);
+					frame->SetDamageAtOrigin(true, spec.reportsOrigin);
+				}
 				for (auto* entity : involved)
 				{
 					// what stock works out from an entity left where it is is already in world space

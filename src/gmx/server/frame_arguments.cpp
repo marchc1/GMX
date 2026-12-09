@@ -94,7 +94,8 @@ namespace gmx::server
 			for (std::size_t i = 0; i < DamagePositions.size(); ++i)
 			{
 				auto& floats = DamageField(info, DamagePositions[i]);
-				if (!Relative(floats, frame) || (floats.x == 0.0f && floats.y == 0.0f && floats.z == 0.0f))
+				bool zero = floats.x == 0.0f && floats.y == 0.0f && floats.z == 0.0f;
+				if (!Relative(floats, frame) || (zero && !frame.DamageAtOrigin(i == 1)))
 					continue;
 				auto world = frame.Absolute(floats);
 				floats = mirror::Narrow(world);

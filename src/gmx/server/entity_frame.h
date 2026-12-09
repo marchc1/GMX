@@ -58,6 +58,11 @@ namespace gmx::server
 		math::Vector3f Relative(const math::Vector3d& position) const;
 		math::Vector3d Absolute(const math::Vector3f& relative) const;
 
+		/// A damage info's damage (or reported) position that was set and is the origin itself: its zero floats in the
+		/// frame aren't "unset"
+		bool DamageAtOrigin(bool reported) const { return damageAtOrigin_[reported]; }
+		void SetDamageAtOrigin(bool reported, bool at) { damageAtOrigin_[reported] = at; }
+
 	private:
 		struct Entry
 		{
@@ -87,6 +92,7 @@ namespace gmx::server
 		std::vector<void*> objects_;
 		EntityFrame* outer_;
 		bool suspended_ = false;
+		bool damageAtOrigin_[2] = {};
 		std::optional<engine::QueryFrame> queries_;
 	};
 

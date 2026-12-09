@@ -33,6 +33,8 @@ namespace gmx::server
 		bool atSelf = true;
 		/// Argument 1 is a nextbot's locomotion (CLuaLocomotion), standing for its nextbot
 		bool locomotion = false;
+		/// Damage infos it makes report its first world point, where its own frame is
+		bool reportsOrigin = false;
 		/// Only for entities of these classes or derived ones, if set (null-terminated)
 		const char* const* classes = nullptr;
 	};

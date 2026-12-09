@@ -91,26 +91,30 @@ namespace gmx::server
 		class InfoInFrame
 		{
 		public:
-			InfoInFrame(std::byte* info, const math::Vector3d& origin) : info_(info)
+			InfoInFrame(std::byte* info, EntityFrame& frame) : info_(info), frame_(frame)
 			{
-				Move(DamagePositionOffset, false, origin, saved_[0]);
-				Move(ReportedPositionOffset, true, origin, saved_[1]);
+				Move(DamagePositionOffset, false, saved_[0]);
+				Move(ReportedPositionOffset, true, saved_[1]);
 			}
 
 			~InfoInFrame()
 			{
 				FloatsAt(info_, DamagePositionOffset) = saved_[0];
 				FloatsAt(info_, ReportedPositionOffset) = saved_[1];
+				for (bool reported : {false, true})
+					frame_.SetDamageAtOrigin(reported, savedAtOrigin_[reported]);
 			}
 
 			InfoInFrame(const InfoInFrame&) = delete;
 			InfoInFrame& operator=(const InfoInFrame&) = delete;
 
 		private:
-			void Move(std::ptrdiff_t offset, bool reported, const math::Vector3d& origin, math::Vector3f& saved)
+			void Move(std::ptrdiff_t offset, bool reported, math::Vector3f& saved)
 			{
+				const auto& origin = frame_.Origin();
 				auto& floats = FloatsAt(info_, offset);
 				saved = floats;
+				savedAtOrigin_[reported] = frame_.DamageAtOrigin(reported);
 				math::Vector3d position(floats);
 				if (auto kept = DamagePosition(info_, reported))
 					position = *kept;
@@ -118,10 +122,14 @@ namespace gmx::server
 				else if (Largest(position) == 0.0 || Largest(position) <= Largest(origin) * 0.5)
 					return;
 				floats = mirror::Narrow(position - origin);
+				// util.BlastDamage reports the centre, which the frame is at
+				frame_.SetDamageAtOrigin(reported, floats.x == 0.0f && floats.y == 0.0f && floats.z == 0.0f);
 			}
 
 			std::byte* info_;
+			EntityFrame& frame_;
 			math::Vector3f saved_[2];
+			bool savedAtOrigin_[2] = {};
 		};
 
 		math::Vector3f GameCentre(std::byte* entity)
@@ -170,7 +178,7 @@ namespace gmx::server
 		{
 			EntityFrame frame(entities, centre);
 			PlaceAround(frame, entities, centre, radius);
-			InfoInFrame relative(info, centre);
+			InfoInFrame relative(info, frame);
 			const float zero[3] = {};
 			Current().original(info, zero, radius, classIgnore, ignore);
 		}
@@ -196,7 +204,7 @@ namespace gmx::server
 					return;
 				}
 				PlaceAround(*active, *entities, active->Origin() + math::Vector3d(floats), radius);
-				InfoInFrame relative(info, active->Origin());
+				InfoInFrame relative(info, *active);
 				return state.original(info, source, radius, classIgnore, ignore);
 			}
 
