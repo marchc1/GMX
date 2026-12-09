@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <execution>
 #include <format>
 #include <numbers>
 #include <utility>
@@ -281,15 +282,34 @@ namespace gmx::level
 			return std::unexpected(light.error());
 		const auto& ambient = level->light.ambient;
 		level->ambientPositions_.resize(ambient.samples.size());
-		for (const auto& cell : ambient.cells)
-		{
-			for (std::uint32_t s = cell.sampleFirst; s < cell.sampleFirst + cell.sampleCount; ++s)
+		// each sample's grid cell, then the samples sorted by it
+		constexpr std::uint32_t NoSample = 0xFFFFFFFF;
+		std::vector<std::pair<Key, std::uint32_t>> keyed(ambient.samples.size(), {Key{}, NoSample});
+		std::for_each(std::execution::par, ambient.cells.begin(), ambient.cells.end(), [&](const auto& cell) {
+			for (std::uint32_t s = cell.sampleFirst; s < cell.sampleFirst + cell.sampleCount && s < keyed.size(); ++s)
 			{
 				auto& at = level->ambientPositions_[s];
 				for (std::size_t axis = 0; axis < 3; ++axis)
 					at[axis] = (cell.index[axis] + ambient.samples[s].position[axis] / 65536.0) * world.tileSize;
-				level->ambientIndex_[AmbientKey(at)].push_back(s);
+				keyed[s] = {AmbientKey(at), s};
 			}
+		});
+		std::sort(std::execution::par, keyed.begin(), keyed.end(), [](const auto& a, const auto& b) {
+			return std::tie(a.first.x, a.first.y, a.first.z, a.second) < std::tie(b.first.x, b.first.y, b.first.z, b.second);
+		});
+		level->ambientByCell_.reserve(keyed.size());
+		for (std::size_t i = 0; i < keyed.size();)
+		{
+			auto key = keyed[i].first;
+			auto first = static_cast<std::uint32_t>(level->ambientByCell_.size());
+			for (; i < keyed.size() && keyed[i].first.x == key.x && keyed[i].first.y == key.y && keyed[i].first.z == key.z; ++i)
+			{
+				if (keyed[i].second != NoSample)
+					level->ambientByCell_.push_back(keyed[i].second);
+			}
+			auto last = static_cast<std::uint32_t>(level->ambientByCell_.size());
+			if (last > first)
+				level->ambientIndex_.emplace(key, std::pair(first, last));
 		}
 		return level;
 	}
@@ -312,7 +332,7 @@ namespace gmx::level
 				{
 					auto found = ambientIndex_.find(Key{key.x + dx, key.y + dy, key.z + dz});
 					if (found != ambientIndex_.end())
-						near.insert(near.end(), found->second.begin(), found->second.end());
+						near.insert(near.end(), ambientByCell_.begin() + found->second.first, ambientByCell_.begin() + found->second.second);
 				}
 
 		// the ground's lattice points around it, when they're further apart than the cells reach
@@ -340,8 +360,9 @@ namespace gmx::level
 							auto found = ambientIndex_.find(cellKey);
 							if (found == ambientIndex_.end())
 								continue;
-							for (auto s : found->second)
+							for (auto k = found->second.first; k < found->second.second; ++k)
 							{
+								auto s = ambientByCell_[k];
 								auto delta = ambientPositions_[s] - at;
 								if (std::abs(delta.x) < 1.0 && std::abs(delta.y) < 1.0 && std::abs(delta.z) < 8.0)
 									near.push_back(s);

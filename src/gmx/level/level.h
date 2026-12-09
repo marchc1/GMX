@@ -204,9 +204,11 @@ namespace gmx::level
 		static constexpr double AmbientGrid = 512.0;
 		static Key AmbientKey(const math::Vector3d& point);
 
-		/// The ambient samples' positions in the world, and by AmbientGrid cell, the samples in it
+		/// The ambient samples' positions in the world, the samples with each AmbientGrid cell's together, and by cell, where
+		/// its are in that
 		std::vector<math::Vector3d> ambientPositions_;
-		std::unordered_map<Key, std::vector<std::uint32_t>, KeyHash> ambientIndex_;
+		std::vector<std::uint32_t> ambientByCell_;
+		std::unordered_map<Key, std::pair<std::uint32_t, std::uint32_t>, KeyHash> ambientIndex_;
 		/// How many tiles past its own a tile's content can reach
 		std::int32_t overhang_ = 0;
 	};
