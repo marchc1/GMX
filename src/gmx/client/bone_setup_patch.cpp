@@ -23,6 +23,12 @@ namespace gmx::client
 		constexpr std::size_t BoneFloats = 12;
 		/// C_BaseEntity::m_pMoveChild, the handle after m_pMoveParent (client.dll 2026.12.03)
 		constexpr std::ptrdiff_t MoveChildAfterParent = 4;
+		/// C_BaseAnimating::m_Attachments, a CUtlVector<CAttachmentData> 0x40 after m_CachedBoneData: its memory and
+		/// count from the cached bones' count (client.dll 2026.12.03)
+		constexpr std::ptrdiff_t AttachmentsAfterBoneCount = 0x30;
+		constexpr std::ptrdiff_t AttachmentCountAfterBoneCount = 0x40;
+		/// CAttachmentData: m_AttachmentToWorld first
+		constexpr std::size_t AttachmentFloats = 19;
 
 		using SetupBonesFn = bool (*)(void* renderable, float* out, int maxBones, int mask, double time);
 		using GetAbsOriginFn = const math::Vector3f* (*)(void* entity);
@@ -119,6 +125,16 @@ namespace gmx::client
 					SetTranslation(bone, Marked(before.back()));
 				}
 			}
+			// the attachments, which the same pass works out from the bones, too
+			auto* attachments = Field<float*>(entity, b.boneCount + AttachmentsAfterBoneCount);
+			int attachmentCount = attachments ? Field<int>(entity, b.boneCount + AttachmentCountAfterBoneCount) : 0;
+			std::vector<math::Vector3f> attachmentsBefore;
+			for (int i = 0; i < attachmentCount; ++i)
+			{
+				auto* attachment = attachments + i * AttachmentFloats;
+				attachmentsBefore.push_back(Translation(attachment));
+				SetTranslation(attachment, Marked(attachmentsBefore.back()));
+			}
 
 			auto origin = ExactOrigin(handle, local, *frame);
 			// Written as they are, with the transform already worked out. SetLocalOrigin would mark it dirty
@@ -131,6 +147,15 @@ namespace gmx::client
 			placed.pop_back();
 			localOrigin = savedLocal;
 			absOrigin = local;
+			for (int i = 0; i < attachmentCount; ++i)
+			{
+				auto* attachment = attachments + i * AttachmentFloats;
+				auto translation = Translation(attachment);
+				if (mirror::SameBits(translation, Marked(attachmentsBefore[i])))
+					SetTranslation(attachment, attachmentsBefore[i]);
+				else
+					SetTranslation(attachment, mirror::Narrow(math::Vector3d(local) + math::Vector3d(translation)));
+			}
 
 			auto* cache = Field<float*>(entity, b.boneCache);
 			int count = cache ? Field<int>(entity, b.boneCount) : 0;
