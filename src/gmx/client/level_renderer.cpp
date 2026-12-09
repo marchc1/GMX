@@ -155,6 +155,8 @@ namespace gmx::client
 		constexpr std::uint64_t CompressedVertices = 0x400;
 		constexpr std::uint64_t VertexPosition = 0x1;
 		constexpr std::uint64_t VertexNormal = 0x2;
+		/// VERTEX_TANGENT_S and VERTEX_TANGENT_T
+		constexpr std::uint64_t VertexTangents = 0x30;
 		/// DRAWWORLDLISTS_DRAW_SHADOWDEPTH and DRAWWORLDLISTS_DRAW_REFLECTION
 		constexpr unsigned long ShadowDepthPass = 0x40;
 		constexpr unsigned long ReflectionPass = 0x100;
@@ -815,6 +817,7 @@ namespace gmx::client
 			}
 			state.graphics.reset();
 		}
+
 
 		void Add(Graphics& graphics, void* context, void* material, const std::vector<Vertex>& vertices, const std::vector<std::uint16_t>& indices,
 			int page, const math::Vector3d& corner, std::uint32_t node = NoNode, bool lod = false)
@@ -1527,7 +1530,10 @@ namespace gmx::client
 			auto* material = WorldMaterial(state, materialName);
 			if (!material || vertices.empty() || indices.empty() || vertices.size() > MeshVertexLimit)
 				return;
-			Tangents(vertices, indices);
+			// the mapping size precaches the material, which its vertex format needs
+			Virtual<int (*)(void*)>(material, MappingWidthSlot)(material);
+			if (Virtual<std::uint64_t (*)(void*)>(material, VertexFormatSlot)(material) & VertexTangents)
+				Tangents(vertices, indices);
 			key.material = material;
 			key.page = page;
 			auto [found, added] = batches.try_emplace(key);
@@ -1584,7 +1590,7 @@ namespace gmx::client
 				graphics->light.pageSizes.emplace_back(page.width, page.height);
 			};
 
-			std::vector<Page> meshLight(light.Baked() ? level.meshes.size() : 0);
+			std::vector<Page> meshLight(light.Baked() ? level.meshes.size() + level.lodMeshes.size() : 0);
 			// held here while the pages are made, each let go of as it's converted
 			auto meshLightmaps = light.Baked() ? light.TakeMeshLightmaps() : std::vector<gmxmap::Lightmap>{};
 			if (meshLightmaps.size() != level.meshes.size() + level.lodMeshes.size())
@@ -1661,6 +1667,12 @@ namespace gmx::client
 				for (std::uint32_t m = 0; m < tile->meshCount; ++m)
 					lightOrder.push_back(tile->meshFirst + m);
 			}
+			// then the LOD nodes' meshes, after the tiles' in LIGHTMAPS
+			for (std::uint32_t n = 0; tree && n < level.lodNodes.size(); ++n)
+			{
+				for (std::uint32_t m = level.lodNodes[n].meshFirst; m < level.lodNodes[n].meshFirst + level.lodNodes[n].meshCount; ++m)
+					lightOrder.push_back(static_cast<std::uint32_t>(level.meshes.size() + m));
+			}
 			std::size_t lightNext = 0;
 			constexpr std::size_t LightBatch = 256;
 			auto lightAhead = [&] {
@@ -1717,12 +1729,14 @@ namespace gmx::client
 					std::optional<Pages::Place> place;
 					int mapWidth = 0;
 					auto lightIndex = level.meshes.size() + m;
-					if (!meshLight.empty() && !meshLightmaps[lightIndex].luxels.empty())
+					if (placed++ == lightNext)
+						lightAhead();
+					if (!meshLight.empty() && !meshLight[lightIndex].texels.empty())
 					{
 						const auto& lightmap = meshLightmaps[lightIndex];
-						place = packed.Add(BlockOf(lightmap));
+						place = packed.Add(meshLight[lightIndex]);
+						meshLight[lightIndex] = {};
 						mapWidth = lightmap.bumped ? lightmap.width : 0;
-						std::vector<gmxmap::ColorRGBExp32>().swap(meshLightmaps[lightIndex].luxels);
 					}
 					convert(mesh, place, mapWidth);
 					Merge(state, *graphics, *context, batches, MergeKey{.node = n, .lod = true}, corner, corner, level.MaterialName(mesh.material),
@@ -1797,13 +1811,31 @@ namespace gmx::client
 
 			// the instances, a set of static props per tile at its corner, lit by the baked ambient light, or fullbright as the
 			// engine draws models on an unlit map
-			std::vector<world::Prop> props;
+			// each model loaded first, then the tiles' props made on all threads
+			std::vector<bool> used(level.models.size());
+			for (const auto& instance : level.instances)
+			{
+				if (instance.model < used.size())
+					used[instance.model] = true;
+			}
+			for (std::size_t m = 0; m < level.models.size(); ++m)
+			{
+				if (used[m] && level.models[m].kind == gmxmap::StudioModel)
+					LoadPropModel(level.String(level.models[m].name));
+			}
+			std::vector<const gmxmap::Tile*> propTiles;
 			for (const auto& tile : level.tiles)
 			{
-				if (!tile.instanceCount)
-					continue;
+				if (tile.instanceCount)
+					propTiles.push_back(&tile);
+			}
+			std::vector<std::shared_ptr<const StaticProps>> tileProps(propTiles.size());
+			std::vector<std::size_t> propOrder(propTiles.size());
+			std::iota(propOrder.begin(), propOrder.end(), std::size_t{0});
+			std::for_each(std::execution::par, propOrder.begin(), propOrder.end(), [&](std::size_t t) {
+				const auto& tile = *propTiles[t];
 				auto corner = level.Corner(tile);
-				props.clear();
+				std::vector<world::Prop> props;
 				for (std::uint32_t i = 0; i < tile.instanceCount; ++i)
 				{
 					const auto& instance = level.instances[tile.instanceFirst + i];
@@ -1836,10 +1868,14 @@ namespace gmx::client
 						std::copy(baked->begin(), baked->end(), cube.faces.begin());
 					return cube;
 				};
-				if (auto made = StaticPropsOf(props, ambientAt))
+				tileProps[t] = StaticPropsOf(props, ambientAt);
+			});
+			for (std::size_t t = 0; t < propTiles.size(); ++t)
+			{
+				if (tileProps[t])
 				{
-					graphics->props.push_back({made, corner, 0});
-					graphics->propBounds.push_back(level.BoundsOf(tile));
+					graphics->props.push_back({tileProps[t], level.Corner(*propTiles[t]), 0});
+					graphics->propBounds.push_back(level.BoundsOf(*propTiles[t]));
 				}
 			}
 
