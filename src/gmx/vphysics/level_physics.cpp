@@ -119,6 +119,8 @@ namespace gmx::vphysics
 		constexpr double ClientReplace = 8192.0;
 		/// How long a frame spends placing them again, one at least
 		constexpr auto ClientPlaceTime = std::chrono::milliseconds(2);
+		/// How often the client's moving objects are looked at for any out of reach
+		constexpr auto ClientSleepCheck = std::chrono::seconds(1);
 
 		/// A static object of the map's, made while it's in reach
 		struct Placement
@@ -166,6 +168,7 @@ namespace gmx::vphysics
 			bool placed = false;
 			/// Placements still to make or let go for that place, the next at the back
 			std::vector<std::size_t> pending;
+			std::chrono::steady_clock::time_point sleepChecked;
 		};
 
 		/// One per environment: the game's own server has its own beside its client's
@@ -446,6 +449,30 @@ namespace gmx::vphysics
 				placement.max[1] > around->y - ClientReach && placement.min[1] < around->y + ClientReach);
 		}
 
+		/// The client's moving objects out of its placements' reach go to sleep, before what holds them up is let go: there's
+		/// nothing out there for them to land on. They wake when something touches them again
+		void SleepOutOfReach(State& state)
+		{
+			state.sleepChecked = std::chrono::steady_clock::now();
+			auto objects = DoublePhysicsObjects();
+			const auto& around = state.placedAround;
+			if (!state.client || !around || !objects)
+				return;
+			const auto& slots = PhysicsSlots();
+			int count = 0;
+			auto* const* list = Virtual<GetObjectListFn>(state.environment, slots.getObjectList)(state.environment, &count);
+			for (int i = 0; list && i < count; ++i)
+			{
+				auto* object = list[i];
+				if (Virtual<IsStaticFn>(object, slots.isStatic)(object) || Virtual<bool (*)(const void*)>(object, slots.isAsleep)(object))
+					continue;
+				auto at = objects->GetPosition(static_cast<GamePhysicsObject*>(object)).position;
+				if (std::abs(at.x - around->x) < ClientReach && std::abs(at.y - around->y) < ClientReach)
+					continue;
+				Virtual<void (*)(void*)>(object, slots.sleep)(object);
+			}
+		}
+
 		/// A client in a game makes the placements in reach of its player and lets the rest go, a server makes them all. The
 		/// first time all at once, after that a few a frame: what's out of reach goes first, then the nearest are made
 		void PlaceInReach(State& state, const std::optional<math::Vector3d>& player)
@@ -475,12 +502,14 @@ namespace gmx::vphysics
 					}
 				}
 				std::ranges::sort(making, std::greater{});
+				SleepOutOfReach(state);
 				state.pending.clear();
 				for (const auto& [distance, index] : making)
 					state.pending.push_back(index);
 				state.pending.insert(state.pending.end(), going.begin(), going.end());
 			}
 			auto started = std::chrono::steady_clock::now();
+			bool unplaced = false;
 			for (int done = 0; !state.pending.empty(); ++done)
 			{
 				if (!first && done > 0 && std::chrono::steady_clock::now() - started > ClientPlaceTime)
@@ -489,10 +518,16 @@ namespace gmx::vphysics
 				state.pending.pop_back();
 				bool wanted = Wanted(placement, state.placedAround);
 				if (placement.object && !wanted)
+				{
 					Unplace(state, placement);
+					unplaced = true;
+				}
 				else if (!placement.object && wanted)
 					Place(state, placement);
 			}
+			// what was let go woke what lay on it, before the next step can move it
+			if (reaching && (unplaced || started - state.sleepChecked >= ClientSleepCheck))
+				SleepOutOfReach(state);
 		}
 
 		void Add(State& state, void* collide, int surface, std::optional<unsigned> contents, const math::Vector3d& corner, double x0, double y0,

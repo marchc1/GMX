@@ -35,6 +35,8 @@ namespace gmx::vphysics
 			take(sites::KeyParserDestroySlot, taken.keyParserDestroy);
 			take(sites::GetSurfaceIndexSlot, taken.getSurfaceIndex);
 			take(sites::IsStaticSlot, taken.isStatic);
+			take(sites::IsAsleepSlot, taken.isAsleep);
+			take(sites::SleepSlot, taken.sleep);
 			take(sites::GetGameDataSlot, taken.getGameData);
 			take(sites::SetCallbackFlagsSlot, taken.setCallbackFlags);
 			take(sites::GetCallbackFlagsSlot, taken.getCallbackFlags);

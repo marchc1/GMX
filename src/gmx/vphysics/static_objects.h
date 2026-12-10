@@ -22,6 +22,8 @@ namespace gmx::vphysics
 		int keyParserDestroy = 0;
 		int getSurfaceIndex = 0;
 		int isStatic = 0;
+		int isAsleep = 0;
+		int sleep = 0;
 		int getGameData = 0;
 		int setCallbackFlags = 0;
 		int getCallbackFlags = 0;

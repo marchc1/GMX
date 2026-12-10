@@ -19,6 +19,8 @@ namespace gmx::vphysics::sites
 	inline constexpr Value<int> KeyParserDestroySlot = Value<int>("IPhysicsCollision::VPhysicsKeyParserDestroy slot").With(Windows64, 39).With(LinuxDev64, 40);
 	inline constexpr Value<int> GetSurfaceIndexSlot = Value<int>("IPhysicsSurfaceProps::GetSurfaceIndex slot").With(Windows64, 3).With(LinuxDev64, 4);
 	inline constexpr Value<int> IsStaticSlot = Value<int>("IPhysicsObject::IsStatic slot").With(Windows64, 1).With(LinuxDev64, 2);
+	inline constexpr Value<int> IsAsleepSlot = Value<int>("IPhysicsObject::IsAsleep slot").With(Windows64, 2).With(LinuxDev64, 3);
+	inline constexpr Value<int> SleepSlot = Value<int>("IPhysicsObject::Sleep slot").With(Windows64, 25).With(LinuxDev64, 26);
 	inline constexpr Value<int> GetGameDataSlot = Value<int>("IPhysicsObject::GetGameData slot").With(Windows64, 17).With(LinuxDev64, 18);
 	inline constexpr Value<int> SetCallbackFlagsSlot = Value<int>("IPhysicsObject::SetCallbackFlags slot").With(Windows64, 22).With(LinuxDev64, 23);
 	inline constexpr Value<int> GetCallbackFlagsSlot = Value<int>("IPhysicsObject::GetCallbackFlags slot").With(Windows64, 23).With(LinuxDev64, 24);
