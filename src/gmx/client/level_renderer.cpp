@@ -644,6 +644,7 @@ namespace gmx::client
 		/// on the render thread. Made from the bits the material system copies where the device's texture isn't seen
 		void* MakePage(State& state, const Page& page, std::vector<std::byte>& bits, int format, int hdrType)
 		{
+			platform::DeviceMemoryTag tag("lightmap pages");
 			// every page its own name: one of the same name is found instead of made
 			auto name = std::format("gmx/level_lightmaps/{}", state.uploads++);
 			void* texture = nullptr;
@@ -870,6 +871,7 @@ namespace gmx::client
 		{
 			if (vertices.empty() || indices.empty())
 				return;
+			platform::DeviceMemoryTag tag(lod ? "LOD meshes" : "tile meshes");
 			auto* mesh = MakeMesh(context, material, vertices, indices);
 			if (!mesh)
 				return;
@@ -1421,6 +1423,7 @@ namespace gmx::client
 			if (indices.empty())
 				return;
 			Tangents(vertices, indices);
+			platform::DeviceMemoryTag tag("ground meshes");
 			node.mesh = MakeMesh(context, material, vertices, indices);
 			if (node.mesh)
 			{
@@ -1468,6 +1471,7 @@ namespace gmx::client
 					// clockwise from the side it faces
 					std::vector<std::uint16_t> indices = underside ? std::vector<std::uint16_t>{0, 1, 2, 0, 2, 3} : std::vector<std::uint16_t>{0, 2, 1, 0, 3, 2};
 					Tangents(vertices, indices);
+					platform::DeviceMemoryTag tag("sea meshes");
 					auto* mesh = MakeMesh(context, material, vertices, indices);
 					if (!mesh)
 						continue;
@@ -1947,6 +1951,7 @@ namespace gmx::client
 			Log::Info("map {}: {} meshes, {} ground nodes ({} drawn from the start), {} lightmap pages and {} prop sets made in {:.0f} ms",
 				level.name, graphics->drawn.size(), ground.nodes.size(), ground.meshes, graphics->pages.size(), graphics->props.size(),
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+			platform::LogDeviceMemory();
 			state.graphics = std::move(graphics);
 		}
 

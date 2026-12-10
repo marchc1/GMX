@@ -770,6 +770,7 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 				return !gpu.failed;
 			gpu.tried = true;
 			gpu.failed = true;
+			platform::DeviceMemoryTag tag("detail sprites");
 			auto* compiler = LoadLibraryA("d3dcompiler_47.dll");
 			auto compile = compiler ? reinterpret_cast<D3DCompileFn>(GetProcAddress(compiler, "D3DCompile")) : nullptr;
 			if (!compile)
@@ -1015,6 +1016,7 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 				if (!cell->gpu && !cell->gpuTried)
 				{
 					cell->gpuTried = true;
+					platform::DeviceMemoryTag tag("detail sprites");
 					auto bytes = static_cast<UINT>(cell->instances.size() * sizeof(Instance));
 					void* at = nullptr;
 					if (SUCCEEDED(device.CreateVertexBuffer(bytes, D3DUSAGE_WRITEONLY, 0, D3DPOOL_DEFAULT, &cell->gpu, nullptr)) &&

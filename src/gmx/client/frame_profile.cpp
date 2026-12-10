@@ -1,6 +1,7 @@
 #include "gmx/client/frame_profile.h"
 
 #include "gmx/log.h"
+#include "gmx/platform/d3d9_device_patch.h"
 #include "gmx/platform/process.h"
 
 #include <array>
@@ -139,6 +140,7 @@ namespace gmx::client
 			state.until = now + std::chrono::seconds(seconds);
 			state.on = true;
 			Log::Info("profile: started for {} s{}", seconds, words);
+			platform::LogDeviceMemory();
 			return;
 		}
 		std::scoped_lock lock(state.mutex);

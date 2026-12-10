@@ -7,6 +7,7 @@
 #include "gmx/client/render_thread.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/log.h"
+#include "gmx/platform/d3d9_device_patch.h"
 #include "gmx/platform/process.h"
 #include "gmx/world/generator.h"
 #include "gmx/world/model_lighting.h"
@@ -1163,6 +1164,7 @@ CaptureTargets CapturePs(CaptureOut i)
 		{
 			if (texture.gpu || texture.failed)
 				return texture.gpu != nullptr;
+			platform::DeviceMemoryTag tag("prop textures");
 			const auto& image = texture.image;
 			D3DFORMAT format = D3DFMT_A8R8G8B8;
 			switch (image.format)
@@ -1246,6 +1248,7 @@ CaptureTargets CapturePs(CaptureOut i)
 			if (model.gpuMade)
 				return !model.gpu.empty();
 			model.gpuMade = true;
+			platform::DeviceMemoryTag tag("prop meshes");
 			for (const auto& lod : model.lods)
 			{
 				auto& meshes = model.gpu.emplace_back();
@@ -1268,6 +1271,7 @@ CaptureTargets CapturePs(CaptureOut i)
 			if (gpu.impostorsTried)
 				return !gpu.impostorsFailed;
 			gpu.impostorsTried = true;
+			platform::DeviceMemoryTag tag("impostor capture");
 			D3DCAPS9 caps{};
 			if (FAILED(device.GetDeviceCaps(&caps)) || caps.NumSimultaneousRTs < 2)
 			{
@@ -1507,6 +1511,7 @@ CaptureTargets CapturePs(CaptureOut i)
 			if (impostor.tried)
 				return impostor.albedo != nullptr;
 			impostor.tried = true;
+			platform::DeviceMemoryTag tag("impostors");
 			if (!MakeImpostorShared(gpu, device) || !MakeModel(device, model) || model.gpu.empty())
 				return false;
 			const auto& lod = model.lods.front();
@@ -1971,6 +1976,7 @@ CaptureTargets CapturePs(CaptureOut i)
 			if (props.lightMade)
 				return props.lightTexture;
 			props.lightMade = true;
+			platform::DeviceMemoryTag tag("prop light");
 			auto texels = props.lightTexels.size() / 4;
 			if (texels == 0)
 				return nullptr;
@@ -2193,6 +2199,7 @@ CaptureTargets CapturePs(CaptureOut i)
 		{
 			if (gpu.staged.empty())
 				return false;
+			platform::DeviceMemoryTag tag("prop instances");
 			if (gpu.staged.size() > gpu.capacity)
 			{
 				if (gpu.instances)
@@ -2532,6 +2539,7 @@ CaptureTargets CapturePs(CaptureOut i)
 			if (root.made)
 				return;
 			root.made = true;
+			platform::DeviceMemoryTag tag("impostor instances");
 			root.gpu.assign(root.instances.size(), nullptr);
 			for (std::size_t kind = 0; kind < root.instances.size(); ++kind)
 			{

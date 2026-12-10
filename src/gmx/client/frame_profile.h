@@ -1,8 +1,8 @@
 #pragma once
 
 // What GMX's drawing takes of a frame, for finding slow ones. gmx_profile.request beside gmx.dll starts it for as many
-// seconds as it holds (10 when it's empty) and is deleted. Once a second gmx.log gets each part's time and count a frame,
-// and the slowest frame's. Words after the seconds leave parts undrawn meanwhile: nomeshes, noground, noprops
+// seconds as it holds (10 when it's empty) and is deleted. It starts with the memory tally, then once a second gmx.log gets
+// each part's time and count a frame, and the slowest frame's. Words after the seconds leave parts undrawn meanwhile: nomeshes, noground, noprops
 
 namespace gmx::client
 {

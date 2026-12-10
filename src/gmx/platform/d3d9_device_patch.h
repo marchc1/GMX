@@ -35,4 +35,21 @@ namespace gmx::platform
 
 	/// Calls make, passing each IDirect3DTexture9 the game's device makes meanwhile on this thread to seen. Any thread
 	void WatchTexturesMade(const std::function<void()>& make, const std::function<void(void* texture)>& seen);
+
+	/// Counts what the game's device makes on this thread while it's alive under name, a literal, in the memory tally
+	class DeviceMemoryTag
+	{
+	public:
+		explicit DeviceMemoryTag(const char* name);
+		~DeviceMemoryTag();
+		DeviceMemoryTag(const DeviceMemoryTag&) = delete;
+		DeviceMemoryTag& operator=(const DeviceMemoryTag&) = delete;
+
+	private:
+		const char* outer_;
+	};
+
+	/// Logs the process's memory and what the game device's buffers, textures and surfaces still alive take, by tag and
+	/// the biggest kinds. Any thread
+	void LogDeviceMemory();
 }
