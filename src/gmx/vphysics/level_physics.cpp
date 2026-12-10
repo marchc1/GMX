@@ -117,6 +117,8 @@ namespace gmx::vphysics
 		/// How near the player a client keeps the map's objects, on either axis, and how far the player goes before they're placed again
 		constexpr double ClientReach = 65536.0;
 		constexpr double ClientReplace = 8192.0;
+		/// How long a frame spends placing them again, one at least
+		constexpr auto ClientPlaceTime = std::chrono::milliseconds(2);
 
 		/// A static object of the map's, made while it's in reach
 		struct Placement
@@ -162,6 +164,8 @@ namespace gmx::vphysics
 			/// The player's place they were last placed for
 			std::optional<math::Vector3d> placedAround;
 			bool placed = false;
+			/// Placements still to make or let go for that place, the next at the back
+			std::vector<std::size_t> pending;
 		};
 
 		/// One per environment: the game's own server has its own beside its client's
@@ -435,29 +439,60 @@ namespace gmx::vphysics
 			placement.object = nullptr;
 		}
 
-		/// A client in a game makes the placements in reach of its player and lets the rest go, a server makes them all
+		/// Whether it's in reach of a player there, or of none
+		bool Wanted(const Placement& placement, const std::optional<math::Vector3d>& around)
+		{
+			return !around || (placement.max[0] > around->x - ClientReach && placement.min[0] < around->x + ClientReach &&
+				placement.max[1] > around->y - ClientReach && placement.min[1] < around->y + ClientReach);
+		}
+
+		/// A client in a game makes the placements in reach of its player and lets the rest go, a server makes them all. The
+		/// first time all at once, after that a few a frame: what's out of reach goes first, then the nearest are made
 		void PlaceInReach(State& state, const std::optional<math::Vector3d>& player)
 		{
 			bool reaching = state.client && player;
-			if (state.placed)
+			bool first = !state.placed;
+			bool moved = reaching && (!state.placedAround || std::abs(player->x - state.placedAround->x) >= ClientReplace ||
+				std::abs(player->y - state.placedAround->y) >= ClientReplace);
+			if (first || moved)
 			{
-				if (!reaching)
-					return;
-				if (state.placedAround && std::abs(player->x - state.placedAround->x) < ClientReplace &&
-					std::abs(player->y - state.placedAround->y) < ClientReplace)
-					return;
+				state.placed = true;
+				state.placedAround = reaching ? player : std::nullopt;
+				const auto& around = state.placedAround;
+				std::vector<std::pair<double, std::size_t>> making;
+				std::vector<std::size_t> going;
+				for (std::size_t i = 0; i < state.placements.size(); ++i)
+				{
+					const auto& placement = state.placements[i];
+					bool wanted = Wanted(placement, around);
+					if (!wanted && placement.object)
+						going.push_back(i);
+					else if (wanted && !placement.object)
+					{
+						double dx = around ? std::max({placement.min[0] - around->x, 0.0, around->x - placement.max[0]}) : 0.0;
+						double dy = around ? std::max({placement.min[1] - around->y, 0.0, around->y - placement.max[1]}) : 0.0;
+						making.emplace_back(dx * dx + dy * dy, i);
+					}
+				}
+				std::ranges::sort(making, std::greater{});
+				state.pending.clear();
+				for (const auto& [distance, index] : making)
+					state.pending.push_back(index);
+				state.pending.insert(state.pending.end(), going.begin(), going.end());
 			}
-			for (auto& placement : state.placements)
+			auto started = std::chrono::steady_clock::now();
+			for (int done = 0; !state.pending.empty(); ++done)
 			{
-				bool wanted = !reaching || (placement.max[0] > player->x - ClientReach && placement.min[0] < player->x + ClientReach &&
-					placement.max[1] > player->y - ClientReach && placement.min[1] < player->y + ClientReach);
+				if (!first && done > 0 && std::chrono::steady_clock::now() - started > ClientPlaceTime)
+					break;
+				auto& placement = state.placements[state.pending.back()];
+				state.pending.pop_back();
+				bool wanted = Wanted(placement, state.placedAround);
 				if (placement.object && !wanted)
 					Unplace(state, placement);
-				if (wanted && !placement.object)
+				else if (!placement.object && wanted)
 					Place(state, placement);
 			}
-			state.placed = true;
-			state.placedAround = reaching ? player : std::nullopt;
 		}
 
 		void Add(State& state, void* collide, int surface, std::optional<unsigned> contents, const math::Vector3d& corner, double x0, double y0,
@@ -712,6 +747,7 @@ namespace gmx::vphysics
 			}
 			state.placements.clear();
 			state.placed = false;
+			state.pending.clear();
 			state.retired.clear();
 			state.level.reset();
 			state.worldEntity = nullptr;
@@ -746,6 +782,7 @@ namespace gmx::vphysics
 		}
 		state.placements.clear();
 		state.placed = false;
+		state.pending.clear();
 		state.level.reset();
 		state.shapes.reset();
 		if (!level)
