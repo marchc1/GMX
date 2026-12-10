@@ -450,7 +450,10 @@ namespace gmx::client
 				locals[static_cast<std::size_t>(k)] = state.locals[static_cast<std::size_t>(k)];
 		}
 
+		// The vertex stage's constants and functions are left out of the pixel shaders: Wine's d3dcompiler puts a shader's
+		// literals after the highest register any constant in the source names, used or not, past ps_3_0's c223
 		constexpr const char* ShaderSource = R"(
+#ifdef VERTEX_SHADER
 float4 viewProjection[4] : register(c0);
 // the placement: the tile's coordinates to the view's frame
 float4 placement[3] : register(c4);
@@ -463,6 +466,7 @@ float4 lightTable[192] : register(c10);
 // the props' baked vertex light, a texel a vertex, rows of x texels; y 1 / x, z 1 / the height
 sampler2D vertexLight : register(s0);
 float4 vertexLightSize : register(c7);
+#endif
 #endif
 
 struct VsIn
@@ -517,6 +521,7 @@ float Facing(float3 normal, float3 toLight, float halfLambert)
 	return saturate(d);
 }
 
+#ifdef VERTEX_SHADER
 // a local light's colour at a point without the facing term (Engine_WorldLightDistanceFalloff and Engine_WorldLightAngle),
 // and the way to it
 float3 Reaching(float slot, float3 world, out float3 toLight)
@@ -620,6 +625,7 @@ VsOut Vs(VsIn i)
 #endif
 	return o;
 }
+#endif
 
 sampler2D baseTexture : register(s0);
 sampler2D detailTexture : register(s1);
@@ -730,6 +736,7 @@ float4 Ps(VsOut i, float2 pixel : VPOS) : COLOR
 	return float4(Fogged(colour * eyeAndScale.y, i.uvFog), 1.0);
 }
 
+#ifdef VERTEX_SHADER
 // impostors: the eye in the view's frame, and the side of the water drawn: x its height, y 1 for what reaches above it,
 // -1 under, 0 all
 float4 impostorEye : register(c202);
@@ -738,6 +745,7 @@ float4 impostorSide : register(c203);
 float4 impostorCovers[32] : register(c208);
 // a capture's model to clip space, rows
 float4 captureMatrix[4] : register(c204);
+#endif
 
 static const float Pi = 3.14159265;
 
@@ -769,6 +777,7 @@ struct ImpostorOut
 	float4 cube[5] : TEXCOORD5;
 };
 
+#ifdef VERTEX_SHADER
 float3 Turned(float3 v)
 {
 	return float3(dot(placement[0].xyz, v), dot(placement[1].xyz, v), dot(placement[2].xyz, v));
@@ -831,6 +840,7 @@ ImpostorOut ImpostorVs(ImpostorIn i)
 	o.cube[4] = float4(i.fade.zw, 0, 0);
 	return o;
 }
+#endif
 
 sampler2D impostorAlbedo : register(s0);
 sampler2D impostorNormal : register(s1);
@@ -873,6 +883,7 @@ struct CaptureOut
 	float3 normal : TEXCOORD1;
 };
 
+#ifdef VERTEX_SHADER
 CaptureOut CaptureVs(CaptureIn i)
 {
 	CaptureOut o;
@@ -882,6 +893,7 @@ CaptureOut CaptureVs(CaptureIn i)
 	o.normal = i.normal;
 	return o;
 }
+#endif
 
 // x 1 for $alphatest, y 1 for unlit
 float4 captureFlags : register(c14);
@@ -1021,6 +1033,8 @@ CaptureTargets CapturePs(CaptureOut i)
 				macros.push_back({"PHONG", "1"});
 			if (variant & VertexLightVariant)
 				macros.push_back({"VERTEXLIGHT", "1"});
+			if (target[0] == 'v')
+				macros.push_back({"VERTEX_SHADER", "1"});
 			macros.push_back({nullptr, nullptr});
 			static const std::string_view source = ShaderSource;
 			ID3DBlob* code = nullptr;
