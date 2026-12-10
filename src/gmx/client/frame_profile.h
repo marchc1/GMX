@@ -23,6 +23,9 @@ namespace gmx::client
 		Overlays,
 		Lights,
 		Details,
+		/// Counts only: the triangles of the world's meshes drawn, LOD nodes' own and tiles'
+		LodTriangles,
+		TileTriangles,
 		Count,
 	};
 

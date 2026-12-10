@@ -265,6 +265,7 @@ namespace gmx::client
 			/// With a LOD tree: the node it's drawn for, as its own simplified meshes (lod) or its tiles' (a level 1 node's)
 			std::uint32_t node = NoNode;
 			bool lod = false;
+			std::uint32_t triangles = 0;
 		};
 
 		/// A LOD node's draws (level::Level::lodNodes): its own, and a level 1 node's tiles', and its bounds in the world with
@@ -585,10 +586,11 @@ namespace gmx::client
 			return out;
 		}
 
-		/// LDR lightmap pages as DXT1, an eighth of the memory, with -gmx_lightmap_dxt
+		/// LDR lightmap pages as DXT1, an eighth of the memory, unless -gmx_lightmap_rgba: uncompressed, a big map's pages outgrow
+		/// DXVK's share of video memory, and are read across PCIe every frame
 		bool DxtPages()
 		{
-			static const bool on = platform::HasLaunchOption("-gmx_lightmap_dxt");
+			static const bool on = !platform::HasLaunchOption("-gmx_lightmap_rgba");
 			return on;
 		}
 
@@ -653,7 +655,12 @@ namespace gmx::client
 				return texture;
 			}
 			if (texture && format != Dxt1)
+			{
 				Log::Warning("lightmap page {}: its render target's texture wasn't seen made, the material system keeps a copy of it", name);
+				// the render target goes: kept, it holds a page's worth of video memory beside the copy
+				Virtual<void (*)(void*)>(texture, TextureReleaseSlot)(texture);
+				state.releasedPages.push_back(texture);
+			}
 			if (format == Bgra8888)
 			{
 				for (std::size_t i = 0; i + 3 < bits.size(); i += 4)
@@ -828,7 +835,8 @@ namespace gmx::client
 			if (!mesh)
 				return;
 			Virtual<void (*)(void*)>(material, MaterialAddRefSlot)(material);
-			Drawn drawn{mesh, material, page, Virtual<bool (*)(void*)>(material, IsTranslucentSlot)(material), corner, Empty, node, lod};
+			Drawn drawn{mesh, material, page, Virtual<bool (*)(void*)>(material, IsTranslucentSlot)(material), corner, Empty, node, lod,
+				static_cast<std::uint32_t>(indices.size() / 3)};
 			for (const auto& vertex : vertices)
 				Grow(drawn.bounds, corner + math::Vector3d(vertex.position));
 			graphics.drawn.push_back(drawn);
@@ -842,37 +850,50 @@ namespace gmx::client
 		public:
 			std::vector<Page> pages;
 			std::function<void(Page&)> filled;
+			/// Each map placed in whole blocks of this many texels a side, its edges repeated out to them: 4 for DXT pages,
+			/// whose blocks would otherwise mix the light of unrelated charts
+			int align = 1;
 
 			struct Place
 			{
 				std::size_t page = 0;
 				int x = 0;
 				int y = 0;
+				/// From one of its maps to the next on the page
+				int mapWidth = 0;
 			};
 
-			Place Add(const Page& texture)
+			/// texture holds maps side by side, each as wide
+			Place Add(const Page& texture, int maps = 1)
 			{
-				auto spot = pages.empty() ? std::nullopt : Lowest(texture.width, texture.height);
+				int mapWidth = texture.width / maps;
+				int stride = RoundUp(mapWidth), width = stride * maps, height = RoundUp(texture.height);
+				auto spot = pages.empty() ? std::nullopt : Lowest(width, height);
 				if (!spot)
 				{
 					if (!pages.empty() && filled)
 						filled(pages.back());
 					auto& page = pages.emplace_back();
-					page.width = std::max(PageSize, texture.width);
-					page.height = std::max(PageSize, texture.height);
+					page.width = std::max(PageSize, width);
+					page.height = std::max(PageSize, height);
 					page.texels.assign(static_cast<std::size_t>(page.width) * page.height, math::Vector3f{});
 					skyline_ = {{0, 0, page.width}};
-					spot = Lowest(texture.width, texture.height);
+					spot = Lowest(width, height);
 				}
 				auto& page = pages.back();
-				for (int row = 0; row < texture.height; ++row)
+				for (int row = 0; row < height; ++row)
 				{
-					for (int column = 0; column < texture.width; ++column)
+					int from = std::min(row, texture.height - 1);
+					for (int column = 0; column < width; ++column)
+					{
+						int map = column / stride;
+						int x = map * mapWidth + std::min(column - map * stride, mapWidth - 1);
 						page.texels[static_cast<std::size_t>(spot->y + row) * page.width + static_cast<std::size_t>(spot->x + column)] =
-							texture.texels[static_cast<std::size_t>(row) * texture.width + column];
+							texture.texels[static_cast<std::size_t>(from) * texture.width + x];
+					}
 				}
-				Raise(spot->x, texture.width, spot->y + texture.height);
-				return {pages.size() - 1, spot->x, spot->y};
+				Raise(spot->x, width, spot->y + height);
+				return {pages.size() - 1, spot->x, spot->y, stride};
 			}
 
 			void Finish()
@@ -882,6 +903,8 @@ namespace gmx::client
 			}
 
 		private:
+			int RoundUp(int size) const { return (size + align - 1) / align * align; }
+
 			/// A stretch of the page's width and how high it's filled there, left to right, covering the page
 			struct Segment
 			{
@@ -1102,12 +1125,12 @@ namespace gmx::client
 				GroundNode node;
 				if (!columnLight[c].texels.empty())
 				{
-					auto place = packed.Add(columnLight[c]);
+					auto place = packed.Add(columnLight[c], level.light.lightmaps.columns[c].MapCount());
 					node.lightPage = static_cast<int>(place.page);
 					node.lightX = place.x;
 					node.lightY = place.y;
 					node.lightSpacing = GroundLuxelSize(level);
-					node.mapWidth = level.light.lightmaps.columns[c].bumped ? level.light.lightmaps.columns[c].width : 0;
+					node.mapWidth = level.light.lightmaps.columns[c].bumped ? place.mapWidth : 0;
 				}
 				node.x = column.record.index[0];
 				node.y = column.record.index[1];
@@ -1569,6 +1592,8 @@ namespace gmx::client
 			int hdrType = HdrType(state);
 			// each page made as soon as it's filled, so only the one being filled is held as floats
 			Pages packed;
+			if (hdrType == 0 && DxtPages())
+				packed.align = 4;
 			bool pagesMade = true;
 			packed.filled = [&](Page& page) {
 				int format = Rgba8888;
@@ -1702,9 +1727,9 @@ namespace gmx::client
 					if (!meshLight.empty() && !meshLight[meshIndex].texels.empty())
 					{
 						const auto& lightmap = meshLightmaps[meshIndex];
-						place = packed.Add(meshLight[meshIndex]);
+						place = packed.Add(meshLight[meshIndex], lightmap.MapCount());
 						meshLight[meshIndex] = {};
-						mapWidth = lightmap.bumped ? lightmap.width : 0;
+						mapWidth = lightmap.bumped ? place->mapWidth : 0;
 						graphics->light.meshes[meshIndex] = {static_cast<int>(place->page), static_cast<double>(place->x),
 							static_cast<double>(place->y), mapWidth};
 					}
@@ -1734,9 +1759,9 @@ namespace gmx::client
 					if (!meshLight.empty() && !meshLight[lightIndex].texels.empty())
 					{
 						const auto& lightmap = meshLightmaps[lightIndex];
-						place = packed.Add(meshLight[lightIndex]);
+						place = packed.Add(meshLight[lightIndex], lightmap.MapCount());
 						meshLight[lightIndex] = {};
-						mapWidth = lightmap.bumped ? lightmap.width : 0;
+						mapWidth = lightmap.bumped ? place->mapWidth : 0;
 					}
 					convert(mesh, place, mapWidth);
 					Merge(state, *graphics, *context, batches, MergeKey{.node = n, .lod = true}, corner, corner, level.MaterialName(mesh.material),
@@ -2721,6 +2746,8 @@ namespace gmx::client
 						{
 							draw(drawn, depthOnly);
 							++timer.count;
+							if (Profiling())
+								ProfileAdd(drawn.lod ? ProfilePart::LodTriangles : ProfilePart::TileTriangles, 0.0, drawn.triangles);
 						}
 					};
 					if (meshes && !state.graphics->lod.empty())
