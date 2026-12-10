@@ -13,8 +13,14 @@ namespace gmx::level
 {
 	namespace
 	{
+		/// Lets go of a lump once it's read
+		void Drop(gmxmap::Map& map, int lump)
+		{
+			gmxmap::Bytes().swap(map.lumps[static_cast<std::size_t>(lump)].data);
+		}
+
 		template <class T>
-		bool Read(const gmxmap::Map& map, int lump, std::vector<T>& out, std::string& error)
+		bool Read(gmxmap::Map& map, int lump, std::vector<T>& out, std::string& error)
 		{
 			const auto& data = map.lumps[static_cast<std::size_t>(lump)].data;
 			if (data.size() % sizeof(T) != 0)
@@ -23,6 +29,7 @@ namespace gmx::level
 				return false;
 			}
 			out = gmxmap::RecordsOf<T>(data);
+			Drop(map, lump);
 			return true;
 		}
 
@@ -35,7 +42,7 @@ namespace gmx::level
 		std::atomic<LightRange (*)()> lightRangeSource = nullptr;
 
 		/// The light's lumps in the range, and whether their counts fit the level's
-		std::expected<void, std::string> ReadLight(const gmxmap::Map& map, LightRange range, Level& level)
+		std::expected<void, std::string> ReadLight(gmxmap::Map& map, LightRange range, Level& level)
 		{
 			auto& light = level.light;
 			light.range = range;
@@ -43,11 +50,19 @@ namespace gmx::level
 				return {};
 			bool hdr = range == LightRange::Hdr;
 			std::string error;
-			if (!gmxmap::ReadLightmaps(map.lumps[hdr ? gmxmap::LightmapsHdrLump : gmxmap::LightmapsLump].data, light.lightmaps, &error) ||
-				!gmxmap::ReadInstanceLight(map.lumps[hdr ? gmxmap::InstanceLightHdrLump : gmxmap::InstanceLightLump].data, light.instances, &error) ||
-				!gmxmap::ReadAmbient(map.lumps[hdr ? gmxmap::AmbientHdrLump : gmxmap::AmbientLump].data, light.ambient, &error) ||
+			int lightmaps = hdr ? gmxmap::LightmapsHdrLump : gmxmap::LightmapsLump;
+			int instances = hdr ? gmxmap::InstanceLightHdrLump : gmxmap::InstanceLightLump;
+			int ambient = hdr ? gmxmap::AmbientHdrLump : gmxmap::AmbientLump;
+			if (!gmxmap::ReadLightmaps(map.lumps[lightmaps].data, light.lightmaps, &error))
+				return std::unexpected(error);
+			Drop(map, lightmaps);
+			if (!gmxmap::ReadInstanceLight(map.lumps[instances].data, light.instances, &error))
+				return std::unexpected(error);
+			Drop(map, instances);
+			if (!gmxmap::ReadAmbient(map.lumps[ambient].data, light.ambient, &error) ||
 				!Read(map, hdr ? gmxmap::WorldLightsHdrLump : gmxmap::WorldLightsLump, light.worldLights, error))
 				return std::unexpected(error);
+			Drop(map, ambient);
 			light.baked = !light.lightmaps.columns.empty() || !light.lightmaps.meshes.empty();
 			// lit before it had a LOD tree: the tree goes, as it has no light
 			if (light.Baked() && !level.lodMeshes.empty() && light.lightmaps.meshes.size() == level.meshes.size())
@@ -88,7 +103,10 @@ namespace gmx::level
 		gmxmap::Bytes lump;
 		gmxmap::Lightmaps read;
 		std::string error;
-		if (!gmxmap::Unpack(*from, lump, &error) || !gmxmap::ReadLightmaps(lump, read, &error))
+		if (!gmxmap::Unpack(*from, lump, &error))
+			return {};
+		gmxmap::Bytes().swap(again.data);
+		if (!gmxmap::ReadLightmaps(lump, read, &error))
 			return {};
 		return std::move(read.meshes);
 	}
@@ -116,7 +134,7 @@ namespace gmx::level
 		return unread;
 	}
 
-	std::expected<std::shared_ptr<Level>, std::string> Level::Load(std::string name, const gmxmap::Map& map, LightRange range)
+	std::expected<std::shared_ptr<Level>, std::string> Level::Load(std::string name, gmxmap::Map map, LightRange range)
 	{
 		auto level = std::make_shared<Level>();
 		level->name = std::move(name);
@@ -135,12 +153,16 @@ namespace gmx::level
 			std::abs((world.samplesPerColumn - 1) * world.heightSpacing - world.tileSize) > 1e-6))
 			return std::unexpected("its heightfield's spacing doesn't fit its tiles");
 
-		if (!gmxmap::ReadStrings(map.lumps[gmxmap::StringsLump].data, level->strings, &error) ||
-			!Read(map, gmxmap::MaterialsLump, level->materials, error) || !Read(map, gmxmap::TilesLump, level->tiles, error) ||
+		if (!gmxmap::ReadStrings(map.lumps[gmxmap::StringsLump].data, level->strings, &error))
+			return std::unexpected(error);
+		Drop(map, gmxmap::StringsLump);
+		if (!gmxmap::ReadHullData(map.lumps[gmxmap::HullDataLump].data, level->hullData, &error))
+			return std::unexpected(error);
+		Drop(map, gmxmap::HullDataLump);
+		if (!Read(map, gmxmap::MaterialsLump, level->materials, error) || !Read(map, gmxmap::TilesLump, level->tiles, error) ||
 			!Read(map, gmxmap::VerticesLump, level->vertices, error) || !Read(map, gmxmap::IndicesLump, level->indices, error) ||
 			!Read(map, gmxmap::MeshesLump, level->meshes, error) || !Read(map, gmxmap::ModelsLump, level->models, error) ||
 			!Read(map, gmxmap::ModelMeshesLump, level->modelMeshes, error) || !Read(map, gmxmap::HullsLump, level->hulls, error) ||
-			!gmxmap::ReadHullData(map.lumps[gmxmap::HullDataLump].data, level->hullData, &error) ||
 			!Read(map, gmxmap::PiecesLump, level->pieces, error) || !Read(map, gmxmap::InstancesLump, level->instances, error) ||
 			!Read(map, gmxmap::SeasLump, level->seas, error) || !Read(map, gmxmap::LodNodesLump, level->lodNodes, error) ||
 			!Read(map, gmxmap::LodMeshesLump, level->lodMeshes, error))
@@ -287,6 +309,7 @@ namespace gmx::level
 			column.holes = std::move(samples.holes);
 			level->columnIndex_.emplace(Key{column.record.index[0], column.record.index[1], 0}, i);
 		}
+		Drop(map, gmxmap::ColumnsLump);
 
 		if (auto light = ReadLight(map, range, *level); !light)
 			return std::unexpected(light.error());

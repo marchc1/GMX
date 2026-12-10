@@ -306,30 +306,32 @@ namespace gmx::engine
 			std::string error;
 			auto range = level::CurrentLightRange();
 			auto unread = level::UnreadLightLumps(range);
-			if (!gmxmap::Load(data.data(), data.size(), map, &error, &unread))
+			bool parsed = gmxmap::Load(data.data(), data.size(), map, &error, &unread);
+			// the map's lumps hold all that's wanted of the file
+			std::vector<std::uint8_t>().swap(data);
+			if (!parsed)
 				Log::Error("map {}: not a GMX map GMX can read: {}", name, error);
-			else if (auto made = level::Level::Load(name, map, range); !made)
+			else if (auto made = level::Level::Load(name, std::move(map), range); !made)
 				Log::Error("map {}: not a GMX map GMX can read: {}", name, made.error());
 			else
 			{
 				loaded = std::move(*made);
 				if (loaded->light.Baked())
 				{
+					// where they are in the file, from the directory at the end of the fingerprint, to read them again when
+					// they're needed
 					int lump = range == level::LightRange::Hdr ? gmxmap::LightmapsHdrLump : gmxmap::LightmapsLump;
-					if (!gmxmap::StoredLumpOf(data.data(), data.size(), lump, loaded->light.stored, &error))
-						Log::Warning("map {}: its lightmaps can't be kept packed ({}), so they can't be made again", name, error);
-					else
-					{
-						// read again from the file when they're needed
-						gmxmap::Bytes().swap(loaded->light.stored.data);
-						loaded->light.reread = [fileSystem, path = std::string(path), pathId = pathId ? std::optional<std::string>(pathId) : std::nullopt,
-													fingerprint, name](gmxmap::StoredLump& stored) {
-							if (ReadLumpAgain(fileSystem, path.c_str(), pathId ? pathId->c_str() : nullptr, fingerprint, stored))
-								return true;
-							Log::Warning("map {}: its lightmaps can't be read again, it's changed or gone", name);
-							return false;
-						};
-					}
+					gmxmap::Directory directory;
+					std::memcpy(&directory, fingerprint.data() + fingerprint.size() - sizeof(directory), sizeof(directory));
+					loaded->light.stored.lump = lump;
+					loaded->light.stored.entry = directory.lumps[lump];
+					loaded->light.reread = [fileSystem, path = std::string(path), pathId = pathId ? std::optional<std::string>(pathId) : std::nullopt,
+												fingerprint, name](gmxmap::StoredLump& stored) {
+						if (ReadLumpAgain(fileSystem, path.c_str(), pathId ? pathId->c_str() : nullptr, fingerprint, stored))
+							return true;
+						Log::Warning("map {}: its lightmaps can't be read again, it's changed or gone", name);
+						return false;
+					};
 				}
 				if (const auto* props = vphysics::PhysicsInterfaces().surfaceProps)
 				{

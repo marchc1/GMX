@@ -73,8 +73,8 @@ namespace gmx::level
 
 	struct Level
 	{
-		/// range: the light it reads
-		static std::expected<std::shared_ptr<Level>, std::string> Load(std::string name, const gmxmap::Map& map,
+		/// range: the light it reads. Each of map's lumps is let go of once it's read
+		static std::expected<std::shared_ptr<Level>, std::string> Load(std::string name, gmxmap::Map map,
 			LightRange range = LightRange::None);
 
 		std::string name;
