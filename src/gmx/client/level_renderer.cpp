@@ -27,6 +27,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <execution>
@@ -35,9 +36,11 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numbers>
 #include <numeric>
 #include <optional>
+#include <stop_token>
 #include <string_view>
 #include <thread>
 #include <tuple>
@@ -292,6 +295,21 @@ namespace gmx::client
 			std::vector<math::Vector3f> texels;
 		};
 
+		/// One of the map's meshes in a Drawn: MESHES, or LOD_MESHES for a lod one, from the Drawn's corner, and where its
+		/// light is on the Drawn's page
+		struct DrawnPiece
+		{
+			std::uint32_t mesh = 0;
+			bool lod = false;
+			bool lit = false;
+			math::Vector3f offset;
+			int lightX = 0;
+			int lightY = 0;
+			int mapWidth = 0;
+		};
+
+		/// The map's meshes of a material and page merged, made into a static mesh when it's first drawn and let go again
+		/// once it hasn't been for a while
 		struct Drawn
 		{
 			void* mesh = nullptr;
@@ -305,6 +323,55 @@ namespace gmx::client
 			std::uint32_t node = NoNode;
 			bool lod = false;
 			std::uint32_t triangles = 0;
+			std::uint32_t vertices = 0;
+			std::vector<DrawnPiece> pieces;
+			/// Its material's vertices have tangents
+			bool tangents = false;
+			/// Its mesh couldn't be made
+			mutable bool failed = false;
+			/// Prepared, waiting in Graphics::prepared
+			mutable bool preparing = false;
+			/// The frames it was last drawn and last asked for
+			mutable std::uint64_t used = 0;
+			mutable std::uint64_t wanted = 0;
+		};
+
+		/// A Drawn's vertices and indices, ready to be made into its mesh
+		struct PreparedDrawn
+		{
+			std::uint32_t index = 0;
+			std::vector<Vertex> vertices;
+			std::vector<std::uint16_t> indices;
+		};
+
+		struct Graphics;
+
+		/// Prepares the Drawn asked for on its own thread, in the order asked, a few ahead of the main thread at most
+		class DrawnWorker
+		{
+		public:
+			DrawnWorker(std::shared_ptr<const level::Level> level, const Graphics& graphics);
+			DrawnWorker(const DrawnWorker&) = delete;
+			DrawnWorker& operator=(const DrawnWorker&) = delete;
+
+			/// The Drawn wanted now, the first most. Those not started yet are dropped for them
+			void Want(const std::vector<std::uint32_t>& order);
+			/// What's been prepared since the last take
+			std::vector<PreparedDrawn> Take();
+
+		private:
+			void Run(std::stop_token stop);
+
+			static constexpr std::size_t Ahead = 4;
+			std::shared_ptr<const level::Level> level_;
+			const Graphics& graphics_;
+			std::mutex mutex_;
+			std::condition_variable_any wake_;
+			/// Reversed: the next at the back
+			std::vector<std::uint32_t> queue_;
+			std::vector<PreparedDrawn> done_;
+			std::uint32_t current_ = NoNode;
+			std::jthread thread_;
 		};
 
 		/// A LOD node's draws (level::Level::lodNodes): its own, and a level 1 node's tiles', and its bounds in the world with
@@ -371,6 +438,14 @@ namespace gmx::client
 			std::vector<void*> pages;
 			std::vector<std::pair<int, int>> pageSizes;
 			std::vector<Drawn> drawn;
+			/// Drawn asked for this frame, without meshes, and the vertices of those with
+			mutable std::vector<std::uint32_t> drawnRequests;
+			std::size_t drawnVertices = 0;
+			int drawnFrames = 0;
+			/// Prepared, waiting for the main thread
+			std::vector<PreparedDrawn> prepared;
+			/// The main view's eye, in the world
+			math::Vector3d eye;
 			/// By LOD node, empty without a tree
 			std::vector<LodDraw> lod;
 			std::vector<PropPlacement> props;
@@ -380,6 +455,8 @@ namespace gmx::client
 			std::shared_ptr<const PropField> field;
 			Ground ground;
 			level::LightLayout light;
+			/// Last: it reads the rest until it's gone
+			std::unique_ptr<DrawnWorker> worker;
 		};
 
 		/// ConVar::SetValue(int)
@@ -866,21 +943,169 @@ namespace gmx::client
 		}
 
 
-		void Add(Graphics& graphics, void* context, void* material, const std::vector<Vertex>& vertices, const std::vector<std::uint16_t>& indices,
-			int page, const math::Vector3d& corner, std::uint32_t node = NoNode, bool lod = false)
+		/// A map mesh's vertices and indices as drawn, its light where piece says on a page that size
+		void ConvertMesh(const level::Level& level, const gmxmap::Mesh& mesh, const DrawnPiece& piece, std::pair<int, int> pageSize,
+			std::vector<Vertex>& vertices, std::vector<std::uint16_t>& indices)
 		{
-			if (vertices.empty() || indices.empty())
+			vertices.clear();
+			indices.clear();
+			for (std::uint32_t v = 0; v < mesh.vertexCount; ++v)
+			{
+				const auto& in = level.vertices[mesh.vertexFirst + v];
+				Vertex out;
+				out.position = {in.position[0], in.position[1], in.position[2]};
+				float nx = 0, ny = 0, nz = 0;
+				gmxmap::UnpackNormal(in.normal, nx, ny, nz);
+				out.normal = math::Normalized(math::Vector3d{nx, ny, nz}).ToFloat();
+				out.base[0] = in.uv[0];
+				out.base[1] = in.uv[1];
+				out.color = in.colour;
+				out.specular = in.blend;
+				if (piece.lit)
+				{
+					out.lightmap[0] = (static_cast<float>(piece.lightX) + in.luxel[0]) / static_cast<float>(pageSize.first);
+					out.lightmap[1] = (static_cast<float>(piece.lightY) + in.luxel[1]) / static_cast<float>(pageSize.second);
+					out.lightmapOffset = static_cast<float>(piece.mapWidth) / static_cast<float>(pageSize.first);
+				}
+				vertices.push_back(out);
+			}
+			for (std::uint32_t i = 0; i < mesh.indexCount; ++i)
+				indices.push_back(static_cast<std::uint16_t>(level.indices[mesh.indexFirst + i]));
+		}
+
+		const gmxmap::Mesh& MeshOf(const level::Level& level, const DrawnPiece& piece)
+		{
+			return piece.lod ? level.lodMeshes[piece.mesh] : level.meshes[piece.mesh];
+		}
+
+		/// Its pieces' vertices and indices as drawn. Any thread
+		PreparedDrawn Prepare(const level::Level& level, const Graphics& graphics, std::uint32_t index)
+		{
+			const auto& drawn = graphics.drawn[index];
+			auto pageSize = drawn.page >= 0 ? graphics.pageSizes[static_cast<std::size_t>(drawn.page)] : std::pair{1, 1};
+			PreparedDrawn out{index};
+			std::vector<Vertex> part;
+			std::vector<std::uint16_t> partIndices;
+			out.vertices.reserve(drawn.vertices);
+			out.indices.reserve(static_cast<std::size_t>(drawn.triangles) * 3);
+			for (const auto& piece : drawn.pieces)
+			{
+				ConvertMesh(level, MeshOf(level, piece), piece, pageSize, part, partIndices);
+				if (drawn.tangents)
+					Tangents(part, partIndices);
+				auto first = static_cast<std::uint16_t>(out.vertices.size());
+				for (auto vertex : part)
+				{
+					vertex.position = {vertex.position.x + piece.offset.x, vertex.position.y + piece.offset.y, vertex.position.z + piece.offset.z};
+					out.vertices.push_back(vertex);
+				}
+				for (auto i : partIndices)
+					out.indices.push_back(static_cast<std::uint16_t>(first + i));
+			}
+			return out;
+		}
+
+		DrawnWorker::DrawnWorker(std::shared_ptr<const level::Level> level, const Graphics& graphics)
+			: level_(std::move(level)), graphics_(graphics), thread_([this](std::stop_token stop) { Run(stop); })
+		{
+		}
+
+		void DrawnWorker::Want(const std::vector<std::uint32_t>& order)
+		{
+			{
+				std::scoped_lock lock(mutex_);
+				queue_.assign(order.rbegin(), order.rend());
+				std::erase(queue_, current_);
+			}
+			wake_.notify_one();
+		}
+
+		std::vector<PreparedDrawn> DrawnWorker::Take()
+		{
+			std::vector<PreparedDrawn> taken;
+			{
+				std::scoped_lock lock(mutex_);
+				taken.swap(done_);
+			}
+			wake_.notify_one();
+			return taken;
+		}
+
+		void DrawnWorker::Run(std::stop_token stop)
+		{
+			std::unique_lock lock(mutex_);
+			while (!stop.stop_requested())
+			{
+				if (queue_.empty() || done_.size() >= Ahead)
+				{
+					wake_.wait(lock, stop, [&] { return !queue_.empty() && done_.size() < Ahead; });
+					continue;
+				}
+				current_ = queue_.back();
+				queue_.pop_back();
+				lock.unlock();
+				auto prepared = Prepare(*level_, graphics_, current_);
+				lock.lock();
+				current_ = NoNode;
+				done_.push_back(std::move(prepared));
+			}
+		}
+
+		/// Its static mesh from what was prepared. Main thread
+		void MakeDrawnMesh(Graphics& graphics, void* context, const PreparedDrawn& prepared)
+		{
+			auto& drawn = graphics.drawn[prepared.index];
+			drawn.preparing = false;
+			if (drawn.mesh)
 				return;
-			platform::DeviceMemoryTag tag(lod ? "LOD meshes" : "tile meshes");
-			auto* mesh = MakeMesh(context, material, vertices, indices);
-			if (!mesh)
+			platform::DeviceMemoryTag tag(drawn.lod ? "LOD meshes" : "tile meshes");
+			drawn.mesh = MakeMesh(context, drawn.material, prepared.vertices, prepared.indices);
+			if (!drawn.mesh)
+			{
+				drawn.failed = true;
+				return;
+			}
+			graphics.drawnVertices += drawn.vertices;
+		}
+
+		/// Whether it has a mesh to draw. One without is asked for
+		bool DrawnReady(const Graphics& graphics, const Drawn& drawn)
+		{
+			if (drawn.mesh)
+			{
+				drawn.used = graphics.ground.frame;
+				return true;
+			}
+			if (!drawn.failed && drawn.wanted != graphics.ground.frame)
+			{
+				drawn.wanted = graphics.ground.frame;
+				graphics.drawnRequests.push_back(static_cast<std::uint32_t>(&drawn - graphics.drawn.data()));
+			}
+			return false;
+		}
+
+		/// A square's planned Drawn so far, its pieces from corner
+		struct Planned
+		{
+			math::Vector3d corner;
+			std::vector<DrawnPiece> pieces;
+			std::uint32_t vertices = 0;
+			std::uint32_t indices = 0;
+			partition::Bounds bounds = Empty;
+		};
+
+		void Add(Graphics& graphics, void* material, Planned& planned, int page, std::uint32_t node = NoNode, bool lod = false)
+		{
+			if (planned.pieces.empty())
 				return;
 			Virtual<void (*)(void*)>(material, layout.materialAddRefSlot)(material);
-			Drawn drawn{mesh, material, page, Virtual<bool (*)(void*)>(material, layout.isTranslucentSlot)(material), corner, Empty, node, lod,
-				static_cast<std::uint32_t>(indices.size() / 3)};
-			for (const auto& vertex : vertices)
-				Grow(drawn.bounds, corner + math::Vector3d(vertex.position));
-			graphics.drawn.push_back(drawn);
+			Drawn drawn{nullptr, material, page, Virtual<bool (*)(void*)>(material, layout.isTranslucentSlot)(material), planned.corner, planned.bounds,
+				node, lod, planned.indices / 3, planned.vertices, std::move(planned.pieces),
+				(Virtual<std::uint64_t (*)(void*)>(material, layout.vertexFormatSlot)(material) & VertexTangents) != 0};
+			graphics.drawn.push_back(std::move(drawn));
+			planned.pieces.clear();
+			planned.vertices = planned.indices = 0;
+			planned.bounds = Empty;
 		}
 
 		/// Light textures laid out on pages, each copied where it's placed: as low on the page as it fits along the tops of
@@ -1063,6 +1288,9 @@ namespace gmx::client
 		constexpr int GroundLevelsKept = 4;
 		/// 16 bit indices
 		constexpr std::size_t MeshVertexLimit = 65536;
+		/// How long a frame makes Drawn meshes for (one at least), and their vertices kept at most
+		constexpr auto DrawnMeshTime = std::chrono::milliseconds(3);
+		constexpr std::size_t DrawnVerticesKept = 6'000'000;
 
 		/// A ground node mesh's vertices: its samples, then two for each edge cell of its skirts
 		std::size_t GroundVertices(std::uint32_t samplesPerColumn)
@@ -1520,6 +1748,8 @@ namespace gmx::client
 		constexpr double WaterLodScale = 0.25;
 		/// and the depth past the split, which only hides the engine's entities out there
 		constexpr double DepthLodScale = 0.25;
+		/// Within this times its switch distance, what a node gives way to is asked for
+		constexpr double LodAhead = 1.5;
 
 		double BoxDistance(const math::Vector3d& point, const partition::Bounds& box)
 		{
@@ -1533,10 +1763,16 @@ namespace gmx::client
 		}
 
 		/// The world's opaque meshes by the LOD tree, from its root: a node as its own meshes once the eye is further than its
-		/// switch distance times scale from it, else its children, and a level 1 node's tiles near the eye
+		/// switch distance times scale from it, else its children, and a level 1 node's tiles near the eye once they're made
 		void DrawLod(const level::Level& level, const Graphics& graphics, const math::Vector3d& eye, double scale,
 			const std::function<bool(const partition::Bounds&)>& visible, const std::function<void(const Drawn&)>& draw)
 		{
+			auto ready = [&](const std::vector<std::uint32_t>& list) {
+				bool all = true;
+				for (auto i : list)
+					all = DrawnReady(graphics, graphics.drawn[i]) && all;
+				return all;
+			};
 			std::vector<std::uint32_t> stack{0};
 			while (!stack.empty())
 			{
@@ -1546,15 +1782,26 @@ namespace gmx::client
 				const auto& node = level.lodNodes[n];
 				if (lod.bounds.min.x > lod.bounds.max.x || !visible(lod.bounds))
 					continue;
-				if (!lod.own.empty() && BoxDistance(eye, lod.bounds) > node.switchDistance * scale)
+				double distance = BoxDistance(eye, lod.bounds);
+				if (!lod.own.empty() && distance > node.switchDistance * scale)
 				{
+					// what's drawn nearer, asked for ahead
+					if (distance < node.switchDistance * scale * LodAhead)
+					{
+						if (node.level <= 1)
+							ready(lod.detail);
+						for (std::uint32_t c = 0; node.level > 1 && c < node.childCount; ++c)
+							ready(graphics.lod[node.firstChild + c].own);
+					}
 					for (auto i : lod.own)
 						draw(graphics.drawn[i]);
 					continue;
 				}
 				if (node.level <= 1)
 				{
-					for (auto i : lod.detail)
+					// its own meshes until its tiles' are all made
+					bool tiles = ready(lod.detail) || lod.own.empty();
+					for (auto i : tiles ? lod.detail : lod.own)
 						draw(graphics.drawn[i]);
 					continue;
 				}
@@ -1579,48 +1826,35 @@ namespace gmx::client
 			auto operator<=>(const MergeKey&) const = default;
 		};
 
-		/// A square's meshes of a material and page so far, from its corner
-		struct Merged
-		{
-			math::Vector3d corner;
-			std::vector<Vertex> vertices;
-			std::vector<std::uint16_t> indices;
-		};
-
 		/// A mesh, from corner, into the batch of its key (but its material and page) from keyCorner. A batch that would pass
-		/// 16 bit indices is made into a mesh first
-		void Merge(State& state, Graphics& graphics, void* context, std::map<MergeKey, Merged>& batches, MergeKey key,
-			const math::Vector3d& keyCorner, const math::Vector3d& corner, const std::string& materialName, std::vector<Vertex>& vertices,
-			const std::vector<std::uint16_t>& indices, int page)
+		/// 16 bit indices is added first
+		void Merge(State& state, const level::Level& level, Graphics& graphics, std::map<MergeKey, Planned>& batches, MergeKey key,
+			const math::Vector3d& keyCorner, const math::Vector3d& corner, DrawnPiece piece, int page)
 		{
-			auto* material = WorldMaterial(state, materialName);
-			if (!material || vertices.empty() || indices.empty() || vertices.size() > MeshVertexLimit)
+			const auto& mesh = MeshOf(level, piece);
+			auto* material = WorldMaterial(state, level.MaterialName(mesh.material));
+			if (!material || mesh.vertexCount == 0 || mesh.indexCount == 0 || mesh.vertexCount > MeshVertexLimit)
 				return;
 			// the mapping size precaches the material, which its vertex format needs
 			Virtual<int (*)(void*)>(material, layout.mappingWidthSlot)(material);
-			if (Virtual<std::uint64_t (*)(void*)>(material, layout.vertexFormatSlot)(material) & VertexTangents)
-				Tangents(vertices, indices);
 			key.material = material;
 			key.page = page;
 			auto [found, added] = batches.try_emplace(key);
 			auto& batch = found->second;
 			if (added)
 				batch.corner = keyCorner;
-			if (batch.vertices.size() + vertices.size() > MeshVertexLimit)
+			if (batch.vertices + mesh.vertexCount > MeshVertexLimit)
+				Add(graphics, material, batch, page, key.node, key.lod);
+			piece.offset = (corner - batch.corner).ToFloat();
+			for (std::uint32_t v = 0; v < mesh.vertexCount; ++v)
 			{
-				Add(graphics, context, material, batch.vertices, batch.indices, page, batch.corner, key.node, key.lod);
-				batch.vertices.clear();
-				batch.indices.clear();
+				const auto& position = level.vertices[mesh.vertexFirst + v].position;
+				math::Vector3f at{position[0] + piece.offset.x, position[1] + piece.offset.y, position[2] + piece.offset.z};
+				Grow(batch.bounds, batch.corner + math::Vector3d(at));
 			}
-			auto offset = (corner - batch.corner).ToFloat();
-			auto first = static_cast<std::uint16_t>(batch.vertices.size());
-			for (auto vertex : vertices)
-			{
-				vertex.position = {vertex.position.x + offset.x, vertex.position.y + offset.y, vertex.position.z + offset.z};
-				batch.vertices.push_back(vertex);
-			}
-			for (auto index : indices)
-				batch.indices.push_back(static_cast<std::uint16_t>(first + index));
+			batch.vertices += mesh.vertexCount;
+			batch.indices += mesh.indexCount;
+			batch.pieces.push_back(piece);
 		}
 
 		void Build(State& state, const level::Level& level)
@@ -1663,9 +1897,7 @@ namespace gmx::client
 			auto meshLightmaps = light.Baked() ? light.TakeMeshLightmaps() : std::vector<gmxmap::Lightmap>{};
 			if (meshLightmaps.size() != level.meshes.size() + level.lodMeshes.size())
 				meshLight.clear();
-			std::vector<Vertex> vertices;
-			std::vector<std::uint16_t> indices;
-			std::map<MergeKey, Merged> batches;
+			std::map<MergeKey, Planned> batches;
 			// with a LOD tree, tiles' meshes are batched by their level 1 node, which a node further up can be drawn instead of
 			bool tree = level.lodNodes.size() > 1;
 			std::vector<std::uint32_t> parent(level.lodNodes.size(), NoNode);
@@ -1691,33 +1923,16 @@ namespace gmx::client
 					(static_cast<double>(MergeTiles) * level.TileSize());
 				return key;
 			};
-			// a mesh's vertices and indices as drawn, its light where place put it
-			auto convert = [&](const gmxmap::Mesh& mesh, const std::optional<Pages::Place>& place, int mapWidth) {
-				vertices.clear();
-				indices.clear();
-				for (std::uint32_t v = 0; v < mesh.vertexCount; ++v)
+			// a mesh's piece, its light where place put it
+			auto pieceOf = [&](std::uint32_t mesh, bool lod, const std::optional<Pages::Place>& place, int mapWidth) {
+				DrawnPiece piece{mesh, lod, place.has_value()};
+				if (place)
 				{
-					const auto& in = level.vertices[mesh.vertexFirst + v];
-					Vertex out;
-					out.position = {in.position[0], in.position[1], in.position[2]};
-					float nx = 0, ny = 0, nz = 0;
-					gmxmap::UnpackNormal(in.normal, nx, ny, nz);
-					out.normal = math::Normalized(math::Vector3d{nx, ny, nz}).ToFloat();
-					out.base[0] = in.uv[0];
-					out.base[1] = in.uv[1];
-					out.color = in.colour;
-					out.specular = in.blend;
-					if (place)
-					{
-						const auto& page = packed.pages[place->page];
-						out.lightmap[0] = (static_cast<float>(place->x) + in.luxel[0]) / static_cast<float>(page.width);
-						out.lightmap[1] = (static_cast<float>(place->y) + in.luxel[1]) / static_cast<float>(page.height);
-						out.lightmapOffset = static_cast<float>(mapWidth) / static_cast<float>(page.width);
-					}
-					vertices.push_back(out);
+					piece.lightX = place->x;
+					piece.lightY = place->y;
+					piece.mapWidth = mapWidth;
 				}
-				for (std::uint32_t i = 0; i < mesh.indexCount; ++i)
-					indices.push_back(static_cast<std::uint16_t>(level.indices[mesh.indexFirst + i]));
+				return piece;
 			};
 			graphics->light.meshes.assign(level.meshes.size(), {});
 			// a square's tiles together, so its meshes' light shares pages
@@ -1763,7 +1978,6 @@ namespace gmx::client
 					auto meshIndex = tile.meshFirst + m;
 					if (placed++ == lightNext)
 						lightAhead();
-					const auto& mesh = level.meshes[meshIndex];
 					// its chart's lightmap, placed on a page
 					std::optional<Pages::Place> place;
 					int mapWidth = 0;
@@ -1776,11 +1990,10 @@ namespace gmx::client
 						graphics->light.meshes[meshIndex] = {static_cast<int>(place->page), static_cast<double>(place->x),
 							static_cast<double>(place->y), mapWidth};
 					}
-					convert(mesh, place, mapWidth);
 					math::Vector3d keyCorner;
 					auto key = tileKey(tile, keyCorner);
 					auto corner = level.Corner(tile);
-					Merge(state, *graphics, *context, batches, key, keyCorner, corner, level.MaterialName(mesh.material), vertices, indices,
+					Merge(state, level, *graphics, batches, key, keyCorner, corner, pieceOf(meshIndex, false, place, mapWidth),
 						place ? static_cast<int>(place->page) : NoPage);
 					const auto& local = level.meshBounds[meshIndex];
 					graphics->meshBounds.push_back({local.min + corner, local.max + corner});
@@ -1793,7 +2006,6 @@ namespace gmx::client
 				auto corner = nodeCorner(n);
 				for (std::uint32_t m = node.meshFirst; m < node.meshFirst + node.meshCount; ++m)
 				{
-					const auto& mesh = level.lodMeshes[m];
 					std::optional<Pages::Place> place;
 					int mapWidth = 0;
 					auto lightIndex = level.meshes.size() + m;
@@ -1806,13 +2018,12 @@ namespace gmx::client
 						meshLight[lightIndex] = {};
 						mapWidth = lightmap.bumped ? place->mapWidth : 0;
 					}
-					convert(mesh, place, mapWidth);
-					Merge(state, *graphics, *context, batches, MergeKey{.node = n, .lod = true}, corner, corner, level.MaterialName(mesh.material),
-						vertices, indices, place ? static_cast<int>(place->page) : NoPage);
+					Merge(state, level, *graphics, batches, MergeKey{.node = n, .lod = true}, corner, corner, pieceOf(m, true, place, mapWidth),
+						place ? static_cast<int>(place->page) : NoPage);
 				}
 			}
-			for (const auto& [key, batch] : batches)
-				Add(*graphics, *context, key.material, batch.vertices, batch.indices, key.page, batch.corner, key.node, key.lod);
+			for (auto& [key, batch] : batches)
+				Add(*graphics, key.material, batch, key.page, key.node, key.lod);
 			batches.clear();
 			// fewer material and page changes between draws
 			std::ranges::stable_sort(graphics->drawn, {}, [](const Drawn& drawn) { return std::tuple(drawn.material, drawn.page); });
@@ -1952,6 +2163,7 @@ namespace gmx::client
 				level.name, graphics->drawn.size(), ground.nodes.size(), ground.meshes, graphics->pages.size(), graphics->props.size(),
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
 			platform::LogDeviceMemory();
+			graphics->worker = std::make_unique<DrawnWorker>(state.level, *graphics);
 			state.graphics = std::move(graphics);
 		}
 
@@ -2301,6 +2513,87 @@ namespace gmx::client
 			}
 		}
 
+		/// The asked for Drawn's meshes, LOD ones and the nearest first, for a few ms a frame. Past the budget the least
+		/// recently drawn are let go
+		void UpdateDrawn(State& state)
+		{
+			auto& graphics = *state.graphics;
+			auto frame = graphics.ground.frame;
+			auto& requests = graphics.drawnRequests;
+			std::erase_if(requests, [&](std::uint32_t i) { return graphics.drawn[i].mesh || graphics.drawn[i].preparing; });
+			auto distance = [&](std::uint32_t i) { return BoxDistance(graphics.eye, graphics.drawn[i].bounds); };
+			std::ranges::sort(requests, [&](std::uint32_t a, std::uint32_t b) {
+				const auto &first = graphics.drawn[a], &second = graphics.drawn[b];
+				return first.lod != second.lod ? first.lod : distance(a) < distance(b);
+			});
+			// the first frames make all they're asked for, on this thread
+			if (graphics.drawnFrames++ < 2)
+			{
+				for (auto i : requests)
+				{
+					graphics.drawn[i].preparing = true;
+					graphics.prepared.push_back(Prepare(*state.level, graphics, i));
+				}
+				requests.clear();
+			}
+			if (graphics.worker)
+			{
+				graphics.worker->Want(requests);
+				for (auto& prepared : graphics.worker->Take())
+				{
+					graphics.drawn[prepared.index].preparing = true;
+					graphics.prepared.push_back(std::move(prepared));
+				}
+			}
+			requests.clear();
+			if (!graphics.prepared.empty())
+			{
+				RenderContext context(state.materials);
+				if (!context)
+					return;
+				ProfileTimer timer(ProfilePart::DrawnMeshes);
+				auto started = std::chrono::steady_clock::now();
+				bool all = graphics.drawnFrames <= 2;
+				std::size_t made = 0;
+				for (; made < graphics.prepared.size(); ++made)
+				{
+					if (!all && timer.count > 0 && std::chrono::steady_clock::now() - started > DrawnMeshTime)
+						break;
+					const auto& prepared = graphics.prepared[made];
+					// one not wanted lately waits until it's asked for again
+					if (graphics.drawn[prepared.index].wanted + 2 < frame)
+						graphics.drawn[prepared.index].preparing = false;
+					else
+					{
+						MakeDrawnMesh(graphics, *context, prepared);
+						++timer.count;
+					}
+				}
+				graphics.prepared.erase(graphics.prepared.begin(), graphics.prepared.begin() + static_cast<std::ptrdiff_t>(made));
+			}
+			if (graphics.drawnVertices <= DrawnVerticesKept)
+				return;
+			RenderContext context(state.materials);
+			if (!context)
+				return;
+			std::vector<std::uint32_t> held;
+			for (std::uint32_t i = 0; i < graphics.drawn.size(); ++i)
+			{
+				if (graphics.drawn[i].mesh && graphics.drawn[i].used + 2 < frame)
+					held.push_back(i);
+			}
+			std::ranges::sort(held, [&](std::uint32_t a, std::uint32_t b) { return graphics.drawn[a].used < graphics.drawn[b].used; });
+			for (auto i : held)
+			{
+				if (graphics.drawnVertices <= DrawnVerticesKept * 3 / 4)
+					break;
+				auto& drawn = graphics.drawn[i];
+				Virtual<void (*)(void*, void*)>(*context, layout.destroyStaticMeshSlot)(*context, drawn.mesh);
+				drawn.mesh = nullptr;
+				graphics.drawnVertices -= drawn.vertices;
+			}
+		}
+
 		/// From the eye to the nearest of the map's drawn world, by its boxes, up to reach
 		double Clearance(const State& state, const math::Vector3d& eye, double reach)
 		{
@@ -2637,7 +2930,7 @@ namespace gmx::client
 				Virtual<void (*)(void*, int)>(c, layout.matrixModeSlot)(c, MaterialModel);
 				for (const auto& drawn : state.graphics->drawn)
 				{
-					if (drawn.translucent || !within(drawn.bounds))
+					if (drawn.translucent || !within(drawn.bounds) || !DrawnReady(*state.graphics, drawn))
 						continue;
 					Virtual<void (*)(void*, void*, void*)>(c, layout.bindSlot)(c, drawn.material, nullptr);
 					BindLight(state, c, drawn.material, drawn.page);
@@ -2719,6 +3012,7 @@ namespace gmx::client
 			if (!(flags & (ReflectionPass | RefractionPass)))
 			{
 				state.view = ViewClearance{view.ToFloat(), Clearance(state, eye, ViewClearanceReach)};
+				state.graphics->eye = eye;
 				if (!state.seaSight || state.seaSight->frame != state.graphics->ground.frame || state.seaSight->eye != eye)
 				{
 					state.seaSight = State::SeaSight{eye, state.graphics->ground.frame, frustum.has_value(),
@@ -2793,7 +3087,7 @@ namespace gmx::client
 				{
 					ProfileTimer timer(ProfilePart::Meshes);
 					auto drawSeen = [&](const Drawn& drawn) {
-						if (visible(drawn.bounds))
+						if (visible(drawn.bounds) && DrawnReady(*state.graphics, drawn))
 						{
 							draw(drawn, depthOnly);
 							++timer.count;
@@ -2831,7 +3125,7 @@ namespace gmx::client
 					ProfileTimer timer(ProfilePart::Meshes);
 					for (const auto& drawn : state.graphics->drawn)
 					{
-						if (meshes && drawn.translucent && visible(drawn.bounds))
+						if (meshes && drawn.translucent && visible(drawn.bounds) && DrawnReady(*state.graphics, drawn))
 						{
 							draw(drawn);
 							++timer.count;
@@ -2929,7 +3223,12 @@ namespace gmx::client
 			state.level = nullptr;
 		}
 		if (level == state.level)
-			return UpdateGround(state);
+		{
+			UpdateGround(state);
+			if (state.graphics && state.level)
+				UpdateDrawn(state);
+			return;
+		}
 		if (!state.materials)
 		{
 			state.materials = Interface("materialsystem.dll", MaterialSystemVersion);

@@ -8,8 +8,10 @@ namespace gmx::client
 {
 	enum class ProfilePart
 	{
-		/// Main thread: making the ground meshes asked for, and the passes drawing the world's meshes, ground and props
+		/// Main thread: making the ground meshes and world meshes asked for, and the passes drawing the world's meshes, ground and
+		/// props
 		GroundMeshes,
+		DrawnMeshes,
 		Meshes,
 		Ground,
 		Props,

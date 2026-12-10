@@ -18,7 +18,7 @@ namespace gmx::client
 	{
 		using Clock = std::chrono::steady_clock;
 		constexpr auto Parts = static_cast<std::size_t>(ProfilePart::Count);
-		constexpr std::array<const char*, Parts> Names = {"ground meshes made", "meshes", "ground", "props", "prop quadtree", "props chosen",
+		constexpr std::array<const char*, Parts> Names = {"ground meshes made", "world meshes made", "meshes", "ground", "props", "prop quadtree", "props chosen",
 			"prop models", "impostors", "impostors made", "decals and shadows", "lights", "detail sprites", "LOD node triangles", "tile triangles"};
 		/// Frames between looks for a request
 		constexpr int FramesPerCheck = 30;
