@@ -1066,6 +1066,8 @@ namespace gmx::client
 				return;
 			}
 			graphics.drawnVertices += drawn.vertices;
+			// asked for this frame or the last: not one to let go yet
+			drawn.used = drawn.wanted;
 		}
 
 		/// Whether it has a mesh to draw. One without is asked for
@@ -1290,7 +1292,7 @@ namespace gmx::client
 		constexpr std::size_t MeshVertexLimit = 65536;
 		/// How long a frame makes Drawn meshes for (one at least), and their vertices kept at most
 		constexpr auto DrawnMeshTime = std::chrono::milliseconds(3);
-		constexpr std::size_t DrawnVerticesKept = 6'000'000;
+		constexpr std::size_t DrawnVerticesKept = 12'000'000;
 
 		/// A ground node mesh's vertices: its samples, then two for each edge cell of its skirts
 		std::size_t GroundVertices(std::uint32_t samplesPerColumn)
