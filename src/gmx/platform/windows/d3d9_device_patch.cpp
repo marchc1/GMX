@@ -84,6 +84,8 @@ namespace gmx::platform
 			auto* target = Slot(object, slot);
 			if (state.originals.contains(target))
 				return;
+			// out of GMX's switch: the device is made before any level, while GMX is off
+			Detour::SwitchRole role(false);
 			auto detour = Detour::Create(target, replacement);
 			if (!detour)
 			{
