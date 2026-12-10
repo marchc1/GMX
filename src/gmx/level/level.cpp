@@ -33,6 +33,29 @@ namespace gmx::level
 			return true;
 		}
 
+		/// VERTICES, whole or as their shapes. Shapes are made a record at a time, so the whole ones are never all held
+		bool ReadVertices(gmxmap::Map& map, VertexUse use, Level& level, std::string& error)
+		{
+			if (use == VertexUse::Drawn)
+				return Read(map, gmxmap::VerticesLump, level.vertices, error);
+			const auto& data = map.lumps[gmxmap::VerticesLump].data;
+			if (data.size() % sizeof(gmxmap::Vertex) != 0)
+			{
+				error = std::format("lump {} is {} bytes, not a whole number of {} byte records", static_cast<int>(gmxmap::VerticesLump), data.size(),
+					sizeof(gmxmap::Vertex));
+				return false;
+			}
+			level.shapeVertices.resize(data.size() / sizeof(gmxmap::Vertex));
+			for (std::size_t v = 0; v < level.shapeVertices.size(); ++v)
+			{
+				gmxmap::Vertex whole;
+				std::memcpy(&whole, data.data() + v * sizeof(whole), sizeof(whole));
+				level.shapeVertices[v] = {{whole.position[0], whole.position[1], whole.position[2]}, whole.normal};
+			}
+			Drop(map, gmxmap::VerticesLump);
+			return true;
+		}
+
 		std::atomic<std::shared_ptr<const Level>>& Loaded()
 		{
 			static std::atomic<std::shared_ptr<const Level>> level;
@@ -134,7 +157,7 @@ namespace gmx::level
 		return unread;
 	}
 
-	std::expected<std::shared_ptr<Level>, std::string> Level::Load(std::string name, gmxmap::Map map, LightRange range)
+	std::expected<std::shared_ptr<Level>, std::string> Level::Load(std::string name, gmxmap::Map map, LightRange range, VertexUse use)
 	{
 		auto level = std::make_shared<Level>();
 		level->name = std::move(name);
@@ -160,7 +183,7 @@ namespace gmx::level
 			return std::unexpected(error);
 		Drop(map, gmxmap::HullDataLump);
 		if (!Read(map, gmxmap::MaterialsLump, level->materials, error) || !Read(map, gmxmap::TilesLump, level->tiles, error) ||
-			!Read(map, gmxmap::VerticesLump, level->vertices, error) || !Read(map, gmxmap::IndicesLump, level->indices, error) ||
+			!ReadVertices(map, use, *level, error) || !Read(map, gmxmap::IndicesLump, level->indices, error) ||
 			!Read(map, gmxmap::MeshesLump, level->meshes, error) || !Read(map, gmxmap::ModelsLump, level->models, error) ||
 			!Read(map, gmxmap::ModelMeshesLump, level->modelMeshes, error) || !Read(map, gmxmap::HullsLump, level->hulls, error) ||
 			!Read(map, gmxmap::PiecesLump, level->pieces, error) || !Read(map, gmxmap::InstancesLump, level->instances, error) ||
@@ -180,7 +203,7 @@ namespace gmx::level
 				return std::unexpected("a tile's ranges are past their lumps");
 		}
 		auto meshFits = [&](const gmxmap::Mesh& mesh) {
-			if (!within(mesh.vertexFirst, mesh.vertexCount, level->vertices.size()) ||
+			if (!within(mesh.vertexFirst, mesh.vertexCount, level->VertexCount()) ||
 				!within(mesh.indexFirst, mesh.indexCount, level->indices.size()) || mesh.material >= level->materials.size())
 				return false;
 			for (std::uint32_t i = 0; i < mesh.indexCount; ++i)
@@ -269,7 +292,8 @@ namespace gmx::level
 			partition::Bounds bounds{{1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
 			for (std::uint32_t v = 0; v < mesh.vertexCount; ++v)
 			{
-				const auto& p = level->vertices[mesh.vertexFirst + v].position;
+				const auto shape = level->Shape(mesh.vertexFirst + v);
+				const auto& p = shape.position;
 				for (std::size_t axis = 0; axis < 3; ++axis)
 				{
 					bounds.min[axis] = std::min(bounds.min[axis], static_cast<double>(p[axis]));
@@ -561,7 +585,7 @@ namespace gmx::level
 			lookups += index->size() * (sizeof(Key) + sizeof(std::uint32_t) + 2 * sizeof(void*)) + index->bucket_count() * sizeof(void*);
 		lookups += ambientIndex_.size() * (sizeof(Key) + 8 + 2 * sizeof(void*)) + ambientIndex_.bucket_count() * sizeof(void*);
 		return {
-			{"vertices", capacity(vertices)},
+			{"vertices", capacity(vertices) + capacity(shapeVertices)},
 			{"indices", capacity(indices)},
 			{"meshes", capacity(meshes) + capacity(modelMeshes) + capacity(lodMeshes) + capacity(meshBounds)},
 			{"ground", ground},

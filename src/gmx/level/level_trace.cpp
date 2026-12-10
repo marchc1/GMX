@@ -291,7 +291,7 @@ namespace gmx::level
 					const auto& local = level.meshBounds[meshIndex];
 					if (!Overlap({local.min + corner - slab, local.max + corner + slab}, region))
 						continue;
-					auto vertex = [&](std::uint32_t i) -> const gmxmap::Vertex& { return level.vertices[mesh.vertexFirst + level.indices[mesh.indexFirst + i]]; };
+					auto vertex = [&](std::uint32_t i) { return level.Shape(mesh.vertexFirst + level.indices[mesh.indexFirst + i]); };
 					for (std::uint32_t t = 0; t + 2 < mesh.indexCount && !trace.allSolid; t += 3)
 					{
 						std::array<math::Vector3d, 3> front;
@@ -299,7 +299,7 @@ namespace gmx::level
 						partition::Bounds bounds{{1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
 						for (std::uint32_t k = 0; k < 3; ++k)
 						{
-							const auto& v = vertex(t + k);
+							const auto v = vertex(t + k);
 							front[k] = corner + math::Vector3d{v.position[0], v.position[1], v.position[2]};
 							float nx = 0, ny = 0, nz = 0;
 							gmxmap::UnpackNormal(v.normal, nx, ny, nz);

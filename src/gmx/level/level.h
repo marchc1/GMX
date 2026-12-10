@@ -48,6 +48,20 @@ namespace gmx::level
 	/// The lighting lumps a load in that range leaves unread
 	std::array<bool, gmxmap::LumpCount> UnreadLightLumps(LightRange range);
 
+	/// What a load keeps of the map's vertices: all of them for drawing, or their shapes alone (a dedicated server)
+	enum class VertexUse
+	{
+		Drawn,
+		Shape,
+	};
+
+	/// A vertex as collision and traces take it: from its tile's corner, and its normal (gmxmap::PackNormal)
+	struct ShapeVertex
+	{
+		float position[3];
+		std::uint32_t normal;
+	};
+
 	/// The light vrad baked into a map, in one range
 	struct Light
 	{
@@ -75,7 +89,7 @@ namespace gmx::level
 	{
 		/// range: the light it reads. Each of map's lumps is let go of once it's read
 		static std::expected<std::shared_ptr<Level>, std::string> Load(std::string name, gmxmap::Map map,
-			LightRange range = LightRange::None);
+			LightRange range = LightRange::None, VertexUse use = VertexUse::Drawn);
 
 		std::string name;
 		/// The stub's entity lump
@@ -85,7 +99,9 @@ namespace gmx::level
 		std::vector<gmxmap::Material> materials;
 		std::vector<gmxmap::Tile> tiles;
 		std::vector<Column> columns;
+		/// VERTICES whole, or empty when only their shapes were kept
 		std::vector<gmxmap::Vertex> vertices;
+		std::vector<ShapeVertex> shapeVertices;
 		std::vector<std::uint32_t> indices;
 		std::vector<gmxmap::Mesh> meshes;
 		std::vector<gmxmap::Model> models;
@@ -103,6 +119,16 @@ namespace gmx::level
 		std::vector<partition::Bounds> hullBounds;
 		/// By MESHES record, its vertices' bounds in its tile
 		std::vector<partition::Bounds> meshBounds;
+
+		/// A vertex's shape, whichever were kept
+		ShapeVertex Shape(std::size_t vertex) const
+		{
+			if (vertex < shapeVertices.size())
+				return shapeVertices[vertex];
+			const auto& whole = vertices[vertex];
+			return {{whole.position[0], whole.position[1], whole.position[2]}, whole.normal};
+		}
+		std::size_t VertexCount() const { return vertices.empty() ? shapeVertices.size() : vertices.size(); }
 
 		double TileSize() const { return world.tileSize; }
 		math::Vector3d Corner(const gmxmap::Tile& tile) const;

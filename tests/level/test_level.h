@@ -106,9 +106,9 @@ namespace gmx::level::test
 	}
 
 	/// MakeMap's map, loaded
-	inline std::shared_ptr<gmx::level::Level> MakeLevel(bool ramp = false)
+	inline std::shared_ptr<gmx::level::Level> MakeLevel(bool ramp = false, gmx::level::VertexUse use = gmx::level::VertexUse::Drawn)
 	{
-		auto level = gmx::level::Level::Load("test", MakeMap(ramp));
+		auto level = gmx::level::Level::Load("test", MakeMap(ramp), gmx::level::LightRange::None, use);
 		EXPECT_TRUE(level.has_value()) << (level ? "" : level.error());
 		return level ? *level : nullptr;
 	}

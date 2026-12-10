@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 
@@ -100,6 +101,33 @@ TEST(LevelTrace, GroundHeightFollowsTheTriangles)
 	ASSERT_TRUE(height);
 	EXPECT_DOUBLE_EQ(*height, -100.0);
 	EXPECT_FALSE(level->GroundHeight(9000.0, 0.0));
+}
+
+TEST(LevelTrace, ShapesAloneTraceAsWholeVertices)
+{
+	auto whole = MakeLevel(true);
+	auto shapes = MakeLevel(true, gmx::level::VertexUse::Shape);
+	ASSERT_TRUE(whole && shapes);
+	EXPECT_TRUE(shapes->vertices.empty());
+	ASSERT_EQ(shapes->VertexCount(), whole->VertexCount());
+	for (std::size_t v = 0; v < whole->VertexCount(); ++v)
+	{
+		auto a = whole->Shape(v), b = shapes->Shape(v);
+		EXPECT_EQ(std::memcmp(&a, &b, sizeof(a)), 0);
+	}
+	EXPECT_EQ(shapes->meshBounds.size(), whole->meshBounds.size());
+	struct Ray
+	{
+		gmx::math::Vector3d start, delta, extents;
+	};
+	for (const auto& ray : {Ray{{1100, 1100, 500}, {0, 0, -1000}, {}}, Ray{{1100, 1100, 500}, {0, 0, -1000}, {16, 16, 16}},
+			 Ray{{800, 1100, 45}, {400, 0, 0}, {}}, Ray{{32, 32, 200}, {0, 0, -200}, {}}})
+	{
+		auto a = gmx::level::Trace(*whole, ray.start, ray.delta, ray.extents, MaskSolid);
+		auto b = gmx::level::Trace(*shapes, ray.start, ray.delta, ray.extents, MaskSolid);
+		EXPECT_EQ(a.fraction, b.fraction);
+		EXPECT_EQ(a.normal, b.normal);
+	}
 }
 
 TEST(LevelTrace, RayLandsOnACollidingMesh)

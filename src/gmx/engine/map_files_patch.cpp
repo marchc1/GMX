@@ -6,6 +6,7 @@
 #include "gmx/level/level.h"
 #include "gmx/log.h"
 #include "gmx/platform/module.h"
+#include "gmx/platform/process.h"
 #include "gmx/vphysics/static_objects.h"
 
 #include "gmxbsplib.h"
@@ -311,7 +312,10 @@ namespace gmx::engine
 			std::vector<std::uint8_t>().swap(data);
 			if (!parsed)
 				Log::Error("map {}: not a GMX map GMX can read: {}", name, error);
-			else if (auto made = level::Level::Load(name, std::move(map), range); !made)
+			// a dedicated server draws nothing: collision and traces take only the vertices' shapes
+			else if (auto made = level::Level::Load(name, std::move(map), range,
+						 platform::IsDedicatedServer() ? level::VertexUse::Shape : level::VertexUse::Drawn);
+				!made)
 				Log::Error("map {}: not a GMX map GMX can read: {}", name, made.error());
 			else
 			{

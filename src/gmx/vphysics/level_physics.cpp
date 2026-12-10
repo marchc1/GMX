@@ -337,8 +337,8 @@ namespace gmx::vphysics
 			{
 				const auto& mesh = level.meshes[index];
 				auto point = [&](std::uint32_t i) {
-					const auto& p = level.vertices[mesh.vertexFirst + level.indices[mesh.indexFirst + i]].position;
-					return Vector3f{p[0], p[1], p[2]};
+					const auto shape = level.Shape(mesh.vertexFirst + level.indices[mesh.indexFirst + i]);
+					return Vector3f{shape.position[0], shape.position[1], shape.position[2]};
 				};
 				for (std::uint32_t t = 0; t + 2 < mesh.indexCount; t += 3)
 				{
