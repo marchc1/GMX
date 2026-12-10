@@ -3,37 +3,28 @@
 #include "gmx/hooking/detour.h"
 #include "gmx/lua/lua_api.h"
 #include "gmx/lua/userdata.h"
-#include "gmx/memory/code.h"
-#include "gmx/memory/signature.h"
+#include "gmx/lua/userdata_sites.h"
+#include "gmx/platform/process.h"
 #include "gmx/platform/rtti.h"
 
+#include <cstddef>
 #include <cstring>
 #include <format>
+#include <span>
 #include <optional>
 
 namespace gmx::lua
 {
 	namespace
 	{
-		// ILuaBase slots, which the symbolled Linux lua_shared_srv.so agrees with (no virtual destructor)
-		constexpr int NewUserdataSlot = 17;
-		constexpr int PushVectorSlot = 49;
-
-		// mov rcx, [rcx + state]; mov edx, edx; jmp lua_newuserdata
-		constexpr const char* NewUserdataPattern = "48 8B 49 ?? 8B D2 E9";
-		constexpr std::size_t StateOffsetByte = 3;
-
-		// NewUserdata(size) through the vtable, then the Vector written in
-		constexpr const char* PushVectorPattern = "48 89 5C 24 08 57 48 83 EC 20 48 8B 01 48 8B DA BA ?? ?? ?? ?? 48 8B F9 FF 90";
-		constexpr std::size_t PushVectorSize = 17;
-		constexpr std::size_t PushVectorSlotOffset = 26;
-
 		using NewUserdataFn = void* (*)(void* self, unsigned int size);
 
 		struct State
 		{
 			std::optional<Detour> detour;
 			NewUserdataFn original = nullptr;
+			/// CLuaInterface::NewUserdata itself: detoured while the detour is on
+			NewUserdataFn target = nullptr;
 			std::ptrdiff_t stateOffset = 0;
 		};
 
@@ -64,18 +55,11 @@ namespace gmx::lua
 			return state.original(self, size);
 		}
 
-		std::span<const std::byte> BytesAt(const ModuleImage& image, std::uintptr_t address)
+		/// In the vtable's NewUserdata slot where PushVector and PushAngle would otherwise skip it (UserdataSites::
+		/// redirectSlot): another address there sends them through the vtable, here, and on to the detoured function
+		void* NewUserdataVirtual(void* self, unsigned int size)
 		{
-			auto begin = reinterpret_cast<std::uintptr_t>(image.image.data());
-			if (address < begin || address >= begin + image.image.size())
-				return {};
-			return image.image.subspan(address - begin);
-		}
-
-		bool Matches(const ModuleImage& image, std::uintptr_t address, const char* pattern)
-		{
-			auto signature = Signature::Parse(pattern);
-			return signature && signature->MatchesStartOf(BytesAt(image, address));
+			return Current().target(self, size);
 		}
 	}
 
@@ -84,22 +68,38 @@ namespace gmx::lua
 		auto vtable = platform::FindVTable(image, "CLuaInterface");
 		if (!vtable)
 			return std::unexpected(vtable.error());
+		auto newUserdataSlot = sites::NewUserdataSlot.Get();
+		if (!newUserdataSlot)
+			return std::unexpected(newUserdataSlot.error());
 
-		auto newUserdata = (*vtable)[NewUserdataSlot];
-		if (!Matches(image, newUserdata, NewUserdataPattern))
-			return std::unexpected("CLuaInterface::NewUserdata doesn't look as expected");
+		auto newUserdata = sites::NewUserdata.ResolveAt((*vtable)[*newUserdataSlot]);
+		if (!newUserdata)
+			return std::unexpected(newUserdata.error());
+		auto stateOffset = newUserdata->Capture<std::ptrdiff_t>("state");
+		if (!stateOffset)
+			return std::unexpected(stateOffset.error());
 
-		auto pushVector = (*vtable)[PushVectorSlot];
-		if (!Matches(image, pushVector, PushVectorPattern))
-			return std::unexpected("CLuaInterface::PushVector doesn't look as expected");
-		auto size = ReadAt<std::uint32_t>(pushVector + PushVectorSize);
-		auto slot = ReadAt<std::int32_t>(pushVector + PushVectorSlotOffset);
-		if (size != StockVectorSize)
-			return std::unexpected(std::format("a Vector userdata is {:#x} bytes, expected {:#x}", size, StockVectorSize));
-		if (slot != NewUserdataSlot * static_cast<std::int32_t>(sizeof(void*)))
-			return std::unexpected(std::format("PushVector calls slot {:#x}, not NewUserdata", slot));
+		auto pushVector = sites::PushVector.Resolve(image);
+		if (!pushVector)
+			return std::unexpected(pushVector.error());
+		auto size = pushVector->Capture<std::uint32_t>("size");
+		auto slot = pushVector->Capture<std::int32_t>("slot");
+		if (!size || !slot)
+			return std::unexpected(!size ? size.error() : slot.error());
+		if (*size != StockVectorSize)
+			return std::unexpected(std::format("a Vector userdata is {:#x} bytes, expected {:#x}", *size, StockVectorSize));
+		if (*slot != *newUserdataSlot * static_cast<std::int32_t>(sizeof(void*)))
+			return std::unexpected(std::format("PushVector calls slot {:#x}, not NewUserdata", *slot));
 
-		return UserdataSites{.newUserdata = newUserdata, .stateOffset = ReadAt<std::uint8_t>(newUserdata + StateOffsetByte)};
+		UserdataSites sites{.newUserdata = newUserdata->Address(), .stateOffset = *stateOffset};
+		// GCC's PushVector calls lua_newuserdata itself while the slot still holds NewUserdata
+		if (auto inlined = pushVector->Capture<std::uintptr_t>("inlined"))
+		{
+			if (*inlined != sites.newUserdata)
+				return std::unexpected(std::format("PushVector compares its slot with {:#x}, not NewUserdata", *inlined));
+			sites.redirectSlot = &(*vtable)[*newUserdataSlot];
+		}
+		return sites;
 	}
 
 	lua_State* StateOf(void* luaInterface)
@@ -118,20 +118,28 @@ namespace gmx::lua
 		if (!api)
 			return std::unexpected(api.error());
 
-		auto sites = UserdataSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
+		auto found = UserdataSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
 
-		auto detour = Detour::Create(reinterpret_cast<void*>(sites->newUserdata), reinterpret_cast<void*>(&NewUserdataHook));
+		auto detour = Detour::Create(reinterpret_cast<void*>(found->newUserdata), reinterpret_cast<void*>(&NewUserdataHook));
 		if (!detour)
 			return std::unexpected(detour.error());
 
 		auto& state = Current();
 		state.original = detour->Original<NewUserdataFn>();
-		state.stateOffset = sites->stateOffset;
+		state.target = reinterpret_cast<NewUserdataFn>(found->newUserdata);
+		state.stateOffset = found->stateOffset;
 		if (auto enabled = detour->Enable(); !enabled)
 			return enabled;
 		state.detour.emplace(std::move(*detour));
+
+		if (found->redirectSlot)
+		{
+			auto thunk = reinterpret_cast<std::uintptr_t>(&NewUserdataVirtual);
+			if (!platform::WriteCode(const_cast<std::uintptr_t*>(found->redirectSlot), std::as_bytes(std::span(&thunk, 1))))
+				return std::unexpected("CLuaInterface's vtable can't be made writable");
+		}
 
 		SetLoadedApi(*api);
 		return {};

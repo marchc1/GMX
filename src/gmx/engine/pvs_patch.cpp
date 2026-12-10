@@ -3,11 +3,9 @@
 #include "gmx/engine/double_queries.h"
 #include "gmx/engine/map_bounds.h"
 #include "gmx/engine/partition_patch.h"
+#include "gmx/engine/pvs_sites.h"
 #include "gmx/hooking/detour.h"
-#include "gmx/memory/code.h"
-#include "gmx/memory/signature.h"
 #include "gmx/mirror/mirror.h"
-#include "gmx/platform/rtti.h"
 
 #include <cstring>
 #include <format>
@@ -18,26 +16,6 @@ namespace gmx::engine
 {
 	namespace
 	{
-		struct Slot
-		{
-			int index;
-			const char* pattern;
-			const char* name;
-		};
-
-		// CVEngineServer's vtable
-		constexpr Slot ClusterForOrigin{11, "48 83 EC 28 48 8B CA E8 ?? ?? ?? ?? 8B C8 48 83 C4 28 E9", "GetClusterForOrigin"};
-		constexpr Slot PvsForCluster{12, "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 49 8B F1 41 8B F8 8B EA E8",
-			"GetPVSForCluster"};
-		constexpr Slot OriginInPvs{13, "48 89 5C 24 08 57 48 83 EC 20 48 8B CA 41 8B D9 49 8B F8 E8", "CheckOriginInPVS"};
-		constexpr Slot BoxInPvs{14, "48 83 EC 28 49 8B C1 4D 8B D0 44 8B 4C 24 50 48 8B CA 4C 8B C0 49 8B D2 E8", "CheckBoxInPVS"};
-
-		// Message_DetermineMulticastRecipients: straight on to SV_DetermineMulticastRecipients(usepas, origin, players)
-		constexpr Slot MulticastRecipients{41, "49 8B C0 0F B6 CA 48 8B D0 4D 8B C1 E9", "Message_DetermineMulticastRecipients"};
-		constexpr std::size_t MulticastJump = 12;
-		/// CBitVec<ABSOLUTE_PLAYER_LIMIT>
-		constexpr std::size_t PlayerWords = 8;
-
 		constexpr int OutsideCluster = 0;
 
 		using ClusterForOriginFn = int (*)(void* self, const float* origin);
@@ -54,6 +32,7 @@ namespace gmx::engine
 			OriginInPvsFn originInPvs = nullptr;
 			BoxInPvsFn boxInPvs = nullptr;
 			RecipientsFn recipients = nullptr;
+			std::size_t playerWords = 0;
 		};
 
 		State& Current()
@@ -65,11 +44,11 @@ namespace gmx::engine
 		// the last cluster asked for was for a point outside the map
 		thread_local bool askedOutside = false;
 
-		/// In a query frame a point is relative to it
+		/// In a query frame a point is relative to it. Only the server asks, so never the client's frame
 		math::Vector3d World(const float* point)
 		{
 			math::Vector3d world{point[0], point[1], point[2]};
-			if (auto frame = FrameOrigin())
+			if (auto frame = ThreadFrame())
 				world = *frame + world;
 			return world;
 		}
@@ -84,13 +63,13 @@ namespace gmx::engine
 			return Outside(World(point));
 		}
 
-		/// The engine's BSP lookups are world space. A point in the map, from a frame, goes to them as world
+		/// The engine's BSP lookups are world space. A point in the map, from a frame, goes to them as world, where the
+		/// game's client view (client_view_patch.h) doesn't move it again
 		template <class Call>
 		auto WithWorld(const float* point, Call call)
 		{
-			if (!FrameOrigin())
-				return call(point);
 			auto world = mirror::Narrow(World(point));
+			QueryFrame absolute({});
 			return call(&world.x);
 		}
 
@@ -130,10 +109,9 @@ namespace gmx::engine
 				return Current().boxInPvs(self, mins, maxs, pvs, size);
 			if (Outside(mins) || Outside(maxs))
 				return true;
-			if (!FrameOrigin())
-				return Current().boxInPvs(self, mins, maxs, pvs, size);
 			auto low = mirror::Narrow(World(mins));
 			auto high = mirror::Narrow(World(maxs));
+			QueryFrame absolute({});
 			return Current().boxInPvs(self, &low.x, &high.x, pvs, size);
 		}
 
@@ -148,46 +126,42 @@ namespace gmx::engine
 				return 0;
 			});
 			if (players && Outside(origin))
-				std::memset(players, 0xFF, PlayerWords * sizeof(std::uint32_t));
-		}
-
-		std::expected<std::uintptr_t, std::string> SlotFunction(const std::uintptr_t* vtable, const Slot& slot)
-		{
-			auto function = vtable[slot.index];
-			auto pattern = Signature::Parse(slot.pattern);
-			if (!pattern || !pattern->MatchesStartOf({reinterpret_cast<const std::byte*>(function), 0x40}))
-				return std::unexpected(std::format("CVEngineServer::{} doesn't look as expected", slot.name));
-			return function;
+				std::memset(players, 0xFF, state.playerWords * sizeof(std::uint32_t));
 		}
 	}
 
 	std::expected<PvsSites, std::string> PvsSites::Locate(const ModuleImage& image)
 	{
-		auto vtable = platform::FindVTable(image, "CVEngineServer");
-		if (!vtable)
-			return std::unexpected(vtable.error());
-		PvsSites sites;
-		for (auto [slot, out] : {std::pair{&ClusterForOrigin, &sites.clusterForOrigin}, std::pair{&PvsForCluster, &sites.pvsForCluster},
-				 std::pair{&OriginInPvs, &sites.originInPvs}, std::pair{&BoxInPvs, &sites.boxInPvs}})
+		PvsSites found;
+		for (auto [site, out] : {std::pair{&sites::ClusterForOrigin, &found.clusterForOrigin},
+				 std::pair{&sites::PvsForCluster, &found.pvsForCluster}, std::pair{&sites::OriginInPvs, &found.originInPvs},
+				 std::pair{&sites::BoxInPvs, &found.boxInPvs}})
 		{
-			auto function = SlotFunction(*vtable, *slot);
+			auto function = site->Resolve(image);
 			if (!function)
 				return std::unexpected(function.error());
-			*out = *function;
+			*out = function->Address();
 		}
-		auto multicast = SlotFunction(*vtable, MulticastRecipients);
+		auto multicast = sites::MulticastRecipients.Resolve(image);
 		if (!multicast)
 			return std::unexpected(multicast.error());
-		sites.recipients = RelativeTarget(*multicast + MulticastJump + 1);
-		return sites;
+		auto recipients = multicast->Capture<std::uintptr_t>("recipients");
+		if (!recipients)
+			return std::unexpected(recipients.error());
+		found.recipients = *recipients;
+		return found;
 	}
 
 	std::expected<void, std::string> PvsPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = PvsSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
+		auto found = PvsSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
+		auto playerWords = sites::PlayerWords.Get();
+		if (!playerWords)
+			return std::unexpected(playerWords.error());
 		auto& state = Current();
+		state.playerWords = *playerWords;
 		auto hook = [&]<class Fn>(std::uintptr_t target, Fn replacement, Fn& original) -> std::expected<void, std::string> {
 			auto detour = Detour::Create(reinterpret_cast<void*>(target), reinterpret_cast<void*>(replacement));
 			if (!detour)
@@ -199,11 +173,11 @@ namespace gmx::engine
 			return {};
 		};
 		for (auto hooked : {
-				 hook(sites->clusterForOrigin, &ClusterForOriginHook, state.clusterForOrigin),
-				 hook(sites->pvsForCluster, &PvsForClusterHook, state.pvsForCluster),
-				 hook(sites->originInPvs, &OriginInPvsHook, state.originInPvs),
-				 hook(sites->boxInPvs, &BoxInPvsHook, state.boxInPvs),
-				 hook(sites->recipients, &RecipientsHook, state.recipients),
+				 hook(found->clusterForOrigin, &ClusterForOriginHook, state.clusterForOrigin),
+				 hook(found->pvsForCluster, &PvsForClusterHook, state.pvsForCluster),
+				 hook(found->originInPvs, &OriginInPvsHook, state.originInPvs),
+				 hook(found->boxInPvs, &BoxInPvsHook, state.boxInPvs),
+				 hook(found->recipients, &RecipientsHook, state.recipients),
 			 })
 		{
 			if (!hooked)

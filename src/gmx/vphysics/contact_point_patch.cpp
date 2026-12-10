@@ -1,8 +1,8 @@
 #include "gmx/vphysics/contact_point_patch.h"
 
 #include "gmx/hooking/detour.h"
-#include "gmx/memory/signature.h"
 #include "gmx/mirror/mirror.h"
+#include "gmx/vphysics/contact_point_sites.h"
 #include "gmx/vphysics/ivp.h"
 
 #include <array>
@@ -13,13 +13,6 @@ namespace gmx::vphysics
 {
 	namespace
 	{
-		// CPhysicsCollisionData::GetContactPoint: ConvertPositionToHL(event->contact_point_ws) through float 39.37
-		constexpr const char* GetContactPointPattern =
-			"F3 0F 10 0D ?? ?? ?? ?? 48 8B 41 08 0F 5A C9 0F 28 C1 F2 0F 59 48 08 F2 0F 59 40 10 66 0F 5A D0 66 0F 5A C1 "
-			"F3 0F 11 52 04";
-		// its event, starting with the contact point
-		constexpr std::ptrdiff_t EventOffset = 0x8;
-
 		// Lua calls to look in after one goes out
 		constexpr int LuaCallsToLook = 4;
 
@@ -35,6 +28,8 @@ namespace gmx::vphysics
 		{
 			std::optional<Detour> detour;
 			GetContactPointFn original = nullptr;
+			/// sites::CollisionDataEvent
+			std::ptrdiff_t eventOffset = 0;
 			// newest last
 			std::array<Recent, 16> recent{};
 			std::size_t count = 0;
@@ -52,7 +47,7 @@ namespace gmx::vphysics
 		{
 			auto& state = Current();
 			state.original(data, out);
-			auto* event = *reinterpret_cast<const double* const*>(static_cast<std::byte*>(data) + EventOffset);
+			auto* event = *reinterpret_cast<const double* const*>(static_cast<std::byte*>(data) + state.eventOffset);
 			if (!event || !IsFarIvp(event))
 				return;
 			auto value = ToHlPosition({event[0], event[1], event[2]});
@@ -89,25 +84,26 @@ namespace gmx::vphysics
 
 	std::expected<ContactPointSites, std::string> ContactPointSites::Locate(const ModuleImage& image)
 	{
-		auto pattern = Signature::Parse(GetContactPointPattern);
-		if (!pattern)
-			return std::unexpected(pattern.error());
-		auto at = pattern->FindUnique(image.code);
-		if (!at)
-			return std::unexpected(std::format("CPhysicsCollisionData::GetContactPoint: {}", at.error()));
-		return ContactPointSites{.getContactPoint = reinterpret_cast<std::uintptr_t>(image.code.data()) + *at};
+		auto getContactPoint = sites::GetContactPoint.Resolve(image);
+		if (!getContactPoint)
+			return std::unexpected(getContactPoint.error());
+		return ContactPointSites{.getContactPoint = getContactPoint->Address()};
 	}
 
 	std::expected<void, std::string> ContactPointPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = ContactPointSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
-		auto detour = Detour::Create(reinterpret_cast<void*>(sites->getContactPoint), reinterpret_cast<void*>(&GetContactPointHook));
+		auto found = ContactPointSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
+		auto eventOffset = sites::CollisionDataEvent.Get();
+		if (!eventOffset)
+			return std::unexpected(eventOffset.error());
+		auto detour = Detour::Create(reinterpret_cast<void*>(found->getContactPoint), reinterpret_cast<void*>(&GetContactPointHook));
 		if (!detour)
 			return std::unexpected(detour.error());
 		auto& state = Current();
 		state.original = detour->Original<GetContactPointFn>();
+		state.eventOffset = *eventOffset;
 		if (auto enabled = detour->Enable(); !enabled)
 			return enabled;
 		state.detour.emplace(std::move(*detour));

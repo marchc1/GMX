@@ -1,12 +1,10 @@
 #include "gmx/server/explosions_patch.h"
 
 #include "gmx/hooking/detour.h"
-#include "gmx/memory/code.h"
-#include "gmx/memory/signature.h"
 #include "gmx/mirror/mirror.h"
-#include "gmx/platform/rtti.h"
 #include "gmx/server/entities.h"
 #include "gmx/server/entity_frame.h"
+#include "gmx/server/explosions_sites.h"
 #include "gmx/server/lua_stored_vectors.h"
 #include "gmx/vphysics/constraint_frames.h"
 
@@ -20,25 +18,8 @@ namespace gmx::server
 {
 	namespace
 	{
-		// ::RadiusDamage: g_pGameRules->RadiusDamage(info, vecSrc, flRadius, iClassIgnore, pEntityIgnore), then the
-		// blast's sound
-		constexpr const char* RadiusDamagePattern =
-			"48 89 5C 24 08 57 48 83 EC 50 48 8B 84 24 80 00 00 00 48 8B D9 48 8B 0D ?? ?? ?? ?? 48 8B FA 4C 8B C2 "
-			"48 89 44 24 28 0F 29 74 24 40 0F 28 DA 48 8B D3 44 89 4C 24 20 4C 8B 11 0F 28 F2 41 FF 92 18 02 00 00";
-
-		// CSoundEnt::InsertSound(SOUND_COMBAT | SOUND_CONTEXT_EXPLOSION, vecSrc, ...) at its end
-		constexpr const char* InsertSoundCallPattern = "B9 01 00 00 02 44 89 4C 24 28 F3 44 0F 2C C1 48 89 44 24 20 E8";
+		/// How far into ::RadiusDamage its sound is made
 		constexpr std::size_t InsertSoundReach = 0xD0;
-
-		// CTakeDamageInfo: m_vecDamagePosition, m_vecReportedPosition
-		constexpr std::ptrdiff_t DamagePositionOffset = 0x0C;
-		constexpr std::ptrdiff_t ReportedPositionOffset = 0x18;
-		// m_hInflictor
-		constexpr std::ptrdiff_t InflictorOffset = 0x24;
-
-		// CBaseEntity's vtable: WorldSpaceCenter, CCollisionProperty's inlined
-		constexpr int WorldSpaceCenterSlot = 0x4B8 / 8;
-		constexpr const char* WorldSpaceCenterPattern = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8D 99 E8 01 00 00 E8";
 
 		// what the sphere query can still find past the radius: an entity's bounds around its origin
 		constexpr double Reach = 1024.0;
@@ -54,6 +35,10 @@ namespace gmx::server
 			RadiusDamageFn original = nullptr;
 			InsertSoundFn originalSound = nullptr;
 			WorldSpaceCenterFn worldSpaceCenter = nullptr;
+			// CTakeDamageInfo's layout (explosions_sites.h)
+			std::ptrdiff_t damagePosition = 0;
+			std::ptrdiff_t reportedPosition = 0;
+			std::ptrdiff_t inflictor = 0;
 		};
 
 		State& Current()
@@ -93,14 +78,16 @@ namespace gmx::server
 		public:
 			InfoInFrame(std::byte* info, EntityFrame& frame) : info_(info), frame_(frame)
 			{
-				Move(DamagePositionOffset, false, saved_[0]);
-				Move(ReportedPositionOffset, true, saved_[1]);
+				const auto& state = Current();
+				Move(state.damagePosition, false, saved_[0]);
+				Move(state.reportedPosition, true, saved_[1]);
 			}
 
 			~InfoInFrame()
 			{
-				FloatsAt(info_, DamagePositionOffset) = saved_[0];
-				FloatsAt(info_, ReportedPositionOffset) = saved_[1];
+				const auto& state = Current();
+				FloatsAt(info_, state.damagePosition) = saved_[0];
+				FloatsAt(info_, state.reportedPosition) = saved_[1];
 				for (bool reported : {false, true})
 					frame_.SetDamageAtOrigin(reported, savedAtOrigin_[reported]);
 			}
@@ -142,7 +129,7 @@ namespace gmx::server
 		/// added
 		std::optional<math::Vector3d> CentreFromInflictor(Entities& entities, std::byte* info, const math::Vector3f& floats)
 		{
-			auto* inflictor = entities.FromHandle(*reinterpret_cast<const std::uint32_t*>(info + InflictorOffset));
+			auto* inflictor = entities.FromHandle(*reinterpret_cast<const std::uint32_t*>(info + Current().inflictor));
 			if (!inflictor || !entities.Origins().Tracks(entities.AbsOrigin(inflictor)))
 				return std::nullopt;
 			// works the transform out first if it's stale
@@ -228,49 +215,47 @@ namespace gmx::server
 
 	std::expected<ExplosionsSites, std::string> ExplosionsSites::Locate(const ModuleImage& image)
 	{
-		auto pattern = Signature::Parse(RadiusDamagePattern);
-		if (!pattern)
-			return std::unexpected(pattern.error());
-		auto at = pattern->FindUnique(image.code);
-		if (!at)
-			return std::unexpected(std::format("::RadiusDamage: {}", at.error()));
-		auto radiusDamage = reinterpret_cast<std::uintptr_t>(image.code.data()) + *at;
+		auto radiusDamage = sites::RadiusDamage.Resolve(image);
+		if (!radiusDamage)
+			return std::unexpected(radiusDamage.error());
 
-		auto soundCall = Signature::Parse(InsertSoundCallPattern);
+		auto soundCall = sites::InsertSoundCall.ResolveIn({reinterpret_cast<const std::byte*>(radiusDamage->Address()), InsertSoundReach});
 		if (!soundCall)
-			return std::unexpected(soundCall.error());
-		auto calls = soundCall->FindAll({reinterpret_cast<const std::byte*>(radiusDamage), InsertSoundReach});
-		if (calls.size() != 1)
-			return std::unexpected("::RadiusDamage doesn't end with the blast's sound as expected");
-		auto insertSound = CallTarget(radiusDamage + calls.front() + soundCall->Size() - 1);
+			return std::unexpected(std::format("::RadiusDamage doesn't end with the blast's sound as expected: {}", soundCall.error()));
+		auto insertSound = soundCall->Capture<std::uintptr_t>("insertSound");
 		if (!insertSound)
 			return std::unexpected(insertSound.error());
 
-		auto baseEntity = platform::FindVTable(image, "CBaseEntity");
-		if (!baseEntity)
-			return std::unexpected(baseEntity.error());
-		auto worldSpaceCenter = (*baseEntity)[WorldSpaceCenterSlot];
-		auto centrePattern = Signature::Parse(WorldSpaceCenterPattern);
-		if (!centrePattern || !centrePattern->MatchesStartOf({reinterpret_cast<const std::byte*>(worldSpaceCenter), 0x20}))
-			return std::unexpected("CBaseEntity::WorldSpaceCenter doesn't look as expected");
-		return ExplosionsSites{.radiusDamage = radiusDamage, .insertSound = *insertSound, .worldSpaceCenter = worldSpaceCenter};
+		auto worldSpaceCenter = sites::WorldSpaceCenter.Resolve(image);
+		if (!worldSpaceCenter)
+			return std::unexpected(worldSpaceCenter.error());
+		return ExplosionsSites{
+			.radiusDamage = radiusDamage->Address(), .insertSound = *insertSound, .worldSpaceCenter = worldSpaceCenter->Address()};
 	}
 
 	std::expected<void, std::string> ExplosionsPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = ExplosionsSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
-		auto detour = Detour::Create(reinterpret_cast<void*>(sites->radiusDamage), reinterpret_cast<void*>(&RadiusDamageHook));
+		auto found = ExplosionsSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
+		auto damagePosition = sites::DamagePositionOffset.Get();
+		auto reportedPosition = sites::ReportedPositionOffset.Get();
+		auto inflictor = sites::InflictorOffset.Get();
+		if (!damagePosition || !reportedPosition || !inflictor)
+			return std::unexpected(!damagePosition ? damagePosition.error() : !reportedPosition ? reportedPosition.error() : inflictor.error());
+		auto detour = Detour::Create(reinterpret_cast<void*>(found->radiusDamage), reinterpret_cast<void*>(&RadiusDamageHook));
 		if (!detour)
 			return std::unexpected(detour.error());
-		auto sound = Detour::Create(reinterpret_cast<void*>(sites->insertSound), reinterpret_cast<void*>(&InsertSoundHook));
+		auto sound = Detour::Create(reinterpret_cast<void*>(found->insertSound), reinterpret_cast<void*>(&InsertSoundHook));
 		if (!sound)
 			return std::unexpected(sound.error());
 		auto& state = Current();
 		state.original = detour->Original<RadiusDamageFn>();
 		state.originalSound = sound->Original<InsertSoundFn>();
-		state.worldSpaceCenter = reinterpret_cast<WorldSpaceCenterFn>(sites->worldSpaceCenter);
+		state.worldSpaceCenter = reinterpret_cast<WorldSpaceCenterFn>(found->worldSpaceCenter);
+		state.damagePosition = *damagePosition;
+		state.reportedPosition = *reportedPosition;
+		state.inflictor = *inflictor;
 		if (auto enabled = sound->Enable(); !enabled)
 			return enabled;
 		state.soundDetour.emplace(std::move(*sound));

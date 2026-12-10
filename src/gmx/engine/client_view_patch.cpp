@@ -1,24 +1,25 @@
 #include "gmx/engine/client_view_patch.h"
 
+#include "gmx/engine/client_view_sites.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/engine/map_bounds.h"
 #include "gmx/engine/partition_binary.h"
+#include "gmx/engine/partition_patch.h"
 #include "gmx/engine/trace_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
 #include "gmx/mirror/mirror.h"
-#include "gmx/platform/rtti.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
-#include <format>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <windows.h>
 
@@ -26,93 +27,27 @@ namespace gmx::engine
 {
 	namespace
 	{
-		// ISpatialQuery: LeafCount, EnumerateLeavesAtPoint, InBox, InSphere, AlongRay
-		constexpr int LeavesAtPointSlot = 1;
-		constexpr int LeavesInBoxSlot = 2;
-		constexpr int LeavesInSphereSlot = 3;
-		constexpr int LeavesAlongRaySlot = 4;
-		// EnumerateLeavesAtPoint: CM_PointLeafnum(point), then the enumerator
-		constexpr const char* AtPointPattern = "48 89 5C 24 08 57 48 83 EC 20 48 8B CA 49 8B D9 49 8B F8 E8";
-		constexpr const char* InBoxPattern = "48 81 EC B8 00 00 00 48 83 3D ?? ?? ?? ?? 00 75 0A 32 C0";
-		constexpr const char* InSpherePattern = "48 83 EC 68 F3 0F 10 1A 41 B8 07 00 00 00";
-		constexpr const char* AlongRayPattern = "48 8B C4 48 83 EC 68 80 7A 41 00";
-
-		// CRender (g_EngineRenderer): BuildWorldLists, DrawWorldLists
-		constexpr int BuildWorldListsSlot = 7;
-		constexpr int ViewOriginSlot = 9;
-		constexpr int DrawWorldListsSlot = 8;
-		constexpr const char* BuildWorldListsPattern = "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 30 0F B6 7C 24 78";
-		constexpr const char* DrawWorldListsPattern = "4C 8B 4C 24 28 48 8B CA 41 8B D0 0F 28 D3 E9";
-
-		// R_RecursiveWorldNode (0x1800f7210 in 2026.09.17) culling a node: R_CullNode(&g_Frustum, node, &clipFlags)
-		constexpr const char* FrustumPattern = "4C 8D 84 24 80 00 00 00 48 8B D3 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 0F 85";
-		constexpr std::size_t FrustumDisplacement = 14;
-		// Frustum_t: six cplane_t, each its normal then its distance
+		// Frustum_t's planes
 		constexpr int FrustumPlanes = 6;
-		constexpr std::ptrdiff_t PlaneSize = 0x14;
-		constexpr std::ptrdiff_t PlaneDistance = 0xC;
 
-		// IMaterialSystem::GetRenderContext; IMatRenderContext's AddRef, Release, MatrixMode, PushMatrix, PopMatrix,
-		// Translate (R_DrawWorldLists uses them, 0x1800fdc90 in 2026.09.17)
+		// IMaterialSystem's interface, and IMatRenderContext's MATERIAL_MODEL
 		constexpr const char* MaterialSystemVersion = "VMaterialSystem080";
-		constexpr int GetRenderContextSlot = 98;
-		constexpr int AddRefSlot = 0;
-		constexpr int ReleaseSlot = 1;
-		constexpr int MatrixModeSlot = 18;
-		constexpr int PushMatrixSlot = 19;
-		constexpr int PopMatrixSlot = 20;
-		constexpr int TranslateSlot = 34;
 		constexpr int MaterialModel = 10;
 
-		// Map_VisSetup(worldmodel, count, origins, forceNoVis, flags) (0x1801e9b70 in 2026.09.17), and in it the loop over
-		// the origins: CM_PointLeafnum(origin), then its contents and cluster
-		constexpr const char* VisSetupPattern = "44 88 4C 24 20 56 41 54 41 55 41 56 41 57 48 83 EC 20 4C 8B 74 24 70 B8";
-		constexpr const char* VisSetupLeafPattern = "48 63 C6 48 8D 0C 40 49 8D 0C 8F E8";
+		/// How far into Map_VisSetup its origins' leaves are looked up
 		constexpr std::size_t VisSetupReach = 0x100;
 
-		// CVRenderView::GetVisibleFogVolume(eye, info), forwarding to the renderer's (0x1800f6a40 in 2026.09.17)
-		constexpr int GetVisibleFogVolumeSlot = 10;
-		constexpr const char* GetVisibleFogVolumePattern = "48 8B CA 49 8B D0 E9";
-		// CVRenderView::SetFogVolumeState(fogVolume, useHeightFog), forwarding to R_SetFogVolumeState (0x1800f77d0 in
-		// 2026.09.17)
-		constexpr int SetFogVolumeStateSlot = 30;
-		constexpr const char* SetFogVolumeStatePattern = "8B CA 41 0F B6 D0 E9";
-		// CVRenderView::DoesBoxIntersectWaterVolume(mins, maxs, leafWaterDataID) (0x180152a80 in 2026.09.17)
-		constexpr int BoxInWaterSlot = 34;
-		constexpr const char* BoxInWaterPattern = "48 83 EC 38 48 8B 05 ?? ?? ?? ?? 45 33 DB 44 89 4C 24 44";
-		// VisibleFogVolumeInfo_t: fog volume, its leaf, eye in it, distance to it, its height, its material (filled in by
-		// R_GetVisibleFogVolume, 0x1800f6a40 in 2026.09.17)
-		constexpr std::ptrdiff_t FogInfoVolume = 0x0;
-		constexpr std::ptrdiff_t FogInfoLeaf = 0x4;
-		constexpr std::ptrdiff_t FogInfoEyeIn = 0x8;
-		constexpr std::ptrdiff_t FogInfoDistance = 0xC;
-		constexpr std::ptrdiff_t FogInfoHeight = 0x10;
-		constexpr std::ptrdiff_t FogInfoMaterial = 0x18;
 		/// The client's water is told to the engine from here on, past any map's own
 		constexpr int ClientWaterBase = 0x4000;
 
-		// CEngineClient::IsSkyboxVisibleFromPoint
-		constexpr int SkyboxVisibleSlot = 92;
-		constexpr const char* SkyboxVisiblePattern = "48 83 EC 28 48 8B 05 ?? ?? ?? ?? 80 78 49 01 74 ?? 48 8B CA E8";
+		// CEngineClient::IsSkyboxVisibleFromPoint's answers
 		constexpr int Skybox3d = 1;
 		constexpr int Skybox2d = 2;
 
-		// WorldListInfo_t: view fog volume, leaf count, leaves (LeafIndex_t), their fog volumes (LeafFogVolume_t)
-		constexpr std::ptrdiff_t InfoLeafCount = 0x4;
-		constexpr std::ptrdiff_t InfoLeaves = 0x8;
-		constexpr std::ptrdiff_t InfoLeafFog = 0x10;
-
-		// Ray_t
-		constexpr std::ptrdiff_t RayStart = 0x0;
-		constexpr std::ptrdiff_t RayDelta = 0x10;
-		constexpr std::ptrdiff_t RayExtents = 0x30;
+		/// Ray_t's size, for a moved copy of one
 		constexpr std::size_t RaySize = 0x50;
 
-		// R_DrawWorldLists drawing the sky with DRAWWORLDLISTS_DRAW_SKYBOX only if the list saw sky
-		constexpr const char* SkyVisiblePattern = "41 F6 C6 10 0F 84 ?? ?? ?? ?? 41 80 BC 24 ?? ?? ?? ?? 00";
-		constexpr std::size_t SkyVisibleDisplacement = 14;
-		// and then R_DrawSkyBox(zFar, 0x3f) (0x180101470 in 2026.09.17), called from two places right after
-		constexpr const char* DrawSkyBoxPattern = "BA 3F 00 00 00 E8";
+		/// How far past R_DrawWorldLists' sky test its R_DrawSkyBox calls are
 		constexpr std::size_t DrawSkyBoxReach = 0xA0;
 
 		using PointLeafFn = int (*)(const float* point);
@@ -126,7 +61,6 @@ namespace gmx::engine
 		using SetFogVolumeStateFn = void (*)(int fogVolume, bool useHeightFog);
 		using BoxInWaterFn = bool (*)(void* self, const float* mins, const float* maxs, int leafWaterDataID);
 		using DrawSkyBoxFn = void (*)(float zFar, int faces);
-		using InitFn = void (*)(void* self, const float* worldMin, const float* worldMax);
 		using PointContentsFn = int (*)(const float* point, int headNode);
 		using EnumerateLeafFn = bool (*)(void* enumerator, int leaf, std::intptr_t context);
 
@@ -137,8 +71,73 @@ namespace gmx::engine
 			std::vector<std::int16_t> fog;
 		};
 
+		/// The game's numbers the hooks use (client_view_sites.h), for this build
+		struct Layout
+		{
+			int viewOriginSlot = 0;
+			std::ptrdiff_t planeSize = 0;
+			std::ptrdiff_t planeDistance = 0;
+			int getRenderContextSlot = 0;
+			int addRefSlot = 0;
+			int releaseSlot = 0;
+			int matrixModeSlot = 0;
+			int pushMatrixSlot = 0;
+			int popMatrixSlot = 0;
+			int translateSlot = 0;
+			std::ptrdiff_t fogInfoVolume = 0;
+			std::ptrdiff_t fogInfoLeaf = 0;
+			std::ptrdiff_t fogInfoEyeIn = 0;
+			std::ptrdiff_t fogInfoDistance = 0;
+			std::ptrdiff_t fogInfoHeight = 0;
+			std::ptrdiff_t fogInfoMaterial = 0;
+			std::ptrdiff_t infoLeafCount = 0;
+			std::ptrdiff_t infoLeaves = 0;
+			std::ptrdiff_t infoLeafFog = 0;
+			std::ptrdiff_t rayStart = 0;
+			std::ptrdiff_t rayDelta = 0;
+			std::ptrdiff_t rayExtents = 0;
+		};
+
+		std::expected<Layout, std::string> ResolveLayout()
+		{
+			Layout layout;
+			std::string missing;
+			auto take = [&missing](const auto& value, auto& into) {
+				if (auto got = value.Get())
+					into = *got;
+				else if (missing.empty())
+					missing = got.error();
+			};
+			take(sites::RenderViewOriginSlot, layout.viewOriginSlot);
+			take(sites::FrustumPlaneSize, layout.planeSize);
+			take(sites::FrustumPlaneDistance, layout.planeDistance);
+			take(sites::GetRenderContextSlot, layout.getRenderContextSlot);
+			take(sites::RenderContextAddRefSlot, layout.addRefSlot);
+			take(sites::RenderContextReleaseSlot, layout.releaseSlot);
+			take(sites::MatrixModeSlot, layout.matrixModeSlot);
+			take(sites::PushMatrixSlot, layout.pushMatrixSlot);
+			take(sites::PopMatrixSlot, layout.popMatrixSlot);
+			take(sites::TranslateSlot, layout.translateSlot);
+			take(sites::FogInfoVolume, layout.fogInfoVolume);
+			take(sites::FogInfoLeaf, layout.fogInfoLeaf);
+			take(sites::FogInfoEyeIn, layout.fogInfoEyeIn);
+			take(sites::FogInfoDistance, layout.fogInfoDistance);
+			take(sites::FogInfoHeight, layout.fogInfoHeight);
+			take(sites::FogInfoMaterial, layout.fogInfoMaterial);
+			take(sites::WorldListLeafCount, layout.infoLeafCount);
+			take(sites::WorldListLeaves, layout.infoLeaves);
+			take(sites::WorldListLeafFog, layout.infoLeafFog);
+			take(sites::LeafRayStart, layout.rayStart);
+			take(sites::LeafRayDelta, layout.rayDelta);
+			take(sites::LeafRayExtents, layout.rayExtents);
+			if (!missing.empty())
+				return std::unexpected(missing);
+			return layout;
+		}
+
 		struct State
 		{
+			Layout layout;
 			std::vector<Detour> detours;
 			PointLeafFn pointLeaf = nullptr;
 			LeavesInBoxFn leavesInBox = nullptr;
@@ -148,7 +147,6 @@ namespace gmx::engine
 			DrawWorldListsFn drawWorldLists = nullptr;
 			SkyboxVisibleFn skyboxVisible = nullptr;
 			DrawSkyBoxFn drawSkyBox = nullptr;
-			InitFn init = nullptr;
 			PointContentsFn pointContents = nullptr;
 			/// g_Frustum, what the world's nodes are culled against
 			std::byte* frustum = nullptr;
@@ -204,15 +202,16 @@ namespace gmx::engine
 
 	std::optional<std::array<FrustumPlane, 6>> ViewFrustum()
 	{
-		const auto* frustum = Current().frustum;
+		const auto& state = Current();
+		const auto* frustum = state.frustum;
 		if (!frustum)
 			return std::nullopt;
 		std::array<FrustumPlane, FrustumPlanes> planes;
 		for (int i = 0; i < FrustumPlanes; ++i)
 		{
-			const auto* plane = frustum + i * PlaneSize;
+			const auto* plane = frustum + i * state.layout.planeSize;
 			std::memcpy(&planes[i].normal, plane, sizeof(float) * 3);
-			std::memcpy(&planes[i].distance, plane + PlaneDistance, sizeof(float));
+			std::memcpy(&planes[i].distance, plane + state.layout.planeDistance, sizeof(float));
 		}
 		return planes;
 	}
@@ -382,9 +381,10 @@ namespace gmx::engine
 		bool LeavesAlongRayHook(void* self, const std::byte* ray, void* enumerator, std::intptr_t context)
 		{
 			auto& state = Current();
-			auto start = DoubleAt(reinterpret_cast<const float*>(ray + RayStart));
-			auto delta = DoubleAt(reinterpret_cast<const float*>(ray + RayDelta));
-			auto extents = DoubleAt(reinterpret_cast<const float*>(ray + RayExtents));
+			const auto& layout = state.layout;
+			auto start = DoubleAt(reinterpret_cast<const float*>(ray + layout.rayStart));
+			auto delta = DoubleAt(reinterpret_cast<const float*>(ray + layout.rayDelta));
+			auto extents = DoubleAt(reinterpret_cast<const float*>(ray + layout.rayExtents));
 			auto end = start + delta;
 			math::Vector3d lo{std::min(start.x, end.x), std::min(start.y, end.y), std::min(start.z, end.z)};
 			math::Vector3d hi{std::max(start.x, end.x), std::max(start.y, end.y), std::max(start.z, end.z)};
@@ -394,7 +394,7 @@ namespace gmx::engine
 				alignas(16) std::byte moved[RaySize];
 				std::memcpy(moved, ray, RaySize);
 				auto at = mirror::Narrow(start + frame);
-				std::memcpy(moved + RayStart, &at, sizeof(at));
+				std::memcpy(moved + layout.rayStart, &at, sizeof(at));
 				return state.leavesAlongRay(self, moved, enumerator, context);
 			});
 		}
@@ -416,23 +416,24 @@ namespace gmx::engine
 		float* ViewOriginOf(void* self)
 		{
 			using ViewOriginFn = const float* (*)(void* self);
-			return const_cast<float*>((*reinterpret_cast<ViewOriginFn**>(self))[ViewOriginSlot](self));
+			return const_cast<float*>((*reinterpret_cast<ViewOriginFn**>(self))[Current().layout.viewOriginSlot](self));
 		}
 
 		/// The view's origin and g_Frustum in world space for as long as it lives, as the map's surfaces are
 		class WorldView
 		{
 		public:
-			WorldView(float* view, std::byte* frustum, const math::Vector3d& frame) : view_(view), frustum_(frustum)
+			WorldView(float* view, std::byte* frustum, const math::Vector3d& frame)
+				: view_(view), frustum_(frustum), planeSize_(Current().layout.planeSize), planeDistance_(Current().layout.planeDistance)
 			{
 				std::memcpy(savedView_.data(), view_, sizeof(savedView_));
 				auto moved = mirror::Narrow(DoubleAt(view_) + frame);
 				std::memcpy(view_, &moved, sizeof(moved));
 				for (int i = 0; frustum_ && i < FrustumPlanes; ++i)
 				{
-					auto* plane = frustum_ + i * PlaneSize;
-					savedDistances_[i] = Get<float>(plane, PlaneDistance);
-					Put(plane, PlaneDistance, static_cast<float>(savedDistances_[i] + math::Dot(DoubleAt(reinterpret_cast<const float*>(plane)), frame)));
+					auto* plane = frustum_ + i * planeSize_;
+					savedDistances_[i] = Get<float>(plane, planeDistance_);
+					Put(plane, planeDistance_, static_cast<float>(savedDistances_[i] + math::Dot(DoubleAt(reinterpret_cast<const float*>(plane)), frame)));
 				}
 			}
 
@@ -440,7 +441,7 @@ namespace gmx::engine
 			{
 				std::memcpy(view_, savedView_.data(), sizeof(savedView_));
 				for (int i = 0; frustum_ && i < FrustumPlanes; ++i)
-					Put(frustum_ + i * PlaneSize, PlaneDistance, savedDistances_[i]);
+					Put(frustum_ + i * planeSize_, planeDistance_, savedDistances_[i]);
 			}
 
 			WorldView(const WorldView&) = delete;
@@ -449,6 +450,8 @@ namespace gmx::engine
 		private:
 			float* view_;
 			std::byte* frustum_;
+			std::ptrdiff_t planeSize_;
+			std::ptrdiff_t planeDistance_;
 			std::array<float, 3> savedView_{};
 			std::array<float, FrustumPlanes> savedDistances_{};
 		};
@@ -479,9 +482,10 @@ namespace gmx::engine
 			if (open < 0)
 				return;
 
-			int count = Get<int>(info, InfoLeafCount);
-			auto* leaves = Get<const std::uint16_t*>(info, InfoLeaves);
-			auto* fog = Get<const std::int16_t*>(info, InfoLeafFog);
+			const auto& layout = state.layout;
+			int count = Get<int>(info, layout.infoLeafCount);
+			auto* leaves = Get<const std::uint16_t*>(info, layout.infoLeaves);
+			auto* fog = Get<const std::int16_t*>(info, layout.infoLeafFog);
 			// from inside a stock map it's stock, the 3D skybox's view included: that one is always inside
 			if (!moved && !outside)
 				return;
@@ -496,9 +500,9 @@ namespace gmx::engine
 			newFog.assign(fog, fog + count);
 			newLeaves.push_back(static_cast<std::uint16_t>(open));
 			newFog.push_back(-1);
-			Put<int>(info, InfoLeafCount, static_cast<int>(newLeaves.size()));
-			Put(info, InfoLeaves, newLeaves.data());
-			Put(info, InfoLeafFog, newFog.data());
+			Put<int>(info, layout.infoLeafCount, static_cast<int>(newLeaves.size()));
+			Put(info, layout.infoLeaves, newLeaves.data());
+			Put(info, layout.infoLeafFog, newFog.data());
 		}
 
 		/// The material system's render context, AddRef'd. Null before the material system is up
@@ -517,11 +521,11 @@ namespace gmx::engine
 			if (!materials)
 				return nullptr;
 			using GetRenderContextFn = void* (*)(void* self);
-			auto* context = (*reinterpret_cast<GetRenderContextFn**>(materials))[GetRenderContextSlot](materials);
+			auto* context = (*reinterpret_cast<GetRenderContextFn**>(materials))[state.layout.getRenderContextSlot](materials);
 			if (context)
 			{
 				using AddRefFn = int (*)(void* self);
-				(*reinterpret_cast<AddRefFn**>(context))[AddRefSlot](context);
+				(*reinterpret_cast<AddRefFn**>(context))[state.layout.addRefSlot](context);
 			}
 			return context;
 		}
@@ -552,16 +556,16 @@ namespace gmx::engine
 			using TranslateFn = void (*)(void* self, float x, float y, float z);
 			auto vtable = *reinterpret_cast<void***>(context);
 			auto offset = mirror::Narrow(-*frame);
-			reinterpret_cast<ModeFn>(vtable[MatrixModeSlot])(context, MaterialModel);
-			reinterpret_cast<MatrixFn>(vtable[PushMatrixSlot])(context);
-			reinterpret_cast<TranslateFn>(vtable[TranslateSlot])(context, offset.x, offset.y, offset.z);
+			reinterpret_cast<ModeFn>(vtable[state.layout.matrixModeSlot])(context, MaterialModel);
+			reinterpret_cast<MatrixFn>(vtable[state.layout.pushMatrixSlot])(context);
+			reinterpret_cast<TranslateFn>(vtable[state.layout.translateSlot])(context, offset.x, offset.y, offset.z);
 			worldShift = offset;
 			state.drawWorldLists(self, list, flags, waterZAdjust, extra);
 			worldShift.reset();
-			reinterpret_cast<ModeFn>(vtable[MatrixModeSlot])(context, MaterialModel);
-			reinterpret_cast<MatrixFn>(vtable[PopMatrixSlot])(context);
+			reinterpret_cast<ModeFn>(vtable[state.layout.matrixModeSlot])(context, MaterialModel);
+			reinterpret_cast<MatrixFn>(vtable[state.layout.popMatrixSlot])(context);
 			using ReleaseFn = int (*)(void* self);
-			reinterpret_cast<ReleaseFn>(vtable[ReleaseSlot])(context);
+			reinterpret_cast<ReleaseFn>(vtable[state.layout.releaseSlot])(context);
 			WorldListsDrawn(state, flags, DoubleAt(ViewOriginOf(self)));
 		}
 
@@ -576,14 +580,14 @@ namespace gmx::engine
 			using MatrixFn = void (*)(void* self);
 			using TranslateFn = void (*)(void* self, float x, float y, float z);
 			auto vtable = *reinterpret_cast<void***>(context);
-			reinterpret_cast<ModeFn>(vtable[MatrixModeSlot])(context, MaterialModel);
-			reinterpret_cast<MatrixFn>(vtable[PushMatrixSlot])(context);
-			reinterpret_cast<TranslateFn>(vtable[TranslateSlot])(context, -worldShift->x, -worldShift->y, -worldShift->z);
+			reinterpret_cast<ModeFn>(vtable[state.layout.matrixModeSlot])(context, MaterialModel);
+			reinterpret_cast<MatrixFn>(vtable[state.layout.pushMatrixSlot])(context);
+			reinterpret_cast<TranslateFn>(vtable[state.layout.translateSlot])(context, -worldShift->x, -worldShift->y, -worldShift->z);
 			state.drawSkyBox(zFar, faces);
-			reinterpret_cast<ModeFn>(vtable[MatrixModeSlot])(context, MaterialModel);
-			reinterpret_cast<MatrixFn>(vtable[PopMatrixSlot])(context);
+			reinterpret_cast<ModeFn>(vtable[state.layout.matrixModeSlot])(context, MaterialModel);
+			reinterpret_cast<MatrixFn>(vtable[state.layout.popMatrixSlot])(context);
 			using ReleaseFn = int (*)(void* self);
-			reinterpret_cast<ReleaseFn>(vtable[ReleaseSlot])(context);
+			reinterpret_cast<ReleaseFn>(vtable[state.layout.releaseSlot])(context);
 		}
 
 		/// What the view sees of the map: the leaves its origins are really in decide
@@ -603,15 +607,16 @@ namespace gmx::engine
 			state.fogVolume(eye, info);
 			stockLeaves = false;
 			auto* out = static_cast<std::byte*>(info);
+			const auto& layout = state.layout;
 			ViewWater water;
-			if (Get<int>(out, FogInfoVolume) != -1 || !state.water.seen || !state.water.seen(DoubleAt(eye), water))
+			if (Get<int>(out, layout.fogInfoVolume) != -1 || !state.water.seen || !state.water.seen(DoubleAt(eye), water))
 				return;
-			Put<int>(out, FogInfoVolume, ClientWaterBase + water.id);
-			Put<int>(out, FogInfoLeaf, OpenLeaf());
-			Put<bool>(out, FogInfoEyeIn, water.eyeIn);
-			Put<float>(out, FogInfoDistance, water.distance);
-			Put<float>(out, FogInfoHeight, water.height);
-			Put<void*>(out, FogInfoMaterial, water.material);
+			Put<int>(out, layout.fogInfoVolume, ClientWaterBase + water.id);
+			Put<int>(out, layout.fogInfoLeaf, OpenLeaf());
+			Put<bool>(out, layout.fogInfoEyeIn, water.eyeIn);
+			Put<float>(out, layout.fogInfoDistance, water.distance);
+			Put<float>(out, layout.fogInfoHeight, water.height);
+			Put<void*>(out, layout.fogInfoMaterial, water.material);
 		}
 
 		void SetFogVolumeStateHook(int fogVolume, bool useHeightFog)
@@ -646,143 +651,126 @@ namespace gmx::engine
 			return visible;
 		}
 
-		void InitHook(void* self, const float* worldMin, const float* worldMax)
+		/// The partition's Init, which the partition patch hooks
+		void PartitionInitHook(const float* worldMin, const float* worldMax)
 		{
 			auto& state = Current();
-			state.init(self, worldMin, worldMax);
 			SetMapBounds({DoubleAt(worldMin), DoubleAt(worldMax)});
 			state.openLeaf = -1;
 			state.searched = false;
-		}
-
-		std::expected<std::uintptr_t, std::string> Slot(const std::uintptr_t* vtable, int slot, const char* pattern, const char* what)
-		{
-			auto function = vtable[slot];
-			auto signature = Signature::Parse(pattern);
-			if (!signature)
-				return std::unexpected(signature.error());
-			if (!signature->MatchesStartOf({reinterpret_cast<const std::byte*>(function), 0x40}))
-				return std::unexpected(std::format("{} doesn't look as expected", what));
-			return function;
 		}
 	}
 
 	std::expected<ClientViewSites, std::string> ClientViewSites::Locate(const ModuleImage& image)
 	{
-		ClientViewSites sites;
-		auto tree = platform::FindVTable(image, "CEngineBSPTree");
-		if (!tree)
-			return std::unexpected(tree.error());
-		auto atPoint = Slot(*tree, LeavesAtPointSlot, AtPointPattern, "CEngineBSPTree::EnumerateLeavesAtPoint");
+		ClientViewSites found;
+		auto atPoint = sites::EnumerateLeavesAtPoint.Resolve(image);
 		if (!atPoint)
 			return std::unexpected(atPoint.error());
-		auto pointLeaf = CallTarget(*atPoint + Signature::Parse(AtPointPattern)->Size() - 1);
+		auto pointLeaf = atPoint->Capture<std::uintptr_t>("pointLeaf");
 		if (!pointLeaf)
 			return std::unexpected(pointLeaf.error());
-		sites.pointLeaf = *pointLeaf;
+		found.pointLeaf = *pointLeaf;
 
-		for (auto [slot, pattern, what, out] : {
-				 std::tuple{LeavesInBoxSlot, InBoxPattern, "CEngineBSPTree::EnumerateLeavesInBox", &sites.leavesInBox},
-				 std::tuple{LeavesInSphereSlot, InSpherePattern, "CEngineBSPTree::EnumerateLeavesInSphere", &sites.leavesInSphere},
-				 std::tuple{LeavesAlongRaySlot, AlongRayPattern, "CEngineBSPTree::EnumerateLeavesAlongRay", &sites.leavesAlongRay},
+		for (auto [site, out] : {
+				 std::pair{&sites::EnumerateLeavesInBox, &found.leavesInBox},
+				 std::pair{&sites::EnumerateLeavesInSphere, &found.leavesInSphere},
+				 std::pair{&sites::EnumerateLeavesAlongRay, &found.leavesAlongRay},
 			 })
 		{
-			auto found = Slot(*tree, slot, pattern, what);
-			if (!found)
-				return std::unexpected(found.error());
-			*out = *found;
+			auto function = site->Resolve(image);
+			if (!function)
+				return std::unexpected(function.error());
+			*out = function->Address();
 		}
 
-		auto render = platform::FindVTable(image, "CRender");
-		if (!render)
-			return std::unexpected(render.error());
-		auto build = Slot(*render, BuildWorldListsSlot, BuildWorldListsPattern, "CRender::BuildWorldLists");
-		auto draw = Slot(*render, DrawWorldListsSlot, DrawWorldListsPattern, "CRender::DrawWorldLists");
+		auto build = sites::BuildWorldLists.Resolve(image);
+		auto draw = sites::DrawWorldLists.Resolve(image);
 		if (!build)
 			return std::unexpected(build.error());
 		if (!draw)
 			return std::unexpected(draw.error());
-		sites.buildWorldLists = *build;
-		sites.drawWorldLists = *draw;
+		found.buildWorldLists = build->Address();
+		found.drawWorldLists = draw->Address();
 
-		auto visSetup = Signature::Parse(VisSetupPattern);
-		auto visLeaf = Signature::Parse(VisSetupLeafPattern);
-		if (!visSetup || !visLeaf)
-			return std::unexpected("Map_VisSetup signatures don't parse");
-		auto visAt = visSetup->FindUnique(image.code);
-		if (!visAt)
-			return std::unexpected(std::format("Map_VisSetup: {}", visAt.error()));
-		auto code = reinterpret_cast<std::uintptr_t>(image.code.data());
-		auto leafAt = visLeaf->FindUnique({image.code.data() + *visAt, VisSetupReach});
-		if (!leafAt || CallTarget(code + *visAt + *leafAt + visLeaf->Size() - 1).value_or(0) != sites.pointLeaf)
+		auto visSetup = sites::VisSetup.Resolve(image);
+		if (!visSetup)
+			return std::unexpected(visSetup.error());
+		auto visLeaf = sites::VisSetupLeaf.ResolveIn({reinterpret_cast<const std::byte*>(visSetup->Address()), VisSetupReach});
+		auto visPointLeaf = visLeaf ? visLeaf->Capture<std::uintptr_t>("pointLeaf") : std::unexpected(visLeaf.error());
+		if (!visPointLeaf || *visPointLeaf != found.pointLeaf)
 			return std::unexpected("Map_VisSetup doesn't look up its origins' leaves as expected");
-		sites.visSetup = code + *visAt;
+		found.visSetup = visSetup->Address();
 
-		auto renderView = platform::FindVTable(image, "CVRenderView");
-		if (!renderView)
-			return std::unexpected(renderView.error());
-		auto fogForward = Slot(*renderView, GetVisibleFogVolumeSlot, GetVisibleFogVolumePattern, "CVRenderView::GetVisibleFogVolume");
+		auto fogForward = sites::GetVisibleFogVolume.Resolve(image);
 		if (!fogForward)
 			return std::unexpected(fogForward.error());
-		sites.fogVolume = RelativeTarget(*fogForward + Signature::Parse(GetVisibleFogVolumePattern)->Size());
-		auto fogState = Slot(*renderView, SetFogVolumeStateSlot, SetFogVolumeStatePattern, "CVRenderView::SetFogVolumeState");
+		auto fogVolume = fogForward->Capture<std::uintptr_t>("fogVolume");
+		if (!fogVolume)
+			return std::unexpected(fogVolume.error());
+		found.fogVolume = *fogVolume;
+		auto fogState = sites::SetFogVolumeState.Resolve(image);
 		if (!fogState)
 			return std::unexpected(fogState.error());
-		sites.setFogVolumeState = RelativeTarget(*fogState + Signature::Parse(SetFogVolumeStatePattern)->Size());
-		auto boxInWater = Slot(*renderView, BoxInWaterSlot, BoxInWaterPattern, "CVRenderView::DoesBoxIntersectWaterVolume");
+		auto setFogVolumeState = fogState->Capture<std::uintptr_t>("setFogVolumeState");
+		if (!setFogVolumeState)
+			return std::unexpected(setFogVolumeState.error());
+		found.setFogVolumeState = *setFogVolumeState;
+		auto boxInWater = sites::BoxInWater.Resolve(image);
 		if (!boxInWater)
 			return std::unexpected(boxInWater.error());
-		sites.boxInWater = *boxInWater;
+		found.boxInWater = boxInWater->Address();
 
-		auto client = platform::FindVTable(image, "CEngineClient");
-		if (!client)
-			return std::unexpected(client.error());
-		auto skybox = Slot(*client, SkyboxVisibleSlot, SkyboxVisiblePattern, "CEngineClient::IsSkyboxVisibleFromPoint");
+		auto skybox = sites::SkyboxVisible.Resolve(image);
 		if (!skybox)
 			return std::unexpected(skybox.error());
-		sites.skyboxVisible = *skybox;
+		found.skyboxVisible = skybox->Address();
 
 		auto partition = PartitionBinary::Find(image);
 		if (!partition)
 			return std::unexpected(partition.error());
-		sites.partitionInit = partition->init;
+		found.partitionInit = partition->init;
 
 		auto traces = TraceSites::Locate(image);
 		if (!traces)
 			return std::unexpected(traces.error());
-		sites.pointContents = traces->pointContents;
+		found.pointContents = traces->pointContents;
 
-		auto skyPattern = Signature::Parse(SkyVisiblePattern);
-		if (!skyPattern)
-			return std::unexpected(skyPattern.error());
-		auto sky = skyPattern->FindUnique(image.code);
+		auto sky = sites::SkyVisible.Resolve(image);
 		if (!sky)
-			return std::unexpected(std::format("R_DrawWorldLists' sky test: {}", sky.error()));
-		sites.skyVisible = ReadAt<std::int32_t>(reinterpret_cast<std::uintptr_t>(image.code.data()) + *sky + SkyVisibleDisplacement);
+			return std::unexpected(sky.error());
+		auto skyVisible = sky->Capture<std::ptrdiff_t>("skyVisible");
+		if (!skyVisible)
+			return std::unexpected(skyVisible.error());
+		found.skyVisible = *skyVisible;
 
-		auto drawSkyPattern = Signature::Parse(DrawSkyBoxPattern);
+		auto drawSkyCall = sites::DrawSkyBoxCall.Get();
+		if (!drawSkyCall)
+			return std::unexpected(drawSkyCall.error());
+		auto drawSkyPattern = Signature::Parse(*drawSkyCall);
 		if (!drawSkyPattern)
 			return std::unexpected(drawSkyPattern.error());
-		auto skyCode = reinterpret_cast<std::uintptr_t>(image.code.data()) + *sky;
-		auto skyReach = std::min(DrawSkyBoxReach, image.code.size() - *sky);
-		for (auto at : drawSkyPattern->FindAll({image.code.data() + *sky, skyReach}))
+		auto skyCode = sky->Match();
+		auto skyAt = skyCode - reinterpret_cast<std::uintptr_t>(image.code.data());
+		auto skyReach = std::min(DrawSkyBoxReach, image.code.size() - skyAt);
+		for (auto at : drawSkyPattern->FindAll({image.code.data() + skyAt, skyReach}))
 		{
 			auto target = CallTarget(skyCode + at + drawSkyPattern->Size() - 1);
-			if (!target || (sites.drawSkyBox && *target != sites.drawSkyBox))
+			if (!target || (found.drawSkyBox && *target != found.drawSkyBox))
 				return std::unexpected("R_DrawWorldLists doesn't draw the sky as expected");
-			sites.drawSkyBox = *target;
+			found.drawSkyBox = *target;
 		}
-		if (!sites.drawSkyBox)
+		if (!found.drawSkyBox)
 			return std::unexpected("R_DrawWorldLists' R_DrawSkyBox not found");
 
-		auto frustumPattern = Signature::Parse(FrustumPattern);
-		if (!frustumPattern)
-			return std::unexpected(frustumPattern.error());
-		auto frustum = frustumPattern->FindUnique(image.code);
+		auto frustum = sites::Frustum.Resolve(image);
 		if (!frustum)
-			return std::unexpected(std::format("R_RecursiveWorldNode's frustum: {}", frustum.error()));
-		sites.frustum = RelativeTarget(reinterpret_cast<std::uintptr_t>(image.code.data()) + *frustum + FrustumDisplacement);
-		return sites;
+			return std::unexpected(frustum.error());
+		auto frustumAddress = frustum->Capture<std::uintptr_t>("frustum");
+		if (!frustumAddress)
+			return std::unexpected(frustumAddress.error());
+		found.frustum = *frustumAddress;
+		return found;
 	}
 
 	std::expected<void, std::string> ClientViewPatch::Apply(const ModuleImage& image)
@@ -790,7 +778,11 @@ namespace gmx::engine
 		auto sites = ClientViewSites::Locate(image);
 		if (!sites)
 			return std::unexpected(sites.error());
+		auto layout = ResolveLayout();
+		if (!layout)
+			return std::unexpected(layout.error());
 		auto& state = Current();
+		state.layout = *layout;
 		state.skyVisible = sites->skyVisible;
 		state.frustum = reinterpret_cast<std::byte*>(sites->frustum);
 		// through the trace patch's hook, which leaves a thread frame at the origin alone
@@ -817,7 +809,6 @@ namespace gmx::engine
 				 hook(sites->setFogVolumeState, reinterpret_cast<void*>(&SetFogVolumeStateHook), reinterpret_cast<void**>(&state.setFogVolumeState)),
 				 hook(sites->boxInWater, reinterpret_cast<void*>(&BoxInWaterHook), reinterpret_cast<void**>(&state.boxInWater)),
 				 hook(sites->visSetup, reinterpret_cast<void*>(&VisSetupHook), reinterpret_cast<void**>(&state.visSetup)),
-				 hook(sites->partitionInit, reinterpret_cast<void*>(&InitHook), reinterpret_cast<void**>(&state.init)),
 			 })
 		{
 			if (!hooked)
@@ -834,6 +825,7 @@ namespace gmx::engine
 				return enabled;
 			}
 		}
+		OnPartitionInit(&PartitionInitHook);
 		return {};
 	}
 }

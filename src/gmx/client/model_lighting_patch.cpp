@@ -1,10 +1,10 @@
 #include "gmx/client/model_lighting_patch.h"
 
+#include "gmx/client/model_lighting_sites.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/engine/trace_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/level/level.h"
-#include "gmx/memory/signature.h"
 #include "gmx/world/model_lighting.h"
 
 #include <atomic>
@@ -19,21 +19,6 @@ namespace gmx::client
 {
 	namespace
 	{
-		// in 2026.09.17
-		constexpr const char* ComputeStaticPattern =
-			"48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 83 EC 30 65 48 8B 04 25 58 00 00 00 48 8B E9 44 8B 15 ?? ?? ?? ?? 41 0F B6";
-		constexpr const char* AddWorldLightPattern =
-			"48 89 5C 24 20 48 89 54 24 10 55 56 41 54 41 55 41 57 48 8D 6C 24 F1 48 81 EC A0 00 00 00 44 8B 69 28 4D 8B F9 49 8B F0";
-		// R_StudioInitLightingCache (0x1801e33c0): clears the 0x4de968 bytes of entries
-		constexpr const char* InitCachePattern = "48 8D 35 ?? ?? ?? ?? 33 D2 48 8B CE 41 B8 68 E9 4D 00";
-		constexpr std::size_t InitCacheStart = 0xf;
-		// CBaseLightCache: LightingStateInfo_t, then the static LightingState_t (r_boxcolor[6], numlights, locallight[4])
-		constexpr std::ptrdiff_t CacheHasSkylight = 0x10;
-		constexpr std::ptrdiff_t CacheStaticState = 0x18;
-		constexpr std::ptrdiff_t StateLightCount = 0x48;
-		constexpr std::ptrdiff_t CacheLightingFlags = 0x1e8;
-		constexpr std::ptrdiff_t CacheLightStyles = 0x1f0;
-		constexpr std::size_t LightStyleBytes = 16;
 		/// HACKLIGHTCACHEFLAGS_HASSWITCHABLELIGHTSTYLE | HACKLIGHTCACHEFLAGS_HASNONSWITCHABLELIGHTSTYLE
 		constexpr std::uint32_t LightStyleFlags = 0x3;
 
@@ -75,8 +60,20 @@ namespace gmx::client
 		/// A replaced snapshot's lights stay alive this many updates: lighting states copied out of the cache point at them
 		constexpr int RetiredUpdates = 8;
 
+		/// Where CBaseLightCache keeps what's set, from model_lighting_sites.h
+		struct CacheLayout
+		{
+			std::ptrdiff_t hasSkylight = 0;
+			std::ptrdiff_t staticState = 0;
+			std::ptrdiff_t stateLightCount = 0;
+			std::ptrdiff_t lightingFlags = 0;
+			std::ptrdiff_t lightStyles = 0;
+			std::size_t lightStyleBytes = 0;
+		};
+
 		struct State
 		{
+			CacheLayout layout;
 			std::optional<Detour> detour;
 			std::optional<Detour> addWorldLightDetour;
 			ComputeStaticFn original = nullptr;
@@ -121,21 +118,20 @@ namespace gmx::client
 		}
 
 		/// Sets the cache entry's static lighting state to just the cube, light styles off, and gives the state
-		std::byte* SetAmbient(std::byte* cache, const level::Level::Cube& cube, bool staticProp)
+		std::byte* SetAmbient(const CacheLayout& layout, std::byte* cache, const level::Level::Cube& cube, bool staticProp)
 		{
-			auto* lightingState = cache + CacheStaticState;
-			static_assert(sizeof(cube) == StateLightCount);
+			auto* lightingState = cache + layout.staticState;
 			std::memcpy(lightingState, cube.data(), sizeof(cube));
 			std::int32_t none = 0;
-			std::memcpy(lightingState + StateLightCount, &none, sizeof(none));
-			cache[CacheHasSkylight] = std::byte{0};
+			std::memcpy(lightingState + layout.stateLightCount, &none, sizeof(none));
+			cache[layout.hasSkylight] = std::byte{0};
 			if (!staticProp)
 			{
 				std::uint32_t flags;
-				std::memcpy(&flags, cache + CacheLightingFlags, sizeof(flags));
+				std::memcpy(&flags, cache + layout.lightingFlags, sizeof(flags));
 				flags &= ~LightStyleFlags;
-				std::memcpy(cache + CacheLightingFlags, &flags, sizeof(flags));
-				std::memset(cache + CacheLightStyles, 0, LightStyleBytes);
+				std::memcpy(cache + layout.lightingFlags, &flags, sizeof(flags));
+				std::memset(cache + layout.lightStyles, 0, layout.lightStyleBytes);
 			}
 			return lightingState;
 		}
@@ -149,7 +145,7 @@ namespace gmx::client
 			auto cube = snapshot.level->AmbientAt(at);
 			if (!cube)
 				return vis;
-			auto* lightingState = SetAmbient(cache, *cube, staticProp);
+			auto* lightingState = SetAmbient(state.layout, cache, *cube, staticProp);
 			for (const auto& light : snapshot.lights)
 			{
 				if (light.type == world::EmitSkyAmbient)
@@ -198,38 +194,57 @@ namespace gmx::client
 			return vis;
 		}
 
-		std::expected<std::size_t, std::string> Find(const ModuleImage& image, const char* pattern)
+		std::expected<CacheLayout, std::string> LocateLayout()
 		{
-			auto signature = Signature::Parse(pattern);
-			if (!signature)
-				return std::unexpected(signature.error());
-			return signature->FindUnique(image.code);
+			CacheLayout layout;
+			std::string error;
+			auto read = [&]<class T>(const Value<T>& value, T& out) {
+				if (auto got = value.Get())
+					out = *got;
+				else if (error.empty())
+					error = got.error();
+			};
+			read(sites::CacheHasSkylight, layout.hasSkylight);
+			read(sites::CacheStaticState, layout.staticState);
+			read(sites::StateLightCount, layout.stateLightCount);
+			read(sites::CacheLightingFlags, layout.lightingFlags);
+			read(sites::CacheLightStyles, layout.lightStyles);
+			read(sites::LightStyleBytes, layout.lightStyleBytes);
+			if (!error.empty())
+				return std::unexpected(error);
+			// the ambient cube is copied over r_boxcolor, which numlights follows
+			if (layout.stateLightCount != static_cast<std::ptrdiff_t>(sizeof(level::Level::Cube)))
+				return std::unexpected("LightingState_t's ambient cube isn't the size GMX's is");
+			return layout;
 		}
 	}
 
 	std::expected<void, std::string> ModelLightingPatch::Apply(const ModuleImage& image)
 	{
 		auto& state = Current();
-		auto code = reinterpret_cast<std::uintptr_t>(image.code.data());
-		auto computeStatic = Find(image, ComputeStaticPattern);
+		auto computeStatic = sites::ComputeStaticLighting.Resolve(image);
 		if (!computeStatic)
-			return std::unexpected("ComputeStaticLightingForCacheEntry: " + computeStatic.error());
-		auto addWorldLight = Find(image, AddWorldLightPattern);
+			return std::unexpected(computeStatic.error());
+		auto addWorldLight = sites::AddWorldLight.Resolve(image);
 		if (!addWorldLight)
-			return std::unexpected("AddWorldLightToLightingState: " + addWorldLight.error());
-		auto initCache = Find(image, InitCachePattern);
+			return std::unexpected(addWorldLight.error());
+		auto initCache = sites::InitLightingCache.Resolve(image);
 		if (!initCache)
-			return std::unexpected("R_StudioInitLightingCache: " + initCache.error());
+			return std::unexpected(initCache.error());
+		auto layout = LocateLayout();
+		if (!layout)
+			return std::unexpected(layout.error());
+		state.layout = *layout;
 
-		auto addWorldLightDetour = Detour::Create(reinterpret_cast<void*>(code + *addWorldLight), reinterpret_cast<void*>(&AddWorldLightHook));
+		auto addWorldLightDetour = Detour::Create(reinterpret_cast<void*>(addWorldLight->Address()), reinterpret_cast<void*>(&AddWorldLightHook));
 		if (!addWorldLightDetour)
 			return std::unexpected(addWorldLightDetour.error());
 		state.addWorldLight = addWorldLightDetour->Original<AddWorldLightFn>();
 		if (auto enabled = addWorldLightDetour->Enable(); !enabled)
 			return enabled;
 		state.addWorldLightDetour = std::move(*addWorldLightDetour);
-		state.initCache = reinterpret_cast<InitCacheFn>(code + *initCache - InitCacheStart);
-		auto detour = Detour::Create(reinterpret_cast<void*>(code + *computeStatic), reinterpret_cast<void*>(&ComputeStaticHook));
+		state.initCache = reinterpret_cast<InitCacheFn>(initCache->Address());
+		auto detour = Detour::Create(reinterpret_cast<void*>(computeStatic->Address()), reinterpret_cast<void*>(&ComputeStaticHook));
 		if (!detour)
 			return std::unexpected(detour.error());
 		state.original = detour->Original<ComputeStaticFn>();

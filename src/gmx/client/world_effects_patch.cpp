@@ -1,10 +1,10 @@
 #include "gmx/client/world_effects_patch.h"
 
+#include "gmx/client/world_effects_sites.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/level/level.h"
 #include "gmx/memory/code.h"
-#include "gmx/platform/rtti.h"
 
 #include <windows.h>
 
@@ -19,28 +19,9 @@ namespace gmx::client
 {
 	namespace
 	{
-		// Slots in 2026.09.17
-
-		// IVEfx (CVEfx), "VEngineEffects001". DecalShoot calls DecalColorShoot through the vtable with white (engine.dll
-		// 0x1801445f8), so that one has every decal
+		// the interfaces' versions; their sites and slots are in world_effects_sites.h
 		constexpr const char* EffectsVersion = "VEngineEffects001";
-		constexpr int DecalColorShootSlot = 2;
-		constexpr int PlayerDecalShootSlot = 3;
-		constexpr int GetActiveDLightsSlot = 6;
-		constexpr int DecalNameFromIndexSlot = 7;
-
-		// IShadowMgr (CShadowMgr), "VEngineShadowMgr002". CreateShadow jumps to CreateShadowEx through the vtable
-		// (engine.dll 0x18014acb0)
 		constexpr const char* ShadowMgrVersion = "VEngineShadowMgr002";
-		constexpr int DestroyShadowSlot = 1;
-		constexpr int SetShadowMaterialSlot = 2;
-		constexpr int ProjectShadowSlot = 3;
-		constexpr int ProjectFlashlightSlot = 4;
-		/// GetInfo(handle): the handle's Shadow_t, 0x160 bytes each, which starts with its ShadowInfo_t (0x18014c9e0)
-		constexpr int GetInfoSlot = 5;
-		constexpr int EnableShadowSlot = 14;
-		constexpr int CreateShadowExSlot = 19;
-		constexpr int SetFlashlightRenderStateSlot = 22;
 
 		/// ShadowCreateFlags_t SHADOW_FLASHLIGHT
 		constexpr int FlashlightShadow = 1 << 1;
@@ -108,6 +89,41 @@ namespace gmx::client
 			return state;
 		}
 
+		/// The slots called rather than hooked, -1 where not known
+		struct Slots
+		{
+			int decalNameFromIndex = -1;
+			int getActiveDLights = -1;
+			int getInfo = -1;
+			int setFlashlightRenderState = -1;
+		};
+
+		std::expected<Slots, std::string> ReadSlots()
+		{
+			Slots slots;
+			std::string error;
+			auto read = [&](const Value<int>& value, int& out) {
+				if (auto got = value.Get())
+					out = *got;
+				else if (error.empty())
+					error = got.error();
+			};
+			read(sites::DecalNameFromIndexSlot, slots.decalNameFromIndex);
+			read(sites::GetActiveDLightsSlot, slots.getActiveDLights);
+			read(sites::GetInfoSlot, slots.getInfo);
+			read(sites::SetFlashlightRenderStateSlot, slots.setFlashlightRenderState);
+			if (!error.empty())
+				return std::unexpected(error);
+			return slots;
+		}
+
+		/// Read once
+		const Slots& KnownSlots()
+		{
+			static const Slots slots = ReadSlots().value_or(Slots{});
+			return slots;
+		}
+
 		template <class Fn>
 		Fn Virtual(void* object, int slot)
 		{
@@ -171,7 +187,7 @@ namespace gmx::client
 			state.decalColorShoot(self, texture, entity, model, modelOrigin, modelAngles, position, sAxis, flags, color);
 			if (entity != 0 || !level::CurrentLevel())
 				return;
-			const char* name = Virtual<const char* (*)(void*, int)>(self, DecalNameFromIndexSlot)(self, texture);
+			const char* name = Virtual<const char* (*)(void*, int)>(self, KnownSlots().decalNameFromIndex)(self, texture);
 			if (!name || !*name)
 				return;
 			WorldDecal decal;
@@ -333,17 +349,19 @@ namespace gmx::client
 	const ShadowInfo* ShadowInfoOf(std::uint16_t handle)
 	{
 		auto* manager = ShadowMgr();
-		if (!manager)
+		auto slot = KnownSlots().getInfo;
+		if (!manager || slot < 0)
 			return nullptr;
-		return Virtual<const ShadowInfo* (*)(void*, std::uint16_t)>(manager, GetInfoSlot)(manager, handle);
+		return Virtual<const ShadowInfo* (*)(void*, std::uint16_t)>(manager, slot)(manager, handle);
 	}
 
 	bool SetFlashlightRenderState(std::uint16_t handle)
 	{
 		auto* manager = ShadowMgr();
-		if (!manager)
+		auto slot = KnownSlots().setFlashlightRenderState;
+		if (!manager || slot < 0)
 			return false;
-		Virtual<void (*)(void*, std::uint16_t)>(manager, SetFlashlightRenderStateSlot)(manager, handle);
+		Virtual<void (*)(void*, std::uint16_t)>(manager, slot)(manager, handle);
 		return true;
 	}
 
@@ -351,10 +369,11 @@ namespace gmx::client
 	{
 		std::vector<WorldLight> lights;
 		auto* effects = Effects();
-		if (!effects)
+		auto slot = KnownSlots().getActiveDLights;
+		if (!effects || slot < 0)
 			return lights;
 		DLight* list[MaxDLights] = {};
-		int count = Virtual<int (*)(void*, DLight**)>(effects, GetActiveDLightsSlot)(effects, list);
+		int count = Virtual<int (*)(void*, DLight**)>(effects, slot)(effects, list);
 		auto frame = Frame();
 		for (int i = 0; i < std::min(count, MaxDLights); ++i)
 		{
@@ -377,12 +396,25 @@ namespace gmx::client
 
 	std::expected<void, std::string> WorldEffectsPatch::Apply(const ModuleImage& image)
 	{
-		auto effects = platform::FindVTable(image, "CVEfx");
-		if (!effects)
-			return std::unexpected(effects.error());
-		auto shadows = platform::FindVTable(image, "CShadowMgr", 0);
-		if (!shadows)
-			return std::unexpected(shadows.error());
+		std::string error;
+		auto resolve = [&](const Site& site) -> std::uintptr_t {
+			auto found = site.Resolve(image);
+			if (!found && error.empty())
+				error = found.error();
+			return found ? found->Address() : 0;
+		};
+		auto decalColorShoot = resolve(sites::DecalColorShoot);
+		auto playerDecalShoot = resolve(sites::PlayerDecalShoot);
+		auto createShadowEx = resolve(sites::CreateShadowEx);
+		auto destroyShadow = resolve(sites::DestroyShadow);
+		auto setShadowMaterial = resolve(sites::SetShadowMaterial);
+		auto projectShadow = resolve(sites::ProjectShadow);
+		auto projectFlashlight = resolve(sites::ProjectFlashlight);
+		auto enableShadow = resolve(sites::EnableShadow);
+		if (!error.empty())
+			return std::unexpected(error);
+		if (auto slots = ReadSlots(); !slots)
+			return std::unexpected(slots.error());
 		auto clear = CommandCallback(image, "r_cleardecals");
 		if (!clear)
 			return std::unexpected(clear.error());
@@ -398,17 +430,15 @@ namespace gmx::client
 			state.detours.push_back(std::move(*detour));
 			return {};
 		};
-		const auto* fx = *effects;
-		const auto* sm = *shadows;
 		for (auto hooked : {
-				 hook(fx[DecalColorShootSlot], &DecalColorShootHook, state.decalColorShoot),
-				 hook(fx[PlayerDecalShootSlot], &PlayerDecalShootHook, state.playerDecalShoot),
-				 hook(sm[CreateShadowExSlot], &CreateShadowExHook, state.createShadowEx),
-				 hook(sm[DestroyShadowSlot], &DestroyShadowHook, state.destroyShadow),
-				 hook(sm[SetShadowMaterialSlot], &SetShadowMaterialHook, state.setShadowMaterial),
-				 hook(sm[ProjectShadowSlot], &ProjectShadowHook, state.projectShadow),
-				 hook(sm[ProjectFlashlightSlot], &ProjectFlashlightHook, state.projectFlashlight),
-				 hook(sm[EnableShadowSlot], &EnableShadowHook, state.enableShadow),
+				 hook(decalColorShoot, &DecalColorShootHook, state.decalColorShoot),
+				 hook(playerDecalShoot, &PlayerDecalShootHook, state.playerDecalShoot),
+				 hook(createShadowEx, &CreateShadowExHook, state.createShadowEx),
+				 hook(destroyShadow, &DestroyShadowHook, state.destroyShadow),
+				 hook(setShadowMaterial, &SetShadowMaterialHook, state.setShadowMaterial),
+				 hook(projectShadow, &ProjectShadowHook, state.projectShadow),
+				 hook(projectFlashlight, &ProjectFlashlightHook, state.projectFlashlight),
+				 hook(enableShadow, &EnableShadowHook, state.enableShadow),
 				 hook(*clear, &ClearDecalsHook, state.clearDecals),
 			 })
 		{

@@ -24,6 +24,8 @@ namespace gmx::server
 		std::uintptr_t takeDamage = 0;
 		/// CBaseEntity::AcceptInput
 		std::uintptr_t acceptInput = 0;
+		/// CBaseEntity::GetDataDescMap's slot
+		int dataDescSlot = 0;
 		/// CAI_BaseNPC::m_pEnemies
 		std::ptrdiff_t enemiesOffset = 0;
 

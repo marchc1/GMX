@@ -25,9 +25,7 @@ namespace gmx::vphysics
 		std::array<IvpPoint, 2> points;
 	};
 
-	/// hk_Constraint's client data, and the pulley's two points (three floats each)
-	inline constexpr std::ptrdiff_t ConstraintOwnerOffset = 0x28;
-	inline constexpr std::ptrdiff_t PulleyPointOffsets[2] = {0x50, 0x60};
+	// hk_Constraint's client data and the pulley's two points are in pulley_sites.h
 
 	void RegisterPulley(void* listed, const PulleyPoints& points);
 	void ForgetPulley(void* listed);

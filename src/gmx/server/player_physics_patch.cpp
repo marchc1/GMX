@@ -7,6 +7,7 @@
 #include "gmx/platform/rtti.h"
 #include "gmx/server/datadesc.h"
 #include "gmx/server/entities.h"
+#include "gmx/server/player_physics_sites.h"
 #include "gmx/vphysics/constraint_frames.h"
 
 #include <algorithm>
@@ -20,17 +21,8 @@ namespace gmx::server
 {
 	namespace
 	{
-		// sub_1803FA060 in 2026.09.17: sv_turbophysics, then the shadow's position
-		constexpr const char* ShadowUpdatePattern =
-			"40 55 57 41 56 48 8D AC 24 50 FF FF FF 48 81 EC B0 01 00 00 48 8B 05 ?? ?? ?? ?? 4C 8B F1 4C 8B 40 78 "
-			"48 8D 48 78 48 8B FA 4D 85 C0";
-		// ...and its stuck checks: UTIL_TraceEntity(..., MASK_PLAYERSOLID, ..., COLLISION_GROUP_PLAYER_MOVEMENT)
-		constexpr const char* StuckTracePattern = "41 B9 0B 40 01 02";
+		/// How far into VPhysicsShadowUpdate its stuck checks are
 		constexpr std::size_t ShadowUpdateReach = 0xB00;
-
-		// sub_1803F5680: if (!m_pPhysicsController) return, then GetAbsOrigin()
-		constexpr const char* PostThinkPattern =
-			"48 8B C4 48 89 58 20 55 48 8D 68 98 48 81 EC 60 01 00 00 48 83 B9 ?? ?? 00 00 00 48 8B D9 0F 84";
 
 		// where CBasePlayer's vtable may hold VPhysicsShadowUpdate
 		constexpr std::size_t VTableReach = 0x400;
@@ -80,10 +72,10 @@ namespace gmx::server
 				if (!entities || !player || framed || !entities->Origins().Tracks(entities->AbsOrigin(player)) ||
 					entities->AbsTransformDirty(player))
 					return std::nullopt;
-				auto& sites = Current().sites;
+				const auto& layout = Current().sites;
 				auto origin = entities->Origin(player);
 				// parented: m_vecOrigin isn't the origin
-				if (!vphysics::IsFar(origin) || !mirror::SameBits(FloatsAt(player, sites.localOrigin), *entities->AbsOrigin(player)))
+				if (!vphysics::IsFar(origin) || !mirror::SameBits(FloatsAt(player, layout.localOrigin), *entities->AbsOrigin(player)))
 					return std::nullopt;
 				return std::optional<PlayerFrame>(std::in_place, *entities, player, origin);
 			}
@@ -170,17 +162,17 @@ namespace gmx::server
 
 	std::expected<PlayerPhysicsSites, std::string> PlayerPhysicsSites::Locate(const ModuleImage& image)
 	{
-		auto shadowSignature = Signature::Parse(ShadowUpdatePattern);
-		auto stuck = Signature::Parse(StuckTracePattern);
-		auto postThinkSignature = Signature::Parse(PostThinkPattern);
-		if (!shadowSignature || !stuck || !postThinkSignature)
-			return std::unexpected("player physics signatures don't parse");
-		auto code = reinterpret_cast<std::uintptr_t>(image.code.data());
+		auto stuckPattern = sites::StuckTracePattern.Get();
+		if (!stuckPattern)
+			return std::unexpected(stuckPattern.error());
+		auto stuck = Signature::Parse(*stuckPattern);
+		if (!stuck)
+			return std::unexpected(stuck.error());
 
-		auto offset = shadowSignature->FindUnique(image.code);
-		if (!offset)
-			return std::unexpected(std::format("CBasePlayer::VPhysicsShadowUpdate: {}", offset.error()));
-		auto shadowUpdate = code + *offset;
+		auto shadow = sites::ShadowUpdate.Resolve(image);
+		if (!shadow)
+			return std::unexpected(shadow.error());
+		auto shadowUpdate = shadow->Address();
 		if (stuck->FindAll({reinterpret_cast<const std::byte*>(shadowUpdate), ShadowUpdateReach}).empty())
 			return std::unexpected("CBasePlayer::VPhysicsShadowUpdate has no stuck trace");
 
@@ -191,9 +183,9 @@ namespace gmx::server
 		if (std::ranges::find(slots, shadowUpdate) == slots.end())
 			return std::unexpected("CBasePlayer's vtable doesn't hold VPhysicsShadowUpdate");
 
-		auto postThinkOffset = postThinkSignature->FindUnique(image.code);
-		if (!postThinkOffset)
-			return std::unexpected(std::format("CBasePlayer::PostThinkVPhysics: {}", postThinkOffset.error()));
+		auto postThink = sites::PostThink.Resolve(image);
+		if (!postThink)
+			return std::unexpected(postThink.error());
 
 		auto localOrigin = FindDataDescOffset(image, "m_vecOrigin", FieldType::Vector);
 		if (!localOrigin)
@@ -207,7 +199,7 @@ namespace gmx::server
 
 		return PlayerPhysicsSites{
 			.shadowUpdate = shadowUpdate,
-			.postThink = code + *postThinkOffset,
+			.postThink = postThink->Address(),
 			.localOrigin = *localOrigin,
 			.oldOrigin = *oldOrigin,
 			.physicsTarget = *physicsTarget,
@@ -216,19 +208,19 @@ namespace gmx::server
 
 	std::expected<void, std::string> PlayerPhysicsPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = PlayerPhysicsSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
+		auto found = PlayerPhysicsSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
 
-		auto shadowDetour = Detour::Create(reinterpret_cast<void*>(sites->shadowUpdate), reinterpret_cast<void*>(&ShadowUpdateHook));
+		auto shadowDetour = Detour::Create(reinterpret_cast<void*>(found->shadowUpdate), reinterpret_cast<void*>(&ShadowUpdateHook));
 		if (!shadowDetour)
 			return std::unexpected(shadowDetour.error());
-		auto postThinkDetour = Detour::Create(reinterpret_cast<void*>(sites->postThink), reinterpret_cast<void*>(&PostThinkHook));
+		auto postThinkDetour = Detour::Create(reinterpret_cast<void*>(found->postThink), reinterpret_cast<void*>(&PostThinkHook));
 		if (!postThinkDetour)
 			return std::unexpected(postThinkDetour.error());
 
 		auto& state = Current();
-		state.sites = *sites;
+		state.sites = *found;
 		state.originalShadowUpdate = shadowDetour->Original<ShadowUpdateFn>();
 		state.originalPostThink = postThinkDetour->Original<PostThinkFn>();
 		if (auto enabled = shadowDetour->Enable(); !enabled)

@@ -1,6 +1,7 @@
 #include "gmx/client/frame_step_shift.h"
 
 #include "gmx/client/client_frame_patch.h"
+#include "gmx/client/frame_step_shift_sites.h"
 #include "gmx/log.h"
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
@@ -8,9 +9,12 @@
 #include "gmx/platform/rtti.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <format>
 #include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -18,136 +22,182 @@ namespace gmx::client
 {
 	namespace
 	{
-		// client.dll
-
-		// CParticleMgr's constructor: its vtable, then the members it clears (0x180291c60)
-		constexpr const char* ParticleMgrCtorPattern = "33 D2 48 8D 05 ?? ?? ?? ?? 48 89 01 48 89 51 18 89 51 14";
-		// ParticleMgr()'s static: lea rbx, [g_ParticleMgr]; mov rcx, rbx; call the constructor (0x180295c4b)
-		constexpr const char* ParticleMgrStaticPattern = "48 8D 1D ?? ?? ?? ?? 48 8B CB E8";
-		constexpr std::size_t ParticleMgrStaticCall = 10;
-		// ClientLeafSystem()->RenderableChanged(m_hRenderHandle), in CNewParticleEffect::DetectChanges (0x18029a2d0)
-		constexpr const char* RenderableChangedPattern = "48 8B 0D ?? ?? ?? ?? 0F B7 53 18 48 8B 01 FF 50 60";
-		constexpr std::size_t RenderableChangedSlotByte = 16;
-		// GetSortOrigin when the object keeps it: lea rax, [rcx + m_vSortOrigin]; ret
-		constexpr const char* StoredSortOriginPattern = "48 8D 81 ?? ?? ?? ?? C3";
-		constexpr int GetSortOriginSlot = 9;
-
-		/// Code that reads the fields below the way they're laid out here
-		constexpr std::pair<const char*, const char*> ClientLayouts[] = {
-			// UpdateAllEffects (0x180297ec0): m_bUpdatingEffects, then m_Effects' elements, a binding's flags
-			{"C6 47 32 01 66 3B C5 0F 84 ?? ?? ?? ?? 48 8B 4F 38", "CParticleMgr::UpdateAllEffects"},
-			{"0F B7 F0 48 03 F6 48 8B 1C F1 8B 83 A8 00 00 00 A8 01", "CParticleMgr::UpdateAllEffects"},
-			// m_Materials' elements, each CEffectMaterial's sentinel particle and its next
-			{"4C 8B 83 F0 00 00 00 0F 1F 80 00 00 00 00 0F B7 D0 48 03 D2 49 8B 04 D0 48 8B 48 10 48 83 C0 08 48 3B C8",
-				"CParticleEffectBinding::RecalculateBoundingBox"},
-			// CNewParticleEffect's m_pPrev and m_pNext (0x180296510)
-			{"48 8B 8B D0 21 00 00 33 D2 48 85 C9 74 ?? 48 8B 83 C8 21 00 00", "CParticleMgr::RemoveEffect"},
-			// m_nActiveParticles; the XYZ stride and pointer (0x18043ce30)
-			{"48 8B C4 48 81 EC E8 00 00 00 44 8B 59 3C 45 85 DB 0F 84", "CParticleCollection::RecomputeBounds"},
-			{"4C 8B 81 20 1F 00 00 4C 8B 89 20 1D 00 00", "CParticleCollection::RecomputeBounds"},
-			// 64 points of 0x50 from +0x80 (0x18029b150)
-			{"48 63 FA 49 8B F0 48 8B D9 83 FF 3F 77 ?? 41 8B 00 4C 8D 0C BF 4D 03 C9 42 89 84 C9 80 00 00 00",
-				"CParticleCollection::SetControlPoint"},
-			// FBEAM_FOREVER, then Beam_t's next (0x1802f9e20)
-			{"F7 43 4C 00 40 00 00 48 8B 7B 40", "CViewRenderBeams::UpdateTempEntBeams"},
-		};
-
-		// CParticleMgr: m_Effects (CUtlLinkedList<CParticleEffectBinding*, unsigned short>), then m_NewEffects
-		constexpr std::ptrdiff_t EffectsElements = 0x38;
-		constexpr std::ptrdiff_t EffectsHead = 0x48;
-		constexpr std::ptrdiff_t NewEffectsHead = 0x60;
-		/// A CUtlLinkedList element: the value, then the previous and next indices
-		constexpr std::ptrdiff_t ElementSize = 0x10;
-		constexpr std::ptrdiff_t ElementNext = 0xa;
+		/// A CUtlLinkedList's "no element"
 		constexpr std::uint16_t InvalidIndex = 0xFFFF;
-
-		// CParticleEffectBinding
-		constexpr std::ptrdiff_t LocalTransformTranslation[3] = {0x24, 0x34, 0x44};
-		constexpr std::ptrdiff_t LocalTransformIdentity = 0x58;
-		constexpr std::ptrdiff_t BindingMin = 0x5c;
-		constexpr std::ptrdiff_t BindingMax = 0x68;
-		constexpr std::ptrdiff_t BindingSim = 0x98;
-		constexpr std::ptrdiff_t MaterialsElements = 0xf0;
-		constexpr std::ptrdiff_t MaterialsHead = 0x100;
-		/// CEffectMaterial's sentinel particle. A particle's next and its m_Pos
-		constexpr std::ptrdiff_t MaterialSentinel = 0x8;
-		constexpr std::ptrdiff_t ParticleNext = 0x8;
-		constexpr std::ptrdiff_t ParticlePosition = 0x18;
-
-		// CNewParticleEffect
-		constexpr std::ptrdiff_t NewEffectRenderHandle = 0x18;
-		constexpr std::ptrdiff_t NewEffectCollection = 0x20;
-		constexpr std::ptrdiff_t NewEffectNext = 0x21c8;
-
-		// CParticleCollection
-		constexpr std::ptrdiff_t ActiveParticles = 0x3c;
-		constexpr std::ptrdiff_t Definition = 0x60;
-		constexpr std::ptrdiff_t ControlPoints = 0x80;
-		constexpr std::ptrdiff_t ControlPointSize = 0x50;
+		/// CParticleCollection's control points go up to MAX_PARTICLE_CONTROL_POINTS - 1
 		constexpr int MaxControlPoint = 63;
-		/// m_Position, m_PrevPosition
-		constexpr std::ptrdiff_t ControlPointPositions[2] = {0x0, 0xc};
-		/// m_ControlPointHitBoxes: the previous boxes' count and pointer. Then a box's transform translation
-		constexpr std::ptrdiff_t HitBoxes = 0x1480;
-		constexpr std::ptrdiff_t HitBoxesSize = 0x20;
-		constexpr std::ptrdiff_t PreviousBoxCount = 0xc;
-		constexpr std::ptrdiff_t PreviousBoxes = 0x18;
-		constexpr std::ptrdiff_t BoxSize = 0x48;
-		constexpr std::ptrdiff_t BoxTranslation[3] = {0x24, 0x34, 0x44};
-		constexpr std::ptrdiff_t ChildNext = 0x1c88;
-		constexpr std::ptrdiff_t ChildrenHead = 0x1cc0;
-		constexpr std::ptrdiff_t Center = 0x1cc8;
-		constexpr std::ptrdiff_t BoundsValid = 0x1cd4;
-		constexpr std::ptrdiff_t MinBounds = 0x1cd8;
-		constexpr std::ptrdiff_t MaxBounds = 0x1ce4;
-		constexpr std::ptrdiff_t HighestControlPoint = 0x1cf0;
-		constexpr std::ptrdiff_t Attributes = 0x1d20;
-		constexpr std::ptrdiff_t InitialAttributes = 0x1e20;
-		constexpr std::ptrdiff_t Strides = 0x1f20;
-		constexpr std::ptrdiff_t InitialStrides = 0x2020;
 		/// XYZ, PREV_XYZ, TRACE_P0 and TRACE_P1. Positions only when the stride is a vec3's
 		constexpr int PositionAttributes[] = {0, 2, 17, 18};
 		constexpr std::size_t Vec3Stride = 12;
-		/// The definition's flag RecomputeBounds skips bounds for. Taken as particles not in world space
-		constexpr std::ptrdiff_t DefinitionScreenSpace = 0x229;
-
-		// CViewRenderBeams and Beam_t
-		constexpr std::ptrdiff_t ActiveBeams = 0x8;
-		constexpr std::ptrdiff_t BeamNext = 0x40;
-		constexpr std::ptrdiff_t BeamAttachments = 0x54;
+		/// Beam_t's attachment points
 		constexpr int BeamAttachmentCount = 10;
-		constexpr std::ptrdiff_t BeamTrail = 0x388;
-		/// BeamTrail_t: next, then its position
-		constexpr std::ptrdiff_t TrailOrigin = 0x10;
-
-		// engine.dll
-
-		// S_AllocChannel's static channels from MAX_DYNAMIC_CHANNELS: mov eax, 64, then lea rcx, [channels[64].sfx] (0x180039830)
-		constexpr const char* ChannelsPattern = "B8 40 00 00 00 3B D0 7E ?? 48 8D 0D ?? ?? ?? ?? 48 39 39";
-		constexpr std::size_t FirstStaticChannel = 1;
-		constexpr std::size_t ChannelsDisplacement = 12;
-		// against MAX_CHANNELS, then mov [total_channels], edx (0x180039852)
-		constexpr const char* TotalChannelsPattern =
-			"81 FA 80 00 00 00 75 ?? 48 8D 0D ?? ?? ?? ?? FF 15 ?? ?? ?? ?? E9 ?? ?? ?? ?? 3B C2 7D ?? 48 63 C8 EB ?? 48 8B CA FF C2 89 15";
-		// snd_dumpclientsounds reading a channel's origin y and x (0x18003c061)
-		constexpr const char* ChannelOriginPattern = "F3 42 0F 2C B4 2F EC 00 00 00 F3 42 0F 2C BC 2F E8 00 00 00";
-		constexpr std::ptrdiff_t ChannelSize = 0x140;
-		constexpr std::ptrdiff_t ChannelSfx = 0x8;
-		constexpr std::ptrdiff_t ChannelOrigin = 0xe8;
+		/// MAX_CHANNELS
 		constexpr int MaxChannels = 128;
-		// every add pushing on s_pOverlays (7 of them). CIVDebugOverlay::GetFirst returns s_pOverlayText
-		constexpr const char* OverlayPushPattern = "48 8B 05 ?? ?? ?? ?? 48 89 43 10 8B 05 ?? ?? ?? ?? FF C8 48 89 1D";
-		constexpr const char* GetFirstTextPattern = "48 8B 05 ?? ?? ?? ?? C3";
-		constexpr int GetFirstTextSlot = 11;
-		constexpr std::ptrdiff_t OverlayType = 0x0;
-		constexpr std::ptrdiff_t OverlayNext = 0x10;
-		constexpr std::ptrdiff_t TextUseOrigin = 0xc;
-		constexpr std::ptrdiff_t TextNext = 0x238;
+
+		/// The game's numbers the shifts use (frame_step_shift_sites.h), for this build
+		struct ClientLayout
+		{
+			std::ptrdiff_t effectsElements = 0;
+			std::ptrdiff_t effectsHead = 0;
+			std::ptrdiff_t newEffectsHead = 0;
+			std::ptrdiff_t elementSize = 0;
+			std::ptrdiff_t elementNext = 0;
+			std::array<std::ptrdiff_t, 3> localTransformTranslation{};
+			std::ptrdiff_t localTransformIdentity = 0;
+			std::ptrdiff_t bindingMin = 0;
+			std::ptrdiff_t bindingMax = 0;
+			std::ptrdiff_t bindingSim = 0;
+			std::ptrdiff_t materialsElements = 0;
+			std::ptrdiff_t materialsHead = 0;
+			std::ptrdiff_t materialSentinel = 0;
+			std::ptrdiff_t particleNext = 0;
+			std::ptrdiff_t particlePosition = 0;
+			std::ptrdiff_t newEffectRenderHandle = 0;
+			std::ptrdiff_t newEffectCollection = 0;
+			std::ptrdiff_t newEffectNext = 0;
+			std::ptrdiff_t activeParticles = 0;
+			std::ptrdiff_t definition = 0;
+			std::ptrdiff_t controlPoints = 0;
+			std::ptrdiff_t controlPointSize = 0;
+			std::array<std::ptrdiff_t, 2> controlPointPositions{};
+			std::ptrdiff_t hitBoxes = 0;
+			std::ptrdiff_t hitBoxesSize = 0;
+			std::ptrdiff_t previousBoxCount = 0;
+			std::ptrdiff_t previousBoxes = 0;
+			std::ptrdiff_t boxSize = 0;
+			std::array<std::ptrdiff_t, 3> boxTranslation{};
+			std::ptrdiff_t childNext = 0;
+			std::ptrdiff_t childrenHead = 0;
+			std::ptrdiff_t center = 0;
+			std::ptrdiff_t boundsValid = 0;
+			std::ptrdiff_t minBounds = 0;
+			std::ptrdiff_t maxBounds = 0;
+			std::ptrdiff_t highestControlPoint = 0;
+			std::ptrdiff_t attributes = 0;
+			std::ptrdiff_t initialAttributes = 0;
+			std::ptrdiff_t strides = 0;
+			std::ptrdiff_t initialStrides = 0;
+			std::ptrdiff_t definitionScreenSpace = 0;
+			std::ptrdiff_t activeBeams = 0;
+			std::ptrdiff_t beamNext = 0;
+			std::ptrdiff_t beamAttachments = 0;
+			std::ptrdiff_t beamTrail = 0;
+			std::ptrdiff_t trailOrigin = 0;
+			int getSortOriginSlot = 0;
+		};
+
+		struct EngineLayout
+		{
+			std::ptrdiff_t channelSize = 0;
+			std::ptrdiff_t channelSfx = 0;
+			std::ptrdiff_t channelOrigin = 0;
+			std::ptrdiff_t overlayType = 0;
+			std::ptrdiff_t overlayNext = 0;
+			std::ptrdiff_t textUseOrigin = 0;
+			std::ptrdiff_t textNext = 0;
+		};
+
+		/// Takes each value for this build into its field; the first one not known is the error
+		class Taker
+		{
+		public:
+			template <class T, class Into>
+			void operator()(const Value<T>& value, Into& into)
+			{
+				if (auto got = value.Get())
+					into = *got;
+				else if (missing_.empty())
+					missing_ = got.error();
+			}
+
+			std::expected<void, std::string> Result() const
+			{
+				if (!missing_.empty())
+					return std::unexpected(missing_);
+				return {};
+			}
+
+		private:
+			std::string missing_;
+		};
+
+		std::expected<ClientLayout, std::string> ResolveClientLayout()
+		{
+			ClientLayout layout;
+			Taker take;
+			take(sites::ParticleMgrEffectsElements, layout.effectsElements);
+			take(sites::ParticleMgrEffectsHead, layout.effectsHead);
+			take(sites::ParticleMgrNewEffectsHead, layout.newEffectsHead);
+			take(sites::LinkedListElementSize, layout.elementSize);
+			take(sites::LinkedListElementNext, layout.elementNext);
+			take(sites::BindingLocalTransformTranslation, layout.localTransformTranslation);
+			take(sites::BindingLocalTransformIdentity, layout.localTransformIdentity);
+			take(sites::BindingMin, layout.bindingMin);
+			take(sites::BindingMax, layout.bindingMax);
+			take(sites::BindingSim, layout.bindingSim);
+			take(sites::BindingMaterialsElements, layout.materialsElements);
+			take(sites::BindingMaterialsHead, layout.materialsHead);
+			take(sites::EffectMaterialSentinel, layout.materialSentinel);
+			take(sites::ParticleNext, layout.particleNext);
+			take(sites::ParticlePosition, layout.particlePosition);
+			take(sites::NewEffectRenderHandle, layout.newEffectRenderHandle);
+			take(sites::NewEffectCollection, layout.newEffectCollection);
+			take(sites::NewEffectNext, layout.newEffectNext);
+			take(sites::CollectionActiveParticles, layout.activeParticles);
+			take(sites::CollectionDefinition, layout.definition);
+			take(sites::CollectionControlPoints, layout.controlPoints);
+			take(sites::ControlPointSize, layout.controlPointSize);
+			take(sites::ControlPointPositions, layout.controlPointPositions);
+			take(sites::CollectionHitBoxes, layout.hitBoxes);
+			take(sites::HitBoxesSize, layout.hitBoxesSize);
+			take(sites::HitBoxesPreviousCount, layout.previousBoxCount);
+			take(sites::HitBoxesPrevious, layout.previousBoxes);
+			take(sites::HitBoxSize, layout.boxSize);
+			take(sites::HitBoxTranslation, layout.boxTranslation);
+			take(sites::CollectionChildNext, layout.childNext);
+			take(sites::CollectionChildrenHead, layout.childrenHead);
+			take(sites::CollectionCenter, layout.center);
+			take(sites::CollectionBoundsValid, layout.boundsValid);
+			take(sites::CollectionMinBounds, layout.minBounds);
+			take(sites::CollectionMaxBounds, layout.maxBounds);
+			take(sites::CollectionHighestControlPoint, layout.highestControlPoint);
+			take(sites::CollectionAttributes, layout.attributes);
+			take(sites::CollectionInitialAttributes, layout.initialAttributes);
+			take(sites::CollectionStrides, layout.strides);
+			take(sites::CollectionInitialStrides, layout.initialStrides);
+			take(sites::DefinitionScreenSpace, layout.definitionScreenSpace);
+			take(sites::BeamsActive, layout.activeBeams);
+			take(sites::BeamNext, layout.beamNext);
+			take(sites::BeamAttachments, layout.beamAttachments);
+			take(sites::BeamTrail, layout.beamTrail);
+			take(sites::BeamTrailOrigin, layout.trailOrigin);
+			take(sites::GetSortOriginSlot, layout.getSortOriginSlot);
+			if (auto taken = take.Result(); !taken)
+				return std::unexpected(taken.error());
+			return layout;
+		}
+
+		std::expected<EngineLayout, std::string> ResolveEngineLayout()
+		{
+			EngineLayout layout;
+			Taker take;
+			take(sites::ChannelSize, layout.channelSize);
+			take(sites::ChannelSfx, layout.channelSfx);
+			take(sites::ChannelOrigin, layout.channelOrigin);
+			take(sites::OverlayType, layout.overlayType);
+			take(sites::OverlayNext, layout.overlayNext);
+			take(sites::OverlayTextUseOrigin, layout.textUseOrigin);
+			take(sites::OverlayTextNext, layout.textNext);
+			if (auto taken = take.Result(); !taken)
+				return std::unexpected(taken.error());
+			return layout;
+		}
 
 		using RenderableChangedFn = void (*)(void* leafSystem, unsigned short handle);
 
 		struct ClientState
 		{
+			ClientLayout layout;
 			ModuleImage image;
 			std::byte* particleMgr = nullptr;
 			/// CParticleEffect::GetSortOrigin, and where it keeps the origin
@@ -163,6 +213,7 @@ namespace gmx::client
 
 		struct EngineState
 		{
+			EngineLayout layout;
 			std::byte* channels = nullptr;
 			const int* totalChannels = nullptr;
 			std::byte** overlays = nullptr;
@@ -198,27 +249,18 @@ namespace gmx::client
 			value = mirror::Narrow(math::Vector3d(value) - delta);
 		}
 
-		std::expected<std::size_t, std::string> FindIn(std::span<const std::byte> code, const char* pattern, const char* what)
+		/// Where a pattern from the sites header matches, and the parsed pattern to read its captures with
+		std::expected<std::pair<Signature, std::vector<std::size_t>>, std::string> FindEvery(std::span<const std::byte> code,
+			const Value<std::string_view>& pattern)
 		{
-			auto signature = Signature::Parse(pattern);
+			auto text = pattern.Get();
+			if (!text)
+				return std::unexpected(text.error());
+			auto signature = Signature::Parse(*text);
 			if (!signature)
 				return std::unexpected(signature.error());
-			auto found = signature->FindUnique(code);
-			if (!found)
-				return std::unexpected(std::format("{}: {}", what, found.error()));
-			return *found;
-		}
-
-		std::vector<std::size_t> FindEvery(std::span<const std::byte> code, const char* pattern)
-		{
-			auto signature = Signature::Parse(pattern);
-			return signature ? signature->FindAll(code) : std::vector<std::size_t>{};
-		}
-
-		bool StartsWith(std::uintptr_t function, const char* pattern)
-		{
-			auto signature = Signature::Parse(pattern);
-			return signature && signature->MatchesStartOf({reinterpret_cast<const std::byte*>(function), 0x40});
+			auto found = signature->FindAll(code);
+			return std::pair{std::move(*signature), std::move(found)};
 		}
 
 		void RenderableChanged(unsigned short handle)
@@ -235,28 +277,29 @@ namespace gmx::client
 		void ShiftEffect(std::byte* binding, const math::Vector3d& delta)
 		{
 			const auto& state = Client();
-			if (Field<bool>(binding, LocalTransformIdentity))
+			const auto& layout = state.layout;
+			if (Field<bool>(binding, layout.localTransformIdentity))
 			{
-				auto* elements = Field<std::byte*>(binding, MaterialsElements);
-				for (auto i = Field<std::uint16_t>(binding, MaterialsHead); elements && i != InvalidIndex;
-					 i = Field<std::uint16_t>(elements, i * ElementSize + ElementNext))
+				auto* elements = Field<std::byte*>(binding, layout.materialsElements);
+				for (auto i = Field<std::uint16_t>(binding, layout.materialsHead); elements && i != InvalidIndex;
+					 i = Field<std::uint16_t>(elements, i * layout.elementSize + layout.elementNext))
 				{
-					auto* sentinel = Field<std::byte*>(elements, i * ElementSize) + MaterialSentinel;
-					for (auto* particle = Field<std::byte*>(sentinel, ParticleNext); particle && particle != sentinel;
-						 particle = Field<std::byte*>(particle, ParticleNext))
-						Shift(particle, ParticlePosition, delta);
+					auto* sentinel = Field<std::byte*>(elements, i * layout.elementSize) + layout.materialSentinel;
+					for (auto* particle = Field<std::byte*>(sentinel, layout.particleNext); particle && particle != sentinel;
+						 particle = Field<std::byte*>(particle, layout.particleNext))
+						Shift(particle, layout.particlePosition, delta);
 				}
 			}
 			else
 			{
 				for (std::size_t axis = 0; axis < 3; ++axis)
-					ShiftFloat(Field<float>(binding, LocalTransformTranslation[axis]), delta[axis]);
+					ShiftFloat(Field<float>(binding, layout.localTransformTranslation[axis]), delta[axis]);
 			}
-			Shift(binding, BindingMin, delta);
-			Shift(binding, BindingMax, delta);
+			Shift(binding, layout.bindingMin, delta);
+			Shift(binding, layout.bindingMax, delta);
 			// an entity's sim gives its own origin, which the entity shift already moved
-			auto* sim = Field<std::byte*>(binding, BindingSim);
-			if (sim && (*reinterpret_cast<std::uintptr_t**>(sim))[GetSortOriginSlot] == state.storedSortOrigin)
+			auto* sim = Field<std::byte*>(binding, layout.bindingSim);
+			if (sim && (*reinterpret_cast<std::uintptr_t**>(sim))[layout.getSortOriginSlot] == state.storedSortOrigin)
 				Shift(sim, state.sortOrigin, delta);
 		}
 
@@ -264,12 +307,13 @@ namespace gmx::client
 		void ShiftAttribute(std::byte* collection, std::ptrdiff_t pointers, std::ptrdiff_t strides, int attribute, int count,
 			const math::Vector3d& delta)
 		{
+			const auto& layout = Client().layout;
 			auto* data = Field<float*>(collection, pointers + attribute * 8);
 			auto stride = Field<std::size_t>(collection, strides + attribute * 8);
 			if (!data || stride != Vec3Stride)
 				return;
 			// initial values that are the live ones
-			if (pointers == InitialAttributes && data == Field<float*>(collection, Attributes + attribute * 8))
+			if (pointers == layout.initialAttributes && data == Field<float*>(collection, layout.attributes + attribute * 8))
 				return;
 			for (int block = 0; block < (count + 3) / 4; ++block)
 			{
@@ -286,36 +330,38 @@ namespace gmx::client
 		/// false for a collection that isn't in world space
 		bool ShiftCollection(std::byte* collection, const math::Vector3d& delta)
 		{
-			auto* definition = Field<std::byte*>(collection, Definition);
-			if (definition && Field<bool>(definition, DefinitionScreenSpace))
+			const auto& layout = Client().layout;
+			auto* definition = Field<std::byte*>(collection, layout.definition);
+			if (definition && Field<bool>(definition, layout.definitionScreenSpace))
 				return false;
-			int count = Field<int>(collection, ActiveParticles);
+			int count = Field<int>(collection, layout.activeParticles);
 			for (int attribute : PositionAttributes)
 			{
-				ShiftAttribute(collection, Attributes, Strides, attribute, count, delta);
-				ShiftAttribute(collection, InitialAttributes, InitialStrides, attribute, count, delta);
+				ShiftAttribute(collection, layout.attributes, layout.strides, attribute, count, delta);
+				ShiftAttribute(collection, layout.initialAttributes, layout.initialStrides, attribute, count, delta);
 			}
-			int highest = std::min(Field<int>(collection, HighestControlPoint), MaxControlPoint);
+			int highest = std::min(Field<int>(collection, layout.highestControlPoint), MaxControlPoint);
 			for (int point = 0; point <= highest; ++point)
 			{
-				for (auto position : ControlPointPositions)
-					Shift(collection, ControlPoints + point * ControlPointSize + position, delta);
+				for (auto position : layout.controlPointPositions)
+					Shift(collection, layout.controlPoints + point * layout.controlPointSize + position, delta);
 				// last frame's boxes. Bone-locked particles move by the change from them
-				auto* hitBoxes = collection + HitBoxes + point * HitBoxesSize;
-				auto* boxes = Field<std::byte*>(hitBoxes, PreviousBoxes);
-				for (int box = 0; boxes && box < Field<int>(hitBoxes, PreviousBoxCount); ++box)
+				auto* hitBoxes = collection + layout.hitBoxes + point * layout.hitBoxesSize;
+				auto* boxes = Field<std::byte*>(hitBoxes, layout.previousBoxes);
+				for (int box = 0; boxes && box < Field<int>(hitBoxes, layout.previousBoxCount); ++box)
 				{
 					for (std::size_t axis = 0; axis < 3; ++axis)
-						ShiftFloat(Field<float>(boxes, box * BoxSize + BoxTranslation[axis]), delta[axis]);
+						ShiftFloat(Field<float>(boxes, box * layout.boxSize + layout.boxTranslation[axis]), delta[axis]);
 				}
 			}
-			if (Field<bool>(collection, BoundsValid))
+			if (Field<bool>(collection, layout.boundsValid))
 			{
-				Shift(collection, MinBounds, delta);
-				Shift(collection, MaxBounds, delta);
-				Shift(collection, Center, delta);
+				Shift(collection, layout.minBounds, delta);
+				Shift(collection, layout.maxBounds, delta);
+				Shift(collection, layout.center, delta);
 			}
-			for (auto* child = Field<std::byte*>(collection, ChildrenHead); child; child = Field<std::byte*>(child, ChildNext))
+			for (auto* child = Field<std::byte*>(collection, layout.childrenHead); child;
+				 child = Field<std::byte*>(child, layout.childNext))
 				ShiftCollection(child, delta);
 			return true;
 		}
@@ -340,13 +386,14 @@ namespace gmx::client
 			}
 			if (!state.beams)
 				return 0;
+			const auto& layout = state.layout;
 			int shifted = 0;
-			for (auto* beam = Field<std::byte*>(state.beams, ActiveBeams); beam; beam = Field<std::byte*>(beam, BeamNext))
+			for (auto* beam = Field<std::byte*>(state.beams, layout.activeBeams); beam; beam = Field<std::byte*>(beam, layout.beamNext))
 			{
 				for (int i = 0; i < BeamAttachmentCount; ++i)
-					Shift(beam, BeamAttachments + i * 12, delta);
-				for (auto* node = Field<std::byte*>(beam, BeamTrail); node; node = Field<std::byte*>(node, 0))
-					Shift(node, TrailOrigin, delta);
+					Shift(beam, layout.beamAttachments + i * 12, delta);
+				for (auto* node = Field<std::byte*>(beam, layout.beamTrail); node; node = Field<std::byte*>(node, 0))
+					Shift(node, layout.trailOrigin, delta);
 				++shifted;
 			}
 			return shifted;
@@ -355,14 +402,15 @@ namespace gmx::client
 		void ClientFrameMoved(const math::Vector3d& from, const math::Vector3d& to)
 		{
 			const auto& state = Client();
+			const auto& layout = state.layout;
 			auto delta = to - from;
 			auto* manager = state.particleMgr;
 			int effects = 0;
-			auto* elements = Field<std::byte*>(manager, EffectsElements);
-			for (auto i = Field<std::uint16_t>(manager, EffectsHead); elements && i != InvalidIndex;
-				 i = Field<std::uint16_t>(elements, i * ElementSize + ElementNext))
+			auto* elements = Field<std::byte*>(manager, layout.effectsElements);
+			for (auto i = Field<std::uint16_t>(manager, layout.effectsHead); elements && i != InvalidIndex;
+				 i = Field<std::uint16_t>(elements, i * layout.elementSize + layout.elementNext))
 			{
-				if (auto* binding = Field<std::byte*>(elements, i * ElementSize))
+				if (auto* binding = Field<std::byte*>(elements, i * layout.elementSize))
 				{
 					ShiftEffect(binding, delta);
 					++effects;
@@ -370,16 +418,17 @@ namespace gmx::client
 			}
 			int systems = 0;
 			int skipped = 0;
-			for (auto* effect = Field<std::byte*>(manager, NewEffectsHead); effect; effect = Field<std::byte*>(effect, NewEffectNext))
+			for (auto* effect = Field<std::byte*>(manager, layout.newEffectsHead); effect;
+				 effect = Field<std::byte*>(effect, layout.newEffectNext))
 			{
-				if (!ShiftCollection(effect + NewEffectCollection, delta))
+				if (!ShiftCollection(effect + layout.newEffectCollection, delta))
 				{
 					++skipped;
 					continue;
 				}
 				Shift(effect, state.newEffectSortOrigin, delta);
 				// a sleeping effect doesn't see every control point moving as a move
-				RenderableChanged(Field<unsigned short>(effect, NewEffectRenderHandle));
+				RenderableChanged(Field<unsigned short>(effect, layout.newEffectRenderHandle));
 				++systems;
 			}
 			int beams = ShiftBeams(delta);
@@ -390,24 +439,25 @@ namespace gmx::client
 		void EngineFrameMoved(const math::Vector3d& from, const math::Vector3d& to)
 		{
 			const auto& state = Engine();
+			const auto& layout = state.layout;
 			auto delta = to - from;
 			int sounds = 0;
 			int total = std::min(*state.totalChannels, MaxChannels);
 			for (int i = 0; i < total; ++i)
 			{
-				auto* channel = state.channels + i * ChannelSize;
-				if (Field<void*>(channel, ChannelSfx))
+				auto* channel = state.channels + i * layout.channelSize;
+				if (Field<void*>(channel, layout.channelSfx))
 				{
-					Shift(channel, ChannelOrigin, delta);
+					Shift(channel, layout.channelOrigin, delta);
 					++sounds;
 				}
 			}
 			// overlays are added on the main thread, same as this
 			int overlays = 0;
-			for (auto* overlay = *state.overlays; overlay; overlay = Field<std::byte*>(overlay, OverlayNext))
+			for (auto* overlay = *state.overlays; overlay; overlay = Field<std::byte*>(overlay, layout.overlayNext))
 			{
 				// box, sphere and box2 have one position, line and swept box two, triangle three
-				switch (Field<int>(overlay, OverlayType))
+				switch (Field<int>(overlay, layout.overlayType))
 				{
 				case 3:
 					Shift(overlay, 0x30, delta);
@@ -426,9 +476,9 @@ namespace gmx::client
 					break;
 				}
 			}
-			for (auto* text = *state.overlayText; text; text = Field<std::byte*>(text, TextNext))
+			for (auto* text = *state.overlayText; text; text = Field<std::byte*>(text, layout.textNext))
 			{
-				if (Field<bool>(text, TextUseOrigin))
+				if (Field<bool>(text, layout.textUseOrigin))
 				{
 					Shift(text, 0, delta);
 					++overlays;
@@ -440,33 +490,49 @@ namespace gmx::client
 
 	std::expected<void, std::string> ClientShiftPatch::Apply(const ModuleImage& image)
 	{
+		auto layout = ResolveClientLayout();
+		if (!layout)
+			return std::unexpected(layout.error());
 		auto& state = Client();
+		state.layout = *layout;
 		state.image = image;
-		auto code = reinterpret_cast<std::uintptr_t>(image.code.data());
 
-		for (auto [pattern, what] : ClientLayouts)
+		for (const auto* pattern : {&sites::UpdateAllEffectsLayout, &sites::UpdateAllEffectsBindingLayout,
+				 &sites::RecalculateBoundingBoxLayout, &sites::RemoveEffectLayout, &sites::RecomputeBoundsLayout,
+				 &sites::RecomputeBoundsAttributesLayout, &sites::SetControlPointLayout, &sites::UpdateTempEntBeamsLayout})
 		{
-			if (FindEvery(image.code, pattern).empty())
-				return std::unexpected(std::format("{} doesn't look as expected", what));
+			auto found = FindEvery(image.code, *pattern);
+			if (!found)
+				return std::unexpected(found.error());
+			if (found->second.empty())
+				return std::unexpected(std::format("{} doesn't look as expected", pattern->Name()));
 		}
 
-		auto ctor = FindIn(image.code, ParticleMgrCtorPattern, "CParticleMgr::CParticleMgr");
+		auto ctor = sites::ParticleMgrCtor.Resolve(image);
 		if (!ctor)
 			return std::unexpected(ctor.error());
-		for (auto at : FindEvery(image.code, ParticleMgrStaticPattern))
+		auto statics = FindEvery(image.code, sites::ParticleMgrStatic);
+		if (!statics)
+			return std::unexpected(statics.error());
+		auto code = reinterpret_cast<std::uintptr_t>(image.code.data());
+		const auto& [staticPattern, staticMatches] = *statics;
+		for (auto at : staticMatches)
 		{
-			auto target = CallTarget(code + at + ParticleMgrStaticCall);
-			if (target && *target == code + *ctor)
-				state.particleMgr = reinterpret_cast<std::byte*>(RelativeTarget(code + at + 3));
+			auto target = staticPattern.Read(code + at, "ctor");
+			if (target && static_cast<std::uintptr_t>(*target) == ctor->Address())
+				state.particleMgr = reinterpret_cast<std::byte*>(staticPattern.Read(code + at, "manager").value_or(0));
 		}
 		if (!state.particleMgr)
 			return std::unexpected("no g_ParticleMgr");
 
-		auto changed = FindIn(image.code, RenderableChangedPattern, "CNewParticleEffect::DetectChanges");
+		auto changed = sites::RenderableChanged.Resolve(image);
 		if (!changed)
 			return std::unexpected(changed.error());
-		state.leafSystem = reinterpret_cast<void**>(RelativeTarget(code + *changed + 3));
-		state.renderableChangedSlot = ReadAt<std::uint8_t>(code + *changed + RenderableChangedSlotByte) / 8;
+		auto leafSystem = changed->Capture<std::uintptr_t>("leafSystem");
+		if (!leafSystem)
+			return std::unexpected(leafSystem.error());
+		state.leafSystem = reinterpret_cast<void**>(*leafSystem);
+		state.renderableChangedSlot = ReadAt<std::uint8_t>(changed->Match() + sites::RenderableChangedSlotByte) / 8;
 
 		for (auto [name, offset] :
 			{std::pair{"CParticleEffect", &state.sortOrigin}, std::pair{"CNewParticleEffect", &state.newEffectSortOrigin}})
@@ -474,10 +540,12 @@ namespace gmx::client
 			auto vtable = platform::FindVTable(image, name);
 			if (!vtable)
 				return std::unexpected(vtable.error());
-			auto getSortOrigin = (*vtable)[GetSortOriginSlot];
-			if (!StartsWith(getSortOrigin, StoredSortOriginPattern))
+			auto getSortOrigin = (*vtable)[state.layout.getSortOriginSlot];
+			auto sortOrigin = sites::StoredSortOrigin.ResolveAt(getSortOrigin);
+			auto stored = sortOrigin ? sortOrigin->Capture<std::ptrdiff_t>("sortOrigin") : std::unexpected(sortOrigin.error());
+			if (!stored)
 				return std::unexpected(std::format("{}::GetSortOrigin doesn't look as expected", name));
-			*offset = ReadAt<std::int32_t>(getSortOrigin + 3);
+			*offset = *stored;
 			if (offset == &state.sortOrigin)
 				state.storedSortOrigin = getSortOrigin;
 		}
@@ -493,39 +561,55 @@ namespace gmx::client
 
 	std::expected<void, std::string> EngineShiftPatch::Apply(const ModuleImage& image)
 	{
+		auto layout = ResolveEngineLayout();
+		if (!layout)
+			return std::unexpected(layout.error());
 		auto& state = Engine();
+		state.layout = *layout;
 		auto code = reinterpret_cast<std::uintptr_t>(image.code.data());
 
-		auto channels = FindIn(image.code, ChannelsPattern, "S_AllocChannel");
+		auto channels = sites::Channels.Resolve(image);
 		if (!channels)
 			return std::unexpected(channels.error());
-		auto firstStatic = ReadAt<std::int32_t>(code + *channels + FirstStaticChannel);
-		state.channels = reinterpret_cast<std::byte*>(RelativeTarget(code + *channels + ChannelsDisplacement) - ChannelSfx) -
-			static_cast<std::ptrdiff_t>(firstStatic) * ChannelSize;
-		auto total = FindIn(image.code, TotalChannelsPattern, "S_AllocChannel");
+		auto channelSfx = channels->Capture<std::uintptr_t>("channels");
+		if (!channelSfx)
+			return std::unexpected(channelSfx.error());
+		auto firstStatic = ReadAt<std::int32_t>(channels->Match() + sites::FirstStaticChannel);
+		state.channels = reinterpret_cast<std::byte*>(*channelSfx - state.layout.channelSfx) -
+			static_cast<std::ptrdiff_t>(firstStatic) * state.layout.channelSize;
+		auto total = sites::TotalChannels.Resolve(image);
 		if (!total)
 			return std::unexpected(total.error());
-		state.totalChannels =
-			reinterpret_cast<const int*>(RelativeTarget(code + *total + Signature::Parse(TotalChannelsPattern)->Size()));
-		if (FindEvery(image.code, ChannelOriginPattern).empty())
+		auto totalChannels = total->Capture<std::uintptr_t>("totalChannels");
+		if (!totalChannels)
+			return std::unexpected(totalChannels.error());
+		state.totalChannels = reinterpret_cast<const int*>(*totalChannels);
+		auto origin = FindEvery(image.code, sites::ChannelOriginLayout);
+		if (!origin)
+			return std::unexpected(origin.error());
+		if (origin->second.empty())
 			return std::unexpected("channel_t doesn't look as expected");
 
-		auto pushes = FindEvery(image.code, OverlayPushPattern);
-		if (pushes.empty())
+		auto pushes = FindEvery(image.code, sites::OverlayPush);
+		if (!pushes)
+			return std::unexpected(pushes.error());
+		const auto& [pushPattern, pushMatches] = *pushes;
+		if (pushMatches.empty())
 			return std::unexpected("no overlay push");
-		state.overlays = reinterpret_cast<std::byte**>(RelativeTarget(code + pushes.front() + 3));
-		for (auto at : pushes)
+		auto pushedOn = [&](std::size_t at) { return static_cast<std::uintptr_t>(pushPattern.Read(code + at, "overlays").value_or(0)); };
+		state.overlays = reinterpret_cast<std::byte**>(pushedOn(pushMatches.front()));
+		for (auto at : pushMatches)
 		{
-			if (RelativeTarget(code + at + 3) != reinterpret_cast<std::uintptr_t>(state.overlays))
+			if (pushedOn(at) != reinterpret_cast<std::uintptr_t>(state.overlays))
 				return std::unexpected("overlays pushed on more than one list");
 		}
-		auto overlay = platform::FindVTable(image, "CIVDebugOverlay");
-		if (!overlay)
-			return std::unexpected(overlay.error());
-		auto getFirst = (*overlay)[GetFirstTextSlot];
-		if (!StartsWith(getFirst, GetFirstTextPattern))
-			return std::unexpected("CIVDebugOverlay::GetFirst doesn't look as expected");
-		state.overlayText = reinterpret_cast<std::byte**>(RelativeTarget(getFirst + 3));
+		auto getFirst = sites::GetFirstText.Resolve(image);
+		if (!getFirst)
+			return std::unexpected(getFirst.error());
+		auto overlayText = getFirst->Capture<std::uintptr_t>("overlayText");
+		if (!overlayText)
+			return std::unexpected(overlayText.error());
+		state.overlayText = reinterpret_cast<std::byte**>(*overlayText);
 
 		OnFrameMoved(&EngineFrameMoved);
 		return {};

@@ -1,5 +1,6 @@
 #include "gmx/client/render_thread.h"
 
+#include "gmx/client/render_thread_sites.h"
 #include "gmx/log.h"
 #include "gmx/platform/d3d9_device_patch.h"
 
@@ -18,17 +19,6 @@ namespace gmx::client
 	namespace
 	{
 		constexpr const char* MaterialSystemVersion = "VMaterialSystem080";
-		constexpr int GetRenderContextSlot = 98;
-		/// IMatRenderContext::GetCallQueue. In GMod's CMatQueuedRenderContext it gives m_queue, the CMatCallQueue itself
-		/// (lea rax, [rcx + 0x2b0] at materialsystem.dll 0x18001ce20 in 2026.09.17 (10175) as Steam updated it on 2026-12-03),
-		/// not an ICallQueue. The immediate context gives null
-		constexpr int GetCallQueueSlot = 145;
-		/// CMatCallQueue::QueueFunctorInternal(queue, functor), materialsystem.dll 0x180011430 in 2026.09.17 (10175) as Steam
-		/// updated it on 2026-12-03: appends the functor to the queue's list, keeping the reference it's given. Found by how it
-		/// starts, the only function in the module that starts so.
-		/// The render thread runs each at slot 3 and never releases it (0x18002ffb6: call [rax + 0x18], then the next
-		/// element, then the list is emptied). Its own functors live in the queue's memory stack
-		constexpr std::uint8_t QueueFunctorStart[] = {0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8B, 0x41, 0x10, 0x4C, 0x8D, 0x49, 0x10};
 
 		template <class Fn>
 		Fn Virtual(void* object, int slot)
@@ -44,9 +34,9 @@ namespace gmx::client
 		};
 
 		/// What the context's GetCallQueue is: lea rax, [rcx + x]; ret, or xor eax, eax; ret
-		QueueKind KindOf(void* context)
+		QueueKind KindOf(void* context, int getCallQueueSlot)
 		{
-			const auto* code = static_cast<const std::uint8_t*>((*reinterpret_cast<void***>(context))[GetCallQueueSlot]);
+			const auto* code = static_cast<const std::uint8_t*>((*reinterpret_cast<void***>(context))[getCallQueueSlot]);
 			if (code[0] == 0x48 && code[1] == 0x8D && ((code[2] == 0x81 && code[7] == 0xC3) || (code[2] == 0x41 && code[4] == 0xC3)))
 				return QueueKind::Queued;
 			if (code[0] == 0x33 && code[1] == 0xC0 && code[2] == 0xC3)
@@ -110,6 +100,9 @@ namespace gmx::client
 		{
 			void* materials = nullptr;
 			QueueFn queue = nullptr;
+			/// From render_thread_sites.h, -1 where not known
+			int getRenderContextSlot = -1;
+			int getCallQueueSlot = -1;
 			bool checked = false;
 			bool broken = false;
 		};
@@ -133,14 +126,19 @@ namespace gmx::client
 			state.materials = create ? create(MaterialSystemVersion, nullptr) : nullptr;
 			auto headers = module + *reinterpret_cast<const std::int32_t*>(module + 0x3c);
 			auto size = *reinterpret_cast<const std::uint32_t*>(headers + 0x50);
-			std::span<const std::uint8_t> image(module, size);
-			auto found = std::ranges::search(image, QueueFunctorStart);
-			if (!found.empty() && std::ranges::search(std::span(found.end(), image.end()), QueueFunctorStart).empty())
-				state.queue = reinterpret_cast<QueueFn>(const_cast<std::uint8_t*>(found.data()));
-			state.broken = !state.materials || !state.queue;
+			std::span<const std::byte> image(reinterpret_cast<const std::byte*>(module), size);
+			if (auto found = sites::QueueFunctor.ResolveIn(image))
+				state.queue = reinterpret_cast<QueueFn>(found->Address());
+			auto getRenderContext = sites::GetRenderContextSlot.Get();
+			auto getCallQueue = sites::GetCallQueueSlot.Get();
+			state.getRenderContextSlot = getRenderContext.value_or(-1);
+			state.getCallQueueSlot = getCallQueue.value_or(-1);
+			bool slots = getRenderContext && getCallQueue;
+			state.broken = !state.materials || !state.queue || !slots;
 			if (state.broken)
-				Log::Error("render thread: materialsystem.dll isn't the build GMX knows ({} {}), nothing is drawn on its device",
-					state.materials ? "found" : "no material system", state.queue ? "" : "and no call queue function");
+				Log::Error("render thread: materialsystem.dll isn't the build GMX knows ({} {}{}), nothing is drawn on its device",
+					state.materials ? "found" : "no material system", state.queue ? "" : "and no call queue function",
+					slots ? "" : " and no slots for this build");
 			return !state.broken;
 		}
 	}
@@ -152,10 +150,10 @@ namespace gmx::client
 			auto& state = Current();
 			if (!platform::GameDevice() || !Ready(state))
 				return false;
-			auto* context = Virtual<void* (*)(void*)>(state.materials, GetRenderContextSlot)(state.materials);
+			auto* context = Virtual<void* (*)(void*)>(state.materials, state.getRenderContextSlot)(state.materials);
 			if (!context)
 				return false;
-			switch (KindOf(context))
+			switch (KindOf(context, state.getCallQueueSlot))
 			{
 			case QueueKind::Immediate:
 				if (plain)
@@ -164,7 +162,7 @@ namespace gmx::client
 					Run(work);
 				return true;
 			case QueueKind::Queued:
-				if (auto* queue = Virtual<void* (*)(void*)>(context, GetCallQueueSlot)(context))
+				if (auto* queue = Virtual<void* (*)(void*)>(context, state.getCallQueueSlot)(context))
 				{
 					state.queue(queue, new QueuedWork{QueuedWork::Table, 0, 1, std::move(work), std::move(plain)});
 					return true;
@@ -176,7 +174,7 @@ namespace gmx::client
 			if (!state.broken)
 			{
 				state.broken = true;
-				Log::Error("render thread: the render context's GetCallQueue isn't at slot {}, nothing is drawn on its device", GetCallQueueSlot);
+				Log::Error("render thread: the render context's GetCallQueue isn't at slot {}, nothing is drawn on its device", state.getCallQueueSlot);
 			}
 			return false;
 		}

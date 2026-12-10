@@ -3,12 +3,10 @@
 #include "gmx/engine/map_bounds.h"
 #include "gmx/engine/partition_patch.h"
 #include "gmx/hooking/detour.h"
-#include "gmx/memory/signature.h"
-#include "gmx/platform/rtti.h"
 #include "gmx/server/server_binary.h"
+#include "gmx/server/transmit_sites.h"
 
 #include <cstring>
-#include <format>
 #include <optional>
 #include <vector>
 
@@ -16,25 +14,16 @@ namespace gmx::server
 {
 	namespace
 	{
-		// CServerGameEnts's vtable
-		constexpr int CheckTransmitSlot = 6;
-		constexpr const char* CheckTransmitPattern = "4C 89 44 24 18 55 56 57 41 56 41 57 48 83 EC 60";
-		// areas first: m_AreasNetworked, then the clusters
-		constexpr const char* IsInPvsPattern = "40 56 41 57 48 83 EC 28 8B 82 20 20 00 00 4C 8B FA";
-
-		// CCheckTransmitInfo: the client's edict, its PVS bytes
-		constexpr std::ptrdiff_t InfoClient = 0x0;
-		// CServerNetworkProperty's PVSInfo_t: the centre of what it touches
-		constexpr std::ptrdiff_t PvsCenter = 0x34;
-		// edict_t: its IServerUnknown, the entity
-		constexpr std::ptrdiff_t EdictUnknown = 0x10;
-
 		using CheckTransmitFn = void (*)(void* self, std::byte* info, const unsigned short* indices, int count);
 		using IsInPvsFn = bool (*)(std::byte* property, std::byte* info);
 
 		struct State
 		{
 			std::ptrdiff_t absOrigin = 0;
+			// the game's layout (transmit_sites.h)
+			std::ptrdiff_t infoClient = 0;
+			std::ptrdiff_t pvsCenter = 0;
+			std::ptrdiff_t edictUnknown = 0;
 			std::vector<Detour> detours;
 			CheckTransmitFn checkTransmit = nullptr;
 			IsInPvsFn isInPvs = nullptr;
@@ -58,13 +47,14 @@ namespace gmx::server
 		/// The client's player, out of the map
 		bool ViewerOutside(const std::byte* info)
 		{
+			const auto& state = Current();
 			std::byte* edict;
-			std::memcpy(&edict, info + InfoClient, sizeof(edict));
+			std::memcpy(&edict, info + state.infoClient, sizeof(edict));
 			if (!edict)
 				return false;
 			std::byte* player;
-			std::memcpy(&player, edict + EdictUnknown, sizeof(player));
-			return player && Outside(reinterpret_cast<const float*>(player + Current().absOrigin));
+			std::memcpy(&player, edict + state.edictUnknown, sizeof(player));
+			return player && Outside(reinterpret_cast<const float*>(player + state.absOrigin));
 		}
 
 		void CheckTransmitHook(void* self, std::byte* info, const unsigned short* indices, int count)
@@ -78,42 +68,44 @@ namespace gmx::server
 
 		bool IsInPvsHook(std::byte* property, std::byte* info)
 		{
-			if (Current().isInPvs(property, info))
+			const auto& state = Current();
+			if (state.isInPvs(property, info))
 				return true;
 			if (info == checking && viewerOutside)
 				return true;
-			return Outside(reinterpret_cast<const float*>(property + PvsCenter));
+			return Outside(reinterpret_cast<const float*>(property + state.pvsCenter));
 		}
 	}
 
 	std::expected<TransmitSites, std::string> TransmitSites::Locate(const ModuleImage& image)
 	{
-		auto vtable = platform::FindVTable(image, "CServerGameEnts");
-		if (!vtable)
-			return std::unexpected(vtable.error());
-		auto checkTransmit = (*vtable)[CheckTransmitSlot];
-		auto checkPattern = Signature::Parse(CheckTransmitPattern);
-		if (!checkPattern || !checkPattern->MatchesStartOf({reinterpret_cast<const std::byte*>(checkTransmit), 0x20}))
-			return std::unexpected("CServerGameEnts::CheckTransmit doesn't look as expected");
-		auto pvsPattern = Signature::Parse(IsInPvsPattern);
-		if (!pvsPattern)
-			return std::unexpected(pvsPattern.error());
-		auto isInPvs = pvsPattern->FindUnique(image.code);
+		auto checkTransmit = sites::CheckTransmit.Resolve(image);
+		if (!checkTransmit)
+			return std::unexpected(checkTransmit.error());
+		auto isInPvs = sites::IsInPvs.Resolve(image);
 		if (!isInPvs)
-			return std::unexpected(std::format("CServerNetworkProperty::IsInPVS: {}", isInPvs.error()));
-		return TransmitSites{.checkTransmit = checkTransmit, .isInPvs = reinterpret_cast<std::uintptr_t>(image.code.data()) + *isInPvs};
+			return std::unexpected(isInPvs.error());
+		return TransmitSites{.checkTransmit = checkTransmit->Address(), .isInPvs = isInPvs->Address()};
 	}
 
 	std::expected<void, std::string> TransmitPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = TransmitSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
+		auto found = TransmitSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
 		auto binary = ServerBinary::Find(image);
 		if (!binary)
 			return std::unexpected(binary.error());
+		auto infoClient = sites::InfoClient.Get();
+		auto pvsCenter = sites::PvsCenter.Get();
+		auto edictUnknown = sites::EdictUnknown.Get();
+		if (!infoClient || !pvsCenter || !edictUnknown)
+			return std::unexpected(!infoClient ? infoClient.error() : !pvsCenter ? pvsCenter.error() : edictUnknown.error());
 		auto& state = Current();
 		state.absOrigin = binary->absOriginOffset;
+		state.infoClient = *infoClient;
+		state.pvsCenter = *pvsCenter;
+		state.edictUnknown = *edictUnknown;
 		auto hook = [&](std::uintptr_t target, void* replacement, void** original) -> std::expected<void, std::string> {
 			auto detour = Detour::Create(reinterpret_cast<void*>(target), replacement);
 			if (!detour)
@@ -124,8 +116,8 @@ namespace gmx::server
 			state.detours.push_back(std::move(*detour));
 			return {};
 		};
-		if (auto hooked = hook(sites->isInPvs, reinterpret_cast<void*>(&IsInPvsHook), reinterpret_cast<void**>(&state.isInPvs)); !hooked)
+		if (auto hooked = hook(found->isInPvs, reinterpret_cast<void*>(&IsInPvsHook), reinterpret_cast<void**>(&state.isInPvs)); !hooked)
 			return hooked;
-		return hook(sites->checkTransmit, reinterpret_cast<void*>(&CheckTransmitHook), reinterpret_cast<void**>(&state.checkTransmit));
+		return hook(found->checkTransmit, reinterpret_cast<void*>(&CheckTransmitHook), reinterpret_cast<void**>(&state.checkTransmit));
 	}
 }

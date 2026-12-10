@@ -2,8 +2,9 @@
 
 #include "gmx/hooking/detour.h"
 #include "gmx/memory/code.h"
-#include "gmx/memory/signature.h"
 #include "gmx/vphysics/fast_impact.h"
+#include "gmx/vphysics/impact_sites.h"
+#include "gmx/vphysics/ivp_sites.h"
 
 #include <algorithm>
 #include <array>
@@ -11,45 +12,56 @@
 #include <cstring>
 #include <format>
 #include <optional>
+#include <type_traits>
 
 namespace gmx::vphysics
 {
 	namespace
 	{
-		// IVP_Impact_Solver::do_impact (sub_18008E290 in 2026.09.17)
-		// The struct offsets in here are left literal on purpose. If the layout moves, this stops matching
-		constexpr const char* SolveImpactPattern =
-			"48 8B C4 44 89 48 20 48 89 50 10 55 53 56 57 48 8D 68 A9 48 81 EC A8 00 00 00 F3 0F 10 15 ?? ?? ?? ?? "
-			"48 8B D9 4C 89 60 08 0F 28 CA F3 0F 5C 89 30 01 00 00 4C 89 68 D8 4C 89 70 D0 4C 89 78 C8 "
-			"0F 29 70 B8 0F 29 78 A8 44 0F 29 40 98 44 0F 29 48 88 66 41 0F 6E C1 0F 5B C0 F3 0F 59 05 ?? ?? ?? ?? "
-			"F3 0F 58 C2 F3 0F 5E C8 F3 0F 10 45 7F F3 0F 58 05 ?? ?? ?? ?? 44 89 41 18 F3 0F 5C D1 "
-			"F3 0F 59 05 ?? ?? ?? ?? 44 0F 5A CA F3 0F 11 01 48 8B 81 10 01 00 00 48 89 02 48 8B 81 18 01 00 00 "
-			"48 89 42 08 48 8B 81 10 01 00 00 48 8B 48 10 FF 81 94 00 00 00 48 8B 8B 10 01 00 00 48 8D 81 90 "
-			"00 00 00 48 89 43 30 48 8B 83 18 01 00 00 48 05 90 00 00 00 48 89 43 38 F3 0F 10 81 34 01 00 00 "
-			"F3 0F 58 81 14 01 00 00 F3 0F 10 89 38 01 00 00 F3 0F 58 89 18 01 00 00 0F 5A D0 F3 0F 10 81 30 "
-			"01 00 00 F3 0F 58 81 10 01 00 00 0F 5A D9 F3 0F 11 43 40 66 0F 5A C2 F3 0F 11 43 44 66 0F 5A C3 "
-			"F3 0F 11 43 48 48 8B 83 10 01 00 00 F3 0F 10 80 44 01 00 00 F3 0F 58 80 24 01 00 00";
+		/// The IVP_Impact_Solver and IVP_Core fields the hook reads, from sites::
+		struct Layout
+		{
+			std::ptrdiff_t elasticity = 0;
+			std::ptrdiff_t bodies = 0;
+			std::ptrdiff_t normal = 0;
+			std::ptrdiff_t coreFlags = 0;
+			std::uint16_t coreUnmovable = 0;
+			std::ptrdiff_t coreRadius = 0;
+			std::ptrdiff_t coreEnvironment = 0;
+			std::ptrdiff_t coreInverseMass = 0;
+			std::ptrdiff_t corePendingAngular = 0;
+			std::ptrdiff_t corePendingLinear = 0;
+			std::ptrdiff_t coreAngular = 0;
+			std::ptrdiff_t coreLinear = 0;
+		};
 
-		// The penetration callback reads the PSI length out of IVP_Environment
-		constexpr const char* PsiTimePattern =
-			"48 8B 45 30 48 8B CE 48 89 9C 24 ?? ?? ?? ?? 48 89 BC 24 ?? ?? ?? ?? 0F 29 74 24 40 F2 0F 10 B0";
-		constexpr std::size_t PsiTimeOffset = 32;
-
-		// IVP_Impact_Solver
-		constexpr std::ptrdiff_t StateElasticity = 0x130;
-		constexpr std::ptrdiff_t StateBodies = 0x110;
-		constexpr std::ptrdiff_t StateNormal = 0x140;
-
-		// IVP_Core
-		constexpr std::ptrdiff_t CoreFlags = 0x0;
-		constexpr std::uint16_t CoreUnmovable = 0x2;
-		constexpr std::ptrdiff_t CoreRadius = 0x4;
-		constexpr std::ptrdiff_t CoreEnvironment = 0x10;
-		constexpr std::ptrdiff_t CoreInverseMass = 0x4C;
-		constexpr std::ptrdiff_t CorePendingAngular = 0x110;
-		constexpr std::ptrdiff_t CorePendingLinear = 0x120;
-		constexpr std::ptrdiff_t CoreAngular = 0x130;
-		constexpr std::ptrdiff_t CoreLinear = 0x140;
+		std::expected<Layout, std::string> LoadLayout()
+		{
+			std::optional<std::string> error;
+			auto get = [&](const auto& value) {
+				auto got = value.Get();
+				if (!got && !error)
+					error = got.error();
+				return got ? *got : std::remove_cvref_t<decltype(*got)>{};
+			};
+			Layout layout{
+				.elasticity = get(sites::ImpactElasticity),
+				.bodies = get(sites::ImpactBodies),
+				.normal = get(sites::ImpactNormal),
+				.coreFlags = get(sites::IvpCoreFlags),
+				.coreUnmovable = get(sites::IvpCoreUnmovable),
+				.coreRadius = get(sites::IvpCoreRadius),
+				.coreEnvironment = get(sites::IvpCoreEnvironment),
+				.coreInverseMass = get(sites::IvpCoreInverseMass),
+				.corePendingAngular = get(sites::IvpCorePendingAngular),
+				.corePendingLinear = get(sites::IvpCorePendingLinear),
+				.coreAngular = get(sites::IvpCoreRotationSpeed),
+				.coreLinear = get(sites::IvpCoreSpeed),
+			};
+			if (error)
+				return std::unexpected(*error);
+			return layout;
+		}
 
 		using SolveImpactFn = void (*)(void* state, void** movedBodies, int checkSeparation, int impactCount, float margin);
 
@@ -58,6 +70,7 @@ namespace gmx::vphysics
 			Detour detour;
 			SolveImpactFn original = nullptr;
 			std::ptrdiff_t psiTimeOffset = 0;
+			Layout layout;
 		};
 
 		std::optional<Hook>& Installed()
@@ -83,28 +96,28 @@ namespace gmx::vphysics
 			std::memcpy(At(base, offset), &f, sizeof(f));
 		}
 
-		ImpactBody ReadBody(void* core)
+		ImpactBody ReadBody(const Layout& layout, void* core)
 		{
 			auto address = reinterpret_cast<std::uintptr_t>(core);
 			return {
-				.linear = ReadVector(core, CoreLinear) + ReadVector(core, CorePendingLinear),
-				.angular = ReadVector(core, CoreAngular) + ReadVector(core, CorePendingAngular),
-				.inverseMass = ReadAt<float>(address + CoreInverseMass),
-				.radius = ReadAt<float>(address + CoreRadius),
-				.movable = (ReadAt<std::uint16_t>(address + CoreFlags) & CoreUnmovable) == 0,
+				.linear = ReadVector(core, layout.coreLinear) + ReadVector(core, layout.corePendingLinear),
+				.angular = ReadVector(core, layout.coreAngular) + ReadVector(core, layout.corePendingAngular),
+				.inverseMass = ReadAt<float>(address + layout.coreInverseMass),
+				.radius = ReadAt<float>(address + layout.coreRadius),
+				.movable = (ReadAt<std::uint16_t>(address + layout.coreFlags) & layout.coreUnmovable) == 0,
 			};
 		}
 
-		void WriteBody(void* core, const ImpactVelocities& velocities)
+		void WriteBody(const Layout& layout, void* core, const ImpactVelocities& velocities)
 		{
-			WriteVector(core, CoreLinear, velocities.linear - ReadVector(core, CorePendingLinear));
-			WriteVector(core, CoreAngular, velocities.angular - ReadVector(core, CorePendingAngular));
+			WriteVector(core, layout.coreLinear, velocities.linear - ReadVector(core, layout.corePendingLinear));
+			WriteVector(core, layout.coreAngular, velocities.angular - ReadVector(core, layout.corePendingAngular));
 		}
 
 		/// The same speed ratio IVP's solver aims for on this impact
-		double Restitution(void* state, int impactCount)
+		double Restitution(const Layout& layout, void* state, int impactCount)
 		{
-			double energy = ReadAt<float>(reinterpret_cast<std::uintptr_t>(At(state, StateElasticity)));
+			double energy = ReadAt<float>(reinterpret_cast<std::uintptr_t>(At(state, layout.elasticity)));
 			double ratio = 1.0 - (1.0 - energy) / (impactCount * 0.5 + 1.0);
 			return std::sqrt(std::max(ratio, 0.0));
 		}
@@ -118,73 +131,70 @@ namespace gmx::vphysics
 		void SolveImpactHook(void* state, void** movedBodies, int checkSeparation, int impactCount, float margin)
 		{
 			const Hook& hook = *Installed();
+			const Layout& layout = hook.layout;
 
 			std::array<void*, 2> cores = {
-				ReadAt<void*>(reinterpret_cast<std::uintptr_t>(At(state, StateBodies))),
-				ReadAt<void*>(reinterpret_cast<std::uintptr_t>(At(state, StateBodies + 8))),
+				ReadAt<void*>(reinterpret_cast<std::uintptr_t>(At(state, layout.bodies))),
+				ReadAt<void*>(reinterpret_cast<std::uintptr_t>(At(state, layout.bodies + 8))),
 			};
-			std::array<ImpactBody, 2> before = {ReadBody(cores[0]), ReadBody(cores[1])};
+			std::array<ImpactBody, 2> before = {ReadBody(layout, cores[0]), ReadBody(layout, cores[1])};
 
 			hook.original(state, movedBodies, checkSeparation, impactCount, margin);
 
-			auto normal = ReadVector(ReadAt<void*>(reinterpret_cast<std::uintptr_t>(At(state, StateNormal))), 0);
+			auto normal = ReadVector(ReadAt<void*>(reinterpret_cast<std::uintptr_t>(At(state, layout.normal))), 0);
 			if (!Plausible(normal))
 				return;
 
-			void* environment = ReadAt<void*>(reinterpret_cast<std::uintptr_t>(At(cores[0], CoreEnvironment)));
+			void* environment = ReadAt<void*>(reinterpret_cast<std::uintptr_t>(At(cores[0], layout.coreEnvironment)));
 			double psiSeconds = ReadAt<double>(reinterpret_cast<std::uintptr_t>(At(environment, hook.psiTimeOffset)));
 
-			std::array<ImpactBody, 2> after = {ReadBody(cores[0]), ReadBody(cores[1])};
-			auto corrected = CorrectFastApproach(before, after, normal, Restitution(state, impactCount), psiSeconds);
+			std::array<ImpactBody, 2> after = {ReadBody(layout, cores[0]), ReadBody(layout, cores[1])};
+			auto corrected = CorrectFastApproach(before, after, normal, Restitution(layout, state, impactCount), psiSeconds);
 			if (!corrected)
 				return;
 
 			for (int side = 0; side < 2; ++side)
 			{
 				if (after[side].movable)
-					WriteBody(cores[side], (*corrected)[side]);
+					WriteBody(layout, cores[side], (*corrected)[side]);
 			}
-		}
-
-		std::expected<std::uintptr_t, std::string> FindUnique(const ModuleImage& image, const char* pattern, const char* what)
-		{
-			auto signature = Signature::Parse(pattern);
-			if (!signature)
-				return std::unexpected(std::format("{}: {}", what, signature.error()));
-			auto offset = signature->FindUnique(image.code);
-			if (!offset)
-				return std::unexpected(std::format("{}: {}", what, offset.error()));
-			return reinterpret_cast<std::uintptr_t>(image.code.data()) + *offset;
 		}
 	}
 
 	std::expected<FastImpactSites, std::string> FastImpactSites::Locate(const ModuleImage& image)
 	{
-		auto solveImpact = FindUnique(image, SolveImpactPattern, "IVP_Impact_Solver::do_impact");
+		auto solveImpact = sites::SolveImpact.Resolve(image);
 		if (!solveImpact)
 			return std::unexpected(solveImpact.error());
 
-		auto psiTime = FindUnique(image, PsiTimePattern, "IVP_Environment delta_PSI_time");
+		auto psiTime = sites::PsiTime.Resolve(image);
 		if (!psiTime)
 			return std::unexpected(psiTime.error());
+		auto psiTimeOffset = psiTime->Capture<std::ptrdiff_t>("psiTime");
+		if (!psiTimeOffset)
+			return std::unexpected(psiTimeOffset.error());
 
-		return FastImpactSites{.solveImpact = *solveImpact, .psiTimeOffset = ReadAt<std::int32_t>(*psiTime + PsiTimeOffset)};
+		return FastImpactSites{.solveImpact = solveImpact->Address(), .psiTimeOffset = *psiTimeOffset};
 	}
 
 	std::expected<void, std::string> FastImpactPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = FastImpactSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
+		auto found = FastImpactSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
+		auto layout = LoadLayout();
+		if (!layout)
+			return std::unexpected(layout.error());
 
-		auto detour = Detour::Create(reinterpret_cast<void*>(sites->solveImpact), reinterpret_cast<void*>(&SolveImpactHook));
+		auto detour = Detour::Create(reinterpret_cast<void*>(found->solveImpact), reinterpret_cast<void*>(&SolveImpactHook));
 		if (!detour)
 			return std::unexpected(detour.error());
 
 		auto& hook = Installed();
 		hook.emplace(Hook{
 			.detour = std::move(*detour),
-			.psiTimeOffset = sites->psiTimeOffset,
+			.psiTimeOffset = found->psiTimeOffset,
+			.layout = *layout,
 		});
 		hook->original = hook->detour.Original<SolveImpactFn>();
 

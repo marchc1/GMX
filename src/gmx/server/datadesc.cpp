@@ -1,5 +1,8 @@
 #include "gmx/server/datadesc.h"
 
+#include "gmx/server/datadesc_sites.h"
+
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <format>
@@ -14,8 +17,12 @@ namespace gmx::server
 {
 	namespace
 	{
-		constexpr std::ptrdiff_t TypeFromName = -8;
-		constexpr std::ptrdiff_t OffsetFromName = 8;
+		/// Where fieldType and fieldOffset are from fieldName (datadesc_sites.h)
+		struct Layout
+		{
+			std::ptrdiff_t typeFromName = 0;
+			std::ptrdiff_t offsetFromName = 0;
+		};
 
 		struct Bytes
 		{
@@ -138,28 +145,70 @@ namespace gmx::server
 			std::int32_t offset = 0;
 		};
 
-		std::vector<Entry> FromInitializers(const ModuleImage& image, std::uintptr_t name)
+		std::vector<Entry> FromInitializers(const ModuleImage& image, std::uintptr_t name, const Layout& layout)
 		{
 			auto code = CodeOf(image);
 			std::vector<Entry> entries;
 			for (auto entry : FindInitializedEntries(code, name))
 			{
-				auto types = FindImmediateStores(code, entry + TypeFromName);
-				auto offsets = FindImmediateStores(code, entry + OffsetFromName);
+				auto types = FindImmediateStores(code, entry + layout.typeFromName);
+				auto offsets = FindImmediateStores(code, entry + layout.offsetFromName);
 				if (types.size() <= 1 && offsets.size() == 1)
 					entries.push_back({types.empty() ? static_cast<int>(FieldType::Unchecked) : types.front(), offsets.front()});
 			}
 			return entries;
 		}
 
-		std::vector<Entry> FromStaticTables(const ModuleImage& image, std::uintptr_t name)
+		/// Where tables can be: the whole image. Under ELF only what the file holds: the tables are initialized data,
+		/// while .bss (past each segment's file size) is filled by constructors by now, SendProps among them, whose
+		/// names are the same strings
+		std::vector<std::span<const std::byte>> TableRanges(const ModuleImage& image)
 		{
+#if defined(_WIN32)
+			return {image.image};
+#else
+			// Elf64_Ehdr: e_phoff, e_phentsize, e_phnum; Elf64_Phdr: p_type, p_vaddr, p_filesz
 			auto bytes = ImageOf(image);
-			std::vector<Entry> entries;
-			for (std::size_t at = 8; at + 16 <= bytes.span.size(); at += 8)
+			constexpr std::uint32_t Load = 1;
+			auto headers = bytes.U64(0x20);
+			std::uint16_t size, count;
+			std::memcpy(&size, image.image.data() + 0x36, sizeof(size));
+			std::memcpy(&count, image.image.data() + 0x38, sizeof(count));
+			std::vector<std::span<const std::byte>> ranges;
+			std::optional<std::uintptr_t> lowest;
+			for (std::uint16_t i = 0; i < count; ++i)
 			{
-				if (bytes.U64(at) == name)
-					entries.push_back({bytes.I32(at + TypeFromName), bytes.I32(at + OffsetFromName)});
+				auto header = headers + std::size_t{i} * size;
+				if (header + 0x28 > image.image.size() || static_cast<std::uint32_t>(bytes.I32(header)) != Load)
+					continue;
+				auto address = bytes.U64(header + 0x10);
+				lowest = std::min(lowest.value_or(address), address);
+			}
+			for (std::uint16_t i = 0; lowest && i < count; ++i)
+			{
+				auto header = headers + std::size_t{i} * size;
+				if (header + 0x28 > image.image.size() || static_cast<std::uint32_t>(bytes.I32(header)) != Load)
+					continue;
+				auto start = bytes.U64(header + 0x10) - *lowest;
+				auto length = bytes.U64(header + 0x20);
+				if (start < image.image.size())
+					ranges.push_back(image.image.subspan(start, std::min<std::size_t>(length, image.image.size() - start)));
+			}
+			return ranges;
+#endif
+		}
+
+		std::vector<Entry> FromStaticTables(const ModuleImage& image, std::uintptr_t name, const Layout& layout)
+		{
+			std::vector<Entry> entries;
+			for (auto range : TableRanges(image))
+			{
+				Bytes bytes{range, reinterpret_cast<std::uintptr_t>(range.data())};
+				for (std::size_t at = 8; at + 16 <= bytes.span.size(); at += 8)
+				{
+					if (bytes.U64(at) == name)
+						entries.push_back({bytes.I32(at + layout.typeFromName), bytes.I32(at + layout.offsetFromName)});
+				}
 			}
 			return entries;
 		}
@@ -172,11 +221,22 @@ namespace gmx::server
 		if (!name)
 			return std::unexpected(std::format("no unique string \"{}\"", fieldName));
 
-		auto entries = FromInitializers(image, *name);
-		auto statics = FromStaticTables(image, *name);
+		auto typeFromName = sites::TypeFromName.Get();
+		auto offsetFromName = sites::OffsetFromName.Get();
+		if (!typeFromName || !offsetFromName)
+			return std::unexpected(!typeFromName ? typeFromName.error() : offsetFromName.error());
+		Layout layout{.typeFromName = *typeFromName, .offsetFromName = *offsetFromName};
+
+		auto entries = FromInitializers(image, *name, layout);
+		auto statics = FromStaticTables(image, *name, layout);
 		entries.insert(entries.end(), statics.begin(), statics.end());
 		if (type != FieldType::Unchecked)
 			std::erase_if(entries, [type](const Entry& entry) { return entry.type != static_cast<int>(type); });
+		// a class can list its base's field again (GCC's server_srv.so has CBaseEntity::m_vecOrigin twice): one answer
+		if (!entries.empty() && std::ranges::all_of(entries, [&](const Entry& entry) {
+				return entry.type == entries.front().type && entry.offset == entries.front().offset;
+			}))
+			entries.resize(1);
 
 		if (entries.size() != 1)
 			return std::unexpected(std::format("{} datadesc entries for {} of type {}, expected one", entries.size(),

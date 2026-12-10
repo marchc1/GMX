@@ -1,11 +1,13 @@
 #include "gmx/server/lua_doubles_patch.h"
 
+#include "gmx/activation.h"
 #include "gmx/fatal.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
 #include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/lua/anchored_functions.h"
 #include "gmx/lua/gmx_table.h"
+#include "gmx/lua/lua_calls_patch.h"
 #include "gmx/lua/net_vectors.h"
 #include "gmx/lua/precision_tracer.h"
 #include "gmx/lua/userdata_patch.h"
@@ -51,6 +53,7 @@ namespace gmx::server
 			auto L = lua::StateOf(luaInterface);
 			if (!L)
 				return std::unexpected("no server lua_State");
+			lua::SetServerLuaState(L);
 
 			if (auto vectors = lua::InstallVectorLibrary(*api, L); !vectors)
 				return std::unexpected(std::format("Vector: {}", vectors.error()));
@@ -92,7 +95,14 @@ namespace gmx::server
 
 			// Lua would run on float vectors without saying so
 			if (auto installed = Install(); !installed)
-				Fatal(std::format("server lua doubles: {}", installed.error()));
+			{
+				auto why = std::format("server lua doubles: {}", installed.error());
+				if (platform::IsDedicatedServer())
+					Fatal(why);
+				// the game's level goes on as it is; the next one stays stock
+				SetServerHalfUnavailable(why);
+				return;
+			}
 			Log::Info("lua: double Vector and entity positions installed");
 		}
 	}
@@ -113,6 +123,11 @@ namespace gmx::server
 		if (auto enabled = detour->Enable(); !enabled)
 			return enabled;
 		state.detour.emplace(std::move(*detour));
+		// a stock level's server Lua is just Lua; its state may go to the next level's client
+		OnGmxSwitch([](bool on) {
+			if (!on)
+				lua::SetServerLuaState(nullptr);
+		});
 		return {};
 	}
 }

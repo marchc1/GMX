@@ -1,10 +1,10 @@
 #include "gmx/vphysics/creation_patch.h"
 
+#include "gmx/vphysics/creation_sites.h"
 #include "gmx/vphysics/vphysics_binary.h"
 
 #include "gmx/hooking/detour.h"
 #include "gmx/memory/code.h"
-#include "gmx/memory/signature.h"
 
 #include <atomic>
 #include <format>
@@ -15,19 +15,15 @@ namespace gmx::vphysics
 {
 	namespace
 	{
-		// sub_18001B340 and sub_18001B6F0 in 2026.09.17
-		constexpr const char* CreatePolyPattern =
-			"48 89 5C 24 08 48 89 6C 24 10 56 57 41 55 41 56 41 57 48 81 EC B0 01 00 00 48 8B B4 24 ?? ?? ?? ?? "
-			"49 8B D9 41 8B E8 4C 8B FA 4C 8B E9 45 85 C0";
-		constexpr const char* CreateSpherePattern =
-			"48 8B C4 48 89 58 08 48 89 68 18 48 89 70 20 57 48 81 EC 40 01 00 00 0F 29 70 E8 48 8D 54 24 60 48 8B F9";
-
-		// objectparams_t::pGameData
-		constexpr std::ptrdiff_t ParamsGameData = 0x28;
-
 		using CreatePolyFn = GamePhysicsObject* (*)(void* environment, void* collide, int material, const float* position,
 			const float* angles, const std::byte* params, std::uint8_t isStatic);
+#if defined(_WIN32)
+		/// CPhysicsObject's vtable slot 0: MSVC's deleting destructor
 		using DeleteFn = void* (*)(GamePhysicsObject* object, unsigned flags);
+#else
+		/// CPhysicsObject's vtable slot 0: the complete object destructor, which the deleting one (slot 1) calls
+		using DeleteFn = void (*)(GamePhysicsObject* object);
+#endif
 		using CreateSphereFn = GamePhysicsObject* (*)(void* environment, float radius, int material, const float* position,
 			const float* angles, const std::byte* params, std::uint8_t isStatic);
 
@@ -39,6 +35,8 @@ namespace gmx::vphysics
 			DeleteFn originalDelete = nullptr;
 			std::atomic<ObjectCreatedHandler> handler = nullptr;
 			std::atomic<ObjectDestroyedHandler> destroyed = nullptr;
+			/// sites::ParamsGameData
+			std::ptrdiff_t paramsGameData = 0;
 		};
 
 		State& Current()
@@ -47,6 +45,7 @@ namespace gmx::vphysics
 			return state;
 		}
 
+#if defined(_WIN32)
 		void* DeleteHook(GamePhysicsObject* object, unsigned flags)
 		{
 			auto& state = Current();
@@ -54,12 +53,22 @@ namespace gmx::vphysics
 				destroyed(object);
 			return state.originalDelete(object, flags);
 		}
+#else
+		void DeleteHook(GamePhysicsObject* object)
+		{
+			auto& state = Current();
+			if (auto destroyed = state.destroyed.load())
+				destroyed(object);
+			state.originalDelete(object);
+		}
+#endif
 
 		GamePhysicsObject* Created(GamePhysicsObject* object, const std::byte* params)
 		{
-			auto handler = Current().handler.load();
+			auto& state = Current();
+			auto handler = state.handler.load();
 			if (object && params && handler)
-				handler(object, ReadAt<void*>(reinterpret_cast<std::uintptr_t>(params + ParamsGameData)));
+				handler(object, ReadAt<void*>(reinterpret_cast<std::uintptr_t>(params + state.paramsGameData)));
 			return object;
 		}
 
@@ -73,17 +82,6 @@ namespace gmx::vphysics
 			const float* angles, const std::byte* params, std::uint8_t isStatic)
 		{
 			return Created(Current().originalSphere(environment, radius, material, position, angles, params, isStatic), params);
-		}
-
-		std::expected<std::uintptr_t, std::string> FindUnique(const ModuleImage& image, const char* pattern, const char* what)
-		{
-			auto signature = Signature::Parse(pattern);
-			if (!signature)
-				return std::unexpected(std::format("{}: {}", what, signature.error()));
-			auto offset = signature->FindUnique(image.code);
-			if (!offset)
-				return std::unexpected(std::format("{}: {}", what, offset.error()));
-			return reinterpret_cast<std::uintptr_t>(image.code.data()) + *offset;
 		}
 
 		template <class Fn>
@@ -110,29 +108,33 @@ namespace gmx::vphysics
 
 	std::expected<CreationSites, std::string> CreationSites::Locate(const ModuleImage& image)
 	{
-		auto poly = FindUnique(image, CreatePolyPattern, "CreatePhysicsObject");
+		auto poly = sites::CreatePhysicsObject.Resolve(image);
 		if (!poly)
 			return std::unexpected(poly.error());
-		auto sphere = FindUnique(image, CreateSpherePattern, "CreatePhysicsSphere");
+		auto sphere = sites::CreatePhysicsSphere.Resolve(image);
 		if (!sphere)
 			return std::unexpected(sphere.error());
-		return CreationSites{.createPolyObject = *poly, .createSphereObject = *sphere};
+		return CreationSites{.createPolyObject = poly->Address(), .createSphereObject = sphere->Address()};
 	}
 
 	std::expected<void, std::string> CreationPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = CreationSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
+		auto found = CreationSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
 
 		auto binary = VPhysicsBinary::Find(image);
 		if (!binary)
 			return std::unexpected(binary.error());
+		auto paramsGameData = sites::ParamsGameData.Get();
+		if (!paramsGameData)
+			return std::unexpected(paramsGameData.error());
 
 		auto& state = Current();
+		state.paramsGameData = *paramsGameData;
 		for (auto hooked : {
-				 Hook(state, sites->createPolyObject, &CreatePolyHook, state.originalPoly),
-				 Hook(state, sites->createSphereObject, &CreateSphereHook, state.originalSphere),
+				 Hook(state, found->createPolyObject, &CreatePolyHook, state.originalPoly),
+				 Hook(state, found->createSphereObject, &CreateSphereHook, state.originalSphere),
 				 Hook(state, binary->objectVTable[0], &DeleteHook, state.originalDelete),
 			 })
 		{

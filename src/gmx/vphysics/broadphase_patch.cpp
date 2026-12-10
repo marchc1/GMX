@@ -2,9 +2,10 @@
 
 #include "gmx/hooking/detour.h"
 #include "gmx/memory/code.h"
-#include "gmx/memory/signature.h"
 #include "gmx/mirror/mirror.h"
+#include "gmx/vphysics/broadphase_sites.h"
 #include "gmx/vphysics/ivp.h"
+#include "gmx/vphysics/preserving_thunk.h"
 #include "gmx/vphysics/vphysics_binary.h"
 
 #include <algorithm>
@@ -14,6 +15,8 @@
 #include <cstring>
 #include <format>
 #include <optional>
+#include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -21,40 +24,44 @@ namespace gmx::vphysics
 {
 	namespace
 	{
-		// sub_18009ECB0 in 2026.09.17: if (!element) return 0, then calc_optimal_box
-		constexpr const char* InsertPattern =
-			"40 56 41 57 48 83 EC 38 4C 8B FA 48 8B F1 48 85 D2 75 0B 0F 57 C0 48 83 C4 38 41 5F 5E C3 48 89 5C 24 50 "
-			"48 89 7C 24 60 4C 89 74 24 30 0F 29 74 24 20 E8";
-		constexpr std::size_t InsertBoxCall = 50;
-		// ...and at its end, with the partners vector set: collect_collision_partners(this, element, root, node)
-		constexpr const char* InsertCollectPattern = "48 89 46 40 48 85 C0 74 ?? 4D 8B 06 4C 8B CF 49 8B D7 48 8B CE E8";
-
-		// sub_18009E3D0: each element of the node against ours, as float centres (+0x20) and radii (+0x30)
-		constexpr const char* CollectPattern =
-			"48 89 5C 24 10 48 89 6C 24 18 56 57 41 54 41 56 41 57 48 83 EC 20 41 0F B7 70 32 49 8B D9 48 83 EE 01 "
-			"49 8B E8 4C 8B F2 4C 8B F9 0F 88 ?? ?? ?? ?? 48 8B 45 38 4C 8B 24 F0 F3 41 0F 10 44 24 20";
-		// ...the partner added: if (n >= size) increment_mem
-		constexpr const char* CollectGrowPattern = "49 8B 7F 40 0F B7 07 66 39 47 02 72 08 48 8B CF E8";
-		// sub_18009E630
-		constexpr const char* SubboxPattern =
-			"48 89 5C 24 18 55 56 41 56 48 83 EC 20 48 89 7C 24 40 49 8B E8 41 0F B7 78 32 48 8B F2 48 83 EF 01 "
-			"4C 8B F1 0F 88 ?? ?? ?? ?? 4C 89 7C 24 48";
-		// sub_18009DAE0: the vtable put back, then the hull manager let go
-		constexpr const char* DestructorPattern =
-			"48 89 6C 24 20 56 48 83 EC 20 48 8D 05 ?? ?? ?? ?? 48 89 5C 24 30 48 89 01 48 8B F1 48 8B 49 18 33 ED";
 		constexpr std::size_t FunctionReach = 0x300;
 
-		// IVP_OV_Element
-		constexpr std::ptrdiff_t ElementCenter = 0x20;
-		constexpr std::ptrdiff_t ElementRadius = 0x30;
-		constexpr std::ptrdiff_t ElementObject = 0x38;
-		// IVP_OV_Node: its cell, then its child nodes and its elements as IVP_U_Vectors
-		constexpr std::ptrdiff_t NodeRasterLevel = 0x0C;
-		constexpr std::ptrdiff_t NodeSizeLevel = 0x10;
-		constexpr std::ptrdiff_t NodeChildren = 0x20;
-		constexpr std::ptrdiff_t NodeElements = 0x30;
-		// IVP_OV_Tree_Manager::collision_partners
-		constexpr std::ptrdiff_t ManagerPartners = 0x40;
+		/// The IVP_OV fields the hooks read, from sites::
+		struct Layout
+		{
+			std::ptrdiff_t elementCenter = 0;
+			std::ptrdiff_t elementRadius = 0;
+			std::ptrdiff_t elementObject = 0;
+			std::ptrdiff_t nodeRasterLevel = 0;
+			std::ptrdiff_t nodeSizeLevel = 0;
+			std::ptrdiff_t nodeChildren = 0;
+			std::ptrdiff_t nodeElements = 0;
+			std::ptrdiff_t managerPartners = 0;
+		};
+
+		std::expected<Layout, std::string> LoadLayout()
+		{
+			std::optional<std::string> error;
+			auto get = [&](const auto& value) {
+				auto got = value.Get();
+				if (!got && !error)
+					error = got.error();
+				return got ? *got : std::remove_cvref_t<decltype(*got)>{};
+			};
+			Layout layout{
+				.elementCenter = get(sites::OvElementCenter),
+				.elementRadius = get(sites::OvElementRadius),
+				.elementObject = get(sites::OvElementObject),
+				.nodeRasterLevel = get(sites::OvNodeRasterLevel),
+				.nodeSizeLevel = get(sites::OvNodeSizeLevel),
+				.nodeChildren = get(sites::OvNodeChildren),
+				.nodeElements = get(sites::OvNodeElements),
+				.managerPartners = get(sites::OvManagerPartners),
+			};
+			if (error)
+				return std::unexpected(*error);
+			return layout;
+		}
 
 		// stock's power table and its range
 		constexpr int MinLevel = -40;
@@ -80,6 +87,7 @@ namespace gmx::vphysics
 		struct State
 		{
 			VPhysicsBinary binary;
+			Layout layout;
 			std::vector<Detour> detours;
 			InsertFn insert = nullptr;
 			OptimalBoxFn optimalBox = nullptr;
@@ -103,16 +111,16 @@ namespace gmx::vphysics
 			return *reinterpret_cast<T*>(const_cast<std::byte*>(base) + offset);
 		}
 
-		math::Vector3f FloatCenter(const std::byte* element)
+		math::Vector3f FloatCenter(const State& state, const std::byte* element)
 		{
-			auto* center = &At<float>(element, ElementCenter);
+			auto* center = &At<float>(element, state.layout.elementCenter);
 			return {center[0], center[1], center[2]};
 		}
 
 		const math::Vector3d* FarCenter(const State& state, const std::byte* element)
 		{
 			// only far elements have one, and their float says so
-			auto floats = FloatCenter(element);
+			auto floats = FloatCenter(state, element);
 			constexpr float Near = static_cast<float>(FarIvpDistance * 0.99);
 			if (std::abs(floats.x) < Near && std::abs(floats.y) < Near && std::abs(floats.z) < Near)
 				return nullptr;
@@ -124,7 +132,7 @@ namespace gmx::vphysics
 		{
 			if (auto* far = FarCenter(state, element))
 				return *far;
-			return math::Vector3d(FloatCenter(element));
+			return math::Vector3d(FloatCenter(state, element));
 		}
 
 		const IvpVector& VectorAt(const std::byte* base, std::ptrdiff_t offset)
@@ -134,14 +142,15 @@ namespace gmx::vphysics
 
 		bool Overlap(const State& state, const std::byte* a, const math::Vector3d& center, const std::byte* b)
 		{
+			const auto& layout = state.layout;
 			auto distance = CenterOf(state, a) - center;
-			double reach = static_cast<double>(At<float>(a, ElementRadius)) + static_cast<double>(At<float>(b, ElementRadius));
+			double reach = static_cast<double>(At<float>(a, layout.elementRadius)) + static_cast<double>(At<float>(b, layout.elementRadius));
 			return math::LengthSqr(distance) <= reach * reach;
 		}
 
 		void AddPartner(State& state, std::byte* manager, void* element)
 		{
-			auto* partners = At<IvpVector*>(manager, ManagerPartners);
+			auto* partners = At<IvpVector*>(manager, state.layout.managerPartners);
 			if (partners->count >= partners->capacity)
 				state.grow(partners);
 			partners->elements[partners->count++] = element;
@@ -149,7 +158,7 @@ namespace gmx::vphysics
 
 		void AddOverlapping(State& state, std::byte* manager, const std::byte* element, const math::Vector3d& center, const std::byte* node)
 		{
-			const auto& elements = VectorAt(node, NodeElements);
+			const auto& elements = VectorAt(node, state.layout.nodeElements);
 			for (int i = elements.count - 1; i >= 0; --i)
 			{
 				auto* other = static_cast<const std::byte*>(elements.elements[i]);
@@ -161,7 +170,7 @@ namespace gmx::vphysics
 		void FarSubbox(State& state, std::byte* manager, const std::byte* element, const math::Vector3d& center, const std::byte* node)
 		{
 			AddOverlapping(state, manager, element, center, node);
-			const auto& children = VectorAt(node, NodeChildren);
+			const auto& children = VectorAt(node, state.layout.nodeChildren);
 			for (int i = children.count - 1; i >= 0; --i)
 				FarSubbox(state, manager, element, center, static_cast<const std::byte*>(children.elements[i]));
 		}
@@ -180,13 +189,14 @@ namespace gmx::vphysics
 		void FarCollect(State& state, std::byte* manager, const std::byte* element, const math::Vector3d& center, const std::byte* master,
 			const std::byte* cell)
 		{
+			const auto& layout = state.layout;
 			AddOverlapping(state, manager, element, center, master);
 
 			auto* ourCell = reinterpret_cast<const int*>(cell);
-			bool masterBigger = At<int>(master, NodeSizeLevel) - 1 > At<int>(cell, NodeSizeLevel);
-			int shift = masterBigger ? At<int>(master, NodeRasterLevel) - At<int>(cell, NodeRasterLevel) - 1
-									 : At<int>(cell, NodeRasterLevel) - At<int>(master, NodeRasterLevel) + 1;
-			const auto& children = VectorAt(master, NodeChildren);
+			bool masterBigger = At<int>(master, layout.nodeSizeLevel) - 1 > At<int>(cell, layout.nodeSizeLevel);
+			int shift = masterBigger ? At<int>(master, layout.nodeRasterLevel) - At<int>(cell, layout.nodeRasterLevel) - 1
+									 : At<int>(cell, layout.nodeRasterLevel) - At<int>(master, layout.nodeRasterLevel) + 1;
+			const auto& children = VectorAt(master, layout.nodeChildren);
 			for (int i = 0; i < children.count; ++i)
 			{
 				auto* child = static_cast<const std::byte*>(children.elements[i]);
@@ -222,13 +232,13 @@ namespace gmx::vphysics
 			if (element)
 			{
 				// recheck_ov_element just set the float centre from the core's
-				auto* object = At<std::byte*>(element, ElementObject);
+				auto* object = At<std::byte*>(element, state.layout.elementObject);
 				auto* core = object ? At<std::byte*>(object, state.binary.coreOffset) : nullptr;
 				auto* position = core ? &At<double>(core, state.binary.coreOriginOffset) : nullptr;
 				if (position && IsFarIvp(position))
 				{
 					math::Vector3d center{position[0], position[1], position[2]};
-					if (mirror::SameBits(mirror::Narrow(center), FloatCenter(element)))
+					if (mirror::SameBits(mirror::Narrow(center), FloatCenter(state, element)))
 						state.centers[element] = center;
 					else
 						state.centers.erase(element);
@@ -282,29 +292,20 @@ namespace gmx::vphysics
 			state.centers.erase(element);
 			state.destructor(element);
 		}
-
-		std::expected<std::uintptr_t, std::string> FindUnique(const ModuleImage& image, const char* pattern, const char* what)
-		{
-			auto signature = Signature::Parse(pattern);
-			if (!signature)
-				return std::unexpected(std::format("{}: {}", what, signature.error()));
-			auto offset = signature->FindUnique(image.code);
-			if (!offset)
-				return std::unexpected(std::format("{}: {}", what, offset.error()));
-			return reinterpret_cast<std::uintptr_t>(image.code.data()) + *offset;
-		}
-
-		std::expected<std::uintptr_t, std::string> CallIn(std::uintptr_t function, const char* pattern, const char* what)
-		{
-			auto signature = Signature::Parse(pattern);
-			if (!signature)
-				return std::unexpected(std::format("{}: {}", what, signature.error()));
-			auto offset = signature->FindUnique({reinterpret_cast<const std::byte*>(function), FunctionReach});
-			if (!offset)
-				return std::unexpected(std::format("{}: {}", what, offset.error()));
-			return CallTarget(function + *offset + signature->Size() - 1);
-		}
 	}
+
+#if !defined(_WIN32)
+	// GCC's insert_ov_element keeps `this` in rdi across its call to calc_optimal_box (-fipa-ra: it knows the callee
+	// leaves rdi alone), so the hook there runs behind a thunk that gives back every register but its result
+	extern "C" [[gnu::used]] [[gnu::visibility("hidden")]] double gmx_vphysics_OptimalBoxHook(int* cell, const std::byte* element,
+		double minRadius, double maxRadius)
+	{
+		return OptimalBoxHook(cell, element, minRadius, maxRadius);
+	}
+
+	extern "C" double gmx_vphysics_OptimalBoxThunk(int* cell, const std::byte* element, double minRadius, double maxRadius);
+	GMX_VPHYSICS_PRESERVING_FLOAT_THUNK(gmx_vphysics_OptimalBoxThunk, gmx_vphysics_OptimalBoxHook);
+#endif
 
 	double OptimalCell(const math::Vector3d& center, double minRadius, double maxRadius, BroadphaseCell& cell)
 	{
@@ -330,52 +331,59 @@ namespace gmx::vphysics
 
 	std::expected<BroadphaseSites, std::string> BroadphaseSites::Locate(const ModuleImage& image)
 	{
-		auto insert = FindUnique(image, InsertPattern, "IVP_OV_Tree_Manager::insert_ov_element");
+		auto insert = sites::InsertOvElement.Resolve(image);
 		if (!insert)
 			return std::unexpected(insert.error());
-		auto optimalBox = CallTarget(*insert + InsertBoxCall);
+		auto optimalBox = insert->Capture<std::uintptr_t>("optimalBox");
 		if (!optimalBox)
 			return std::unexpected(optimalBox.error());
-		auto collect = FindUnique(image, CollectPattern, "collect_collision_partners");
+		auto collect = sites::CollectPartners.Resolve(image);
 		if (!collect)
 			return std::unexpected(collect.error());
-		auto insertsCollect = CallIn(*insert, InsertCollectPattern, "insert_ov_element's partners");
+		auto insertsCollect = sites::InsertCollect.ResolveIn({reinterpret_cast<const std::byte*>(insert->Address()), FunctionReach});
 		if (!insertsCollect)
 			return std::unexpected(insertsCollect.error());
-		if (*insertsCollect != *collect)
+		if (insertsCollect->Capture<std::uintptr_t>("collect") != collect->Address())
 			return std::unexpected("insert_ov_element doesn't collect its partners where expected");
-		auto subbox = FindUnique(image, SubboxPattern, "collect_subbox_collision_partners");
+		auto subbox = sites::CollectSubboxPartners.Resolve(image);
 		if (!subbox)
 			return std::unexpected(subbox.error());
-		auto grow = CallIn(*collect, CollectGrowPattern, "the partners' increment_mem");
+		auto growCall = sites::CollectGrow.ResolveIn({reinterpret_cast<const std::byte*>(collect->Address()), FunctionReach});
+		if (!growCall)
+			return std::unexpected(growCall.error());
+		auto grow = growCall->Capture<std::uintptr_t>("grow");
 		if (!grow)
 			return std::unexpected(grow.error());
-		auto destructor = FindUnique(image, DestructorPattern, "~IVP_OV_Element");
+		auto destructor = sites::OvElementDestructor.Resolve(image);
 		if (!destructor)
 			return std::unexpected(destructor.error());
 
 		return BroadphaseSites{
-			.insert = *insert,
+			.insert = insert->Address(),
 			.optimalBox = *optimalBox,
-			.collect = *collect,
-			.collectSubbox = *subbox,
+			.collect = collect->Address(),
+			.collectSubbox = subbox->Address(),
 			.growVector = *grow,
-			.elementDestructor = *destructor,
+			.elementDestructor = destructor->Address(),
 		};
 	}
 
 	std::expected<void, std::string> BroadphasePatch::Apply(const ModuleImage& image)
 	{
-		auto sites = BroadphaseSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
+		auto found = BroadphaseSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
 		auto binary = VPhysicsBinary::Find(image);
 		if (!binary)
 			return std::unexpected(binary.error());
+		auto layout = LoadLayout();
+		if (!layout)
+			return std::unexpected(layout.error());
 
 		auto& state = Current();
 		state.binary = *binary;
-		state.grow = reinterpret_cast<GrowFn>(sites->growVector);
+		state.layout = *layout;
+		state.grow = reinterpret_cast<GrowFn>(found->growVector);
 
 		struct Hook
 		{
@@ -384,11 +392,15 @@ namespace gmx::vphysics
 			void** original;
 		};
 		const Hook hooks[] = {
-			{sites->insert, reinterpret_cast<void*>(&InsertHook), reinterpret_cast<void**>(&state.insert)},
-			{sites->optimalBox, reinterpret_cast<void*>(&OptimalBoxHook), reinterpret_cast<void**>(&state.optimalBox)},
-			{sites->collect, reinterpret_cast<void*>(&CollectHook), reinterpret_cast<void**>(&state.collect)},
-			{sites->collectSubbox, reinterpret_cast<void*>(&SubboxHook), reinterpret_cast<void**>(&state.subbox)},
-			{sites->elementDestructor, reinterpret_cast<void*>(&DestructorHook), reinterpret_cast<void**>(&state.destructor)},
+			{found->insert, reinterpret_cast<void*>(&InsertHook), reinterpret_cast<void**>(&state.insert)},
+#if defined(_WIN32)
+			{found->optimalBox, reinterpret_cast<void*>(&OptimalBoxHook), reinterpret_cast<void**>(&state.optimalBox)},
+#else
+			{found->optimalBox, reinterpret_cast<void*>(&gmx_vphysics_OptimalBoxThunk), reinterpret_cast<void**>(&state.optimalBox)},
+#endif
+			{found->collect, reinterpret_cast<void*>(&CollectHook), reinterpret_cast<void**>(&state.collect)},
+			{found->collectSubbox, reinterpret_cast<void*>(&SubboxHook), reinterpret_cast<void**>(&state.subbox)},
+			{found->elementDestructor, reinterpret_cast<void*>(&DestructorHook), reinterpret_cast<void**>(&state.destructor)},
 		};
 		for (const auto& hook : hooks)
 		{

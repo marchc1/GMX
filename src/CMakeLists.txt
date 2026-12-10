@@ -3,25 +3,7 @@ configure_file(gmx/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/gmx/versio
 add_library(gmx STATIC
 	gmx/activation.cpp
 	gmx/boot.cpp
-	gmx/client/bone_setup_patch.cpp
-	gmx/client/client_binary.cpp
-	gmx/client/client_frame_patch.cpp
-	gmx/client/client_lua_patch.cpp
-	gmx/client/detail_objects.cpp
-	gmx/client/effect_data.cpp
-	gmx/client/far_entities.cpp
-	gmx/client/far_plane_patch.cpp
-	gmx/client/frame_profile.cpp
-	gmx/client/frame_step_shift.cpp
-	gmx/client/level_renderer.cpp
-	gmx/client/model_lighting_patch.cpp
-	gmx/client/render_space.cpp
-	gmx/client/world_effects_patch.cpp
-	gmx/client/world_objects.cpp
-	gmx/client/world_overlays.cpp
-	gmx/client/showpos_patch.cpp
 	gmx/engine/partition_binary.cpp
-	gmx/engine/client_view_patch.cpp
 	gmx/engine/double_queries.cpp
 	gmx/engine/handshake_patch.cpp
 	gmx/engine/level_switch_patch.cpp
@@ -60,8 +42,12 @@ add_library(gmx STATIC
 	gmx/partition/spatial_grid.cpp
 	gmx/patches.cpp
 	gmx/patching/patch_registry.cpp
+	gmx/client/game_files.cpp
+	gmx/patching/site.cpp
+	gmx/patching/target.cpp
 	gmx/server/constraint_sources_patch.cpp
 	gmx/server/coord_limit_patch.cpp
+	gmx/server/server_scopes_patch.cpp
 	gmx/server/datadesc.cpp
 	gmx/server/entities.cpp
 	gmx/server/entities_patch.cpp
@@ -108,10 +94,6 @@ add_library(gmx STATIC
 	gmx/world/brush_faces.cpp
 	gmx/world/displacement_grid.cpp
 	gmx/world/flat_ground.cpp
-	gmx/client/render_thread.cpp
-	gmx/client/sea_water.cpp
-	gmx/client/game_files.cpp
-	gmx/client/static_props.cpp
 	gmx/world/mesh_trace.cpp
 	gmx/world/noise_ground.cpp
 	gmx/world/grid_ground.cpp
@@ -131,7 +113,31 @@ add_library(gmx STATIC
 	gmx/world/vtf.cpp
 )
 
+# The game client is Windows only: its half of GMX and the platform layer it needs
 if(WIN32)
+	target_sources(gmx PRIVATE
+		gmx/client/bone_setup_patch.cpp
+		gmx/client/client_binary.cpp
+		gmx/client/client_frame_patch.cpp
+		gmx/client/client_lua_patch.cpp
+		gmx/client/detail_objects.cpp
+		gmx/client/effect_data.cpp
+		gmx/client/far_entities.cpp
+		gmx/client/far_plane_patch.cpp
+		gmx/client/frame_profile.cpp
+		gmx/client/frame_step_shift.cpp
+		gmx/client/level_renderer.cpp
+		gmx/client/model_lighting_patch.cpp
+		gmx/client/render_space.cpp
+		gmx/client/world_effects_patch.cpp
+		gmx/client/world_objects.cpp
+		gmx/client/world_overlays.cpp
+		gmx/client/showpos_patch.cpp
+		gmx/engine/client_view_patch.cpp
+		gmx/client/render_thread.cpp
+		gmx/client/sea_water.cpp
+		gmx/client/static_props.cpp
+	)
 	target_sources(gmx PRIVATE
 		gmx/platform/windows/code_address.cpp
 		gmx/platform/windows/module.cpp
@@ -141,7 +147,21 @@ if(WIN32)
 		gmx/platform/windows/background_window.cpp
 		gmx/platform/windows/d3d9_device_patch.cpp
 		gmx/platform/windows/rtti.cpp
+		gmx/platform/windows/sockets.cpp
 		gmx/platform/windows/watchpoints.cpp
+	)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	target_sources(gmx PRIVATE
+		gmx/platform/linux/background_window.cpp
+		gmx/platform/linux/code_address.cpp
+		gmx/platform/linux/elf_image.cpp
+		gmx/platform/linux/module.cpp
+		gmx/platform/linux/module_watcher.cpp
+		gmx/platform/linux/process.cpp
+		gmx/platform/linux/rtti.cpp
+		gmx/platform/linux/sockets.cpp
+		gmx/platform/linux/watchpoints.cpp
 	)
 endif()
 
@@ -170,7 +190,12 @@ if(MSVC)
 	target_compile_options(gmx_bsp PRIVATE /W3 /utf-8)
 endif()
 
-target_link_libraries(gmx PRIVATE minhook ws2_32 gmx_bsp)
+target_link_libraries(gmx PRIVATE minhook gmx_bsp)
+if(WIN32)
+	target_link_libraries(gmx PRIVATE ws2_32)
+else()
+	target_link_libraries(gmx PRIVATE dl pthread)
+endif()
 gmx_configure_target(gmx)
 if(GMX_AVX2)
 	gmx_enable_avx2(gmx)
@@ -182,6 +207,8 @@ function(gmx_add_host_dll target outputName)
 	add_library(${target} SHARED)
 	if(WIN32)
 		target_sources(${target} PRIVATE ghostinj/windows/entry.cpp)
+	else()
+		target_sources(${target} PRIVATE ghostinj/linux/entry.cpp)
 	endif()
 	target_link_libraries(${target} PRIVATE gmx)
 	# the import library gets the target's name, gmx.lib is the static library's
@@ -191,6 +218,10 @@ endfunction()
 
 gmx_add_host_dll(ghostinj ghostinj)
 target_compile_definitions(ghostinj PRIVATE SWDS)
+# dedicated_srv.so dlopens <cwd>/ghostinj64.dll, an ELF object under that name
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	set_target_properties(ghostinj PROPERTIES OUTPUT_NAME ghostinj64 SUFFIX ".dll")
+endif()
 
 if(WIN32)
 	gmx_add_host_dll(gmx_client gmx)
@@ -219,10 +250,14 @@ if(WIN32 AND GMX_CLIENT_DIR)
 	)
 endif()
 
-# dedicated.dll does LoadLibraryA("ghostinj.dll") with -usegh, so it goes next to srcds
+# dedicated.dll does LoadLibraryA("ghostinj.dll") with -usegh, so it goes next to srcds (dedicated_srv.so:
+# ghostinj64.dll)
+if(WIN32)
+	set(dedicatedSymbols COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_PDB_FILE:ghostinj> ${GMX_DEDICATED_DIR})
+endif()
 add_custom_target(deploy-dedicated
 	COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:ghostinj> ${GMX_DEDICATED_DIR}
-	COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_PDB_FILE:ghostinj> ${GMX_DEDICATED_DIR}
+	${dedicatedSymbols}
 	DEPENDS ghostinj
 	VERBATIM
 )

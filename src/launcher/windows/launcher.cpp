@@ -1,6 +1,6 @@
 // GMX's launcher.dll for the game client. gmod.exe loads launcher.dll and calls LauncherMain, which starts the
 // engine. This one hands over to the stock launcher, kept beside it as launcher_stock.dll, after loading GMX
-// (gmx.dll) when the game was started with -gmx. Without -gmx nothing but the stock launcher runs.
+// (gmx.dll). With -nogmx nothing but the stock launcher runs.
 // CreateInterface and cvar go straight to the stock one
 
 #include <cwctype>
@@ -26,19 +26,26 @@ namespace
 		return std::filesystem::path(std::wstring_view(path, length)).parent_path();
 	}
 
-	/// A whole token of the command line
+	/// A whole argument of the command line, quoted or not: Proton quotes every one ("-nogmx"), Steam on Windows none
 	bool HasOption(std::wstring_view option)
 	{
 		std::wstring_view line(GetCommandLineW());
-		for (auto at = line.find(option); at != std::wstring_view::npos; at = line.find(option, at + 1))
+		std::wstring current;
+		bool quoted = false;
+		for (auto c : line)
 		{
-			auto end = at + option.size();
-			bool startsToken = at == 0 || std::iswspace(line[at - 1]);
-			bool endsToken = end == line.size() || std::iswspace(line[end]);
-			if (startsToken && endsToken)
-				return true;
+			if (c == L'"')
+				quoted = !quoted;
+			else if (!quoted && std::iswspace(c))
+			{
+				if (current == option)
+					return true;
+				current.clear();
+			}
+			else
+				current.push_back(c);
 		}
-		return false;
+		return current == option;
 	}
 
 	HMODULE Load(const std::filesystem::path& path)
@@ -66,13 +73,13 @@ extern "C" int LauncherMain(HINSTANCE instance, HINSTANCE previous, LPSTR comman
 	}
 
 	// gmx.dll patches each game module as it loads, so it has to be in before the stock launcher starts the engine
-	if (HasOption(L"-gmx"))
+	if (!HasOption(L"-nogmx"))
 	{
 		// the engine's HTML system falls back to a bare LoadLibrary("html_chromium.dll"), found here
 		SetDllDirectoryW(directory.c_str());
 		auto gmxPath = directory / L"gmx.dll";
 		if (!Load(gmxPath))
-			Complain(L"-gmx was given, but GMX couldn't load:\n" + gmxPath.wstring() + L"\n\nThe game starts without it.");
+			Complain(L"GMX couldn't load:\n" + gmxPath.wstring() + L"\n\nThe game starts without it. Start it with -nogmx to skip GMX.");
 	}
 	return main(instance, previous, commandLine, show);
 }

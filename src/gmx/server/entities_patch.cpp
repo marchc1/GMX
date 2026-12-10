@@ -11,6 +11,7 @@
 #include "gmx/platform/process.h"
 #include "gmx/platform/rtti.h"
 #include "gmx/server/entities.h"
+#include "gmx/server/entities_sites.h"
 #include "gmx/server/entity_frame.h"
 #include "gmx/server/server_binary.h"
 #include "gmx/mirror/mirror.h"
@@ -47,6 +48,8 @@ namespace gmx::server
 		struct State
 		{
 			ServerBinary binary;
+			/// CBaseEntity::VPhysicsGetObjectList's slot
+			int objectListSlot = 0;
 			std::optional<Entities> entities;
 			bool tracing = false;
 			// made on the first frame, so the watchpoints belong to the game thread
@@ -203,13 +206,13 @@ namespace gmx::server
 				return;
 
 			// made in an entity frame: relative to it until it ends
-			if (auto* entityFrame = EntityFrame::Active(); entityFrame && !entityFrame->Suspended() && engine::FrameOrigin())
+			if (auto* entityFrame = EntityFrame::Active(); entityFrame && !entityFrame->Suspended() && engine::ThreadFrame())
 			{
 				entityFrame->CreatedObject(object);
 				return;
 			}
 			// made in another frame, from positions relative to it
-			if (auto frame = engine::FrameOrigin())
+			if (auto frame = engine::ThreadFrame())
 			{
 				auto pose = objects->GetPosition(object);
 				objects->SetPosition(object, *frame + pose.position, pose.angles, true);
@@ -243,8 +246,7 @@ namespace gmx::server
 			return std::nullopt;
 		}
 
-		/// CBaseEntity::VPhysicsGetObjectList: a ragdoll's bones in its m_ragPos order
-		constexpr int ObjectListSlot = 169;
+		/// The most of a ragdoll's bones VPhysicsGetObjectList is asked for, in its m_ragPos order
 		constexpr int MaxRagdollBones = 32;
 		constexpr std::string_view RagdollBones = "m_ragPos[";
 
@@ -272,7 +274,7 @@ namespace gmx::server
 				return std::nullopt;
 			using ObjectListFn = int (*)(void* entity, void** list, int max);
 			void* list[MaxRagdollBones] = {};
-			int count = (*reinterpret_cast<ObjectListFn**>(entity))[ObjectListSlot](entity, list, MaxRagdollBones);
+			int count = (*reinterpret_cast<ObjectListFn**>(entity))[Current().objectListSlot](entity, list, MaxRagdollBones);
 			if (index >= count || !list[index])
 				return std::nullopt;
 			auto value = objects->GetPosition(static_cast<vphysics::GamePhysicsObject*>(list[index])).position;
@@ -409,9 +411,13 @@ namespace gmx::server
 		auto binary = ServerBinary::Find(image);
 		if (!binary)
 			return std::unexpected(binary.error());
+		auto objectListSlot = sites::ObjectListSlot.Get();
+		if (!objectListSlot)
+			return std::unexpected(objectListSlot.error());
 
 		auto& state = Current();
 		state.binary = *binary;
+		state.objectListSlot = *objectListSlot;
 		state.entities.emplace(*binary);
 		state.tracing = platform::HasLaunchOption(TraceWritesOption);
 		for (auto hooked : {

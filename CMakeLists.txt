@@ -6,9 +6,13 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
 	message(FATAL_ERROR "GMX only targets 64-bit")
 endif()
 
-if(NOT WIN32)
-	message(FATAL_ERROR "GMX has no Linux platform layer, so it only builds for Windows")
+if(NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	message(FATAL_ERROR "GMX builds for Windows and Linux")
 endif()
+# GMX's static library goes into shared objects on Linux
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

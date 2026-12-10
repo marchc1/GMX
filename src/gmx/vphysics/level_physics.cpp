@@ -5,12 +5,14 @@
 #include "gmx/level/level.h"
 #include "gmx/log.h"
 #include "gmx/vphysics/constraint_frames.h"
+#include "gmx/vphysics/level_physics_sites.h"
 #include "gmx/vphysics/physics_object_double.h"
 #include "gmx/vphysics/static_objects.h"
 #include "gmx/vphysics/vphysics_patch.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <chrono>
 #include <cmath>
@@ -21,44 +23,85 @@
 #include <string_view>
 #include <memory>
 #include <optional>
+#include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace gmx::vphysics
 {
 	namespace
 	{
-		// IPhysicsCollision
-		/// ConvexFromVerts(Vector** points, int count)
-		constexpr int ConvexFromVertsSlot = 1;
-		constexpr int PolysoupCreateSlot = 10;
-		constexpr int PolysoupDestroySlot = 11;
-		constexpr int PolysoupAddTriangleSlot = 12;
-		constexpr int ConvertPolysoupToCollideSlot = 13;
-		constexpr int ConvertConvexToCollideSlot = 14;
-		/// TraceBox(const Ray_t&, const CPhysCollide*, const Vector& origin, const QAngle& angles, trace_t*): the overload
-		/// that passes a mask of -1 on to slot 31 (vphysics.dll 0x18000a3d0 in 2026.12.03)
-		constexpr int TraceBoxSlot = 32;
-		/// VCollideLoad(vcollide_t*, int solidCount, const char* buffer, int size, bool swap) and VCollideUnload
-		constexpr int VCollideLoadSlot = 36;
-		constexpr int VCollideUnloadSlot = 37;
-		// vcollide_t: solid count (15 bits), solids, key values
-		constexpr std::ptrdiff_t CollideSolids = 0x8;
-		constexpr std::ptrdiff_t CollideKeyValues = 0x10;
-		// IPhysicsEnvironment
-		constexpr int IsCollisionModelUsedSlot = 55;
 		/// vphysics drops a triangle smaller than 7.75e-4 square inches with a warning
 		constexpr double SmallestTriangle = 1e-3;
 		/// How far under a sea a column's top is when its physics is coarse
 		constexpr double DeepSeaFloor = 512.0;
-		// IVPhysicsKeyParser
-		constexpr int BlockNameSlot = 1;
-		constexpr int FinishedSlot = 2;
-		constexpr int ParseFluidSlot = 4;
-		constexpr int SkipBlockSlot = 9;
 		/// fluid_t: index, surfaceprop[512], then fluidparams_t from its surface plane on, 8-byte aligned
 		constexpr std::size_t FluidSize = 0x400;
-		constexpr std::ptrdiff_t FluidParams = 0x208;
+
+		/// sites:: interface slots and layouts, read once
+		struct Slots
+		{
+			int convexFromVerts = 0;
+			int polysoupCreate = 0;
+			int polysoupDestroy = 0;
+			int polysoupAddTriangle = 0;
+			int convertPolysoupToCollide = 0;
+			int convertConvexToCollide = 0;
+			int traceBox = 0;
+			int vcollideLoad = 0;
+			int vcollideUnload = 0;
+			std::ptrdiff_t collideSolids = 0;
+			std::ptrdiff_t collideKeyValues = 0;
+			int isCollisionModelUsed = 0;
+			int blockName = 0;
+			int finished = 0;
+			int parseFluid = 0;
+			int skipBlock = 0;
+			std::ptrdiff_t fluidParams = 0;
+		};
+
+		/// Null, with the reason logged once, where this build's aren't known. Everything below the entry points runs only
+		/// once they had them
+		const Slots* KnownSlots()
+		{
+			static const std::optional<Slots> known = []() -> std::optional<Slots> {
+				std::optional<std::string> error;
+				auto get = [&](const auto& value) {
+					auto got = value.Get();
+					if (!got && !error)
+						error = got.error();
+					return got ? *got : std::remove_cvref_t<decltype(*got)>{};
+				};
+				Slots slots{
+					.convexFromVerts = get(sites::ConvexFromVertsSlot),
+					.polysoupCreate = get(sites::PolysoupCreateSlot),
+					.polysoupDestroy = get(sites::PolysoupDestroySlot),
+					.polysoupAddTriangle = get(sites::PolysoupAddTriangleSlot),
+					.convertPolysoupToCollide = get(sites::ConvertPolysoupToCollideSlot),
+					.convertConvexToCollide = get(sites::ConvertConvexToCollideSlot),
+					.traceBox = get(sites::TraceBoxSlot),
+					.vcollideLoad = get(sites::VCollideLoadSlot),
+					.vcollideUnload = get(sites::VCollideUnloadSlot),
+					.collideSolids = get(sites::CollideSolids),
+					.collideKeyValues = get(sites::CollideKeyValues),
+					.isCollisionModelUsed = get(sites::IsCollisionModelUsedSlot),
+					.blockName = get(sites::BlockNameSlot),
+					.finished = get(sites::FinishedSlot),
+					.parseFluid = get(sites::ParseFluidSlot),
+					.skipBlock = get(sites::SkipBlockSlot),
+					.fluidParams = get(sites::FluidParams),
+				};
+				if (error)
+				{
+					Log::Error("level physics: {}", *error);
+					return std::nullopt;
+				}
+				return slots;
+			}();
+			return known ? &*known : nullptr;
+		}
+
 		/// A sea's physics is cut into boxes this wide at most, a stock map's extent
 		constexpr double SeaPiece = 32768.0;
 		constexpr int MaxSeaBoxes = 65536;
@@ -105,6 +148,8 @@ namespace gmx::vphysics
 
 		struct State
 		{
+			/// The client's, in its frame; else the server's
+			bool client = false;
 			void* environment = nullptr;
 			void* worldEntity = nullptr;
 			std::shared_ptr<const level::Level> level;
@@ -117,10 +162,19 @@ namespace gmx::vphysics
 			bool placed = false;
 		};
 
-		State& Current()
+		/// One per environment: the game's own server has its own beside its client's
+		State& Current(bool client)
 		{
-			static State state;
-			return state;
+			static State states[2] = {State{.client = false}, State{.client = true}};
+			return states[client ? 1 : 0];
+		}
+
+		std::atomic<void* const*> clientEnvironmentGlobal = nullptr;
+
+		/// A client's physics is in its frame, and moves with it
+		std::optional<math::Vector3d> FrameOf(const State& state)
+		{
+			return state.client ? engine::ClientFrame() : std::nullopt;
 		}
 
 		int SurfaceOf(const level::Level& level, std::uint32_t material)
@@ -130,6 +184,7 @@ namespace gmx::vphysics
 
 		void* HullsCollide(void* collision, const level::Level& level, const std::vector<std::uint32_t>& hulls)
 		{
+			const auto& slots = *KnownSlots();
 			std::vector<void*> convexes;
 			std::vector<Vector3f> points;
 			std::vector<Vector3f*> pointers;
@@ -147,7 +202,7 @@ namespace gmx::vphysics
 					pointers.push_back(&point);
 				if (pointers.size() < 4)
 					continue;
-				auto* convex = Virtual<void* (*)(void*, Vector3f**, int)>(collision, ConvexFromVertsSlot)(collision, pointers.data(),
+				auto* convex = Virtual<void* (*)(void*, Vector3f**, int)>(collision, slots.convexFromVerts)(collision, pointers.data(),
 					static_cast<int>(pointers.size()));
 				if (convex)
 					convexes.push_back(convex);
@@ -155,13 +210,14 @@ namespace gmx::vphysics
 			if (convexes.empty())
 				return nullptr;
 			// it frees the convexes
-			return Virtual<void* (*)(void*, void**, int)>(collision, ConvertConvexToCollideSlot)(collision, convexes.data(),
+			return Virtual<void* (*)(void*, void**, int)>(collision, slots.convertConvexToCollide)(collision, convexes.data(),
 				static_cast<int>(convexes.size()));
 		}
 
 		void* ColumnCollide(void* collision, const level::Level& level, const level::Column& column, const math::Vector3d& corner)
 		{
-			auto* soup = Virtual<void* (*)(void*)>(collision, PolysoupCreateSlot)(collision);
+			const auto& slots = *KnownSlots();
+			auto* soup = Virtual<void* (*)(void*)>(collision, slots.polysoupCreate)(collision);
 			if (!soup)
 				return nullptr;
 			auto last = level.world.samplesPerColumn - 1;
@@ -184,22 +240,23 @@ namespace gmx::vphysics
 					for (const auto& triangle : {std::array{p00, p11, p10}, std::array{p00, p01, p11}})
 					{
 						Virtual<void (*)(void*, void*, const Vector3f&, const Vector3f&, const Vector3f&, int)>(collision,
-							PolysoupAddTriangleSlot)(collision, soup, triangle[0], triangle[1], triangle[2], 0);
+							slots.polysoupAddTriangle)(collision, soup, triangle[0], triangle[1], triangle[2], 0);
 						++triangles;
 					}
 				}
 			}
 			void* collide = nullptr;
 			if (triangles)
-				collide = Virtual<void* (*)(void*, void*, bool)>(collision, ConvertPolysoupToCollideSlot)(collision, soup, false);
-			Virtual<void (*)(void*, void*)>(collision, PolysoupDestroySlot)(collision, soup);
+				collide = Virtual<void* (*)(void*, void*, bool)>(collision, slots.convertPolysoupToCollide)(collision, soup, false);
+			Virtual<void (*)(void*, void*)>(collision, slots.polysoupDestroy)(collision, soup);
 			return collide;
 		}
 
 		/// Colliding meshes' triangles, relative to their tile's corner
 		void* MeshesCollide(void* collision, const level::Level& level, const std::vector<std::uint32_t>& meshes)
 		{
-			auto* soup = Virtual<void* (*)(void*)>(collision, PolysoupCreateSlot)(collision);
+			const auto& slots = *KnownSlots();
+			auto* soup = Virtual<void* (*)(void*)>(collision, slots.polysoupCreate)(collision);
 			if (!soup)
 				return nullptr;
 			int triangles = 0;
@@ -212,15 +269,15 @@ namespace gmx::vphysics
 				};
 				for (std::uint32_t t = 0; t + 2 < mesh.indexCount; t += 3)
 				{
-					Virtual<void (*)(void*, void*, const Vector3f&, const Vector3f&, const Vector3f&, int)>(collision, PolysoupAddTriangleSlot)(
+					Virtual<void (*)(void*, void*, const Vector3f&, const Vector3f&, const Vector3f&, int)>(collision, slots.polysoupAddTriangle)(
 						collision, soup, point(t), point(t + 1), point(t + 2), 0);
 					++triangles;
 				}
 			}
 			void* collide = nullptr;
 			if (triangles)
-				collide = Virtual<void* (*)(void*, void*, bool)>(collision, ConvertPolysoupToCollideSlot)(collision, soup, false);
-			Virtual<void (*)(void*, void*)>(collision, PolysoupDestroySlot)(collision, soup);
+				collide = Virtual<void* (*)(void*, void*, bool)>(collision, slots.convertPolysoupToCollide)(collision, soup, false);
+			Virtual<void (*)(void*, void*)>(collision, slots.polysoupDestroy)(collision, soup);
 			return collide;
 		}
 
@@ -228,30 +285,32 @@ namespace gmx::vphysics
 		/// parser. False if it won't parse
 		bool SeaFluid(void* collision, const gmxmap::Sea& sea, double surface, std::byte* fluid)
 		{
+			const auto& slots = *KnownSlots();
 			auto text = std::format("fluid\n{{\n\"index\" \"1\"\n\"surfaceprop\" \"water\"\n\"damping\" \"0.01\"\n\"contents\" \"{}\"\n"
 				"\"surfaceplane\" \"0 0 1 {}\"\n\"currentvelocity\" \"0 0 0\"\n}}\n", sea.contents, surface);
-			auto* parser = Virtual<void* (*)(void*, const char*)>(collision, KeyParserCreateSlot)(collision, text.c_str());
+			auto* parser = Virtual<void* (*)(void*, const char*)>(collision, PhysicsSlots().keyParserCreate)(collision, text.c_str());
 			if (!parser)
 				return false;
 			bool parsed = false;
-			while (!Virtual<bool (*)(void*)>(parser, FinishedSlot)(parser))
+			while (!Virtual<bool (*)(void*)>(parser, slots.finished)(parser))
 			{
-				std::string_view block = Virtual<const char* (*)(void*)>(parser, BlockNameSlot)(parser);
+				std::string_view block = Virtual<const char* (*)(void*)>(parser, slots.blockName)(parser);
 				if (block == "fluid" && !parsed)
 				{
-					Virtual<void (*)(void*, void*, void*)>(parser, ParseFluidSlot)(parser, fluid, nullptr);
+					Virtual<void (*)(void*, void*, void*)>(parser, slots.parseFluid)(parser, fluid, nullptr);
 					parsed = true;
 				}
 				else
-					Virtual<void (*)(void*)>(parser, SkipBlockSlot)(parser);
+					Virtual<void (*)(void*)>(parser, slots.skipBlock)(parser);
 			}
-			Virtual<void (*)(void*, void*)>(collision, KeyParserDestroySlot)(collision, parser);
+			Virtual<void (*)(void*, void*)>(collision, PhysicsSlots().keyParserDestroy)(collision, parser);
 			return parsed;
 		}
 
 		/// A placement's static object, the world entity's, and a sea's fluid with its surface where the physics has it
 		void Place(State& state, Placement& placement)
 		{
+			const auto& slots = *KnownSlots();
 			auto* environment = state.environment;
 			if (placement.make)
 			{
@@ -260,8 +319,7 @@ namespace gmx::vphysics
 			}
 			if (!placement.collide)
 				return;
-			// a client's physics is in its frame, and moves with it
-			auto frame = engine::ClientFrame().value_or(math::Vector3d{});
+			auto frame = FrameOf(state).value_or(math::Vector3d{});
 			auto origin = placement.corner - frame;
 			Vector3f position{static_cast<float>(origin.x), static_cast<float>(origin.y), static_cast<float>(origin.z)};
 			Vector3f angles{placement.turned.x, placement.turned.y, placement.turned.z};
@@ -272,14 +330,14 @@ namespace gmx::vphysics
 			params.rotInertiaLimit = 0.05f;
 			params.name = placement.name;
 			params.gameData = state.worldEntity;
-			auto* object = Virtual<CreatePolyObjectFn>(environment, CreatePolyObjectStaticSlot)(environment, placement.collide,
+			auto* object = Virtual<CreatePolyObjectFn>(environment, PhysicsSlots().createPolyObjectStatic)(environment, placement.collide,
 				placement.surface, &position, &angles, &params);
 			if (!object)
 				return;
-			auto flags = Virtual<GetCallbackFlagsFn>(object, GetCallbackFlagsSlot)(object);
-			Virtual<SetCallbackFlagsFn>(object, SetCallbackFlagsSlot)(object, static_cast<unsigned short>(flags | FluidTouchCallback));
+			auto flags = Virtual<GetCallbackFlagsFn>(object, PhysicsSlots().getCallbackFlags)(object);
+			Virtual<SetCallbackFlagsFn>(object, PhysicsSlots().setCallbackFlags)(object, static_cast<unsigned short>(flags | FluidTouchCallback));
 			if (placement.contents)
-				Virtual<SetContentsFn>(object, SetContentsSlot)(object, *placement.contents);
+				Virtual<SetContentsFn>(object, PhysicsSlots().setContents)(object, *placement.contents);
 			// made through float metres: far out it goes where the double says
 			if (DoublePhysicsObjects() && IsFar(origin))
 				DoublePhysicsObjects()->SetPosition(static_cast<GamePhysicsObject*>(object), origin,
@@ -291,17 +349,17 @@ namespace gmx::vphysics
 			alignas(16) std::byte fluid[FluidSize]{};
 			if (!SeaFluid(PhysicsInterfaces().collision, sea, sea.surface - frame.z, fluid))
 				return;
-			placement.fluid = Virtual<void* (*)(void*, void*, void*)>(environment, CreateFluidControllerSlot)(environment, object,
-				fluid + FluidParams);
+			placement.fluid = Virtual<void* (*)(void*, void*, void*)>(environment, PhysicsSlots().createFluidController)(environment, object,
+				fluid + slots.fluidParams);
 		}
 
 		void Unplace(State& state, Placement& placement)
 		{
 			// the fluid before its object
 			if (placement.fluid)
-				Virtual<void (*)(void*, void*)>(state.environment, DestroyFluidControllerSlot)(state.environment, placement.fluid);
+				Virtual<void (*)(void*, void*)>(state.environment, PhysicsSlots().destroyFluidController)(state.environment, placement.fluid);
 			if (placement.object)
-				Virtual<DestroyObjectFn>(state.environment, DestroyObjectSlot)(state.environment, placement.object);
+				Virtual<DestroyObjectFn>(state.environment, PhysicsSlots().destroyObject)(state.environment, placement.object);
 			placement.fluid = nullptr;
 			placement.object = nullptr;
 		}
@@ -310,7 +368,7 @@ namespace gmx::vphysics
 		/// the frame moves, their fluids' surfaces with it
 		void PlaceInReach(State& state, const std::optional<math::Vector3d>& player)
 		{
-			auto frame = engine::ClientFrame();
+			auto frame = FrameOf(state);
 			bool reaching = frame && player;
 			if (state.placed && frame == state.placedFrame)
 			{
@@ -368,7 +426,7 @@ namespace gmx::vphysics
 		{
 			const auto& interfaces = PhysicsInterfaces();
 			auto* collision = interfaces.collision;
-			int water = interfaces.surfaceProps ? Virtual<GetSurfaceIndexFn>(interfaces.surfaceProps, GetSurfaceIndexSlot)(interfaces.surfaceProps, "water") : 0;
+			int water = interfaces.surfaceProps ? Virtual<GetSurfaceIndexFn>(interfaces.surfaceProps, PhysicsSlots().getSurfaceIndex)(interfaces.surfaceProps, "water") : 0;
 			int made = 0;
 			// whether water's over the ground anywhere in a square: a column there dips under the surface, or there's none
 			auto wet = [&](const gmxmap::Sea& sea, double x0, double y0, double x1, double y1) {
@@ -430,7 +488,7 @@ namespace gmx::vphysics
 						double halfX = (x1 - x0) * 0.5, halfY = (y1 - y0) * 0.5;
 						Vector3f mins{static_cast<float>(-halfX), static_cast<float>(-halfY), 0.0f};
 						Vector3f maxs{static_cast<float>(halfX), static_cast<float>(halfY), static_cast<float>(sea.surface - sea.bottom)};
-						auto* collide = Virtual<void* (*)(void*, const Vector3f*, const Vector3f*)>(collision, BBoxToCollideSlot)(collision, &mins, &maxs);
+						auto* collide = Virtual<void* (*)(void*, const Vector3f*, const Vector3f*)>(collision, PhysicsSlots().bBoxToCollide)(collision, &mins, &maxs);
 						if (!collide)
 							continue;
 						Add(state, collide, std::max(water, 0), std::nullopt, {x0 + halfX, y0 + halfY, sea.bottom}, x0, y0, x1, y1, "gmx sea", {}, true,
@@ -518,7 +576,7 @@ namespace gmx::vphysics
 		{
 			for (int i = 0;; ++i)
 			{
-				auto* active = Virtual<GetEnvironmentFn>(physics, GetActiveEnvironmentByIndexSlot)(physics, i);
+				auto* active = Virtual<GetEnvironmentFn>(physics, PhysicsSlots().getActiveEnvironmentByIndex)(physics, i);
 				if (!active)
 					return false;
 				if (active == environment)
@@ -527,19 +585,53 @@ namespace gmx::vphysics
 		}
 	}
 
-	void UpdateLevelPhysics(const std::optional<math::Vector3d>& player)
+	void SetClientEnvironment(void* const* global)
 	{
-		auto& state = Current();
+		clientEnvironmentGlobal = global;
+	}
+
+	void UpdateLevelPhysics()
+	{
+		UpdateLevelPhysics(false, std::nullopt);
+	}
+
+	void UpdateClientLevelPhysics(const std::optional<math::Vector3d>& player)
+	{
+		UpdateLevelPhysics(true, player);
+	}
+
+	void UpdateLevelPhysics(bool client, const std::optional<math::Vector3d>& player)
+	{
+		auto& state = Current(client);
 		const auto& interfaces = PhysicsInterfaces();
-		if (!interfaces.physics)
+		const auto* known = KnownSlots();
+		if (!interfaces.physics || !known)
 			return;
-		auto* environment = Virtual<GetEnvironmentFn>(interfaces.physics, GetActiveEnvironmentByIndexSlot)(interfaces.physics, 0);
+		const auto& slots = *known;
+		auto* global = clientEnvironmentGlobal.load();
+		auto* clientEnvironment = global ? *global : nullptr;
+		void* environment = nullptr;
+		if (client)
+			environment = clientEnvironment;
+		else
+		{
+			// the first that isn't the client's
+			for (int i = 0;; ++i)
+			{
+				auto* active = Virtual<GetEnvironmentFn>(interfaces.physics, PhysicsSlots().getActiveEnvironmentByIndex)(interfaces.physics, i);
+				if (!active || active != clientEnvironment)
+				{
+					environment = active;
+					break;
+				}
+			}
+		}
 		if (environment != state.environment)
 		{
 			// a gone environment took its objects with it, not the collides they were made from
 			if (state.environment && !Active(interfaces.physics, state.environment))
 			{
-				auto destroy = [&](void* collide) { Virtual<void (*)(void*, void*)>(interfaces.collision, DestroyCollideSlot)(interfaces.collision, collide); };
+				auto destroy = [&](void* collide) { Virtual<void (*)(void*, void*)>(interfaces.collision, PhysicsSlots().destroyCollide)(interfaces.collision, collide); };
 				for (const auto& placement : state.placements)
 				{
 					if (placement.owned && placement.collide)
@@ -563,10 +655,10 @@ namespace gmx::vphysics
 		auto* collision = interfaces.collision;
 		// with the delete queue on (the server's), a destroyed object stays in the world until the queue is cleaned up
 		std::erase_if(state.retired, [&](const Retired& retired) {
-			if (Virtual<IsCollisionModelUsedFn>(environment, IsCollisionModelUsedSlot)(environment, retired.collide))
+			if (Virtual<IsCollisionModelUsedFn>(environment, slots.isCollisionModelUsed)(environment, retired.collide))
 				return false;
 			if (retired.owned)
-				Virtual<void (*)(void*, void*)>(collision, DestroyCollideSlot)(collision, retired.collide);
+				Virtual<void (*)(void*, void*)>(collision, PhysicsSlots().destroyCollide)(collision, retired.collide);
 			return true;
 		});
 
@@ -592,7 +684,7 @@ namespace gmx::vphysics
 		if (!state.worldEntity)
 		{
 			int count = 0;
-			auto* const* objects = Virtual<GetObjectListFn>(environment, GetObjectListSlot)(environment, &count);
+			auto* const* objects = Virtual<GetObjectListFn>(environment, PhysicsSlots().getObjectList)(environment, &count);
 			state.worldEntity = FindWorldEntity(objects, count);
 			if (!state.worldEntity)
 				return;
@@ -606,10 +698,11 @@ namespace gmx::vphysics
 	InstanceShapes::~InstanceShapes()
 	{
 		auto* collision = PhysicsInterfaces().collision;
+		const auto* slots = KnownSlots();
 		for (auto& model : models_)
 		{
-			if (model.collide && collision)
-				Virtual<void (*)(void*, void*)>(collision, VCollideUnloadSlot)(collision, model.vcollide);
+			if (model.collide && collision && slots)
+				Virtual<void (*)(void*, void*)>(collision, slots->vcollideUnload)(collision, model.vcollide);
 		}
 	}
 
@@ -629,8 +722,10 @@ namespace gmx::vphysics
 		if (loaded && loadedFor.lock() == level)
 			return loaded;
 		const auto& interfaces = PhysicsInterfaces();
-		if (!interfaces.collision || !interfaces.surfaceProps)
+		const auto* known = KnownSlots();
+		if (!interfaces.collision || !interfaces.surfaceProps || !known)
 			return nullptr;
+		const auto& slots = *known;
 		auto started = std::chrono::steady_clock::now();
 		auto shapes = std::make_shared<InstanceShapes>();
 		shapes->models_.resize(level->models.size());
@@ -659,11 +754,11 @@ namespace gmx::vphysics
 			if (headerSize < 16 || static_cast<std::size_t>(headerSize) >= bytes->size() || solidCount < 1)
 				continue;
 			auto& model = shapes->models_[m];
-			Virtual<void (*)(void*, void*, int, const char*, int, bool)>(interfaces.collision, VCollideLoadSlot)(interfaces.collision,
+			Virtual<void (*)(void*, void*, int, const char*, int, bool)>(interfaces.collision, slots.vcollideLoad)(interfaces.collision,
 				model.vcollide, solidCount, reinterpret_cast<const char*>(bytes->data() + headerSize),
 				static_cast<int>(bytes->size() - static_cast<std::size_t>(headerSize)), false);
 			void** solids = nullptr;
-			std::memcpy(&solids, model.vcollide + CollideSolids, sizeof(solids));
+			std::memcpy(&solids, model.vcollide + slots.collideSolids, sizeof(solids));
 			std::uint16_t count = 0;
 			std::memcpy(&count, model.vcollide, sizeof(count));
 			if (!solids || (count & 0x7fff) == 0)
@@ -671,7 +766,7 @@ namespace gmx::vphysics
 			model.collide = solids[0];
 			// the solid's surfaceprop, as the model's $surfaceprop names it
 			const char* keys = nullptr;
-			std::memcpy(&keys, model.vcollide + CollideKeyValues, sizeof(keys));
+			std::memcpy(&keys, model.vcollide + slots.collideKeyValues, sizeof(keys));
 			std::string surface = "default";
 			if (keys)
 			{
@@ -684,7 +779,7 @@ namespace gmx::vphysics
 						surface = std::string(text.substr(open + 1, close - open - 1));
 				}
 			}
-			model.surface = std::max(0, Virtual<GetSurfaceIndexFn>(interfaces.surfaceProps, GetSurfaceIndexSlot)(interfaces.surfaceProps,
+			model.surface = std::max(0, Virtual<GetSurfaceIndexFn>(interfaces.surfaceProps, PhysicsSlots().getSurfaceIndex)(interfaces.surfaceProps,
 				surface.c_str()));
 			++loadedCount;
 		}
@@ -698,11 +793,12 @@ namespace gmx::vphysics
 	void TraceCollide(const std::byte* ray, const void* collide, const math::Vector3f& angles, std::byte* trace)
 	{
 		auto* collision = PhysicsInterfaces().collision;
-		if (!collision || !collide)
+		const auto* slots = KnownSlots();
+		if (!collision || !collide || !slots)
 			return;
 		Vector3f origin{0.0f, 0.0f, 0.0f};
 		Vector3f turned{angles.x, angles.y, angles.z};
-		Virtual<void (*)(void*, const std::byte*, const void*, const Vector3f*, const Vector3f*, std::byte*)>(collision, TraceBoxSlot)(
+		Virtual<void (*)(void*, const std::byte*, const void*, const Vector3f*, const Vector3f*, std::byte*)>(collision, slots->traceBox)(
 			collision, ray, collide, &origin, &turned, trace);
 	}
 }

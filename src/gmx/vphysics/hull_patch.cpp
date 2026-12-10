@@ -3,50 +3,66 @@
 #include "gmx/hooking/detour.h"
 #include "gmx/math/vector.h"
 #include "gmx/memory/code.h"
-#include "gmx/memory/signature.h"
+#include "gmx/vphysics/hull_sites.h"
+#include "gmx/vphysics/ivp_sites.h"
 
 #include <climits>
 #include <cmath>
 #include <cstring>
 #include <format>
 #include <optional>
+#include <string>
+#include <type_traits>
 
 namespace gmx::vphysics
 {
 	namespace
 	{
-		// IVP_Core::beam (sub_18009A870 in 2026.09.17), through the time lookup at environment + 0x188
-		constexpr const char* CoreBeamPattern =
-			"48 8B C4 48 89 58 10 48 89 70 18 57 41 54 41 55 41 56 41 57 48 81 EC A0 00 00 00 4C 8B 71 10 48 8B F2 "
-			"0F 29 70 C8 4C 8B F9 0F 29 78 B8 49 8B CE 44 0F 29 40 A8 45 8B E9 49 8B 96 88 01 00 00 49 8B F8 "
-			"F2 41 0F 10 B6 88 01 00 00 E8";
-
-		// The per-PSI hull manager update over a list of hulls (sub_18009A690), count at +2 and array at +8
-		constexpr const char* HullUpdatePattern =
-			"48 89 5C 24 20 41 54 41 56 41 57 48 83 EC 40 0F B7 42 02 4C 8D 7A 08 0F 29 7C 24 20 4C 8B F1 "
-			"F2 0F 10 3D ?? ?? ?? ?? 48 89 6C 24 60 48 8D 68 FF 44 8D 60 FF 48 83 FD 01 0F 8E";
-
-		// IVP_Core
-		constexpr std::ptrdiff_t CoreObjectCount = 0x6A;
-		constexpr std::ptrdiff_t CoreObjects = 0x70;
-		constexpr std::ptrdiff_t CorePosition = 0x150;
-
-		// IVP_Real_Object
-		constexpr std::ptrdiff_t ObjectHull = 0x80;
-
-		// IVP_Hull_Manager
-		constexpr std::ptrdiff_t HullAccumulated = 0x18;
-		constexpr std::ptrdiff_t HullResetTime = 0x1C;
-		/// The synapse list's smallest value, and its first entry (none: 0xFFFF)
-		constexpr std::ptrdiff_t HullMinimum = 0x30;
-		constexpr std::ptrdiff_t HullFirst = 0x38;
+		/// What a hull's synapse list's first entry is with none
 		constexpr std::uint32_t NoSynapse = 0xFFFF;
 		/// IVP_U_MINLIST_MAXVALUE, what an empty list reports
 		constexpr float EmptyMinimum = 1.0e10f;
 
-		// the list sub_18009A690 walks
-		constexpr std::ptrdiff_t HullListCount = 0x2;
-		constexpr std::ptrdiff_t HullListArray = 0x8;
+		/// The IVP fields the hooks read, from sites::
+		struct Layout
+		{
+			std::ptrdiff_t coreObjectCount = 0;
+			std::ptrdiff_t coreObjects = 0;
+			std::ptrdiff_t corePosition = 0;
+			std::ptrdiff_t objectHull = 0;
+			std::ptrdiff_t hullAccumulated = 0;
+			std::ptrdiff_t hullResetTime = 0;
+			std::ptrdiff_t hullMinimum = 0;
+			std::ptrdiff_t hullFirst = 0;
+			std::ptrdiff_t listCount = 0;
+			std::ptrdiff_t listArray = 0;
+		};
+
+		std::expected<Layout, std::string> LoadLayout()
+		{
+			std::optional<std::string> error;
+			auto get = [&](const auto& value) {
+				auto got = value.Get();
+				if (!got && !error)
+					error = got.error();
+				return got ? *got : std::remove_cvref_t<decltype(*got)>{};
+			};
+			Layout layout{
+				.coreObjectCount = get(sites::IvpCoreObjectCount),
+				.coreObjects = get(sites::IvpCoreObjects),
+				.corePosition = get(sites::IvpCorePosition),
+				.objectHull = get(sites::IvpObjectHull),
+				.hullAccumulated = get(sites::HullAccumulated),
+				.hullResetTime = get(sites::HullResetTime),
+				.hullMinimum = get(sites::HullMinimum),
+				.hullFirst = get(sites::HullFirst),
+				.listCount = get(sites::HullListCount),
+				.listArray = get(sites::HullListArray),
+			};
+			if (error)
+				return std::unexpected(*error);
+			return layout;
+		}
 
 		/// Metres. IVP's empty hull list reports 1e10 as its minimum
 		constexpr double MaxBeamStep = 1.0e9;
@@ -60,6 +76,7 @@ namespace gmx::vphysics
 			Detour hullUpdate;
 			CoreBeamFn originalCoreBeam = nullptr;
 			HullUpdateFn originalHullUpdate = nullptr;
+			Layout layout;
 		};
 
 		std::optional<Hooks>& Installed()
@@ -75,40 +92,41 @@ namespace gmx::vphysics
 
 		/// IVP's reset takes what the hull has moved off every value, the empty list's 1e10 included. Over 1e10 m in
 		/// all, that falls below the hull's total and IVP looks for an event in a list with nothing in it
-		void KeepEmptyMinimum(void* hull)
+		void KeepEmptyMinimum(const Layout& layout, void* hull)
 		{
-			if (ReadAt<std::uint32_t>(Address(hull, HullFirst)) != NoSynapse)
+			if (ReadAt<std::uint32_t>(Address(hull, layout.hullFirst)) != NoSynapse)
 				return;
-			std::memcpy(reinterpret_cast<void*>(Address(hull, HullMinimum)), &EmptyMinimum, sizeof(EmptyMinimum));
+			std::memcpy(reinterpret_cast<void*>(Address(hull, layout.hullMinimum)), &EmptyMinimum, sizeof(EmptyMinimum));
 		}
 
 		/// Makes IVP's own "reset due" check pass the next time it looks
-		void ResetIfNeeded(void* hull, double extra)
+		void ResetIfNeeded(const Layout& layout, void* hull, double extra)
 		{
-			KeepEmptyMinimum(hull);
-			auto accumulated = ReadAt<float>(Address(hull, HullAccumulated));
+			KeepEmptyMinimum(layout, hull);
+			auto accumulated = ReadAt<float>(Address(hull, layout.hullAccumulated));
 			if (!NeedsHullReset(accumulated, extra))
 				return;
 
 			int due = INT_MIN;
-			std::memcpy(reinterpret_cast<void*>(Address(hull, HullResetTime)), &due, sizeof(due));
+			std::memcpy(reinterpret_cast<void*>(Address(hull, layout.hullResetTime)), &due, sizeof(due));
 		}
 
 		void Beam(void* core, const double* rotation, const double* position, int optimize, double jump)
 		{
-			auto count = ReadAt<std::uint16_t>(Address(core, CoreObjectCount));
-			auto objects = ReadAt<void* const*>(Address(core, CoreObjects));
+			const auto& layout = Installed()->layout;
+			auto count = ReadAt<std::uint16_t>(Address(core, layout.coreObjectCount));
+			auto objects = ReadAt<void* const*>(Address(core, layout.coreObjects));
 			for (std::uint16_t i = 0; i < count; ++i)
-				ResetIfNeeded(reinterpret_cast<void*>(Address(objects[i], ObjectHull)), jump);
+				ResetIfNeeded(layout, reinterpret_cast<void*>(Address(objects[i], layout.objectHull)), jump);
 
 			Installed()->originalCoreBeam(core, rotation, position, optimize);
 			for (std::uint16_t i = 0; i < count; ++i)
-				KeepEmptyMinimum(reinterpret_cast<void*>(Address(objects[i], ObjectHull)));
+				KeepEmptyMinimum(layout, reinterpret_cast<void*>(Address(objects[i], layout.objectHull)));
 		}
 
 		void CoreBeamHook(void* core, const double* rotation, const double* position, int optimize)
 		{
-			auto current = ReadAt<math::Vector3d>(Address(core, CorePosition));
+			auto current = ReadAt<math::Vector3d>(Address(core, Installed()->layout.corePosition));
 			math::Vector3d target{position[0], position[1], position[2]};
 			double jump = math::Distance(current, target);
 
@@ -125,25 +143,15 @@ namespace gmx::vphysics
 
 		void HullUpdateHook(void* environment, void* hulls)
 		{
-			auto count = ReadAt<std::uint16_t>(Address(hulls, HullListCount));
-			auto entries = ReadAt<void* const*>(Address(hulls, HullListArray));
+			const auto& layout = Installed()->layout;
+			auto count = ReadAt<std::uint16_t>(Address(hulls, layout.listCount));
+			auto entries = ReadAt<void* const*>(Address(hulls, layout.listArray));
 			for (std::uint16_t i = 0; i < count; ++i)
-				ResetIfNeeded(entries[i], 0.0);
+				ResetIfNeeded(layout, entries[i], 0.0);
 
 			Installed()->originalHullUpdate(environment, hulls);
 			for (std::uint16_t i = 0; i < count; ++i)
-				KeepEmptyMinimum(entries[i]);
-		}
-
-		std::expected<std::uintptr_t, std::string> FindUnique(const ModuleImage& image, const char* pattern, const char* what)
-		{
-			auto signature = Signature::Parse(pattern);
-			if (!signature)
-				return std::unexpected(std::format("{}: {}", what, signature.error()));
-			auto offset = signature->FindUnique(image.code);
-			if (!offset)
-				return std::unexpected(std::format("{}: {}", what, offset.error()));
-			return reinterpret_cast<std::uintptr_t>(image.code.data()) + *offset;
+				KeepEmptyMinimum(layout, entries[i]);
 		}
 
 		template <class Fn>
@@ -155,28 +163,31 @@ namespace gmx::vphysics
 
 	std::expected<HullPatchSites, std::string> HullPatchSites::Locate(const ModuleImage& image)
 	{
-		auto coreBeam = FindUnique(image, CoreBeamPattern, "IVP_Core beam");
+		auto coreBeam = sites::CoreBeam.Resolve(image);
 		if (!coreBeam)
 			return std::unexpected(coreBeam.error());
 
-		auto hullUpdate = FindUnique(image, HullUpdatePattern, "IVP hull manager update");
+		auto hullUpdate = sites::HullUpdate.Resolve(image);
 		if (!hullUpdate)
 			return std::unexpected(hullUpdate.error());
 
-		return HullPatchSites{.coreBeam = *coreBeam, .hullUpdate = *hullUpdate};
+		return HullPatchSites{.coreBeam = coreBeam->Address(), .hullUpdate = hullUpdate->Address()};
 	}
 
 	std::expected<void, std::string> HullPrecisionPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = HullPatchSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
+		auto found = HullPatchSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
+		auto layout = LoadLayout();
+		if (!layout)
+			return std::unexpected(layout.error());
 
-		auto coreBeam = Hook(sites->coreBeam, &CoreBeamHook);
+		auto coreBeam = Hook(found->coreBeam, &CoreBeamHook);
 		if (!coreBeam)
 			return std::unexpected(coreBeam.error());
 
-		auto hullUpdate = Hook(sites->hullUpdate, &HullUpdateHook);
+		auto hullUpdate = Hook(found->hullUpdate, &HullUpdateHook);
 		if (!hullUpdate)
 			return std::unexpected(hullUpdate.error());
 
@@ -184,6 +195,7 @@ namespace gmx::vphysics
 		hooks.emplace(Hooks{.coreBeam = std::move(*coreBeam), .hullUpdate = std::move(*hullUpdate)});
 		hooks->originalCoreBeam = hooks->coreBeam.Original<CoreBeamFn>();
 		hooks->originalHullUpdate = hooks->hullUpdate.Original<HullUpdateFn>();
+		hooks->layout = *layout;
 
 		for (Detour* detour : {&hooks->coreBeam, &hooks->hullUpdate})
 		{

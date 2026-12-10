@@ -3,10 +3,9 @@
 #include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
+#include "gmx/lua/coordinate_enums_sites.h"
 #include "gmx/lua/lua_api.h"
 #include "gmx/lua/userdata_patch.h"
-#include "gmx/memory/signature.h"
-#include "gmx/platform/rtti.h"
 
 #include <optional>
 
@@ -14,10 +13,6 @@ namespace gmx::lua
 {
 	namespace
 	{
-		// CLuaEnums: the game's enums go into a new Lua state here, MAX_EDICT_BITS among them
-		constexpr int SetEnumsSlot = 2;
-		constexpr const char* SetEnumsPattern = "48 8B C4 48 89 58 08 57 48 81 EC C0 00 00 00 0F 29 70 E8 48 8B CA";
-
 		/// GMX's world reaches this far from the origin on every axis
 		constexpr double WorldLimit = 8589934592.0;
 
@@ -27,20 +22,22 @@ namespace gmx::lua
 		{
 			std::optional<Detour> detour;
 			SetEnumsFn original = nullptr;
-			bool client = false;
 		};
 
+		/// One per realm: the game has both
+		template <bool Client>
 		State& Current()
 		{
 			static State state;
 			return state;
 		}
 
+		template <bool Client>
 		void SetEnumsHook(void* self, void* luaInterface)
 		{
-			auto& state = Current();
+			auto& state = Current<Client>();
 			state.original(self, luaInterface);
-			if (state.client && !engine::WideOrigins())
+			if (Client && !engine::WideOrigins())
 				return;
 			const auto* api = LoadedApi();
 			auto* L = StateOf(luaInterface);
@@ -52,31 +49,30 @@ namespace gmx::lua
 				api->pushnumber(L, value);
 				api->setfield(L, GlobalsIndex, name);
 			}
-			Log::Info("{}lua: world limits set to +-{:.0f}", state.client ? "client " : "", WorldLimit);
+			Log::Info("{}lua: world limits set to +-{:.0f}", Client ? "client " : "", WorldLimit);
+		}
+
+		template <bool Client>
+		std::expected<void, std::string> Hook(std::uintptr_t function)
+		{
+			auto& state = Current<Client>();
+			auto detour = Detour::Create(reinterpret_cast<void*>(function), reinterpret_cast<void*>(&SetEnumsHook<Client>));
+			if (!detour)
+				return std::unexpected(detour.error());
+			state.original = detour->Original<SetEnumsFn>();
+			if (auto enabled = detour->Enable(); !enabled)
+				return enabled;
+			state.detour = std::move(*detour);
+			return {};
 		}
 	}
 
 	std::expected<void, std::string> CoordinateEnumsPatch::Apply(const ModuleImage& image)
 	{
-		auto vtable = platform::FindVTable(image, "CLuaEnums");
-		if (!vtable)
-			return std::unexpected(vtable.error());
-		auto function = (*vtable)[SetEnumsSlot];
-		auto pattern = Signature::Parse(SetEnumsPattern);
-		if (!pattern)
-			return std::unexpected(pattern.error());
-		if (!pattern->MatchesStartOf({reinterpret_cast<const std::byte*>(function), pattern->Size()}))
-			return std::unexpected("CLuaEnums' enum setup doesn't look as expected");
+		auto found = sites::SetEnums.Resolve(image);
+		if (!found)
+			return std::unexpected(found.error());
 
-		auto& state = Current();
-		state.client = client_;
-		auto detour = Detour::Create(reinterpret_cast<void*>(function), reinterpret_cast<void*>(&SetEnumsHook));
-		if (!detour)
-			return std::unexpected(detour.error());
-		state.original = detour->Original<SetEnumsFn>();
-		if (auto enabled = detour->Enable(); !enabled)
-			return enabled;
-		state.detour = std::move(*detour);
-		return {};
+		return client_ ? Hook<true>(found->Address()) : Hook<false>(found->Address());
 	}
 }

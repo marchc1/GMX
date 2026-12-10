@@ -893,7 +893,7 @@ namespace gmx::client
 		if (auto enabled = detour->Enable(); !enabled)
 			return enabled;
 		state.detour.emplace(std::move(*detour));
-		lua::SetCallObserver(&ObserveCall);
+		lua::SetClientCallObserver(&ObserveCall);
 		return {};
 	}
 }

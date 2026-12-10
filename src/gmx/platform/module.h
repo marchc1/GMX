@@ -24,6 +24,14 @@ namespace gmx
 
 namespace gmx::platform
 {
+	/// Where the game's filesystem (CFileSystem_Stdio) is: its own module on Windows, inside the dedicated server's on
+	/// 64-bit Linux
+#if defined(_WIN32)
+	inline constexpr std::string_view FileSystemModule = "filesystem_stdio.dll";
+#else
+	inline constexpr std::string_view FileSystemModule = "dedicated.dll";
+#endif
+
 	std::optional<ModuleImage> FindLoadedModule(std::string_view name);
 
 	std::optional<ModuleImage> ModuleContaining(const void* address);

@@ -36,7 +36,7 @@ namespace gmx::vphysics
 		GetPositionFn getPosition = nullptr;
 		SetPositionFn setPosition = nullptr;
 		GetPositionMatrixFn getPositionMatrix = nullptr;
-		/// CPhysicsObject's vtable; slot 0 is its deleting destructor
+		/// CPhysicsObject's vtable; slot 0 is its deleting destructor on Windows, its complete object destructor on Linux
 		const std::uintptr_t* objectVTable = nullptr;
 		SetPositionMatrixFn setPositionMatrix = nullptr;
 		HlMatrixToIvpFn hlMatrixToIvp = nullptr;

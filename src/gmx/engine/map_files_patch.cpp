@@ -1,17 +1,18 @@
 #include "gmx/engine/map_files_patch.h"
 
 #include "gmx/engine/bsp_header.h"
+#include "gmx/engine/map_files_sites.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/level/level.h"
 #include "gmx/log.h"
 #include "gmx/platform/module.h"
-#include "gmx/platform/rtti.h"
 #include "gmx/vphysics/static_objects.h"
 
 #include "gmxbsplib.h"
 #include "gmxmaplib.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <filesystem>
@@ -30,16 +31,7 @@ namespace gmx::engine
 	{
 		// IFileSystem
 		constexpr const char* FileSystemVersion = "VFileSystem022";
-		constexpr int AddSearchPathSlot = 7;
-		constexpr int GetSearchPathSlot = 13;
-		constexpr int OpenExSlot = 69;
-		// IBaseFileSystem, the second base, 8 bytes into the object
-		constexpr std::uint32_t BaseFileSystemOffset = 8;
-		constexpr int ReadSlot = 0;
-		constexpr int OpenSlot = 2;
-		constexpr int CloseSlot = 3;
-		/// Seek(file, position, FILESYSTEM_SEEK_HEAD)
-		constexpr int SeekSlot = 4;
+		/// IBaseFileSystem::Seek's FILESYSTEM_SEEK_HEAD
 		constexpr int SeekHead = 0;
 
 		using OpenExFn = void* (*)(void* self, const char* name, const char* options, unsigned flags, const char* pathId, char** resolved);
@@ -48,7 +40,8 @@ namespace gmx::engine
 		using GetSearchPathFn = int (*)(void* self, const char* pathId, bool packFiles, char* out, int outSize);
 		using ReadFn = int (*)(void* self, void* out, int size, void* file);
 		using CloseFn = void (*)(void* self, void* file);
-		using SeekFn = void (*)(void* self, void* file, int position, int seekType);
+		/// Seek(file, position, seekType): the position is 64-bit
+		using SeekFn = void (*)(void* self, void* file, std::int64_t position, int seekType);
 
 		struct Converted
 		{
@@ -66,8 +59,39 @@ namespace gmx::engine
 			std::shared_ptr<const level::Level> level;
 		};
 
+		/// The game's numbers the hooks use (map_files_sites.h), for this build
+		struct Layout
+		{
+			int getSearchPathSlot = 0;
+			std::uint32_t baseFileSystemOffset = 0;
+			int readSlot = 0;
+			int closeSlot = 0;
+			int seekSlot = 0;
+		};
+
+		std::expected<Layout, std::string> ResolveLayout()
+		{
+			Layout layout;
+			std::string missing;
+			auto take = [&missing](const auto& value, auto& into) {
+				if (auto got = value.Get())
+					into = *got;
+				else if (missing.empty())
+					missing = got.error();
+			};
+			take(sites::GetSearchPathSlot, layout.getSearchPathSlot);
+			take(sites::BaseFileSystemOffset, layout.baseFileSystemOffset);
+			take(sites::BaseFileSystemReadSlot, layout.readSlot);
+			take(sites::BaseFileSystemCloseSlot, layout.closeSlot);
+			take(sites::BaseFileSystemSeekSlot, layout.seekSlot);
+			if (!missing.empty())
+				return std::unexpected(missing);
+			return layout;
+		}
+
 		struct State
 		{
+			Layout layout;
 			std::vector<Detour> detours;
 			OpenExFn openEx = nullptr;
 			OpenFn open = nullptr;
@@ -84,6 +108,11 @@ namespace gmx::engine
 			return state;
 		}
 
+		const Layout& Offsets()
+		{
+			return Current().layout;
+		}
+
 		thread_local int raw = 0;
 
 		template <class Fn>
@@ -94,12 +123,12 @@ namespace gmx::engine
 
 		void* BaseOf(void* fileSystem)
 		{
-			return static_cast<std::byte*>(fileSystem) + BaseFileSystemOffset;
+			return static_cast<std::byte*>(fileSystem) + Offsets().baseFileSystemOffset;
 		}
 
 		void* FileSystemOf(void* base)
 		{
-			return static_cast<std::byte*>(base) - BaseFileSystemOffset;
+			return static_cast<std::byte*>(base) - Offsets().baseFileSystemOffset;
 		}
 
 		std::string Lower(std::string_view text)
@@ -143,11 +172,11 @@ namespace gmx::engine
 				return std::nullopt;
 			auto* base = BaseOf(fileSystem);
 			std::vector<std::uint8_t> data(8);
-			int got = Slot<ReadFn>(base, ReadSlot)(base, data.data(), static_cast<int>(data.size()), file);
+			int got = Slot<ReadFn>(base, Offsets().readSlot)(base, data.data(), static_cast<int>(data.size()), file);
 			if (got != static_cast<int>(data.size()) ||
 				MapFormatOf({reinterpret_cast<const std::byte*>(data.data()), data.size()}) != MapFormat::Gmx)
 			{
-				Slot<CloseFn>(base, CloseSlot)(base, file);
+				Slot<CloseFn>(base, Offsets().closeSlot)(base, file);
 				return std::vector<std::uint8_t>{};
 			}
 			constexpr int Chunk = 1 << 20;
@@ -155,12 +184,12 @@ namespace gmx::engine
 			{
 				auto at = data.size();
 				data.resize(at + Chunk);
-				int read = Slot<ReadFn>(base, ReadSlot)(base, data.data() + at, Chunk, file);
+				int read = Slot<ReadFn>(base, Offsets().readSlot)(base, data.data() + at, Chunk, file);
 				data.resize(at + std::max(read, 0));
 				if (read < Chunk)
 					break;
 			}
-			Slot<CloseFn>(base, CloseSlot)(base, file);
+			Slot<CloseFn>(base, Offsets().closeSlot)(base, file);
 			return data;
 		}
 
@@ -168,8 +197,8 @@ namespace gmx::engine
 		bool ReadAt(void* base, void* file, std::size_t position, std::size_t size, std::vector<std::uint8_t>& out)
 		{
 			out.resize(size);
-			Slot<SeekFn>(base, SeekSlot)(base, file, static_cast<int>(position), SeekHead);
-			return Slot<ReadFn>(base, ReadSlot)(base, out.data(), static_cast<int>(size), file) == static_cast<int>(size);
+			Slot<SeekFn>(base, Offsets().seekSlot)(base, file, static_cast<std::int64_t>(position), SeekHead);
+			return Slot<ReadFn>(base, Offsets().readSlot)(base, out.data(), static_cast<int>(size), file) == static_cast<int>(size);
 		}
 
 		/// A GMX map's header, game lump entries and directory. Empty when the file isn't a GMX map
@@ -220,7 +249,7 @@ namespace gmx::engine
 			if (!file)
 				return std::nullopt;
 			auto* base = BaseOf(fileSystem);
-			auto close = [&] { Slot<CloseFn>(base, CloseSlot)(base, file); };
+			auto close = [&] { Slot<CloseFn>(base, Offsets().closeSlot)(base, file); };
 			auto fingerprint = GmxFingerprint(base, file);
 			if (fingerprint.empty())
 			{
@@ -241,12 +270,12 @@ namespace gmx::engine
 			}
 			std::vector<std::uint8_t> data;
 			constexpr int Chunk = 1 << 20;
-			Slot<SeekFn>(base, SeekSlot)(base, file, 0, SeekHead);
+			Slot<SeekFn>(base, Offsets().seekSlot)(base, file, 0, SeekHead);
 			for (;;)
 			{
 				auto at = data.size();
 				data.resize(at + Chunk);
-				int read = Slot<ReadFn>(base, ReadSlot)(base, data.data() + at, Chunk, file);
+				int read = Slot<ReadFn>(base, Offsets().readSlot)(base, data.data() + at, Chunk, file);
 				data.resize(at + std::max(read, 0));
 				if (read < Chunk)
 					break;
@@ -275,7 +304,7 @@ namespace gmx::engine
 				if (const auto* props = vphysics::PhysicsInterfaces().surfaceProps)
 				{
 					loaded->ResolveSurfaces([props](const char* surface) {
-						return vphysics::Virtual<vphysics::GetSurfaceIndexFn>(props, vphysics::GetSurfaceIndexSlot)(props, surface);
+						return vphysics::Virtual<vphysics::GetSurfaceIndexFn>(props, vphysics::PhysicsSlots().getSurfaceIndex)(props, surface);
 					});
 				}
 				const char* light = range == level::LightRange::None ? "no light read" : !loaded->light.Baked() ? "no light baked"
@@ -293,7 +322,7 @@ namespace gmx::engine
 		std::vector<std::filesystem::path> ModFolders(void* fileSystem)
 		{
 			char paths[8192] = {};
-			Slot<GetSearchPathFn>(fileSystem, GetSearchPathSlot)(fileSystem, "MOD", false, paths, sizeof(paths));
+			Slot<GetSearchPathFn>(fileSystem, Offsets().getSearchPathSlot)(fileSystem, "MOD", false, paths, sizeof(paths));
 			std::string_view list(paths);
 			std::vector<std::filesystem::path> folders;
 			while (!list.empty())
@@ -399,9 +428,13 @@ namespace gmx::engine
 			return known->second.stockPath;
 		}
 
+		/// The IFileSystem the hooks have seen, for where it isn't registered as an interface
+		std::atomic<void*> seenFileSystem = nullptr;
+
 		void* OpenExHook(void* self, const char* name, const char* options, unsigned flags, const char* pathId, char** resolved)
 		{
 			auto& state = Current();
+			seenFileSystem = self;
 			if (auto stock = Redirect(self, name, pathId))
 				return state.openEx(self, stock->c_str(), options, flags, nullptr, resolved);
 			return state.openEx(self, name, options, flags, pathId, resolved);
@@ -410,6 +443,7 @@ namespace gmx::engine
 		void* OpenHook(void* self, const char* name, const char* options, const char* pathId)
 		{
 			auto& state = Current();
+			seenFileSystem = FileSystemOf(self);
 			if (auto stock = Redirect(FileSystemOf(self), name, pathId))
 				return state.open(self, stock->c_str(), options, nullptr);
 			return state.open(self, name, options, pathId);
@@ -418,6 +452,7 @@ namespace gmx::engine
 		void AddSearchPathHook(void* self, const char* path, const char* pathId, int addType)
 		{
 			auto& state = Current();
+			seenFileSystem = self;
 			if (auto stock = Redirect(self, path, nullptr))
 			{
 				Log::Info("map files: {} searched as {}", path, *stock);
@@ -436,13 +471,28 @@ namespace gmx::engine
 
 	namespace
 	{
-		void* GameFileSystem()
+		void* CreateFileSystemInterface(const char* version)
 		{
 			using CreateInterfaceFn = void* (*)(const char* name, int* code);
-			auto module = platform::FindLoadedModule("filesystem_stdio.dll");
+			auto module = platform::FindLoadedModule(platform::FileSystemModule);
 			auto create = module ? reinterpret_cast<CreateInterfaceFn>(platform::FindExport(*module, "CreateInterface")) : nullptr;
-			return create ? create(FileSystemVersion, nullptr) : nullptr;
+			return create ? create(version, nullptr) : nullptr;
 		}
+	}
+
+	void* GameFileSystem()
+	{
+		if (auto* registered = CreateFileSystemInterface(FileSystemVersion))
+			return registered;
+		return seenFileSystem.load();
+	}
+
+	void* GameBaseFileSystem()
+	{
+		if (auto* registered = CreateFileSystemInterface("VBaseFileSystem011"))
+			return registered;
+		auto* full = seenFileSystem.load();
+		return full ? static_cast<std::byte*>(full) + Current().layout.baseFileSystemOffset : nullptr;
 	}
 
 	std::optional<std::filesystem::path> GameCacheFolder()
@@ -481,18 +531,25 @@ namespace gmx::engine
 
 	std::expected<void, std::string> MapFilesPatch::Apply(const ModuleImage& image)
 	{
-		auto primary = platform::FindVTable(image, "CFileSystem_Stdio");
-		if (!primary)
-			return std::unexpected(primary.error());
-		auto base = platform::FindVTable(image, "CFileSystem_Stdio", BaseFileSystemOffset);
-		if (!base)
-			return std::unexpected(base.error());
+		auto openEx = sites::OpenEx.Resolve(image);
+		if (!openEx)
+			return std::unexpected(openEx.error());
+		auto open = sites::BaseFileSystemOpen.Resolve(image);
+		if (!open)
+			return std::unexpected(open.error());
+		auto addSearchPath = sites::AddSearchPath.Resolve(image);
+		if (!addSearchPath)
+			return std::unexpected(addSearchPath.error());
+		auto layout = ResolveLayout();
+		if (!layout)
+			return std::unexpected(layout.error());
 
 		auto& state = Current();
+		state.layout = *layout;
 		for (auto [target, hook, original] : {
-				 std::tuple{(*primary)[OpenExSlot], reinterpret_cast<void*>(&OpenExHook), reinterpret_cast<void**>(&state.openEx)},
-				 std::tuple{(*base)[OpenSlot], reinterpret_cast<void*>(&OpenHook), reinterpret_cast<void**>(&state.open)},
-				 std::tuple{(*primary)[AddSearchPathSlot], reinterpret_cast<void*>(&AddSearchPathHook),
+				 std::tuple{openEx->Address(), reinterpret_cast<void*>(&OpenExHook), reinterpret_cast<void**>(&state.openEx)},
+				 std::tuple{open->Address(), reinterpret_cast<void*>(&OpenHook), reinterpret_cast<void**>(&state.open)},
+				 std::tuple{addSearchPath->Address(), reinterpret_cast<void*>(&AddSearchPathHook),
 					 reinterpret_cast<void**>(&state.addSearchPath)},
 			 })
 		{

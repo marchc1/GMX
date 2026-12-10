@@ -3,34 +3,50 @@
 #include "gmx/activation.h"
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
+#include "gmx/server/coord_limit_sites.h"
 
 #include <format>
+#include <vector>
 
 namespace gmx::server
 {
 	namespace
 	{
-		// The Lua SetPos range check: limit * 8 against the new position's x
-		constexpr const char* SetPosLimitPattern = "F3 0F 10 05 ?? ?? ?? ?? 48 8B F8 F3 0F 59 05 ?? ?? ?? ?? F3 0F 10 18";
-		constexpr std::size_t LimitDisplacement = 4;
-		constexpr std::size_t ScaleDisplacement = 15;
 		constexpr float SetterScale = 8.0f;
 	}
 
 	std::expected<CoordLimitSites, std::string> CoordLimitSites::Locate(const ModuleImage& image)
 	{
-		auto signature = Signature::Parse(SetPosLimitPattern);
-		if (!signature)
-			return std::unexpected(signature.error());
+		auto pattern = sites::SetPosLimitPattern.Get();
+		if (!pattern)
+			return std::unexpected(pattern.error());
+		std::vector<Signature> signatures;
+		auto first = Signature::Parse(*pattern);
+		if (!first)
+			return std::unexpected(first.error());
+		signatures.push_back(std::move(*first));
+		// only some builds have a second form
+		if (auto other = sites::OtherSetPosLimitPattern.Get())
+		{
+			auto parsed = Signature::Parse(*other);
+			if (!parsed)
+				return std::unexpected(parsed.error());
+			signatures.push_back(std::move(*parsed));
+		}
 
 		// Entity:SetPos and Vehicle:SetPos, which have to agree
 		float* limit = nullptr;
 		auto code = reinterpret_cast<std::uintptr_t>(image.code.data());
-		for (auto offset : signature->FindAll(image.code))
+		for (const auto& signature : signatures)
+		for (auto offset : signature.FindAll(image.code))
 		{
 			auto at = code + offset;
-			auto found = reinterpret_cast<float*>(RelativeTarget(at + LimitDisplacement));
-			auto scale = ReadAt<float>(RelativeTarget(at + ScaleDisplacement));
+			auto limitAt = signature.Read(at, "limit");
+			auto scaleAt = signature.Read(at, "scale");
+			if (!limitAt || !scaleAt)
+				return std::unexpected(!limitAt ? limitAt.error() : scaleAt.error());
+			auto found = reinterpret_cast<float*>(static_cast<std::uintptr_t>(*limitAt));
+			auto scale = ReadAt<float>(static_cast<std::uintptr_t>(*scaleAt));
 			if (scale != SetterScale)
 				return std::unexpected(std::format("SetPos scales its limit by {}, expected {}", scale, SetterScale));
 			if (limit && found != limit)
@@ -45,11 +61,11 @@ namespace gmx::server
 
 	std::expected<void, std::string> CoordLimitPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = CoordLimitSites::Locate(image);
-		if (!sites)
-			return std::unexpected(std::format("k_flMaxEntityPosCoord: {}", sites.error()));
+		auto found = CoordLimitSites::Locate(image);
+		if (!found)
+			return std::unexpected(std::format("k_flMaxEntityPosCoord: {}", found.error()));
 
-		auto& limit = *sites->maxEntityPosCoord;
+		auto& limit = *found->maxEntityPosCoord;
 		if (limit != StockMaxEntityPosCoord)
 			return std::unexpected(std::format("k_flMaxEntityPosCoord is {}, expected {}", limit, StockMaxEntityPosCoord));
 

@@ -17,6 +17,7 @@ add_executable(gmx_tests
 	detour_tests.cpp
 	patch_registry_tests.cpp
 	signature_tests.cpp
+	site_tests.cpp
 	level/level_light_tests.cpp
 	level/level_trace_tests.cpp
 	level/surface_patches_tests.cpp

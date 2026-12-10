@@ -4,7 +4,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <optional>
+#include <string>
 #include <vector>
 
 // Positions an entity keeps for later: an NPC's last position, its route, where it saw its enemy. Save/restore marks
@@ -28,8 +30,8 @@ namespace gmx::server
 		};
 
 		/// CBaseEntity's vtable slot for GetDataDescMap, the abs origin (frames place it themselves), and
-		/// CAI_BaseNPC::m_pEnemies
-		static void Configure(int dataDescSlot, std::ptrdiff_t absOriginOffset, std::ptrdiff_t enemiesOffset);
+		/// CAI_BaseNPC::m_pEnemies. Fails if the game's layouts it walks aren't known for this build
+		static std::expected<void, std::string> Configure(int dataDescSlot, std::ptrdiff_t absOriginOffset, std::ptrdiff_t enemiesOffset);
 
 		/// The entity's stored positions, relative to the origin. Unset (zero) ones stay
 		static std::vector<Moved> ToFrame(std::byte* entity, const math::Vector3d& origin);

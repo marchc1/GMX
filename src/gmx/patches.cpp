@@ -1,5 +1,6 @@
 #include "gmx/patches.h"
 
+#if defined(_WIN32)
 #include "gmx/client/bone_setup_patch.h"
 #include "gmx/client/client_frame_patch.h"
 #include "gmx/client/client_lua_patch.h"
@@ -9,6 +10,8 @@
 #include "gmx/client/showpos_patch.h"
 #include "gmx/client/world_effects_patch.h"
 #include "gmx/engine/client_view_patch.h"
+#include "gmx/platform/d3d9_device_patch.h"
+#endif
 #include "gmx/engine/handshake_patch.h"
 #include "gmx/engine/level_switch_patch.h"
 #include "gmx/engine/map_files_patch.h"
@@ -24,7 +27,6 @@
 #include "gmx/lua/networked_vectors_patch.h"
 #include "gmx/lua/userdata_patch.h"
 #include "gmx/platform/background_window.h"
-#include "gmx/platform/d3d9_device_patch.h"
 #include "gmx/platform/process.h"
 #include "gmx/server/collision_property_patch.h"
 #include "gmx/server/constraint_sources_patch.h"
@@ -32,6 +34,7 @@
 #include "gmx/server/entities_patch.h"
 #include "gmx/server/lua_doubles_patch.h"
 #include "gmx/server/movement_patch.h"
+#include "gmx/server/server_scopes_patch.h"
 #include "gmx/server/player_physics_patch.h"
 #include "gmx/server/simulation_patch.h"
 #include "gmx/server/transmit_patch.h"
@@ -58,68 +61,78 @@ namespace gmx
 {
 	void AddPatches(PatchRegistry& registry, Host host)
 	{
-		registry.Add(std::make_unique<engine::MapFilesPatch>());
-		registry.Add(std::make_unique<lua::ChunkLoaderPatch>());
-		registry.Add(std::make_unique<lua::AddonFixesPatch>());
-		registry.Add(std::make_unique<vphysics::PolysoupPatch>());
-		if (host == Host::Client)
-		{
-			registry.Add(std::make_unique<engine::HandshakePatch>());
-			registry.Add(std::make_unique<engine::OriginEncodingPatch>());
-			// before the trace patch, which hooks what this one checks
-			registry.Add(std::make_unique<engine::ClientViewPatch>());
-			registry.Add(std::make_unique<engine::TracePatch>(true));
-			registry.Add(std::make_unique<client::ModelLightingPatch>());
-			registry.Add(std::make_unique<client::ClientFramePatch>());
-			registry.Add(std::make_unique<client::ClientShiftPatch>());
-			registry.Add(std::make_unique<client::EngineShiftPatch>());
-			registry.Add(std::make_unique<client::BoneSetupPatch>());
-			registry.Add(std::make_unique<client::ShowPosPatch>());
-			registry.Add(std::make_unique<client::FarPlanePatch>());
-			registry.Add(std::make_unique<client::WorldEffectsPatch>());
-			registry.Add(std::make_unique<client::ClientLuaPatch>());
-			registry.Add(std::make_unique<lua::UserdataPatch>());
-			registry.Add(std::make_unique<lua::LuaCallsPatch>());
-			registry.Add(std::make_unique<lua::CoordinateEnumsPatch>(true));
-			registry.Add(std::make_unique<lua::MenuStatusPatch>());
-			registry.Add(std::make_unique<lua::NetworkedVectorsClientPatch>());
-			registry.Add(std::make_unique<platform::D3D9DevicePatch>(platform::HasLaunchOption(platform::BackgroundOption)));
-			return;
-		}
+		bool game = host == Host::Game;
+		// on the dedicated server everything follows the switch; in the game only the server half does
+		auto add = [&](std::unique_ptr<Patch> patch, bool follows) { registry.Add(std::move(patch), follows); };
+		auto both = [&](std::unique_ptr<Patch> patch) { add(std::move(patch), !game); };
+		auto server = [&](std::unique_ptr<Patch> patch) { add(std::move(patch), true); };
 
-		registry.Add(std::make_unique<engine::LevelSwitchPatch>());
-		registry.Add(std::make_unique<vphysics::DoubleInterfacePatch>());
-		registry.Add(std::make_unique<vphysics::FastImpactPatch>());
-		registry.Add(std::make_unique<vphysics::HullPrecisionPatch>());
-		registry.Add(std::make_unique<vphysics::SleepPrecisionPatch>());
-		registry.Add(std::make_unique<vphysics::CreationPatch>());
-		registry.Add(std::make_unique<vphysics::ConstraintPatch>());
-		registry.Add(std::make_unique<vphysics::ConstraintSolverPatch>());
-		registry.Add(std::make_unique<vphysics::MindistPrecisionPatch>());
-		registry.Add(std::make_unique<vphysics::BroadphasePatch>());
-		registry.Add(std::make_unique<vphysics::VehiclePatch>());
-		registry.Add(std::make_unique<vphysics::PositionPatch>());
-		registry.Add(std::make_unique<vphysics::ContactPointPatch>());
-		registry.Add(std::make_unique<vphysics::ShadowPatch>());
-		registry.Add(std::make_unique<engine::PartitionPatch>());
-		registry.Add(std::make_unique<engine::TracePatch>());
-		registry.Add(std::make_unique<engine::PvsPatch>());
-		registry.Add(std::make_unique<engine::HandshakePatch>());
-		registry.Add(std::make_unique<engine::OriginEncodingPatch>());
-		registry.Add(std::make_unique<server::CoordLimitPatch>());
-		registry.Add(std::make_unique<server::EntitiesPatch>());
-		registry.Add(std::make_unique<server::LuaDoublesPatch>());
-		registry.Add(std::make_unique<server::ConstraintSourcesPatch>());
-		registry.Add(std::make_unique<server::CollisionPropertyPatch>());
-		registry.Add(std::make_unique<server::MovementPatch>());
-		registry.Add(std::make_unique<server::PlayerPhysicsPatch>());
-		registry.Add(std::make_unique<server::WeaponsPatch>());
-		registry.Add(std::make_unique<server::ExplosionsPatch>());
-		registry.Add(std::make_unique<server::SimulationPatch>());
-		registry.Add(std::make_unique<server::TransmitPatch>());
-		registry.Add(std::make_unique<lua::UserdataPatch>());
-		registry.Add(std::make_unique<lua::LuaCallsPatch>());
-		registry.Add(std::make_unique<lua::CoordinateEnumsPatch>(false));
-		registry.Add(std::make_unique<lua::NetworkedVectorsServerPatch>());
+		both(std::make_unique<engine::MapFilesPatch>());
+		both(std::make_unique<lua::ChunkLoaderPatch>());
+		both(std::make_unique<lua::AddonFixesPatch>());
+		both(std::make_unique<vphysics::PolysoupPatch>());
+		both(std::make_unique<engine::HandshakePatch>());
+		both(std::make_unique<engine::OriginEncodingPatch>());
+		both(std::make_unique<lua::UserdataPatch>());
+		both(std::make_unique<lua::LuaCallsPatch>());
+
+#if defined(_WIN32)
+		auto client = [&](std::unique_ptr<Patch> patch) { add(std::move(patch), false); };
+		if (game)
+		{
+			// before the partition and trace patches, which hook what this one checks
+			client(std::make_unique<engine::ClientViewPatch>());
+			client(std::make_unique<client::ModelLightingPatch>());
+			client(std::make_unique<client::ClientFramePatch>());
+			client(std::make_unique<client::ClientShiftPatch>());
+			client(std::make_unique<client::EngineShiftPatch>());
+			client(std::make_unique<client::BoneSetupPatch>());
+			client(std::make_unique<client::ShowPosPatch>());
+			client(std::make_unique<client::FarPlanePatch>());
+			client(std::make_unique<client::WorldEffectsPatch>());
+			client(std::make_unique<client::ClientLuaPatch>());
+			client(std::make_unique<lua::CoordinateEnumsPatch>(true));
+			client(std::make_unique<lua::MenuStatusPatch>());
+			client(std::make_unique<lua::NetworkedVectorsClientPatch>());
+			client(std::make_unique<platform::D3D9DevicePatch>(platform::HasLaunchOption(platform::BackgroundOption)));
+		}
+#endif
+
+		server(std::make_unique<engine::LevelSwitchPatch>());
+		// the game's own server runs between its client's work, which is relative to the client's frame
+		if (game)
+		{
+			server(std::make_unique<server::ServerFramePatch>());
+			server(std::make_unique<server::ServerLevelPatch>());
+		}
+		server(std::make_unique<vphysics::DoubleInterfacePatch>());
+		server(std::make_unique<vphysics::FastImpactPatch>());
+		server(std::make_unique<vphysics::HullPrecisionPatch>());
+		server(std::make_unique<vphysics::SleepPrecisionPatch>());
+		server(std::make_unique<vphysics::CreationPatch>());
+		server(std::make_unique<vphysics::ConstraintPatch>());
+		server(std::make_unique<vphysics::ConstraintSolverPatch>());
+		server(std::make_unique<vphysics::MindistPrecisionPatch>());
+		server(std::make_unique<vphysics::BroadphasePatch>());
+		server(std::make_unique<vphysics::VehiclePatch>());
+		server(std::make_unique<vphysics::PositionPatch>());
+		server(std::make_unique<vphysics::ContactPointPatch>());
+		server(std::make_unique<vphysics::ShadowPatch>());
+		server(std::make_unique<engine::PartitionPatch>());
+		both(std::make_unique<engine::TracePatch>(game ? engine::TraceRole::Both : engine::TraceRole::Server));
+		server(std::make_unique<engine::PvsPatch>());
+		server(std::make_unique<server::CoordLimitPatch>());
+		server(std::make_unique<server::EntitiesPatch>());
+		server(std::make_unique<server::LuaDoublesPatch>());
+		server(std::make_unique<server::ConstraintSourcesPatch>());
+		server(std::make_unique<server::CollisionPropertyPatch>());
+		server(std::make_unique<server::MovementPatch>());
+		server(std::make_unique<server::PlayerPhysicsPatch>());
+		server(std::make_unique<server::WeaponsPatch>());
+		server(std::make_unique<server::ExplosionsPatch>());
+		server(std::make_unique<server::SimulationPatch>());
+		server(std::make_unique<server::TransmitPatch>());
+		server(std::make_unique<lua::CoordinateEnumsPatch>(false));
+		server(std::make_unique<lua::NetworkedVectorsServerPatch>());
 	}
 }

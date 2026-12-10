@@ -3,6 +3,7 @@
 #include "gmx/client/level_renderer.h"
 #include "gmx/client/mesh_desc.h"
 #include "gmx/client/world_effects_patch.h"
+#include "gmx/client/world_overlays_sites.h"
 #include "gmx/level/surface_patches.h"
 
 #include <windows.h>
@@ -20,28 +21,7 @@ namespace gmx::client
 {
 	namespace
 	{
-		// Slots in 2026.09.17
-
-		// IMaterialSystem
 		constexpr const char* MaterialSystemVersion = "VMaterialSystem080";
-		constexpr int FindMaterialSlot = 71;
-		// IMatRenderContext
-		constexpr int BindSlot = 7;
-		constexpr int GetDynamicMeshSlot = 54;
-		// IMaterial
-		constexpr int MappingWidthSlot = 4;
-		constexpr int MappingHeightSlot = 5;
-		/// A subrect material (decals/scorch1_subrect) is a part of its page's texture: whether it is one, and where the part
-		/// is on it, 0 to 1. Its mapping size is the page's
-		constexpr int InMaterialPageSlot = 7;
-		constexpr int MaterialOffsetSlot = 8;
-		constexpr int MaterialScaleSlot = 9;
-		/// FindVar(name, found, complain), and the var's GetFloatValueInternal, as IMaterial:GetFloat calls them (+0x58 and
-		/// +0xd8 from client.dll 0x18012c54d)
-		constexpr int FindVarSlot = 11;
-		constexpr int VarFloatSlot = 27;
-		constexpr int MaterialAddRefSlot = 12;
-		constexpr int MaterialReleaseSlot = 13;
 
 		/// Vertices a dynamic mesh is given at once
 		constexpr int DynamicVertices = 30000;
@@ -54,6 +34,57 @@ namespace gmx::client
 		Fn Virtual(void* object, int slot)
 		{
 			return reinterpret_cast<Fn>((*static_cast<void***>(object))[slot]);
+		}
+
+		/// The material system's slots, from world_overlays_sites.h and level_renderer_sites.h
+		struct Slots
+		{
+			bool known = false;
+			// IMaterialSystem
+			int findMaterial = 0;
+			// IMatRenderContext
+			int bind = 0;
+			int getDynamicMesh = 0;
+			// IMaterial
+			int mappingWidth = 0;
+			int mappingHeight = 0;
+			int inMaterialPage = 0;
+			int materialOffset = 0;
+			int materialScale = 0;
+			int findVar = 0;
+			int materialAddRef = 0;
+			int materialRelease = 0;
+			// IMaterialVar
+			int varFloat = 0;
+		};
+
+		/// Read once, not known when one isn't
+		const Slots& KnownSlots()
+		{
+			static const Slots slots = [] {
+				Slots read;
+				read.known = true;
+				auto take = [&](int& out, const Value<int>& value) {
+					if (auto got = value.Get())
+						out = *got;
+					else
+						read.known = false;
+				};
+				take(read.findMaterial, sites::FindMaterialSlot);
+				take(read.bind, sites::BindSlot);
+				take(read.getDynamicMesh, sites::GetDynamicMeshSlot);
+				take(read.mappingWidth, sites::MappingWidthSlot);
+				take(read.mappingHeight, sites::MappingHeightSlot);
+				take(read.inMaterialPage, sites::InMaterialPageSlot);
+				take(read.materialOffset, sites::MaterialOffsetSlot);
+				take(read.materialScale, sites::MaterialScaleSlot);
+				take(read.findVar, sites::FindVarSlot);
+				take(read.materialAddRef, sites::MaterialAddRefSlot);
+				take(read.materialRelease, sites::MaterialReleaseSlot);
+				take(read.varFloat, sites::VarFloatSlot);
+				return read;
+			}();
+			return slots;
 		}
 
 		struct Vertex
@@ -119,7 +150,7 @@ namespace gmx::client
 		void Release(Decal& decal)
 		{
 			if (decal.material)
-				Virtual<void (*)(void*)>(decal.material, MaterialReleaseSlot)(decal.material);
+				Virtual<void (*)(void*)>(decal.material, KnownSlots().materialRelease)(decal.material);
 			decal.material = nullptr;
 		}
 
@@ -131,13 +162,13 @@ namespace gmx::client
 		}
 
 		/// $decalscale, 1 without it
-		double DecalScale(void* material)
+		double DecalScale(const Slots& slots, void* material)
 		{
 			bool found = false;
-			auto* var = Virtual<void* (*)(void*, const char*, bool*, bool)>(material, FindVarSlot)(material, "$decalscale", &found, false);
+			auto* var = Virtual<void* (*)(void*, const char*, bool*, bool)>(material, slots.findVar)(material, "$decalscale", &found, false);
 			if (!var || !found)
 				return 1.0;
-			double scale = Virtual<float (*)(void*)>(var, VarFloatSlot)(var);
+			double scale = Virtual<float (*)(void*)>(var, slots.varFloat)(var);
 			return scale > 0.0 ? scale : 1.0;
 		}
 
@@ -154,26 +185,27 @@ namespace gmx::client
 
 		void AddDecal(State& state, const level::Level& level, const level::LightLayout& light, const WorldDecal& shot)
 		{
+			const auto& slots = KnownSlots();
 			void* material = shot.material;
 			if (!material)
 			{
 				auto* materials = Materials();
 				if (!materials)
 					return;
-				material = Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(materials, FindMaterialSlot)(materials,
+				material = Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(materials, slots.findMaterial)(materials,
 					shot.name.c_str(), "Decal textures", true, nullptr);
 			}
 			if (!material)
 				return;
-			double scale = DecalScale(material);
+			double scale = DecalScale(slots, material);
 			float offset[2] = {0.0f, 0.0f}, part[2] = {1.0f, 1.0f};
-			if (Virtual<bool (*)(void*)>(material, InMaterialPageSlot)(material))
+			if (Virtual<bool (*)(void*)>(material, slots.inMaterialPage)(material))
 			{
-				Virtual<void (*)(void*, float*)>(material, MaterialOffsetSlot)(material, offset);
-				Virtual<void (*)(void*, float*)>(material, MaterialScaleSlot)(material, part);
+				Virtual<void (*)(void*, float*)>(material, slots.materialOffset)(material, offset);
+				Virtual<void (*)(void*, float*)>(material, slots.materialScale)(material, part);
 			}
-			double width = std::max(1, Virtual<int (*)(void*)>(material, MappingWidthSlot)(material)) * part[0] * scale;
-			double height = std::max(1, Virtual<int (*)(void*)>(material, MappingHeightSlot)(material)) * part[1] * scale;
+			double width = std::max(1, Virtual<int (*)(void*)>(material, slots.mappingWidth)(material)) * part[0] * scale;
+			double height = std::max(1, Virtual<int (*)(void*)>(material, slots.mappingHeight)(material)) * part[1] * scale;
 			double reach = std::max(width, height) * 0.5;
 			auto normal = level::NearestSurfaceNormal(level, shot.position, reach + 8.0);
 			if (!normal)
@@ -220,7 +252,7 @@ namespace gmx::client
 				}
 				decal.pieces.push_back(std::move(piece));
 			}
-			Virtual<void (*)(void*)>(material, MaterialAddRefSlot)(material);
+			Virtual<void (*)(void*)>(material, slots.materialAddRef)(material);
 			state.decals.push_back(std::move(decal));
 			while (state.decals.size() > DecalLimit)
 			{
@@ -300,14 +332,14 @@ namespace gmx::client
 		}
 
 		/// Triangles through the render context's dynamic mesh, with the material already bound
-		void DrawTriangles(void* c, std::span<const Vertex> vertices, const math::Vector3d& frame, const math::Vector3f& s,
+		void DrawTriangles(const Slots& slots, void* c, std::span<const Vertex> vertices, const math::Vector3d& frame, const math::Vector3f& s,
 			const math::Vector3f& t)
 		{
 			std::vector<std::uint16_t> indices;
 			for (std::size_t first = 0; first + 3 <= vertices.size(); first += DynamicVertices)
 			{
 				auto count = static_cast<int>(std::min<std::size_t>(DynamicVertices, vertices.size() - first) / 3 * 3);
-				auto* mesh = Virtual<void* (*)(void*, bool, void*, void*, void*)>(c, GetDynamicMeshSlot)(c, true, nullptr, nullptr, nullptr);
+				auto* mesh = Virtual<void* (*)(void*, bool, void*, void*, void*)>(c, slots.getDynamicMesh)(c, true, nullptr, nullptr, nullptr);
 				if (!mesh || count <= 0)
 					return;
 				alignas(16) std::byte desc[mesh_desc::Size]{};
@@ -379,9 +411,10 @@ namespace gmx::client
 	void DrawWorldOverlays(void* context, const math::Vector3d& frame, const std::function<bool(const partition::Bounds&)>& visible)
 	{
 		auto& state = Current();
+		const auto& slots = KnownSlots();
 		auto level = level::CurrentLevel();
 		const auto* light = CurrentLightLayout();
-		if (!level || !light)
+		if (!slots.known || !level || !light)
 		{
 			ClearDecals(state);
 			state.shadows.clear();
@@ -396,9 +429,9 @@ namespace gmx::client
 				continue;
 			for (const auto& piece : decal.pieces)
 			{
-				Virtual<void (*)(void*, void*, void*)>(context, BindSlot)(context, decal.material, decal.proxy);
+				Virtual<void (*)(void*, void*, void*)>(context, slots.bind)(context, decal.material, decal.proxy);
 				BindLightPage(context, decal.material, piece.page);
-				DrawTriangles(context, piece.vertices, frame, decal.s, decal.t);
+				DrawTriangles(slots, context, piece.vertices, frame, decal.s, decal.t);
 			}
 		}
 
@@ -409,9 +442,9 @@ namespace gmx::client
 			if (found == shadows.end() || !found->second.enabled || !found->second.material || made.vertices.empty() || !visible(made.bounds))
 				continue;
 			// the engine's own world shadows would have precached it, and a map with no BSP surfaces draws none
-			Virtual<int (*)(void*)>(found->second.material, MappingWidthSlot)(found->second.material);
-			Virtual<void (*)(void*, void*, void*)>(context, BindSlot)(context, found->second.material, found->second.proxy);
-			DrawTriangles(context, made.vertices, frame, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
+			Virtual<int (*)(void*)>(found->second.material, slots.mappingWidth)(found->second.material);
+			Virtual<void (*)(void*, void*, void*)>(context, slots.bind)(context, found->second.material, found->second.proxy);
+			DrawTriangles(slots, context, made.vertices, frame, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
 		}
 	}
 }

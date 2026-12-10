@@ -25,7 +25,7 @@ namespace gmx
 
 		Host ThisHost()
 		{
-			return platform::IsDedicatedServer() ? Host::Dedicated : Host::Client;
+			return platform::IsDedicatedServer() ? Host::Dedicated : Host::Game;
 		}
 
 		PatchRegistry& Patches()
@@ -56,9 +56,15 @@ namespace gmx
 				Log::Error("patch {} failed on {}: {}", failure.patch, image.name, failure.reason);
 			failed += static_cast<int>(report.failures.size());
 
-			// the client carries on stock where a patch didn't apply, and says so in the main menu
 			if (ThisHost() == Host::Dedicated)
 				Fatal(std::format("{} patch(es) failed on {}", report.failures.size(), image.name));
+			// the game carries on stock where a patch didn't apply, and says so in the main menu; its own server is
+			// only GMX with the whole server half
+			for (const auto& failure : report.failures)
+			{
+				if (failure.followsSwitch)
+					SetServerHalfUnavailable(std::format("patch {} failed", failure.patch));
+			}
 		}
 	}
 
@@ -74,7 +80,7 @@ namespace gmx
 		Log::AddSink(std::make_unique<DebugOutputLogSink>());
 
 		Log::Info("GMX {} loaded from {} into the {}", Version, platform::ThisModulePath().string(),
-			ThisHost() == Host::Dedicated ? "dedicated server" : "client");
+			ThisHost() == Host::Dedicated ? "dedicated server" : "game");
 
 		if (platform::HasLaunchOption(platform::BackgroundOption))
 		{
@@ -84,15 +90,15 @@ namespace gmx
 				Log::Error("{}: {}", platform::BackgroundOption, background.error());
 		}
 
-		if (ThisHost() == Host::Dedicated)
-		{
-			bool on = platform::HasLaunchOption(GmxOption);
-			StartSwitch(on);
-			if (on)
-				Log::Info("GMX is on ({})", GmxOption);
-			else
-				Log::Info("GMX is off until a GMX map loads (no {})", GmxOption);
-		}
+		// the game's server half waits for its own server to start a level
+		bool on = ThisHost() == Host::Dedicated && platform::HasLaunchOption(GmxOption);
+		StartSwitch(on);
+		if (on)
+			Log::Info("GMX is on ({})", GmxOption);
+		else if (platform::HasLaunchOption(GmxOption))
+			Log::Info("GMX is off until a level starts ({}: every level will be GMX)", GmxOption);
+		else
+			Log::Info("GMX is off until a GMX map loads");
 
 		try
 		{

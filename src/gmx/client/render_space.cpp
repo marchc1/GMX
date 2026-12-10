@@ -1,8 +1,12 @@
 #include "gmx/client/render_space.h"
 
+#include "gmx/client/render_space_sites.h"
+
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <utility>
+#include <vector>
 
 namespace gmx::client
 {
@@ -22,19 +26,57 @@ namespace gmx::client
 			return (*reinterpret_cast<Fn**>(object))[slot];
 		}
 
-		// IMatRenderContext. The queued context (CMatQueuedRenderContext, materialsystem.dll vtable at rva 0xafff8 in
-		// 2026.09.17) answers from its own copy of what the client set: GetFogMode 0x180031860, GetFogColor 0x180031800,
-		// GetFogDistances 0x180031820, GetToneMappingScaleLinear 0x180037bb0 (1 1 1 without HDR)
-		constexpr int GetFogModeSlot = 45;
-		constexpr int GetFogColorSlot = 50;
-		constexpr int GetFogDistancesSlot = 137;
-		constexpr int GetToneMappingScaleLinearSlot = 152;
-		/// There's no getter for it. The queued FogMaxDensity (0x180031330 in 2026.09.17) keeps it with
-		/// movss [rcx + x], xmm1 after the call queue's two loads, and x is read from there. The immediate context forwards
-		/// it to the shader API instead, so it's taken as 1 there
-		constexpr int FogMaxDensitySlot = 165;
-		constexpr std::uint8_t FogMaxDensityStore[] = {0xF3, 0x0F, 0x11, 0x89};
-		constexpr std::size_t FogMaxDensityStoreAt = 14;
+		/// The render context's fog slots, from render_space_sites.h
+		struct FogSlots
+		{
+			bool known = false;
+			int getFogMode = 0;
+			int getFogColor = 0;
+			int getFogDistances = 0;
+			int getToneMappingScaleLinear = 0;
+			int fogMaxDensity = 0;
+		};
+
+		/// Read once, not known when one isn't
+		const FogSlots& KnownSlots()
+		{
+			static const FogSlots slots = [] {
+				FogSlots read;
+				read.known = true;
+				auto take = [&](int& out, const Value<int>& value) {
+					if (auto got = value.Get())
+						out = *got;
+					else
+						read.known = false;
+				};
+				take(read.getFogMode, sites::GetFogModeSlot);
+				take(read.getFogColor, sites::GetFogColorSlot);
+				take(read.getFogDistances, sites::GetFogDistancesSlot);
+				take(read.getToneMappingScaleLinear, sites::GetToneMappingScaleLinearSlot);
+				take(read.fogMaxDensity, sites::FogMaxDensitySlot);
+				return read;
+			}();
+			return slots;
+		}
+
+		/// Where a context's FogMaxDensity keeps the density, by the function: null for one that doesn't. Main thread
+		std::optional<std::int32_t> MaxDensityAt(std::uintptr_t setter)
+		{
+			static std::vector<std::pair<std::uintptr_t, std::optional<std::int32_t>>> known;
+			for (const auto& [function, at] : known)
+			{
+				if (function == setter)
+					return at;
+			}
+			std::optional<std::int32_t> at;
+			if (auto found = sites::FogMaxDensity.ResolveAt(setter))
+			{
+				if (auto offset = found->Capture<std::int32_t>("at"))
+					at = *offset;
+			}
+			known.emplace_back(setter, at);
+			return at;
+		}
 
 		/// The context, held for the call
 		template <class Fn>
@@ -119,27 +161,29 @@ namespace gmx::client
 
 	std::optional<ViewFog> CurrentFog()
 	{
-		return WithContext([](void* context) {
+		const auto& slots = KnownSlots();
+		if (!slots.known)
+			return std::nullopt;
+		return WithContext([&](void* context) {
 			ViewFog fog;
-			fog.mode = static_cast<FogMode>(Virtual<int (*)(void*)>(context, GetFogModeSlot)(context));
-			Virtual<void (*)(void*, unsigned char*)>(context, GetFogColorSlot)(context, fog.colour.data());
-			Virtual<void (*)(void*, float*, float*, float*)>(context, GetFogDistancesSlot)(context, &fog.start, &fog.end, &fog.fogZ);
-			const auto* setter = static_cast<const std::uint8_t*>((*reinterpret_cast<void***>(context))[FogMaxDensitySlot]);
-			if (std::memcmp(setter + FogMaxDensityStoreAt, FogMaxDensityStore, sizeof(FogMaxDensityStore)) == 0)
-			{
-				std::int32_t at = 0;
-				std::memcpy(&at, setter + FogMaxDensityStoreAt + sizeof(FogMaxDensityStore), sizeof(at));
-				std::memcpy(&fog.maxDensity, static_cast<const std::uint8_t*>(context) + at, sizeof(float));
-			}
+			fog.mode = static_cast<FogMode>(Virtual<int (*)(void*)>(context, slots.getFogMode)(context));
+			Virtual<void (*)(void*, unsigned char*)>(context, slots.getFogColor)(context, fog.colour.data());
+			Virtual<void (*)(void*, float*, float*, float*)>(context, slots.getFogDistances)(context, &fog.start, &fog.end, &fog.fogZ);
+			auto setter = reinterpret_cast<std::uintptr_t>((*reinterpret_cast<void***>(context))[slots.fogMaxDensity]);
+			if (auto at = MaxDensityAt(setter))
+				std::memcpy(&fog.maxDensity, static_cast<const std::uint8_t*>(context) + *at, sizeof(float));
 			return fog;
 		});
 	}
 
 	float ToneMappingScale()
 	{
-		return WithContext([](void* context) {
+		const auto& slots = KnownSlots();
+		if (!slots.known)
+			return 1.0f;
+		return WithContext([&](void* context) {
 			std::array<float, 3> scale{1.0f, 1.0f, 1.0f};
-			Virtual<void (*)(void*, std::array<float, 3>*)>(context, GetToneMappingScaleLinearSlot)(context, &scale);
+			Virtual<void (*)(void*, std::array<float, 3>*)>(context, slots.getToneMappingScaleLinear)(context, &scale);
 			return scale[0];
 		}).value_or(1.0f);
 	}

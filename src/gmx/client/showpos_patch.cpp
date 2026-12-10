@@ -1,8 +1,8 @@
 #include "gmx/client/showpos_patch.h"
 
+#include "gmx/client/showpos_sites.h"
 #include "gmx/engine/double_queries.h"
 #include "gmx/hooking/detour.h"
-#include "gmx/platform/rtti.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -13,8 +13,6 @@ namespace gmx::client
 {
 	namespace
 	{
-		// IMatSystemSurface::DrawColoredText(font, x, y, r, g, b, a, format, ...), which CFPSPanel::Paint draws with
-		constexpr int DrawColoredTextSlot = 169;
 		constexpr const char* PositionFormat = "pos:  %.02f %.02f %.02f";
 
 		using DrawColoredTextFn = void (*)(void* surface, unsigned long font, int x, int y, int r, int g, int b, int a,
@@ -54,11 +52,11 @@ namespace gmx::client
 
 	std::expected<void, std::string> ShowPosPatch::Apply(const ModuleImage& image)
 	{
-		auto vtable = platform::FindVTable(image, "CMatSystemSurface");
-		if (!vtable)
-			return std::unexpected(vtable.error());
+		auto drawColoredText = sites::DrawColoredText.Resolve(image);
+		if (!drawColoredText)
+			return std::unexpected(drawColoredText.error());
 		auto& state = Current();
-		auto detour = Detour::Create(reinterpret_cast<void*>((*vtable)[DrawColoredTextSlot]), reinterpret_cast<void*>(&DrawColoredTextHook));
+		auto detour = Detour::Create(reinterpret_cast<void*>(drawColoredText->Address()), reinterpret_cast<void*>(&DrawColoredTextHook));
 		if (!detour)
 			return std::unexpected(detour.error());
 		state.original = detour->Original<DrawColoredTextFn>();

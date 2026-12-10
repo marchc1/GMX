@@ -2,10 +2,10 @@
 
 #include "gmx/engine/double_queries.h"
 #include "gmx/hooking/detour.h"
-#include "gmx/memory/signature.h"
 #include "gmx/memory/code.h"
 #include "gmx/mirror/mirror.h"
 #include "gmx/vphysics/constraint_frames.h"
+#include "gmx/vphysics/position_sites.h"
 #include "gmx/vphysics/vphysics_binary.h"
 #include "gmx/vphysics/vphysics_patch.h"
 
@@ -19,15 +19,6 @@ namespace gmx::vphysics
 {
 	namespace
 	{
-		// IPhysicsObject's calls taking a world point
-		constexpr int GetVelocityAtPointSlot = 53;
-		constexpr int ApplyForceOffsetSlot = 60;
-		constexpr int CalculateForceOffsetSlot = 62;
-		constexpr int CalculateVelocityOffsetSlot = 63;
-		// GetShadowPosition: where the object will be at the next PSI, from its core
-		constexpr int GetShadowPositionSlot = 69;
-		constexpr const char* GetShadowPositionPattern = "48 89 5C 24 08 57 48 81 EC A0 00 00 00 48 8B 49 10 48 8B DA 49 8B F8";
-
 		using GetVelocityAtPointFn = void (*)(void* object, const float* point, float* velocity);
 		using ApplyForceOffsetFn = void (*)(void* object, const float* force, const float* point);
 		using CalculateOffsetFn = void (*)(void* object, const float* force, const float* point, float* linear, float* angular);
@@ -36,6 +27,7 @@ namespace gmx::vphysics
 		/// Whether it starts by loading the inches to metres scale, as the point calls do
 		bool ScalesToMetres(std::uintptr_t function)
 		{
+#if defined(_WIN32)
 			constexpr std::size_t Reach = 0x30;
 			for (std::size_t at = 0; at + 8 <= Reach; ++at)
 			{
@@ -48,6 +40,22 @@ namespace gmx::vphysics
 				return scale == 0.0254f;
 			}
 			return false;
+#else
+			// GCC takes g_PhysicsUnits' address (lea reg, [rip + disp32]) and reads its first float, the scale. ApplyForceOffset
+			// asks IsMoveable first: its lea is at +0x30
+			constexpr std::size_t Reach = 0x40;
+			for (std::size_t at = 0; at + 7 <= Reach; ++at)
+			{
+				auto code = function + at;
+				if ((ReadAt<std::uint8_t>(code) & 0xFB) != 0x48 || ReadAt<std::uint8_t>(code + 1) != 0x8D
+					|| (ReadAt<std::uint8_t>(code + 2) & 0xC7) != 0x05)
+					continue;
+				auto scale = ReadAt<float>(code + 7 + ReadAt<std::int32_t>(code + 3));
+				if (scale == 0.0254f)
+					return true;
+			}
+			return false;
+#endif
 		}
 
 		struct State
@@ -105,7 +113,7 @@ namespace gmx::vphysics
 		/// In a frame, and made in it: already relative
 		std::optional<math::Vector3d> FrameFor(const State& state, const void* object)
 		{
-			auto frame = engine::FrameOrigin();
+			auto frame = engine::ThreadFrame();
 			auto relative = state.frameRelative.load();
 			if (frame && relative && relative(object))
 				return std::nullopt;
@@ -115,7 +123,7 @@ namespace gmx::vphysics
 		bool StockInFrame(const State& state, const void* object)
 		{
 			auto relative = state.frameRelative.load();
-			return engine::FrameOrigin() && relative && relative(object);
+			return engine::ThreadFrame() && relative && relative(object);
 		}
 
 		void SetPositionHook(void* object, const float* position, const float* angles, bool teleport)
@@ -124,7 +132,7 @@ namespace gmx::vphysics
 			if (StockInFrame(state, object))
 				return state.original(object, position, angles, teleport);
 			auto requested = FloatsAt(position);
-			auto frame = engine::FrameOrigin();
+			auto frame = engine::ThreadFrame();
 			if (!frame && !IsFar(math::Vector3d(requested)))
 				return state.original(object, position, angles, teleport);
 
@@ -144,7 +152,7 @@ namespace gmx::vphysics
 			if (StockInFrame(state, object))
 				return state.originalSetMatrix(object, matrix, teleport);
 			math::Vector3f requested{matrix[3], matrix[7], matrix[11]};
-			auto frame = engine::FrameOrigin();
+			auto frame = engine::ThreadFrame();
 			auto objects = DoublePhysicsObjects();
 			auto* game = static_cast<GamePhysicsObject*>(object);
 			if ((!frame && !IsFar(math::Vector3d(requested))) || !objects || objects->Shadowed(game))
@@ -251,6 +259,16 @@ namespace gmx::vphysics
 		auto binary = VPhysicsBinary::Find(image);
 		if (!binary)
 			return std::unexpected(binary.error());
+		auto velocityAtPointSlot = sites::GetVelocityAtPointSlot.Get();
+		auto applyForceOffsetSlot = sites::ApplyForceOffsetSlot.Get();
+		auto forceOffsetSlot = sites::CalculateForceOffsetSlot.Get();
+		auto velocityOffsetSlot = sites::CalculateVelocityOffsetSlot.Get();
+		auto shadowPositionSlot = sites::GetShadowPositionSlot.Get();
+		for (const auto* slot : {&velocityAtPointSlot, &applyForceOffsetSlot, &forceOffsetSlot, &velocityOffsetSlot, &shadowPositionSlot})
+		{
+			if (!*slot)
+				return std::unexpected(slot->error());
+		}
 
 		auto detour = Detour::Create(reinterpret_cast<void*>(binary->setPosition), reinterpret_cast<void*>(&SetPositionHook));
 		if (!detour)
@@ -302,10 +320,9 @@ namespace gmx::vphysics
 			state.pointDetours.push_back(std::move(*detour));
 			return {};
 		};
-		auto shadowPattern = Signature::Parse(GetShadowPositionPattern);
-		auto shadowPosition = binary->objectVTable[GetShadowPositionSlot];
-		if (!shadowPattern || !shadowPattern->MatchesStartOf({reinterpret_cast<const std::byte*>(shadowPosition), 0x20}))
-			return std::unexpected("IPhysicsObject::GetShadowPosition doesn't look as expected");
+		auto shadowPosition = binary->objectVTable[*shadowPositionSlot];
+		if (auto found = sites::GetShadowPosition.ResolveAt(shadowPosition); !found)
+			return std::unexpected(found.error());
 		auto shadowDetour = Detour::Create(reinterpret_cast<void*>(shadowPosition), reinterpret_cast<void*>(&GetShadowPositionHook));
 		if (!shadowDetour)
 			return std::unexpected(shadowDetour.error());
@@ -315,10 +332,10 @@ namespace gmx::vphysics
 		state.pointDetours.push_back(std::move(*shadowDetour));
 
 		for (auto hooked : {
-				 pointHook(GetVelocityAtPointSlot, &GetVelocityAtPointHook, state.originalVelocityAtPoint),
-				 pointHook(ApplyForceOffsetSlot, &ApplyForceOffsetHook, state.originalApplyForceOffset),
-				 pointHook(CalculateForceOffsetSlot, &CalculateForceOffsetHook, state.originalForceOffset),
-				 pointHook(CalculateVelocityOffsetSlot, &CalculateVelocityOffsetHook, state.originalVelocityOffset),
+				 pointHook(*velocityAtPointSlot, &GetVelocityAtPointHook, state.originalVelocityAtPoint),
+				 pointHook(*applyForceOffsetSlot, &ApplyForceOffsetHook, state.originalApplyForceOffset),
+				 pointHook(*forceOffsetSlot, &CalculateForceOffsetHook, state.originalForceOffset),
+				 pointHook(*velocityOffsetSlot, &CalculateVelocityOffsetHook, state.originalVelocityOffset),
 			 })
 		{
 			if (!hooked)

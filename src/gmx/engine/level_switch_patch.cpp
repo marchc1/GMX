@@ -2,11 +2,15 @@
 
 #include "gmx/activation.h"
 #include "gmx/engine/bsp_header.h"
+#include "gmx/engine/double_queries.h"
+#include "gmx/engine/handshake_patch.h"
+#include "gmx/engine/level_switch_sites.h"
 #include "gmx/engine/map_files_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
+#include "gmx/platform/module.h"
 #include "gmx/platform/process.h"
 #include "gmx/platform/rtti.h"
 
@@ -17,7 +21,6 @@
 #include <optional>
 #include <string>
 #include <vector>
-#include <windows.h>
 
 #include "gmxmaplib.h"
 
@@ -25,49 +28,17 @@ namespace gmx::engine
 {
 	namespace
 	{
-		// CGameServer::SpawnServer(mapName, mapFile, startSpot)
-		constexpr const char* SpawnServerPattern =
-			"48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 41 54 41 55 41 56 41 57 48 8D AC 24 90 FD FF FF "
-			"48 81 EC 70 03 00 00 4D 8B F0 4C 8B E2 48 8B F1";
-
-		// CVEngineServer::GetPlayerNetInfo: sv.m_Clients[index - 1]->m_NetChannel, the index checked against the count twice
-		constexpr int PlayerNetInfoSlot = 20;
-		constexpr const char* PlayerNetInfoPattern =
-			"48 83 EC 28 83 FA 01 7C ?? 8B 05 ?? ?? ?? ?? 3B D0 7F ?? FF CA 3B D0 7C ?? 48 8D 0D ?? ?? ?? ?? FF 15 ?? ?? ?? ?? "
-			"33 C0 48 8B 80 ?? ?? ?? ?? 48 83 C4 28 C3 48 8B 05 ?? ?? ?? ?? 48 8B 04 D0 48 8B 80 ?? ?? ?? ?? 48 83 C4 28 C3";
-		constexpr std::size_t PlayerNetInfoCount = 11;
-		constexpr std::size_t PlayerNetInfoClients = 55;
-		constexpr std::size_t PlayerNetInfoChannel = 66;
-
-		// CVEngineServer::ClientCommand, past its formatting: a NET_StringCmd on the stack, to the client's SendNetMsg
-		constexpr int ClientCommandSlot = 38;
-		constexpr std::size_t ClientCommandSend = 0x52;
-		constexpr const char* ClientCommandPattern =
-			"48 8B CB E8 ?? ?? ?? ?? 83 F8 01 7C ?? 8B 0D ?? ?? ?? ?? 3B C1 7F ?? 33 DB C6 44 24 28 01 FF C8 48 89 5C 24 30 "
-			"48 89 7C 24 40 48 8D 15 ?? ?? ?? ?? 48 89 54 24 20 3B C1 7C ?? 48 8D 0D ?? ?? ?? ?? FF 15 ?? ?? ?? ?? EB ?? "
-			"8B C8 48 8B 05 ?? ?? ?? ?? 48 8B 14 C8 48 85 D2 48 8D 42 08 48 0F 44 C3 48 8B D8 48 8B 03 48 8D 54 24 20 "
-			"45 33 C0 48 8B CB FF 90";
-		constexpr std::size_t ClientCommandCount = 15;
-		constexpr std::size_t ClientCommandVTable = 45;
-		constexpr std::size_t ClientCommandClients = 78;
-		constexpr std::size_t ClientCommandInterface = 92;
-		constexpr std::size_t ClientCommandSlotOffset = 116;
-
-		// IBaseFileSystem: Read, Write, Open, Close
-		constexpr std::ptrdiff_t ReadSlot = 0;
-		constexpr std::ptrdiff_t OpenSlot = 2;
-		constexpr std::ptrdiff_t CloseSlot = 3;
-		/// Seek(file, position, FILESYSTEM_SEEK_HEAD)
-		constexpr std::ptrdiff_t SeekSlot = 4;
+		/// IBaseFileSystem::Seek's FILESYSTEM_SEEK_HEAD
 		constexpr int SeekHead = 0;
 		using ReadFn = int (*)(void* self, void* output, int size, void* file);
-		using SeekFn = void (*)(void* self, void* file, int position, int seekType);
+		/// Seek(file, position, seekType): the position is 64-bit
+		using SeekFn = void (*)(void* self, void* file, std::int64_t position, int seekType);
 		using OpenFn = void* (*)(void* self, const char* name, const char* options, const char* pathId);
 		using CloseFn = void (*)(void* self, void* file);
-		using CreateInterfaceFn = void* (*)(const char* name, int* code);
 
 		using SpawnServerFn = bool (*)(void* self, const char* mapName, const char* mapFile, const char* startSpot);
 		using SendNetMsgFn = bool (*)(void* client, void* message, bool forceReliable);
+		using IsLoopbackFn = bool (*)(void* channel);
 
 		/// NET_StringCmd, as ClientCommand lays it out
 		struct StringCmd
@@ -102,11 +73,7 @@ namespace gmx::engine
 
 		void* FileSystem()
 		{
-			auto module = GetModuleHandleW(L"filesystem_stdio.dll");
-			if (!module)
-				return nullptr;
-			auto create = reinterpret_cast<CreateInterfaceFn>(GetProcAddress(module, "CreateInterface"));
-			return create ? create("VBaseFileSystem011", nullptr) : nullptr;
+			return GameBaseFileSystem();
 		}
 
 		std::optional<MapFormat> FormatOfMap(const char* map)
@@ -114,16 +81,17 @@ namespace gmx::engine
 			auto* files = FileSystem();
 			if (!files)
 				return std::nullopt;
+			const auto& slots = Current().sites;
 			auto path = std::format("maps/{}.bsp", map);
 			RawMapFiles raw;
-			auto* file = Slot<OpenFn>(files, OpenSlot)(files, path.c_str(), "rb", "GAME");
+			auto* file = Slot<OpenFn>(files, slots.openSlot)(files, path.c_str(), "rb", "GAME");
 			if (!file)
 				return std::nullopt;
 			std::vector<std::uint8_t> start(sizeof(gmxmap::StockHeader));
-			int got = Slot<ReadFn>(files, ReadSlot)(files, start.data(), static_cast<int>(start.size()), file);
+			int got = Slot<ReadFn>(files, slots.readSlot)(files, start.data(), static_cast<int>(start.size()), file);
 			if (got < 8)
 			{
-				Slot<CloseFn>(files, CloseSlot)(files, file);
+				Slot<CloseFn>(files, slots.closeSlot)(files, file);
 				return MapFormat::NotBsp;
 			}
 			auto format = MapFormatOf({reinterpret_cast<const std::byte*>(start.data()), 8});
@@ -135,31 +103,32 @@ namespace gmx::engine
 				std::memcpy(&header, start.data(), sizeof(header));
 				auto gameAt = static_cast<std::size_t>(header.lumps[gmxmap::StockGameLump].offset);
 				start.resize(std::max(probe, gameAt));
-				Slot<SeekFn>(files, SeekSlot)(files, file, static_cast<int>(gameAt), SeekHead);
+				Slot<SeekFn>(files, slots.seekSlot)(files, file, static_cast<std::int64_t>(gameAt), SeekHead);
 				auto size = static_cast<int>(probe - gameAt);
-				if (probe > gameAt && Slot<ReadFn>(files, ReadSlot)(files, start.data() + gameAt, size, file) == size &&
+				if (probe > gameAt && Slot<ReadFn>(files, slots.readSlot)(files, start.data() + gameAt, size, file) == size &&
 					gmxmap::HasDirectory(start.data(), start.size()))
 					format = MapFormat::Gmx;
 			}
-			Slot<CloseFn>(files, CloseSlot)(files, file);
+			Slot<CloseFn>(files, slots.closeSlot)(files, file);
 			return format;
 		}
 
-		/// Every client with a connection runs retry
+		/// Every remote client runs retry. The game's own client, on loopback, never goes through the handshake
 		int AskToReconnect()
 		{
-			const auto& sites = Current().sites;
-			auto* clients = ReadAt<std::byte**>(sites.clients);
-			int count = ReadAt<int>(sites.clientCount);
+			const auto& found = Current().sites;
+			auto* clients = ReadAt<std::byte**>(found.clients);
+			int count = ReadAt<int>(found.clientCount);
 			int asked = 0;
 			for (int i = 0; i < count && clients; ++i)
 			{
 				auto* client = clients[i];
-				if (!client || !ReadAt<void*>(reinterpret_cast<std::uintptr_t>(client) + sites.netChannelOffset))
+				auto* channel = client ? ReadAt<void*>(reinterpret_cast<std::uintptr_t>(client) + found.netChannelOffset) : nullptr;
+				if (!channel || Slot<IsLoopbackFn>(channel, found.isLoopbackSlot)(channel))
 					continue;
-				StringCmd retry{reinterpret_cast<const void*>(sites.stringCmdVTable), true, nullptr, nullptr, "retry"};
-				auto* asClient = client + sites.clientInterfaceOffset;
-				auto send = *reinterpret_cast<SendNetMsgFn*>(*reinterpret_cast<std::byte**>(asClient) + sites.sendNetMsgOffset);
+				StringCmd retry{reinterpret_cast<const void*>(found.stringCmdVTable), true, nullptr, nullptr, "retry"};
+				auto* asClient = client + found.clientInterfaceOffset;
+				auto send = *reinterpret_cast<SendNetMsgFn*>(*reinterpret_cast<std::byte**>(asClient) + found.sendNetMsgOffset);
 				send(asClient, &retry, false);
 				++asked;
 			}
@@ -183,56 +152,96 @@ namespace gmx::engine
 					Log::Info("level {}: asked {} client(s) to connect again", map, asked);
 				SetGmxActive(on);
 			}
+			// the game's own server: its client is on it, whatever it was on before
+			if (!platform::IsDedicatedServer())
+				HostLevel(GmxActive());
+			ServerScope scope;
 			return state.original(self, mapName, mapFile, startSpot);
+		}
+	}
+
+	namespace
+	{
+		/// A field of sv: its address taken directly (MSVC), or sv's address plus the field's offset (GCC)
+		std::expected<std::uintptr_t, std::string> ServerField(const Found& found, std::string_view direct, std::string_view offset)
+		{
+			if (auto address = found.Capture<std::uintptr_t>(direct))
+				return address;
+			auto server = found.Capture<std::uintptr_t>("server");
+			auto at = found.Capture<std::ptrdiff_t>(offset);
+			if (!server || !at)
+				return std::unexpected(!server ? server.error() : at.error());
+			return *server + *at;
 		}
 	}
 
 	std::expected<LevelSwitchSites, std::string> LevelSwitchSites::Locate(const ModuleImage& image)
 	{
-		LevelSwitchSites sites;
-		auto spawn = Signature::Parse(SpawnServerPattern);
+		LevelSwitchSites found;
+		auto spawn = sites::SpawnServer.Resolve(image);
 		if (!spawn)
 			return std::unexpected(spawn.error());
-		auto found = spawn->FindUnique(image.code);
-		if (!found)
-			return std::unexpected(std::format("CGameServer::SpawnServer: {}", found.error()));
-		sites.spawnServer = reinterpret_cast<std::uintptr_t>(image.code.data()) + *found;
+		found.spawnServer = spawn->Address();
 
-		auto vtable = platform::FindVTable(image, "CVEngineServer");
-		if (!vtable)
-			return std::unexpected(vtable.error());
+		auto netInfo = sites::PlayerNetInfo.Resolve(image);
+		if (!netInfo)
+			return std::unexpected(netInfo.error());
+		auto count = ServerField(*netInfo, "count", "countAt");
+		auto clients = ServerField(*netInfo, "clients", "clientsAt");
+		auto channel = netInfo->Capture<std::ptrdiff_t>("channel");
+		if (!count || !clients || !channel)
+			return std::unexpected(!count ? count.error() : !clients ? clients.error() : channel.error());
+		found.clientCount = *count;
+		found.clients = *clients;
+		found.netChannelOffset = *channel;
 
-		auto netInfo = (*vtable)[PlayerNetInfoSlot];
-		auto netInfoPattern = Signature::Parse(PlayerNetInfoPattern);
-		if (!netInfoPattern || !netInfoPattern->MatchesStartOf({reinterpret_cast<const std::byte*>(netInfo), netInfoPattern->Size()}))
-			return std::unexpected("CVEngineServer::GetPlayerNetInfo doesn't look as expected");
-		sites.clientCount = RelativeTarget(netInfo + PlayerNetInfoCount);
-		sites.clients = RelativeTarget(netInfo + PlayerNetInfoClients);
-		sites.netChannelOffset = ReadAt<std::int32_t>(netInfo + PlayerNetInfoChannel);
-
-		auto send = (*vtable)[ClientCommandSlot] + ClientCommandSend;
-		auto sendPattern = Signature::Parse(ClientCommandPattern);
-		if (!sendPattern || !sendPattern->MatchesStartOf({reinterpret_cast<const std::byte*>(send), sendPattern->Size()}))
-			return std::unexpected("CVEngineServer::ClientCommand doesn't look as expected");
-		if (RelativeTarget(send + ClientCommandCount) != sites.clientCount || RelativeTarget(send + ClientCommandClients) != sites.clients)
+		auto send = sites::ClientCommand.Resolve(image);
+		if (!send)
+			return std::unexpected(send.error());
+		auto sendCount = ServerField(*send, "count", "countAt");
+		auto sendClients = ServerField(*send, "clients", "clientsAt");
+		auto stringCmd = send->Capture<std::uintptr_t>("stringCmd");
+		// GCC's code takes the vtable symbol and steps into it
+		if (auto into = send->Capture<std::ptrdiff_t>("stringCmdVTableAt"); stringCmd && into)
+			*stringCmd += *into;
+		auto clientInterface = send->Capture<std::ptrdiff_t>("interface");
+		auto sendNetMsg = send->Capture<std::ptrdiff_t>("sendNetMsg");
+		if (!sendCount || !sendClients || !stringCmd || !clientInterface || !sendNetMsg)
+			return std::unexpected("CVEngineServer::ClientCommand: a capture is missing");
+		if (*sendCount != found.clientCount || *sendClients != found.clients)
 			return std::unexpected("ClientCommand and GetPlayerNetInfo don't agree on the clients");
-		sites.stringCmdVTable = RelativeTarget(send + ClientCommandVTable);
-		sites.clientInterfaceOffset = ReadAt<std::int8_t>(send + ClientCommandInterface);
-		sites.sendNetMsgOffset = ReadAt<std::int32_t>(send + ClientCommandSlotOffset);
-		return sites;
+		found.stringCmdVTable = *stringCmd;
+		found.clientInterfaceOffset = *clientInterface;
+		found.sendNetMsgOffset = *sendNetMsg;
+
+		std::string missing;
+		auto take = [&missing](const auto& value, auto& into) {
+			if (auto got = value.Get())
+				into = *got;
+			else if (missing.empty())
+				missing = got.error();
+		};
+		take(sites::IsLoopbackSlot, found.isLoopbackSlot);
+		take(sites::BaseFileSystemReadSlot, found.readSlot);
+		take(sites::BaseFileSystemOpenSlot, found.openSlot);
+		take(sites::BaseFileSystemCloseSlot, found.closeSlot);
+		take(sites::BaseFileSystemSeekSlot, found.seekSlot);
+		if (!missing.empty())
+			return std::unexpected(missing);
+		return found;
 	}
 
 	std::expected<void, std::string> LevelSwitchPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = LevelSwitchSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
+		auto found = LevelSwitchSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
 		auto& state = Current();
-		state.sites = *sites;
+		state.sites = *found;
 		state.option = platform::HasLaunchOption(GmxOption);
 		state.testMap = platform::LaunchOptionValue(TestMapOption);
 
-		auto detour = Detour::Create(reinterpret_cast<void*>(sites->spawnServer), reinterpret_cast<void*>(&SpawnServerHook));
+		auto detour = Detour::Create(reinterpret_cast<void*>(found->spawnServer), reinterpret_cast<void*>(&SpawnServerHook));
 		if (!detour)
 			return std::unexpected(detour.error());
 		state.original = detour->Original<SpawnServerFn>();

@@ -72,8 +72,37 @@ namespace gmx::engine
 		std::optional<math::Vector3d> outer_;
 	};
 
-	/// The current frame's origin, if this thread's queries are relative: its own frame, or else the client's
+	/// While it lives, this thread runs the server's code: the client's frame isn't its frame. The game runs its own
+	/// server (singleplayer, listen) on the client's thread, which is relative to the client frame the rest of the time
+	class [[nodiscard]] ServerScope
+	{
+	public:
+		ServerScope();
+		~ServerScope();
+		ServerScope(const ServerScope&) = delete;
+		ServerScope& operator=(const ServerScope&) = delete;
+	};
+
+	/// The other way: the client's code (its Lua) run from inside the server's
+	class [[nodiscard]] ClientScope
+	{
+	public:
+		ClientScope();
+		~ClientScope();
+		ClientScope(const ClientScope&) = delete;
+		ClientScope& operator=(const ClientScope&) = delete;
+
+	private:
+		int outer_;
+	};
+
+	bool InServerScope();
+
+	/// The current frame's origin, if this thread's queries are relative: its own frame, or else the client's, outside
+	/// the server's code
 	std::optional<math::Vector3d> FrameOrigin();
+	/// This thread's own frame only: for what only the server asks, on whatever thread
+	std::optional<math::Vector3d> ThreadFrame();
 
 	/// Client: the whole client works relative to this, set while on a GMX server (client/client_frame_patch.h)
 	void SetClientFrame(std::optional<math::Vector3d> origin);

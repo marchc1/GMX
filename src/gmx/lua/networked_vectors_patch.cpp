@@ -5,11 +5,13 @@
 #include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/lua/lua_api.h"
+#include "gmx/lua/networked_vectors_sites.h"
 #include "gmx/lua/userdata.h"
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
 #include "gmx/mirror/mirror.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -25,33 +27,12 @@ namespace gmx::lua
 		constexpr std::string_view MessageName = "NetworkedVar";
 		constexpr int AxisBits = 64;
 
-		// The server's sender for one var (server.dll 0x180119ED0 in 2026.12.03): checks its resend time, then
-		// UserMessageBegin(filter, "NetworkedVar") and a switch on the value's type
-		constexpr const char* SendPattern =
-			"48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 80 7C 24 58 00 49 8B F8 48 8B F2 48 8B D9";
+		// How far into the sender it names the message, and into the handler its switch is
 		constexpr std::size_t SendReach = 0x100;
-
-		// WRITE_VEC3COORD (server.dll 0x1803755A0): g_pMsgBuffer, or Error() without one, then a jump to
-		// bf_write::WriteBitVec3Coord
-		constexpr const char* WriteVectorPattern = "48 83 EC 28 48 8B D1 48 8B 0D ?? ?? ?? ?? 48 85 C9 75 0E 48 8D 0D";
-		constexpr std::size_t WriteVectorBuffer = 10;
 		constexpr std::string_view WriteVectorError = "WriteVec3Coord called with no active message\n";
-
-		// usermessages->HookMessage("NetworkedVar", handler) (client.dll 0x18009FCE4): lea r8, handler / lea rdx, name
-		constexpr const char* HookPattern = "4C 8D 05 ?? ?? ?? ?? 48 8D 15";
-
-		// The handler's switch on the type byte, Lua's type minus 1 (client.dll 0x18009F719):
-		//   lea eax, [rdi-1] / cmp eax, 10 / ja / lea rdx, [image base] / cdqe / mov ecx, [rdx+rax*4+table] / add rcx, rdx / jmp rcx
-		constexpr const char* SwitchPattern = "8D 47 FF 83 F8 0A 0F 87 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? 48 98 8B 8C 82";
-		constexpr std::size_t SwitchBase = 15;
-		constexpr std::size_t SwitchTable = 24;
 		constexpr std::size_t HandlerReach = 0x400;
+		/// The handler's switch case for a Vector
 		constexpr int VectorCase = TypeVector - 1;
-		// its Vector case: Vector v = {}; msg.ReadBitVec3Coord(v); push v (client.dll 0x18009F7AC)
-		constexpr const char* VectorCasePattern =
-			"48 8D 54 24 ?? 4C 89 7C 24 ?? 48 8B CE 44 89 7C 24 ?? E8 ?? ?? ?? ?? 48 8D 4C 24 ?? E8";
-		constexpr std::size_t ReadCall = 18;
-		constexpr std::size_t PushCall = 28;
 
 		using SendFn = void (*)(void* self, void* entry, void* var, float interval, void* filter, bool force);
 		using WriteVectorFn = void (*)(const float* value);
@@ -86,7 +67,8 @@ namespace gmx::lua
 		thread_local bool handling = false;
 		thread_local std::optional<Received> received;
 
-		/// Where a whole NUL-terminated string sits in the image
+		/// Where a whole NUL-terminated string sits in the image. Without one, where it ends a longer string: GCC's
+		/// linker keeps "NetworkedVar" only as the tail of "SetNetworkedVar" and "GetNetworkedVar"
 		std::vector<std::uintptr_t> FindStrings(const ModuleImage& image, std::string_view text)
 		{
 			std::string_view haystack(reinterpret_cast<const char*>(image.image.data()), image.image.size());
@@ -95,23 +77,34 @@ namespace gmx::lua
 			std::vector<std::uintptr_t> found;
 			for (auto at = haystack.find(terminated); at != std::string_view::npos; at = haystack.find(terminated, at + 1))
 				found.push_back(image.base + at + 1);
+			if (!found.empty())
+				return found;
+			auto tail = std::string_view(terminated).substr(1);
+			for (auto at = haystack.find(tail); at != std::string_view::npos; at = haystack.find(tail, at + 1))
+				found.push_back(image.base + at);
 			return found;
 		}
 
-		/// A rel32 operand somewhere in the first bytes of code that points at target
-		bool Refers(std::uintptr_t code, std::size_t reach, std::uintptr_t target)
+		/// A rel32 operand somewhere in the first bytes of code that points at any of targets
+		bool RefersAny(std::uintptr_t code, std::size_t reach, const std::vector<std::uintptr_t>& targets)
 		{
 			for (std::size_t at = 0; at + 4 <= reach; ++at)
 			{
-				if (RelativeTarget(code + at) == target)
+				if (std::ranges::find(targets, RelativeTarget(code + at)) != targets.end())
 					return true;
 			}
 			return false;
 		}
 
-		std::expected<Signature, std::string> Parse(const char* pattern)
+		std::expected<Signature, std::string> Parse(const Value<std::string_view>& pattern)
 		{
-			return Signature::Parse(pattern);
+			auto text = pattern.Get();
+			if (!text)
+				return std::unexpected(text.error());
+			auto parsed = Signature::Parse(*text);
+			if (!parsed)
+				return std::unexpected(std::format("{}: {}", pattern.Name(), parsed.error()));
+			return parsed;
 		}
 
 		/// The doubles of the Lua Vector whose floats these are, while they're still them
@@ -181,7 +174,12 @@ namespace gmx::lua
 			auto doubles = received->value;
 			received.reset();
 			const auto* api = LoadedApi();
+#if defined(_WIN32)
 			auto* L = client::ClientLuaState();
+#else
+			// no game client on Linux: only the server patch is installed there
+			lua_State* L = nullptr;
+#endif
 			if (!api || !L)
 				return;
 			if (auto vector = VectorRef::At(*api, L, -1))
@@ -199,11 +197,13 @@ namespace gmx::lua
 			return {};
 		}
 
-		std::expected<void, std::string> EnableAll()
+		/// The detours from first on: the game has the server's and the client's
+		std::expected<void, std::string> EnableFrom(std::size_t first)
 		{
-			for (auto& detour : Current().detours)
+			auto& detours = Current().detours;
+			for (auto i = first; i < detours.size(); ++i)
 			{
-				if (auto enabled = detour.Enable(); !enabled)
+				if (auto enabled = detours[i].Enable(); !enabled)
 					return enabled;
 			}
 			return {};
@@ -214,17 +214,18 @@ namespace gmx::lua
 	{
 		auto names = FindStrings(image, MessageName);
 		auto errors = FindStrings(image, WriteVectorError);
-		if (names.size() != 1 || errors.size() != 1)
+		// the name can be the tail of more than one longer string (FindStrings): the sender refers to one of them
+		if (names.empty() || errors.size() != 1)
 			return std::unexpected("the NetworkedVar message's strings aren't there");
 		auto code = reinterpret_cast<std::uintptr_t>(image.code.data());
 
-		auto sendPattern = Parse(SendPattern);
+		auto sendPattern = Parse(sites::NetworkedVarSend);
 		if (!sendPattern)
 			return std::unexpected(sendPattern.error());
 		std::optional<std::uintptr_t> send;
 		for (auto at : sendPattern->FindAll(image.code))
 		{
-			if (!Refers(code + at, SendReach, names.front()))
+			if (!RefersAny(code + at, SendReach, names))
 				continue;
 			if (send)
 				return std::unexpected("more than one NetworkedVar sender");
@@ -233,13 +234,14 @@ namespace gmx::lua
 		if (!send)
 			return std::unexpected("no NetworkedVar sender");
 
-		auto writePattern = Parse(WriteVectorPattern);
+		auto writePattern = Parse(sites::WriteVec3Coord);
 		if (!writePattern)
 			return std::unexpected(writePattern.error());
 		std::optional<std::uintptr_t> write;
 		for (auto at : writePattern->FindAll(image.code))
 		{
-			if (RelativeTarget(code + at + writePattern->Size()) != errors.front())
+			auto error = writePattern->Read(code + at, "error");
+			if (!error || static_cast<std::uintptr_t>(*error) != errors.front())
 				continue;
 			if (write)
 				return std::unexpected("more than one WRITE_VEC3COORD");
@@ -247,7 +249,10 @@ namespace gmx::lua
 		}
 		if (!write)
 			return std::unexpected("no WRITE_VEC3COORD");
-		return NetworkedVarServerSites{.send = *send, .writeVector = *write, .messageBuffer = RelativeTarget(*write + WriteVectorBuffer)};
+		auto buffer = writePattern->Read(*write, "buffer");
+		if (!buffer)
+			return std::unexpected(buffer.error());
+		return NetworkedVarServerSites{.send = *send, .writeVector = *write, .messageBuffer = static_cast<std::uintptr_t>(*buffer)};
 	}
 
 	std::expected<NetworkedVarClientSites, std::string> NetworkedVarClientSites::Locate(const ModuleImage& image)
@@ -257,38 +262,42 @@ namespace gmx::lua
 			return std::unexpected("the NetworkedVar message's name isn't there");
 		auto code = reinterpret_cast<std::uintptr_t>(image.code.data());
 
-		auto hookPattern = Parse(HookPattern);
+		auto hookPattern = Parse(sites::HookNetworkedVar);
 		if (!hookPattern)
 			return std::unexpected(hookPattern.error());
 		std::optional<std::uintptr_t> handler;
 		for (auto at : hookPattern->FindAll(image.code))
 		{
-			if (RelativeTarget(code + at + hookPattern->Size()) != names.front())
+			auto name = hookPattern->Read(code + at, "name");
+			if (!name || static_cast<std::uintptr_t>(*name) != names.front())
 				continue;
 			if (handler)
 				return std::unexpected("NetworkedVar is hooked more than once");
-			handler = RelativeTarget(code + at + 3);
+			auto hooked = hookPattern->Read(code + at, "handler");
+			if (!hooked)
+				return std::unexpected(hooked.error());
+			handler = static_cast<std::uintptr_t>(*hooked);
 		}
 		if (!handler || *handler < code || *handler >= code + image.code.size())
 			return std::unexpected("no NetworkedVar handler");
 
-		auto switchPattern = Parse(SwitchPattern);
-		if (!switchPattern)
-			return std::unexpected(switchPattern.error());
-		auto at = switchPattern->FindUnique({reinterpret_cast<const std::byte*>(*handler), HandlerReach});
-		if (!at)
-			return std::unexpected(std::format("the NetworkedVar handler's switch: {}", at.error()));
-		auto switchAt = *handler + *at;
-		if (RelativeTarget(switchAt + SwitchBase) != image.base)
+		auto switchAt = sites::NetworkedVarSwitch.ResolveIn({reinterpret_cast<const std::byte*>(*handler), HandlerReach});
+		if (!switchAt)
+			return std::unexpected(switchAt.error());
+		auto base = switchAt->Capture<std::uintptr_t>("base");
+		auto tableOffset = switchAt->Capture<std::uint32_t>("table");
+		if (!base || !tableOffset)
+			return std::unexpected(!base ? base.error() : tableOffset.error());
+		if (*base != image.base)
 			return std::unexpected("the NetworkedVar handler's switch isn't relative to the image");
-		auto table = image.base + ReadAt<std::uint32_t>(switchAt + SwitchTable);
+		auto table = image.base + *tableOffset;
 		auto vectorCase = image.base + ReadAt<std::uint32_t>(table + VectorCase * sizeof(std::uint32_t));
 
-		auto casePattern = Parse(VectorCasePattern);
-		if (!casePattern || !casePattern->MatchesStartOf({reinterpret_cast<const std::byte*>(vectorCase), casePattern->Size()}))
-			return std::unexpected("the NetworkedVar handler's Vector case doesn't look as expected");
-		auto read = CallTarget(vectorCase + ReadCall);
-		auto push = CallTarget(vectorCase + PushCall);
+		auto caseAt = sites::NetworkedVarVectorCase.ResolveAt(vectorCase);
+		if (!caseAt)
+			return std::unexpected(caseAt.error());
+		auto read = caseAt->Capture<std::uintptr_t>("read");
+		auto push = caseAt->Capture<std::uintptr_t>("push");
 		if (!read || !push)
 			return std::unexpected("the NetworkedVar handler's Vector case doesn't call as expected");
 		return NetworkedVarClientSites{.handler = *handler, .readVector = *read, .pushVector = *push};
@@ -296,30 +305,32 @@ namespace gmx::lua
 
 	std::expected<void, std::string> NetworkedVectorsServerPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = NetworkedVarServerSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
+		auto found = NetworkedVarServerSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
 		auto& state = Current();
-		state.messageBuffer = sites->messageBuffer;
-		if (auto hooked = Hook(sites->send, &SendHook, state.send); !hooked)
+		state.messageBuffer = found->messageBuffer;
+		auto first = state.detours.size();
+		if (auto hooked = Hook(found->send, &SendHook, state.send); !hooked)
 			return hooked;
-		if (auto hooked = Hook(sites->writeVector, &WriteVectorHook, state.writeVector); !hooked)
+		if (auto hooked = Hook(found->writeVector, &WriteVectorHook, state.writeVector); !hooked)
 			return hooked;
-		return EnableAll();
+		return EnableFrom(first);
 	}
 
 	std::expected<void, std::string> NetworkedVectorsClientPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = NetworkedVarClientSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
+		auto found = NetworkedVarClientSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
 		auto& state = Current();
-		if (auto hooked = Hook(sites->handler, &HandlerHook, state.handler); !hooked)
+		auto first = state.detours.size();
+		if (auto hooked = Hook(found->handler, &HandlerHook, state.handler); !hooked)
 			return hooked;
-		if (auto hooked = Hook(sites->readVector, &ReadVectorHook, state.readVector); !hooked)
+		if (auto hooked = Hook(found->readVector, &ReadVectorHook, state.readVector); !hooked)
 			return hooked;
-		if (auto hooked = Hook(sites->pushVector, &PushVectorHook, state.pushVector); !hooked)
+		if (auto hooked = Hook(found->pushVector, &PushVectorHook, state.pushVector); !hooked)
 			return hooked;
-		return EnableAll();
+		return EnableFrom(first);
 	}
 }

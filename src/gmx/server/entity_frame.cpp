@@ -298,7 +298,7 @@ namespace gmx::server
 
 	void ConnectEntityFrames()
 	{
-		lua::SetCallObserver(&OnLuaCall);
+		lua::SetServerCallObserver(&OnLuaCall);
 		vphysics::SetObjectDestroyedHandler([](vphysics::GamePhysicsObject* object) {
 			if (active)
 				active->DestroyedObject(object);

@@ -21,6 +21,10 @@ namespace gmx::engine
 	using FoundInFrame = void (*)(void* entity);
 	void SetFoundInFrame(FoundInFrame found);
 
+	/// CSpatialPartition::Init, each level, after it ran: hooked here only, whatever the switch says
+	using PartitionInitialized = void (*)(const float* worldMin, const float* worldMax);
+	void OnPartitionInit(PartitionInitialized initialized);
+
 	class PartitionPatch final : public Patch
 	{
 	public:

@@ -13,7 +13,9 @@
 // A GMX server turns clients that didn't probe away with a message, unless started with -gmx_allow_stock. The
 // rejection carries GMX's tag too: a GMX client whose probes were lost on the way lets the engine connect again (with
 // a probe) instead of showing it.
-// GMod drops a C2S_CONNECT with anything after its Steam ticket, so the connect itself is left as it is
+// GMod drops a C2S_CONNECT with anything after its Steam ticket, so the connect itself is left as it is.
+// The game hosting a level (singleplayer, listen) is its own server: its client is on loopback, which skips all this,
+// and remote players joining it go through the server side while the level is GMX
 
 namespace gmx::engine
 {
@@ -39,6 +41,9 @@ namespace gmx::engine
 
 	/// Client side: what the server we're connecting or connected to is
 	ServerConnection CurrentServer();
+
+	/// The game starts a level of its own, GMX or not: it's the server its client is on
+	void HostLevel(bool gmx);
 
 	class HandshakePatch final : public Patch
 	{

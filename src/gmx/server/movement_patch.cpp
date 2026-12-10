@@ -3,10 +3,9 @@
 #include "gmx/engine/double_queries.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/memory/code.h"
-#include "gmx/memory/signature.h"
 #include "gmx/mirror/mirror.h"
-#include "gmx/platform/rtti.h"
 #include "gmx/server/entities.h"
+#include "gmx/server/movement_sites.h"
 #include "gmx/vphysics/constraint_frames.h"
 
 #include <algorithm>
@@ -21,25 +20,9 @@ namespace gmx::server
 {
 	namespace
 	{
-		// IGameMovement: the destructor, then ProcessMovement(player, move)
-		constexpr int ProcessMovementSlot = 1;
-		constexpr const char* ProcessMovementPattern =
-			"48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 50 48 8B 05 ?? ?? ?? ?? 49 8B D8 0F 29 74 24 40 48 8B FA 48 8B F1";
-
 		// The Lua CMoveData:GetOrigin binding: the NULL check's message, then PushVector(&move->m_vecAbsOrigin)
 		constexpr std::string_view NullMoveMessage = "Tried to use a NULL CMoveData!";
 		constexpr std::string_view GetOriginName = "GetOrigin";
-		// lua method entries: name, then the function 16 bytes on
-		constexpr std::ptrdiff_t MethodFunction = 16;
-		constexpr const char* PushOriginPattern = "48 8B 01 FF 90 F0 02 00 00 33 C0 48 83 C4 28 C3 48 8D 88 ?? ?? ?? ?? E8";
-		constexpr std::size_t PushOriginField = 19;
-
-		// CBasePlayer::PlayStepSound(origin, surface, volume, force) on CGMOD_Player (server.dll 0x1803012E0 in 2026.12.03).
-		// CGameMovement passes it &mv->m_vecAbsOrigin
-		constexpr int PlayStepSoundSlot = 0xD40 / 8;
-		constexpr const char* PlayStepSoundPattern =
-			"48 89 5C 24 20 55 56 57 48 8D AC 24 70 FF FF FF 48 81 EC 90 01 00 00 48 8B 05 ?? ?? ?? ?? 49 8B F8 "
-			"0F 29 B4 24 80 01 00 00 48 8B F2 0F 28 F3 48 8B D9 83 78 1C 01";
 
 		using ProcessMovementFn = void (*)(void* self, std::byte* player, std::byte* move);
 		using PlayStepSoundFn = void (*)(std::byte* player, math::Vector3f* origin, void* surface, float volume, bool force);
@@ -140,13 +123,14 @@ namespace gmx::server
 		}
 
 		/// lea rdx, [rip + target] somewhere in the first bytes
+		/// lea reg, [rip + target] within reach: rdx for MSVC's call, rsi for GCC's
 		bool LoadsAddress(std::uintptr_t function, std::uintptr_t target, std::size_t reach)
 		{
 			for (std::size_t at = 0; at + 7 <= reach; ++at)
 			{
 				auto code = function + at;
-				if (ReadAt<std::uint8_t>(code) == 0x48 && ReadAt<std::uint8_t>(code + 1) == 0x8D && ReadAt<std::uint8_t>(code + 2) == 0x15 &&
-					RelativeTarget(code + 3) == target)
+				if ((ReadAt<std::uint8_t>(code) & 0xFB) == 0x48 && ReadAt<std::uint8_t>(code + 1) == 0x8D &&
+					(ReadAt<std::uint8_t>(code + 2) & 0xC7) == 0x05 && RelativeTarget(code + 3) == target)
 					return true;
 			}
 			return false;
@@ -159,7 +143,12 @@ namespace gmx::server
 			if (messages.size() != 1 || names.empty())
 				return std::unexpected("CMoveData:GetOrigin's strings aren't there");
 
-			auto push = Signature::Parse(PushOriginPattern);
+			auto methodFunction = sites::MethodFunction.Get();
+			if (!methodFunction)
+				return std::unexpected(methodFunction.error());
+			auto messageReach = sites::NullMessageReach.Get();
+			if (!messageReach)
+				return std::unexpected(messageReach.error());
 			auto code = reinterpret_cast<std::uintptr_t>(image.code.data());
 			auto words = reinterpret_cast<const std::uintptr_t*>(image.image.data());
 			std::optional<std::ptrdiff_t> found;
@@ -167,16 +156,19 @@ namespace gmx::server
 			{
 				if (std::ranges::find(names, words[i]) == names.end())
 					continue;
-				auto function = words[i + MethodFunction / sizeof(std::uintptr_t)];
-				if (function < code || function >= code + image.code.size() || !LoadsAddress(function, messages.front(), 0x60))
+				auto function = words[i + *methodFunction / sizeof(std::uintptr_t)];
+				if (function < code || function >= code + image.code.size() || !LoadsAddress(function, messages.front(), *messageReach))
 					continue;
 				std::span<const std::byte> body{reinterpret_cast<const std::byte*>(function), 0x80};
-				auto at = push->FindUnique(body);
-				if (!at)
+				auto push = sites::PushOrigin.ResolveIn(body);
+				if (!push)
 					continue;
 				if (found)
 					return std::unexpected("more than one CMoveData:GetOrigin");
-				found = ReadAt<std::int32_t>(function + *at + PushOriginField);
+				auto field = push->Capture<std::int32_t>("moveOrigin");
+				if (!field)
+					return std::unexpected(field.error());
+				found = *field;
 			}
 			if (!found)
 				return std::unexpected("no CMoveData:GetOrigin");
@@ -216,44 +208,36 @@ namespace gmx::server
 
 	std::expected<MovementSites, std::string> MovementSites::Locate(const ModuleImage& image)
 	{
-		auto vtable = platform::FindVTable(image, "CGameMovement");
-		if (!vtable)
-			return std::unexpected(vtable.error());
-		auto function = (*vtable)[ProcessMovementSlot];
-		auto signature = Signature::Parse(ProcessMovementPattern);
-		if (!signature || !signature->MatchesStartOf({reinterpret_cast<const std::byte*>(function), 0x100}))
-			return std::unexpected("CGameMovement::ProcessMovement doesn't look as expected");
+		auto processMovement = sites::ProcessMovement.Resolve(image);
+		if (!processMovement)
+			return std::unexpected(processMovement.error());
 
 		auto origin = FindMoveOrigin(image);
 		if (!origin)
 			return std::unexpected(origin.error());
 
-		auto player = platform::FindVTable(image, "CGMOD_Player");
-		if (!player)
-			return std::unexpected(player.error());
-		auto playStepSound = (*player)[PlayStepSoundSlot];
-		auto stepPattern = Signature::Parse(PlayStepSoundPattern);
-		if (!stepPattern || !stepPattern->MatchesStartOf({reinterpret_cast<const std::byte*>(playStepSound), 0x40}))
-			return std::unexpected("CBasePlayer::PlayStepSound doesn't look as expected");
-		return MovementSites{.processMovement = function, .moveOrigin = *origin, .playStepSound = playStepSound};
+		auto playStepSound = sites::PlayStepSound.Resolve(image);
+		if (!playStepSound)
+			return std::unexpected(playStepSound.error());
+		return MovementSites{.processMovement = processMovement->Address(), .moveOrigin = *origin, .playStepSound = playStepSound->Address()};
 	}
 
 	std::expected<void, std::string> MovementPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = MovementSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
+		auto found = MovementSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
 
-		auto detour = Detour::Create(reinterpret_cast<void*>(sites->processMovement), reinterpret_cast<void*>(&ProcessMovementHook));
+		auto detour = Detour::Create(reinterpret_cast<void*>(found->processMovement), reinterpret_cast<void*>(&ProcessMovementHook));
 		if (!detour)
 			return std::unexpected(detour.error());
 
-		auto step = Detour::Create(reinterpret_cast<void*>(sites->playStepSound), reinterpret_cast<void*>(&PlayStepSoundHook));
+		auto step = Detour::Create(reinterpret_cast<void*>(found->playStepSound), reinterpret_cast<void*>(&PlayStepSoundHook));
 		if (!step)
 			return std::unexpected(step.error());
 
 		auto& state = Current();
-		state.moveOrigin = sites->moveOrigin;
+		state.moveOrigin = found->moveOrigin;
 		state.original = detour->Original<ProcessMovementFn>();
 		state.originalStep = step->Original<PlayStepSoundFn>();
 		if (auto enabled = step->Enable(); !enabled)

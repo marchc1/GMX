@@ -1,6 +1,7 @@
 #include "gmx/client/client_frame_patch.h"
 
 #include "gmx/client/client_binary.h"
+#include "gmx/client/client_frame_sites.h"
 #include "gmx/client/detail_objects.h"
 #include "gmx/client/level_renderer.h"
 #include "gmx/client/model_lighting_patch.h"
@@ -15,7 +16,6 @@
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
 #include "gmx/memory/code.h"
-#include "gmx/memory/signature.h"
 #include "gmx/mirror/mirror.h"
 #include "gmx/platform/rtti.h"
 #include "gmx/server/coord_limit_patch.h"
@@ -41,44 +41,73 @@ namespace gmx::client
 		/// frame. Lua can put a client entity anywhere in the world
 		constexpr float FrameCoordinateLimit = server::MaxEntityPosCoord;
 
-		// CInterpolatedVar<Vector>: the value it watches, its ring of { double time, Vector value }, the last networked
-		// value
-		constexpr std::ptrdiff_t HistoryValue = 0x08;
-		constexpr std::ptrdiff_t HistoryEntries = 0x10;
-		constexpr std::ptrdiff_t HistoryCapacity = 0x18;
-		constexpr std::ptrdiff_t HistoryFirst = 0x1A;
-		constexpr std::ptrdiff_t HistoryCount = 0x1C;
-		constexpr std::ptrdiff_t HistoryLastNetworked = 0x20;
-		constexpr std::size_t HistoryEntrySize = 0x18;
-		constexpr std::ptrdiff_t HistoryEntryValue = 0x08;
 		/// How far into an entity to look for its origin's history
 		constexpr std::ptrdiff_t HistorySearch = 0x2000;
 
-		// C_RopeKeyframe's rope physics (CBaseRopePhysics): its nodes, how many, its springs, the first two pointing
-		// into the rope itself. A node is { position, previous position, predicted }
+		// Where in C_RopeKeyframe to look for its rope physics, and ROPE_MAX_SEGMENTS
 		constexpr std::ptrdiff_t RopeSearchFrom = 0x900;
 		constexpr std::ptrdiff_t RopeSearchTo = 0x3000;
-		constexpr std::ptrdiff_t RopeNodeCount = 0x8;
-		constexpr std::ptrdiff_t RopeSprings = 0x10;
 		constexpr int RopeMaxNodes = 64;
-		constexpr std::size_t RopeNodeSize = 3 * sizeof(math::Vector3f);
-		// C_SpriteTrail::UpdateTrail (0x1802dd530): m_nFirstStep, m_vecSteps, then the newest step's index in the ring and
-		// its offset. A step starts with its position
-		constexpr const char* TrailStepsPattern = "8B 83 30 27 00 00 48 8D BB 30 17 00 00 03 C1 48 FF C8 83 E0 7F 48 C1 E0 05";
-		constexpr std::size_t TrailStepsDisplacement = 9;
-		constexpr std::size_t TrailMaskByte = 20;
-		constexpr std::size_t TrailShiftByte = 24;
 
-		// datamap_t: its fields, how many, its base map. typedescription_t: type, name, offsets (in the entity, packed)
-		constexpr std::ptrdiff_t MapFields = 0x0;
-		constexpr std::ptrdiff_t MapFieldCount = 0x8;
-		constexpr std::ptrdiff_t MapBase = 0x18;
-		constexpr std::size_t FieldSize = 0x58;
-		constexpr std::ptrdiff_t FieldType = 0x0;
-		constexpr std::ptrdiff_t FieldName = 0x8;
-		constexpr std::ptrdiff_t FieldPackedOffset = 0x14;
+		// fieldtype_t's FIELD_VECTOR and FIELD_POSITION_VECTOR
 		constexpr int FieldVector = 3;
 		constexpr int FieldPositionVector = 15;
+
+		/// The game's numbers the frame's shifts use (client_frame_sites.h), for this build
+		struct Layout
+		{
+			std::ptrdiff_t historyValue = 0;
+			std::ptrdiff_t historyEntries = 0;
+			std::ptrdiff_t historyCapacity = 0;
+			std::ptrdiff_t historyFirst = 0;
+			std::ptrdiff_t historyCount = 0;
+			std::ptrdiff_t historyLastNetworked = 0;
+			std::size_t historyEntrySize = 0;
+			std::ptrdiff_t historyEntryValue = 0;
+			std::ptrdiff_t ropeNodeCount = 0;
+			std::ptrdiff_t ropeSprings = 0;
+			std::size_t ropeNodeSize = 0;
+			std::ptrdiff_t mapFields = 0;
+			std::ptrdiff_t mapFieldCount = 0;
+			std::ptrdiff_t mapBase = 0;
+			std::size_t fieldSize = 0;
+			std::ptrdiff_t fieldType = 0;
+			std::ptrdiff_t fieldName = 0;
+			std::ptrdiff_t fieldPackedOffset = 0;
+		};
+
+		std::expected<Layout, std::string> ResolveLayout()
+		{
+			Layout layout;
+			std::string missing;
+			auto take = [&missing](const auto& value, auto& into) {
+				if (auto got = value.Get())
+					into = *got;
+				else if (missing.empty())
+					missing = got.error();
+			};
+			take(sites::HistoryValue, layout.historyValue);
+			take(sites::HistoryEntries, layout.historyEntries);
+			take(sites::HistoryCapacity, layout.historyCapacity);
+			take(sites::HistoryFirst, layout.historyFirst);
+			take(sites::HistoryCount, layout.historyCount);
+			take(sites::HistoryLastNetworked, layout.historyLastNetworked);
+			take(sites::HistoryEntrySize, layout.historyEntrySize);
+			take(sites::HistoryEntryValue, layout.historyEntryValue);
+			take(sites::RopeNodeCount, layout.ropeNodeCount);
+			take(sites::RopeSprings, layout.ropeSprings);
+			take(sites::RopeNodeSize, layout.ropeNodeSize);
+			take(sites::DataMapFields, layout.mapFields);
+			take(sites::DataMapFieldCount, layout.mapFieldCount);
+			take(sites::DataMapBase, layout.mapBase);
+			take(sites::TypeDescriptionSize, layout.fieldSize);
+			take(sites::TypeDescriptionType, layout.fieldType);
+			take(sites::TypeDescriptionName, layout.fieldName);
+			take(sites::TypeDescriptionPackedOffset, layout.fieldPackedOffset);
+			if (!missing.empty())
+				return std::unexpected(missing);
+			return layout;
+		}
 
 		using FrameStageFn = void (*)(void* self, int stage);
 		using LevelInitFn = void (*)(void* self, const char* map);
@@ -97,6 +126,7 @@ namespace gmx::client
 		struct State
 		{
 			ClientBinary binary;
+			Layout layout;
 			ModuleImage image;
 			/// Once client.dll has started
 			void* entityList = nullptr;
@@ -167,9 +197,10 @@ namespace gmx::client
 			if (state.history >= 0)
 				return state.history;
 			auto* origin = static_cast<std::byte*>(entity) + state.binary.localOrigin;
-			for (std::ptrdiff_t at = 0; at + HistoryValue + 8 <= HistorySearch; at += 8)
+			auto value = state.layout.historyValue;
+			for (std::ptrdiff_t at = 0; at + value + 8 <= HistorySearch; at += 8)
 			{
-				if (Field<const void*>(entity, at) == state.binary.vectorHistoryVTable && Field<std::byte*>(entity, at + HistoryValue) == origin)
+				if (Field<const void*>(entity, at) == state.binary.vectorHistoryVTable && Field<std::byte*>(entity, at + value) == origin)
 				{
 					state.history = at;
 					Log::Info("client frame: origin history at +{:#x}", at);
@@ -179,21 +210,21 @@ namespace gmx::client
 			return -1;
 		}
 
-		void ShiftHistory(void* history, const math::Vector3d& delta)
+		void ShiftHistory(const Layout& layout, void* history, const math::Vector3d& delta)
 		{
-			auto* entries = Field<std::byte*>(history, HistoryEntries);
-			int capacity = Field<std::uint16_t>(history, HistoryCapacity);
-			int first = Field<std::uint16_t>(history, HistoryFirst);
-			int count = Field<std::uint16_t>(history, HistoryCount);
+			auto* entries = Field<std::byte*>(history, layout.historyEntries);
+			int capacity = Field<std::uint16_t>(history, layout.historyCapacity);
+			int first = Field<std::uint16_t>(history, layout.historyFirst);
+			int count = Field<std::uint16_t>(history, layout.historyCount);
 			if (entries && capacity > 0)
 			{
 				for (int i = 0; i < count; ++i)
 				{
-					auto* value = reinterpret_cast<math::Vector3f*>(entries + ((first + i) % capacity) * HistoryEntrySize + HistoryEntryValue);
+					auto* value = reinterpret_cast<math::Vector3f*>(entries + ((first + i) % capacity) * layout.historyEntrySize + layout.historyEntryValue);
 					*value = Shifted(*value, delta);
 				}
 			}
-			if (auto* last = Field<math::Vector3f*>(history, HistoryLastNetworked))
+			if (auto* last = Field<math::Vector3f*>(history, layout.historyLastNetworked))
 				*last = Shifted(*last, delta);
 		}
 
@@ -203,18 +234,19 @@ namespace gmx::client
 			auto [found, added] = state.predicted.try_emplace(map);
 			if (!added)
 				return found->second;
-			for (auto* level = map; level; level = *reinterpret_cast<std::byte* const*>(level + MapBase))
+			const auto& layout = state.layout;
+			for (auto* level = map; level; level = *reinterpret_cast<std::byte* const*>(level + layout.mapBase))
 			{
-				auto* fields = *reinterpret_cast<std::byte* const*>(level + MapFields);
-				int count = *reinterpret_cast<const int*>(level + MapFieldCount);
+				auto* fields = *reinterpret_cast<std::byte* const*>(level + layout.mapFields);
+				int count = *reinterpret_cast<const int*>(level + layout.mapFieldCount);
 				for (int i = 0; fields && i < count; ++i)
 				{
-					auto* field = fields + i * FieldSize;
-					int type = *reinterpret_cast<const int*>(field + FieldType);
-					auto* name = *reinterpret_cast<const char* const*>(field + FieldName);
+					auto* field = fields + i * layout.fieldSize;
+					int type = *reinterpret_cast<const int*>(field + layout.fieldType);
+					auto* name = *reinterpret_cast<const char* const*>(field + layout.fieldName);
 					if ((type != FieldVector && type != FieldPositionVector) || !name || std::string_view(name).find("Origin") == std::string_view::npos)
 						continue;
-					found->second.push_back(*reinterpret_cast<const int*>(field + FieldPackedOffset));
+					found->second.push_back(*reinterpret_cast<const int*>(field + layout.fieldPackedOffset));
 					Log::Info("client frame: predicted {} at packed +{:#x}", name, found->second.back());
 				}
 			}
@@ -256,13 +288,14 @@ namespace gmx::client
 			auto inside = [&](const std::byte* pointer, std::ptrdiff_t after) {
 				return pointer > base + after && pointer < base + RopeSearchTo;
 			};
-			for (std::ptrdiff_t at = RopeSearchFrom; at + RopeSprings + 8 <= RopeSearchTo; at += 8)
+			const auto& layout = state.layout;
+			for (std::ptrdiff_t at = RopeSearchFrom; at + layout.ropeSprings + 8 <= RopeSearchTo; at += 8)
 			{
 				auto* nodes = Field<std::byte*>(rope, at);
-				int count = Field<int>(rope, at + RopeNodeCount);
-				auto* springs = Field<std::byte*>(rope, at + RopeSprings);
+				int count = Field<int>(rope, at + layout.ropeNodeCount);
+				auto* springs = Field<std::byte*>(rope, at + layout.ropeSprings);
 				if (inside(nodes, at) && count >= 2 && count <= RopeMaxNodes && inside(springs, at) &&
-					springs >= nodes + count * static_cast<std::ptrdiff_t>(RopeNodeSize))
+					springs >= nodes + count * static_cast<std::ptrdiff_t>(layout.ropeNodeSize))
 				{
 					state.ropeNodes = at;
 					Log::Info("client frame: rope nodes at +{:#x}", at);
@@ -279,10 +312,10 @@ namespace gmx::client
 			if (at < 0)
 				return;
 			auto* nodes = Field<std::byte*>(rope, at);
-			int count = Field<int>(rope, at + RopeNodeCount);
+			int count = Field<int>(rope, at + state.layout.ropeNodeCount);
 			for (int i = 0; nodes && i < count && i < RopeMaxNodes; ++i)
 			{
-				auto* node = reinterpret_cast<math::Vector3f*>(nodes + i * RopeNodeSize);
+				auto* node = reinterpret_cast<math::Vector3f*>(nodes + i * state.layout.ropeNodeSize);
 				for (int vector = 0; vector < 3; ++vector)
 					node[vector] = Shifted(node[vector], delta);
 			}
@@ -337,7 +370,7 @@ namespace gmx::client
 					network = Shifted(network, delta);
 			}
 			if (auto history = HistoryOffset(state, entity); history >= 0)
-				ShiftHistory(static_cast<std::byte*>(entity) + history, shift);
+				ShiftHistory(state.layout, static_cast<std::byte*>(entity) + history, shift);
 			ShiftPrediction(state, entity, shift);
 			auto local = Shifted(Field<math::Vector3f>(entity, b.localOrigin), shift);
 			reinterpret_cast<SetLocalOriginFn>(b.setLocalOrigin)(entity, &local);
@@ -401,7 +434,7 @@ namespace gmx::client
 					Log::Info("client frame: off");
 				}
 				// a stock server: what a GMX world left behind, its drawing and physics, goes
-				vphysics::UpdateLevelPhysics();
+				vphysics::UpdateClientLevelPhysics();
 				UpdateLevelRenderer();
 				UpdateModelLighting();
 				return;
@@ -422,7 +455,7 @@ namespace gmx::client
 				// out of a game, what the level it forgot left behind goes
 				if (!level::CurrentLevel())
 				{
-					vphysics::UpdateLevelPhysics();
+					vphysics::UpdateClientLevelPhysics();
 					UpdateLevelRenderer();
 					UpdateModelLighting();
 				}
@@ -433,7 +466,7 @@ namespace gmx::client
 			auto* abs = Virtual<GetAbsOriginFn>(player, GetAbsOriginSlot)(player);
 			auto position = math::Vector3d(*abs) + *frame;
 			state.player = position;
-			vphysics::UpdateLevelPhysics(position);
+			vphysics::UpdateClientLevelPhysics(position);
 			UpdateLevelRenderer();
 			UpdateModelLighting();
 			std::optional<std::pair<math::Vector3d, math::Vector3d>> map;
@@ -475,7 +508,7 @@ namespace gmx::client
 			if (level::CurrentLevel())
 				return;
 			ReleaseDetailObjects();
-			vphysics::UpdateLevelPhysics();
+			vphysics::UpdateClientLevelPhysics();
 			UpdateLevelRenderer();
 			UpdateModelLighting();
 		}
@@ -541,8 +574,13 @@ namespace gmx::client
 		auto binary = ClientBinary::Shared(image);
 		if (!binary)
 			return std::unexpected(binary.error());
+		auto layout = ResolveLayout();
+		if (!layout)
+			return std::unexpected(layout.error());
 		auto& state = Current();
 		state.binary = *binary;
+		state.layout = *layout;
+		vphysics::SetClientEnvironment(reinterpret_cast<void* const*>(state.binary.physicsEnvironmentGlobal));
 		if (auto renderer = InstallLevelRenderer(); !renderer)
 			return renderer;
 		if (auto water = InstallSeaWater(); !water)
@@ -551,18 +589,15 @@ namespace gmx::client
 		Log::Info("client frame: m_vecOrigin +{:#x}, m_vecAbsOrigin +{:#x}, move parent +{:#x}", binary->localOrigin,
 			binary->absOrigin, binary->moveParent);
 
-		auto trail = Signature::Parse(TrailStepsPattern);
-		if (!trail)
-			return std::unexpected(trail.error());
-		if (auto steps = trail->FindUnique(image.code))
+		if (auto steps = sites::TrailSteps.Resolve(image))
 		{
-			auto at = reinterpret_cast<std::uintptr_t>(image.code.data()) + *steps;
-			state.trailSteps = ReadAt<std::int32_t>(at + TrailStepsDisplacement);
-			state.trailStepCount = ReadAt<std::uint8_t>(at + TrailMaskByte) + 1;
-			state.trailStepSize = std::ptrdiff_t{1} << ReadAt<std::uint8_t>(at + TrailShiftByte);
+			auto at = steps->Match();
+			state.trailSteps = ReadAt<std::int32_t>(at + sites::TrailStepsDisplacement);
+			state.trailStepCount = ReadAt<std::uint8_t>(at + sites::TrailMaskByte) + 1;
+			state.trailStepSize = std::ptrdiff_t{1} << ReadAt<std::uint8_t>(at + sites::TrailShiftByte);
 		}
 		else
-			Log::Warning("client frame: sprite trails stay behind when the frame moves: C_SpriteTrail::UpdateTrail: {}", steps.error());
+			Log::Warning("client frame: sprite trails stay behind when the frame moves: {}", steps.error());
 
 		auto level = Detour::Create(reinterpret_cast<void*>(binary->levelInitPreEntity), reinterpret_cast<void*>(&LevelInitHook));
 		if (!level)

@@ -4,6 +4,7 @@
 #include "gmx/math/transform.h"
 #include "gmx/memory/code.h"
 #include "gmx/memory/signature.h"
+#include "gmx/vphysics/constraint_sites.h"
 #include "gmx/vphysics/ivp.h"
 #include "gmx/vphysics/pulley_points.h"
 #include "gmx/vphysics/vphysics_patch.h"
@@ -21,44 +22,22 @@ namespace gmx::vphysics
 {
 	namespace
 	{
-		// Every creator: allocate the constraint, attach both objects, then the type's setup (2026.09.17:
-		// sub_18000CEA0 ballsocket .. sub_18000D600 sliding)
-		constexpr const char* CreatorPattern =
-			"48 89 5C 24 10 48 89 6C 24 18 57 41 56 41 57 48 83 EC 20 4C 8B F9 4D 8B F1 B9 ?? 00 00 00 49 8B E8 48 8B FA E8";
-		constexpr std::size_t CreatorReach = 0x100;
-
 		struct Setup
 		{
 			const char* name;
-			const char* pattern;
+			const Site* site;
 			std::uintptr_t ConstraintSites::* creator;
 		};
 
 		constexpr Setup Setups[] = {
-			{"ballsocket", "48 8B C4 53 55 48 81 EC 88 00 00 00 F3 0F 10 1D ?? ?? ?? ?? 0F 57 C0 F3", &ConstraintSites::ballsocket},
-			{"fixed", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 54 41 56 41 57 48 81 EC A0 00 00", &ConstraintSites::fixed},
-			{"hinge", "48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 55 41 54 41 55 41 56 41 57 48 8D 68 98 48 81 EC 40", &ConstraintSites::hinge},
-			{"length", "48 8B C4 53 57 48 81 EC 88 00 00 00 F3 0F 10 1D ?? ?? ?? ?? 0F 57 C0 F3", &ConstraintSites::length},
-			{"ragdoll", "40 55 56 41 54 41 55 41 56 48 8D AC 24 70 FE FF FF 48 81 EC 90 02 00 00", &ConstraintSites::ragdoll},
-			{"sliding", "48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 55 41 54 41 55 41 56 41 57 48 8D 68 C8 48 81 EC 10", &ConstraintSites::sliding},
-			{"pulley", "48 8B C4 55 53 57 48 8D 68 A1 48 81 EC B0 00 00 00 F3 0F 10 1D ?? ?? ?? ?? 0F 57 C0 F3 0F 10 15", &ConstraintSites::pulley},
+			{"ballsocket", &sites::BallsocketSetup, &ConstraintSites::ballsocket},
+			{"fixed", &sites::FixedSetup, &ConstraintSites::fixed},
+			{"hinge", &sites::HingeSetup, &ConstraintSites::hinge},
+			{"length", &sites::LengthSetup, &ConstraintSites::length},
+			{"ragdoll", &sites::RagdollSetup, &ConstraintSites::ragdoll},
+			{"sliding", &sites::SlidingSetup, &ConstraintSites::sliding},
+			{"pulley", &sites::PulleySetup, &ConstraintSites::pulley},
 		};
-
-		// sub_1800216D0(world, start, end, springparams_t*)
-		constexpr const char* SpringPattern =
-			"48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 41 56 41 57 48 8D 6C 24 B9 48 81 EC 00 01 00 00 48 8B F1 49 8B D9";
-		// sub_18003B9A0(template, index, const float* local): anchors[index + 1] = local
-		constexpr const char* AnchorPattern =
-			"41 8B 00 4C 63 CA 49 FF C1 49 C1 E1 05 41 89 04 09 41 8B 40 04 41 89 44 09 04 41 8B 40 08 41 89 44 09 08 C3";
-
-		// sub_18003BB30(pulley, blueprint): a flat copy, pulley points to +0x50 and +0x60
-		constexpr const char* PulleyInitPattern =
-			"8B 42 04 89 41 70 8B 42 08 89 41 74 8B 02 89 41 78 8B 42 0C 89 41 7C 8B 42 10 89 41 30 8B 42 14 89 41 34 "
-			"8B 42 18 89 41 38 8B 42 20 89 41 40 8B 42 24 89 41 44 8B 42 28 89 41 48 8B 42 30 89 41 50 8B 42 34 89 41 54 "
-			"8B 42 38 89 41 58 8B 42 40 89 41 60 8B 42 44 89 41 64 8B 42 48 89 41 68 0F B6 42 50 88 81 80 00 00 00 C3";
-
-		// CPhysicsConstraint::m_HkConstraint
-		constexpr std::ptrdiff_t HavanaConstraintOffset = 0x20;
 
 		// parameter layouts, from the shipped DLL's use of them
 		constexpr std::size_t Breakable = 24;
@@ -103,7 +82,12 @@ namespace gmx::vphysics
 		using CreatorFn = void* (*)(void* world, GamePhysicsObject* reference, GamePhysicsObject* attached, void* group, std::byte* params);
 		using SpringFn = void* (*)(void* world, GamePhysicsObject* start, GamePhysicsObject* end, std::byte* params);
 		using AnchorFn = void (*)(void* hinge, int index, const float* local);
+#if defined(_WIN32)
 		using PulleyInitFn = void (*)(void* pulley, const void* blueprint);
+#else
+		/// hk_Pulley_Constraint's constructors, the init inlined in both
+		using PulleyInitFn = void (*)(void* pulley, void* environment, const void* blueprint, void* first, void* second);
+#endif
 
 		enum Kind
 		{
@@ -124,7 +108,11 @@ namespace gmx::vphysics
 			SpringFn originalSpring = nullptr;
 			AnchorFn originalAnchor = nullptr;
 			PulleyInitFn originalPulleyInit = nullptr;
+			/// Linux: the second constructor
+			PulleyInitFn originalPulleyInitInSystem = nullptr;
 			std::atomic<ConstraintSourceProvider> provider = nullptr;
+			/// sites::HavanaConstraint
+			std::ptrdiff_t havanaConstraintOffset = 0;
 		};
 
 		State& Current()
@@ -337,13 +325,14 @@ namespace gmx::vphysics
 
 		void* PulleyCreatorHook(void* world, GamePhysicsObject* reference, GamePhysicsObject* attached, void* group, std::byte* params)
 		{
-			auto original = Current().originals[KindPulley];
+			auto& state = Current();
+			auto original = state.originals[KindPulley];
 			auto pair = params ? FarPair(reference, attached) : std::nullopt;
 			pendingPulley = pair ? FixPulley(*pair, params) : std::nullopt;
 			auto constraint = original(world, reference, attached, group, params);
 			auto pending = std::exchange(pendingPulley, std::nullopt);
 
-			auto listed = constraint ? ReadAt<void*>(reinterpret_cast<std::uintptr_t>(constraint) + HavanaConstraintOffset) : nullptr;
+			auto listed = constraint ? ReadAt<void*>(reinterpret_cast<std::uintptr_t>(constraint) + state.havanaConstraintOffset) : nullptr;
 			if (!listed)
 				return constraint;
 			if (!pending || !pending->pulley)
@@ -356,12 +345,28 @@ namespace gmx::vphysics
 			return constraint;
 		}
 
+#if defined(_WIN32)
 		void PulleyInitHook(void* pulley, const void* blueprint)
 		{
 			Current().originalPulleyInit(pulley, blueprint);
 			if (pendingPulley)
 				pendingPulley->pulley = pulley;
 		}
+#else
+		void PulleyInitHook(void* pulley, void* environment, const void* blueprint, void* first, void* second)
+		{
+			Current().originalPulleyInit(pulley, environment, blueprint, first, second);
+			if (pendingPulley)
+				pendingPulley->pulley = pulley;
+		}
+
+		void PulleyInitInSystemHook(void* pulley, void* system, const void* blueprint, void* first, void* second)
+		{
+			Current().originalPulleyInitInSystem(pulley, system, blueprint, first, second);
+			if (pendingPulley)
+				pendingPulley->pulley = pulley;
+		}
+#endif
 
 		template <Kind kind>
 		void* CreatorHook(void* world, GamePhysicsObject* reference, GamePhysicsObject* attached, void* group, std::byte* params)
@@ -439,17 +444,6 @@ namespace gmx::vphysics
 			return state.originalSpring(world, start, end, params);
 		}
 
-		std::expected<std::uintptr_t, std::string> FindUnique(const ModuleImage& image, const char* pattern, const char* what)
-		{
-			auto signature = Signature::Parse(pattern);
-			if (!signature)
-				return std::unexpected(std::format("{}: {}", what, signature.error()));
-			auto offset = signature->FindUnique(image.code);
-			if (!offset)
-				return std::unexpected(std::format("{}: {}", what, offset.error()));
-			return reinterpret_cast<std::uintptr_t>(image.code.data()) + *offset;
-		}
-
 		/// The E8 call targets in the first bytes of a function
 		std::vector<std::uintptr_t> CallsFrom(std::uintptr_t function, std::size_t reach)
 		{
@@ -481,7 +475,13 @@ namespace gmx::vphysics
 
 	std::expected<ConstraintSites, std::string> ConstraintSites::Locate(const ModuleImage& image)
 	{
-		auto creatorSignature = Signature::Parse(CreatorPattern);
+		auto creatorPattern = sites::ConstraintCreatorPattern.Get();
+		if (!creatorPattern)
+			return std::unexpected(creatorPattern.error());
+		auto creatorReach = sites::ConstraintCreatorReach.Get();
+		if (!creatorReach)
+			return std::unexpected(creatorReach.error());
+		auto creatorSignature = Signature::Parse(*creatorPattern);
 		if (!creatorSignature)
 			return std::unexpected(creatorSignature.error());
 		auto code = reinterpret_cast<std::uintptr_t>(image.code.data());
@@ -489,61 +489,71 @@ namespace gmx::vphysics
 		for (auto offset : creatorSignature->FindAll(image.code))
 			creators.push_back(code + offset);
 
-		ConstraintSites sites;
+		ConstraintSites found;
 		for (const auto& setup : Setups)
 		{
-			auto function = FindUnique(image, setup.pattern, setup.name);
+			auto function = setup.site->Resolve(image);
 			if (!function)
-				return std::unexpected(std::format("{} constraint setup: {}", setup.name, function.error()));
+				return std::unexpected(function.error());
 
 			std::vector<std::uintptr_t> callers;
 			for (auto creator : creators)
 			{
-				auto calls = CallsFrom(creator, CreatorReach);
-				if (std::ranges::find(calls, *function) != calls.end())
+				auto calls = CallsFrom(creator, *creatorReach);
+				if (std::ranges::find(calls, function->Address()) != calls.end())
 					callers.push_back(creator);
 			}
 			if (callers.size() != 1)
 				return std::unexpected(std::format("{} creators call the {} setup, expected one", callers.size(), setup.name));
-			sites.*setup.creator = callers.front();
+			found.*setup.creator = callers.front();
 		}
 
-		auto spring = FindUnique(image, SpringPattern, "spring creator");
+		auto spring = sites::SpringCreator.Resolve(image);
 		if (!spring)
 			return std::unexpected(spring.error());
-		sites.spring = *spring;
+		found.spring = spring->Address();
 
-		auto anchor = FindUnique(image, AnchorPattern, "hinge anchor");
+		auto anchor = sites::HingeAnchor.Resolve(image);
 		if (!anchor)
 			return std::unexpected(anchor.error());
-		sites.hingeAnchor = *anchor;
+		found.hingeAnchor = anchor->Address();
 
-		auto pulleyInit = FindUnique(image, PulleyInitPattern, "pulley init");
+		auto pulleyInit = sites::PulleyInit.Resolve(image);
 		if (!pulleyInit)
 			return std::unexpected(pulleyInit.error());
-		sites.pulleyInit = *pulleyInit;
-		return sites;
+		found.pulleyInit = pulleyInit->Address();
+#if !defined(_WIN32)
+		auto pulleyInitInSystem = sites::PulleyInitInSystem.Resolve(image);
+		if (!pulleyInitInSystem)
+			return std::unexpected(pulleyInitInSystem.error());
+		found.pulleyInitInSystem = pulleyInitInSystem->Address();
+#endif
+		return found;
 	}
 
 	std::expected<void, std::string> ConstraintPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = ConstraintSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
+		auto found = ConstraintSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
+		auto havanaConstraint = sites::HavanaConstraint.Get();
+		if (!havanaConstraint)
+			return std::unexpected(havanaConstraint.error());
 
 		auto& state = Current();
+		state.havanaConstraintOffset = *havanaConstraint;
 		auto& o = state.originals;
 		for (auto hooked : {
-				 Hook(state, sites->fixed, &CreatorHook<KindFixed>, o[KindFixed]),
-				 Hook(state, sites->ballsocket, &CreatorHook<KindBallsocket>, o[KindBallsocket]),
-				 Hook(state, sites->hinge, &CreatorHook<KindHinge>, o[KindHinge]),
-				 Hook(state, sites->length, &CreatorHook<KindLength>, o[KindLength]),
-				 Hook(state, sites->ragdoll, &CreatorHook<KindRagdoll>, o[KindRagdoll]),
-				 Hook(state, sites->sliding, &CreatorHook<KindSliding>, o[KindSliding]),
-				 Hook(state, sites->pulley, &PulleyCreatorHook, o[KindPulley]),
-				 Hook(state, sites->pulleyInit, &PulleyInitHook, state.originalPulleyInit),
-				 Hook(state, sites->spring, &SpringHook, state.originalSpring),
-				 Hook(state, sites->hingeAnchor, &AnchorHook, state.originalAnchor),
+				 Hook(state, found->fixed, &CreatorHook<KindFixed>, o[KindFixed]),
+				 Hook(state, found->ballsocket, &CreatorHook<KindBallsocket>, o[KindBallsocket]),
+				 Hook(state, found->hinge, &CreatorHook<KindHinge>, o[KindHinge]),
+				 Hook(state, found->length, &CreatorHook<KindLength>, o[KindLength]),
+				 Hook(state, found->ragdoll, &CreatorHook<KindRagdoll>, o[KindRagdoll]),
+				 Hook(state, found->sliding, &CreatorHook<KindSliding>, o[KindSliding]),
+				 Hook(state, found->pulley, &PulleyCreatorHook, o[KindPulley]),
+				 Hook(state, found->pulleyInit, &PulleyInitHook, state.originalPulleyInit),
+				 Hook(state, found->spring, &SpringHook, state.originalSpring),
+				 Hook(state, found->hingeAnchor, &AnchorHook, state.originalAnchor),
 			 })
 		{
 			if (!hooked)
@@ -552,6 +562,13 @@ namespace gmx::vphysics
 				return hooked;
 			}
 		}
+#if !defined(_WIN32)
+		if (auto hooked = Hook(state, found->pulleyInitInSystem, &PulleyInitInSystemHook, state.originalPulleyInitInSystem); !hooked)
+		{
+			state.detours.clear();
+			return hooked;
+		}
+#endif
 		for (auto& detour : state.detours)
 		{
 			if (auto enabled = detour.Enable(); !enabled)

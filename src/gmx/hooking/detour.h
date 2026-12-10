@@ -6,11 +6,24 @@
 namespace gmx
 {
 	/// Redirects a function to a replacement. Removed again when destroyed.
-	/// Once detours follow GMX's switch (the dedicated server, activation.h), an enabled one is only hooked while
-	/// GMX is on
+	/// Once detours follow GMX's switch (activation.h), an enabled one is only hooked while GMX is on, unless it was
+	/// enabled under a SwitchRole that keeps it out of the switch
 	class Detour
 	{
 	public:
+		/// While alive, the detours this thread enables follow the switch or not. Without one they follow
+		class SwitchRole
+		{
+		public:
+			explicit SwitchRole(bool followsSwitch);
+			~SwitchRole();
+			SwitchRole(const SwitchRole&) = delete;
+			SwitchRole& operator=(const SwitchRole&) = delete;
+
+		private:
+			int outer_;
+		};
+
 		static std::expected<Detour, std::string> Create(void* target, void* replacement);
 
 		~Detour();

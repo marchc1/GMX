@@ -3,40 +3,68 @@
 #include "gmx/hooking/detour.h"
 #include "gmx/math/vector.h"
 #include "gmx/memory/code.h"
-#include "gmx/memory/signature.h"
+#include "gmx/vphysics/ivp_sites.h"
+#include "gmx/vphysics/sleep_sites.h"
 
 #include <array>
 #include <cstring>
 #include <format>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <type_traits>
 #include <unordered_map>
 
 namespace gmx::vphysics
 {
 	namespace
 	{
-		// IVP_Core::calc_movement_state's verdict (sub_180077220 in 2026.09.17), through its first reference reads
-		constexpr const char* VerdictPattern =
-			"48 83 EC 18 F3 0F 10 81 30 02 00 00 66 48 0F 6E EA F2 0F 10 99 50 01 00 00 F2 0F 10 91 58 01 00 00 "
-			"F2 0F 10 89 60 01 00 00 F2 0F 10 25 ?? ?? ?? ?? 0F 5A C0 0F 29 34 24 F2 0F 5C D8 F3 0F 10 81 34 02 00 00";
+		/// The IVP_Core and IVP_Environment fields the verdict reads, from sites::
+		struct Layout
+		{
+			std::ptrdiff_t radius = 0;
+			std::ptrdiff_t environment = 0;
+			std::ptrdiff_t rotationSpeed = 0;
+			std::ptrdiff_t position = 0;
+			std::ptrdiff_t rotationLastPsi = 0;
+			std::ptrdiff_t rotationNextPsi = 0;
+			std::ptrdiff_t shortTermTime = 0;
+			std::ptrdiff_t longTermTime = 0;
+			std::ptrdiff_t shortTermRotation = 0;
+			std::ptrdiff_t longTermRotation = 0;
+			std::ptrdiff_t shortTermPosition = 0;
+			std::ptrdiff_t longTermPosition = 0;
+			std::ptrdiff_t calmInterval = 0;
+		};
 
-		// IVP_Core
-		constexpr std::ptrdiff_t CoreRadius = 0x4;
-		constexpr std::ptrdiff_t CoreEnvironment = 0x10;
-		constexpr std::ptrdiff_t CoreRotSpeed = 0x130;
-		constexpr std::ptrdiff_t CorePosition = 0x150;
-		constexpr std::ptrdiff_t CoreRotationLastPsi = 0x180;
-		constexpr std::ptrdiff_t CoreRotationNextPsi = 0x1A0;
-		constexpr std::ptrdiff_t CoreShortTermTime = 0x200;
-		constexpr std::ptrdiff_t CoreLongTermTime = 0x208;
-		constexpr std::ptrdiff_t CoreShortTermRotation = 0x210;
-		constexpr std::ptrdiff_t CoreLongTermRotation = 0x220;
-		constexpr std::ptrdiff_t CoreShortTermPosition = 0x230;
-		constexpr std::ptrdiff_t CoreLongTermPosition = 0x240;
-
-		// IVP_Environment: the minimum calm interval
-		constexpr std::ptrdiff_t EnvironmentCalmInterval = 0xC8;
+		std::expected<Layout, std::string> LoadLayout()
+		{
+			std::optional<std::string> error;
+			auto get = [&](const auto& value) {
+				auto got = value.Get();
+				if (!got && !error)
+					error = got.error();
+				return got ? *got : std::remove_cvref_t<decltype(*got)>{};
+			};
+			Layout layout{
+				.radius = get(sites::IvpCoreRadius),
+				.environment = get(sites::IvpCoreEnvironment),
+				.rotationSpeed = get(sites::IvpCoreRotationSpeed),
+				.position = get(sites::IvpCorePosition),
+				.rotationLastPsi = get(sites::IvpCoreRotationLastPsi),
+				.rotationNextPsi = get(sites::IvpCoreRotationNextPsi),
+				.shortTermTime = get(sites::IvpCoreShortTermTime),
+				.longTermTime = get(sites::IvpCoreLongTermTime),
+				.shortTermRotation = get(sites::IvpCoreShortTermRotation),
+				.longTermRotation = get(sites::IvpCoreLongTermRotation),
+				.shortTermPosition = get(sites::IvpCoreShortTermPosition),
+				.longTermPosition = get(sites::IvpCoreLongTermPosition),
+				.calmInterval = get(sites::IvpEnvironmentCalmInterval),
+			};
+			if (error)
+				return std::unexpected(*error);
+			return layout;
+		}
 
 		// what the verdict returns
 		constexpr int Moving = 1;
@@ -73,6 +101,7 @@ namespace gmx::vphysics
 		{
 			std::optional<Detour> detour;
 			VerdictFn original = nullptr;
+			Layout layout;
 			std::mutex mutex;
 			std::unordered_map<const void*, References> references;
 			int calls = 0;
@@ -115,7 +144,8 @@ namespace gmx::vphysics
 
 		References& ReferencesFor(State& state, void* core, double now)
 		{
-			std::array<math::Vector3f, 2> floats = {Read<math::Vector3f>(core, CoreShortTermPosition), Read<math::Vector3f>(core, CoreLongTermPosition)};
+			const auto& layout = state.layout;
+			std::array<math::Vector3f, 2> floats = {Read<math::Vector3f>(core, layout.shortTermPosition), Read<math::Vector3f>(core, layout.longTermPosition)};
 
 			auto [entry, added] = state.references.try_emplace(core);
 			References& references = entry->second;
@@ -146,42 +176,43 @@ namespace gmx::vphysics
 		/// sub_180077220 with the position references in double
 		int FarVerdict(State& state, void* core, IvpTime now)
 		{
+			const auto& layout = state.layout;
 			References& references = ReferencesFor(state, core, now.seconds);
 			Prune(state, now.seconds);
 
-			double radius = Read<float>(core, CoreRadius);
-			auto position = Read<math::Vector3d>(core, CorePosition);
-			auto rotationNow = Read<std::array<double, 4>>(core, CoreRotationNextPsi);
-			auto rotationLastPsi = Read<std::array<double, 4>>(core, CoreRotationLastPsi);
+			double radius = Read<float>(core, layout.radius);
+			auto position = Read<math::Vector3d>(core, layout.position);
+			auto rotationNow = Read<std::array<double, 4>>(core, layout.rotationNextPsi);
+			auto rotationLastPsi = Read<std::array<double, 4>>(core, layout.rotationLastPsi);
 
 			if (math::LengthSqr(position - references.positions[0]) <= ShortTermDistanceSqr &&
-				RotationDifference(Read<std::array<float, 4>>(core, CoreShortTermRotation), rotationNow, radius) <= ShortTermRotation)
+				RotationDifference(Read<std::array<float, 4>>(core, layout.shortTermRotation), rotationNow, radius) <= ShortTermRotation)
 			{
-				float interval = Read<float>(Read<void*>(core, CoreEnvironment), EnvironmentCalmInterval);
-				auto elapsed = static_cast<float>(now.seconds - Read<double>(core, CoreShortTermTime));
+				float interval = Read<float>(Read<void*>(core, layout.environment), layout.calmInterval);
+				auto elapsed = static_cast<float>(now.seconds - Read<double>(core, layout.shortTermTime));
 				if (elapsed <= interval)
 					return Slow;
 
 				auto maxSpin = static_cast<float>(MaxCalmRotation / interval);
-				auto spin = Read<math::Vector3f>(core, CoreRotSpeed);
+				auto spin = Read<math::Vector3f>(core, layout.rotationSpeed);
 				if (spin.x * spin.x + spin.y * spin.y + spin.z * spin.z <= maxSpin * maxSpin)
 					return Calm;
 				if (RotationDifference(ToFloat(rotationLastPsi), rotationNow, radius) <= ShortTermRotation)
 					return Calm;
 			}
 
-			Write(core, CoreShortTermRotation, ToFloat(rotationNow));
-			SetReference(core, references, 0, CoreShortTermPosition, position);
-			Write(core, CoreShortTermTime, now.seconds);
+			Write(core, layout.shortTermRotation, ToFloat(rotationNow));
+			SetReference(core, references, 0, layout.shortTermPosition, position);
+			Write(core, layout.shortTermTime, now.seconds);
 
 			if (math::LengthSqr(position - references.positions[1]) > LongTermDistanceSqr ||
-				RotationDifference(Read<std::array<float, 4>>(core, CoreLongTermRotation), rotationLastPsi, radius) > LongTermRotation)
+				RotationDifference(Read<std::array<float, 4>>(core, layout.longTermRotation), rotationLastPsi, radius) > LongTermRotation)
 			{
-				Write(core, CoreLongTermRotation, ToFloat(rotationLastPsi));
-				SetReference(core, references, 1, CoreLongTermPosition, position);
-				Write(core, CoreLongTermTime, now.seconds);
+				Write(core, layout.longTermRotation, ToFloat(rotationLastPsi));
+				SetReference(core, references, 1, layout.longTermPosition, position);
+				Write(core, layout.longTermTime, now.seconds);
 			}
-			else if (static_cast<float>(now.seconds - Read<double>(core, CoreLongTermTime)) > ForcedCalmSeconds)
+			else if (static_cast<float>(now.seconds - Read<double>(core, layout.longTermTime)) > ForcedCalmSeconds)
 			{
 				return Calm;
 			}
@@ -192,7 +223,7 @@ namespace gmx::vphysics
 		int VerdictHook(void* core, IvpTime now)
 		{
 			State& state = *Installed();
-			if (math::Length(Read<math::Vector3d>(core, CorePosition)) < FarSleepDistance)
+			if (math::Length(Read<math::Vector3d>(core, state.layout.position)) < FarSleepDistance)
 				return state.original(core, now);
 
 			std::scoped_lock lock(state.mutex);
@@ -202,22 +233,22 @@ namespace gmx::vphysics
 
 	std::expected<SleepPatchSites, std::string> SleepPatchSites::Locate(const ModuleImage& image)
 	{
-		auto signature = Signature::Parse(VerdictPattern);
-		if (!signature)
-			return std::unexpected(std::format("IVP sleep verdict: {}", signature.error()));
-		auto offset = signature->FindUnique(image.code);
-		if (!offset)
-			return std::unexpected(std::format("IVP sleep verdict: {}", offset.error()));
-		return SleepPatchSites{.verdict = reinterpret_cast<std::uintptr_t>(image.code.data()) + *offset};
+		auto verdict = sites::SleepVerdict.Resolve(image);
+		if (!verdict)
+			return std::unexpected(verdict.error());
+		return SleepPatchSites{.verdict = verdict->Address()};
 	}
 
 	std::expected<void, std::string> SleepPrecisionPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = SleepPatchSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
+		auto found = SleepPatchSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
+		auto layout = LoadLayout();
+		if (!layout)
+			return std::unexpected(layout.error());
 
-		auto detour = Detour::Create(reinterpret_cast<void*>(sites->verdict), reinterpret_cast<void*>(&VerdictHook));
+		auto detour = Detour::Create(reinterpret_cast<void*>(found->verdict), reinterpret_cast<void*>(&VerdictHook));
 		if (!detour)
 			return std::unexpected(detour.error());
 
@@ -225,6 +256,7 @@ namespace gmx::vphysics
 		state.emplace();
 		state->detour.emplace(std::move(*detour));
 		state->original = state->detour->Original<VerdictFn>();
+		state->layout = *layout;
 
 		if (auto enabled = state->detour->Enable(); !enabled)
 		{

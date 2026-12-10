@@ -3,6 +3,7 @@
 #include "gmx/fatal.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
+#include "gmx/platform/process.h"
 
 #include <atomic>
 #include <format>
@@ -16,6 +17,7 @@ namespace gmx
 		struct State
 		{
 			std::atomic<bool> active = true;
+			std::atomic<bool> available = true;
 			std::mutex mutex;
 			std::vector<std::function<void(bool)>> callbacks;
 		};
@@ -44,6 +46,11 @@ namespace gmx
 		std::scoped_lock lock(state.mutex);
 		if (state.active == on)
 			return;
+		if (on && !state.available)
+		{
+			Log::Warning("GMX stays off: its server half isn't all there");
+			return;
+		}
 
 		// data before code when turning on, code before data when turning off
 		if (on)
@@ -52,7 +59,13 @@ namespace gmx
 				changed(true);
 		}
 		if (auto switched = Detour::Switch(on); !switched)
-			Fatal(std::format("turning GMX {}: {}", on ? "on" : "off", switched.error()));
+		{
+			auto why = std::format("turning GMX {}: {}", on ? "on" : "off", switched.error());
+			if (platform::IsDedicatedServer())
+				Fatal(why);
+			Log::Error("{}", why);
+			state.available = false;
+		}
 		if (!on)
 		{
 			for (auto& changed : state.callbacks)
@@ -60,6 +73,17 @@ namespace gmx
 		}
 		state.active = on;
 		Log::Info("GMX is {}", on ? "on" : "off");
+	}
+
+	void SetServerHalfUnavailable(std::string_view why)
+	{
+		Current().available = false;
+		Log::Error("GMX's own server stays stock: {}", why);
+	}
+
+	bool ServerHalfAvailable()
+	{
+		return Current().available;
 	}
 
 	void OnGmxSwitch(std::function<void(bool on)> changed)

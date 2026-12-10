@@ -27,6 +27,11 @@ namespace gmx::engine
 	/// The mod's cache/gmx folder, where GMX keeps what it makes from maps
 	std::filesystem::path CacheFolder(void* fileSystem);
 
+	/// The game's IFileSystem and its IBaseFileSystem: through CreateInterface where it's registered, else the one the
+	/// patch's hooks have seen (64-bit Linux's dedicated server keeps it to itself). Null before either
+	void* GameFileSystem();
+	void* GameBaseFileSystem();
+
 	/// CacheFolder of the game's file system, once it's loaded
 	std::optional<std::filesystem::path> GameCacheFolder();
 
@@ -41,7 +46,7 @@ namespace gmx::engine
 	{
 	public:
 		std::string_view Name() const override { return "GMX map files"; }
-		std::string_view Module() const override { return "filesystem_stdio.dll"; }
+		std::string_view Module() const override { return platform::FileSystemModule; }
 		std::expected<void, std::string> Apply(const ModuleImage& image) override;
 	};
 }

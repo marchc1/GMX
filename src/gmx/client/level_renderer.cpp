@@ -3,6 +3,7 @@
 #include "gmx/client/detail_objects.h"
 #include "gmx/client/frame_profile.h"
 #include "gmx/client/game_files.h"
+#include "gmx/client/level_renderer_sites.h"
 #include "gmx/client/mesh_desc.h"
 #include "gmx/client/render_space.h"
 #include "gmx/client/render_thread.h"
@@ -49,91 +50,126 @@ namespace gmx::client
 {
 	namespace
 	{
-		// Slots in 2026.09.17
-
 		// IMaterialSystem
 		constexpr const char* MaterialSystemVersion = "VMaterialSystem080";
-		constexpr int FindMaterialSlot = 71;
 		/// The engine's depth only material (WriteZ_DX9), which writes no colour
 		constexpr const char* WriteZMaterial = "engine/writez";
-		constexpr int GetRenderContextSlot = 98;
-		/// CreateNamedTextureFromBitsEx(name, group, width, height, mips, format, size, bits, flags), which copies the bits
-		constexpr int CreateTextureFromBitsSlot = 127;
-		/// CreateNamedRenderTargetTextureEx(name, width, height, RenderTargetSizeMode_t, format, MaterialRenderTargetDepth_t,
-		/// texture flags, render target flags). Made 2048 square in 2026.09.17 as Steam updated it on 2026-12-03
-		constexpr int CreateRenderTargetSlot = 85;
 		/// RT_SIZE_NO_CHANGE and MATERIAL_RT_DEPTH_NONE
 		constexpr int RenderTargetSizeAsGiven = 0;
 		constexpr int RenderTargetNoDepth = 2;
 		// IMaterialSystemHardwareConfig
 		constexpr const char* HardwareConfigVersion = "MaterialSystemHardwareConfig012";
-		constexpr int GetHdrTypeSlot = 54;
-		// IMatRenderContext, which GMod builds without IRefCounted
-		constexpr int BeginRenderSlot = 0;
-		constexpr int EndRenderSlot = 1;
-		constexpr int BindSlot = 7;
-		constexpr int BindLightmapPageSlot = 8;
-		/// ClearBuffers(color, depth, stencil): the render target's size, then IShaderAPI +0x320 (materialsystem.dll
-		/// 0x180034c50 in 2026.09.17 as Steam updated it on 2026-12-03)
-		constexpr int ClearBuffersSlot = 10;
-		constexpr int MatrixModeSlot = 18;
-		constexpr int PushMatrixSlot = 19;
-		constexpr int PopMatrixSlot = 20;
-		/// LoadMatrix(const VMatrix&), and GetMatrix(mode, VMatrix*), which copies the stack's top (0x1800377e0)
-		constexpr int LoadMatrixSlot = 22;
-		constexpr int GetMatrixSlot = 28;
-		constexpr int TranslateSlot = 34;
-		constexpr int CreateStaticMeshSlot = 52;
-		constexpr int DestroyStaticMeshSlot = 53;
-		/// Binds the texture as lightmap page -3, the user's
-		constexpr int BindLightmapTextureSlot = 108;
-		/// PushCustomClipPlane(const float plane[4]) and PopCustomClipPlane, as Lua's render.PushCustomClipPlane calls them
-		/// (+0x3e8 and +0x3f0 from client.dll 0x1800c0540 and 0x1800c0280): what's on the plane's front, normal . point at
-		/// least its distance, is kept
-		constexpr int PushCustomClipPlaneSlot = 125;
-		constexpr int PopCustomClipPlaneSlot = 126;
-		/// EnableClipping(bool), which gives back what it was, as render.EnableClipping calls it (+0x440 from client.dll
-		/// 0x1800bef60)
-		constexpr int EnableClippingSlot = 136;
-		/// OverrideAlphaWriteEnable and OverrideColorWriteEnable(override, enable), as render.OverrideAlphaWriteEnable and
-		/// render.OverrideColorWriteEnable call them (+0x5f8 and +0x600 from client.dll 0x1800bffe0 and 0x1800c00e0)
-		constexpr int OverrideAlphaWriteSlot = 191;
-		constexpr int OverrideColorWriteSlot = 192;
-		/// DepthRange(near, far) and GetViewport(x, y, width, height)
-		constexpr int DepthRangeSlot = 9;
-		constexpr int GetViewportSlot = 37;
 		/// The light passes' depth range: about 16 of the depth buffer's 24 bit steps nearer at the far end
 		constexpr float LightPassDepth = 1.0f - 1.0f / (1 << 20);
-		/// SetFlashlightMode(bool) and SetFlashlightStateEx(state, worldToTexture, depth texture)
-		constexpr int SetFlashlightModeSlot = 81;
-		constexpr int SetFlashlightStateExSlot = 133;
-		/// SetScissorRect(left, top, right, bottom, enable), as render.SetScissorRect calls it (+0x4e0 from client.dll
-		/// 0x1800c1790)
-		constexpr int SetScissorRectSlot = 156;
 		using mesh_desc::DrawSlot;
 		using mesh_desc::LockMeshSlot;
 		using mesh_desc::UnlockMeshSlot;
-		// IMaterial
-		constexpr int MappingWidthSlot = 4;
-		constexpr int MappingHeightSlot = 5;
-		constexpr int MaterialAddRefSlot = 12;
-		constexpr int MaterialReleaseSlot = 13;
-		constexpr int IsTranslucentSlot = 17;
-		constexpr int IsAlphaTestedSlot = 18;
-		constexpr int VertexFormatSlot = 20;
-		constexpr int GetPropertyFlagSlot = 32;
 		/// MATERIAL_PROPERTY_NEEDS_BUMPED_LIGHTMAPS
 		constexpr int NeedsBumpedLightmaps = 3;
 		/// MATERIAL_SYSTEM_LIGHTMAP_PAGE_WHITE and _WHITE_BUMP, the pages the engine draws an unlit map with
 		constexpr int WhitePage = -1;
 		constexpr int WhiteBumpPage = -2;
-		// ITexture
-		constexpr int TextureReleaseSlot = 11;
-		/// ITexture::DeleteIfUnreferenced (materialsystem.dll 0x18003d400 in 2026.09.17). DecrementReferenceCount only
-		/// removes a texture made with flag 0x100000, so a released page stays without this
-		constexpr int TextureDeleteIfUnreferencedSlot = 25;
-		/// CTexture's reference count, as both of those read it
-		constexpr std::ptrdiff_t TextureCountOffset = 0x20;
+
+		/// The interfaces' slots and CTexture's count (level_renderer_sites.h) for this build, taken once on install
+		struct Layout
+		{
+			int findMaterialSlot = 0;
+			int getRenderContextSlot = 0;
+			int createTextureFromBitsSlot = 0;
+			int createRenderTargetSlot = 0;
+			int getHdrTypeSlot = 0;
+			int beginRenderSlot = 0;
+			int endRenderSlot = 0;
+			int bindSlot = 0;
+			int bindLightmapPageSlot = 0;
+			int clearBuffersSlot = 0;
+			int matrixModeSlot = 0;
+			int pushMatrixSlot = 0;
+			int popMatrixSlot = 0;
+			int loadMatrixSlot = 0;
+			int getMatrixSlot = 0;
+			int translateSlot = 0;
+			int createStaticMeshSlot = 0;
+			int destroyStaticMeshSlot = 0;
+			int bindLightmapTextureSlot = 0;
+			int pushCustomClipPlaneSlot = 0;
+			int popCustomClipPlaneSlot = 0;
+			int enableClippingSlot = 0;
+			int overrideAlphaWriteSlot = 0;
+			int overrideColorWriteSlot = 0;
+			int depthRangeSlot = 0;
+			int getViewportSlot = 0;
+			int setFlashlightModeSlot = 0;
+			int setFlashlightStateExSlot = 0;
+			int setScissorRectSlot = 0;
+			int mappingWidthSlot = 0;
+			int mappingHeightSlot = 0;
+			int materialAddRefSlot = 0;
+			int materialReleaseSlot = 0;
+			int isTranslucentSlot = 0;
+			int isAlphaTestedSlot = 0;
+			int vertexFormatSlot = 0;
+			int getPropertyFlagSlot = 0;
+			int textureReleaseSlot = 0;
+			int textureDeleteIfUnreferencedSlot = 0;
+			std::ptrdiff_t textureCountOffset = 0;
+		};
+		Layout layout;
+
+		/// Fills layout, or says what this build has no number for
+		std::expected<void, std::string> TakeLayout()
+		{
+			std::string error;
+			auto take = [&](auto& field, const auto& value) {
+				if (auto got = value.Get())
+					field = *got;
+				else if (error.empty())
+					error = got.error();
+			};
+			take(layout.findMaterialSlot, sites::FindMaterialSlot);
+			take(layout.getRenderContextSlot, sites::GetRenderContextSlot);
+			take(layout.createTextureFromBitsSlot, sites::CreateTextureFromBitsSlot);
+			take(layout.createRenderTargetSlot, sites::CreateRenderTargetSlot);
+			take(layout.getHdrTypeSlot, sites::GetHdrTypeSlot);
+			take(layout.beginRenderSlot, sites::BeginRenderSlot);
+			take(layout.endRenderSlot, sites::EndRenderSlot);
+			take(layout.bindSlot, sites::BindSlot);
+			take(layout.bindLightmapPageSlot, sites::BindLightmapPageSlot);
+			take(layout.clearBuffersSlot, sites::ClearBuffersSlot);
+			take(layout.matrixModeSlot, sites::MatrixModeSlot);
+			take(layout.pushMatrixSlot, sites::PushMatrixSlot);
+			take(layout.popMatrixSlot, sites::PopMatrixSlot);
+			take(layout.loadMatrixSlot, sites::LoadMatrixSlot);
+			take(layout.getMatrixSlot, sites::GetMatrixSlot);
+			take(layout.translateSlot, sites::TranslateSlot);
+			take(layout.createStaticMeshSlot, sites::CreateStaticMeshSlot);
+			take(layout.destroyStaticMeshSlot, sites::DestroyStaticMeshSlot);
+			take(layout.bindLightmapTextureSlot, sites::BindLightmapTextureSlot);
+			take(layout.pushCustomClipPlaneSlot, sites::PushCustomClipPlaneSlot);
+			take(layout.popCustomClipPlaneSlot, sites::PopCustomClipPlaneSlot);
+			take(layout.enableClippingSlot, sites::EnableClippingSlot);
+			take(layout.overrideAlphaWriteSlot, sites::OverrideAlphaWriteSlot);
+			take(layout.overrideColorWriteSlot, sites::OverrideColorWriteSlot);
+			take(layout.depthRangeSlot, sites::DepthRangeSlot);
+			take(layout.getViewportSlot, sites::GetViewportSlot);
+			take(layout.setFlashlightModeSlot, sites::SetFlashlightModeSlot);
+			take(layout.setFlashlightStateExSlot, sites::SetFlashlightStateExSlot);
+			take(layout.setScissorRectSlot, sites::SetScissorRectSlot);
+			take(layout.mappingWidthSlot, sites::MappingWidthSlot);
+			take(layout.mappingHeightSlot, sites::MappingHeightSlot);
+			take(layout.materialAddRefSlot, sites::MaterialAddRefSlot);
+			take(layout.materialReleaseSlot, sites::MaterialReleaseSlot);
+			take(layout.isTranslucentSlot, sites::IsTranslucentSlot);
+			take(layout.isAlphaTestedSlot, sites::IsAlphaTestedSlot);
+			take(layout.vertexFormatSlot, sites::VertexFormatSlot);
+			take(layout.getPropertyFlagSlot, sites::GetPropertyFlagSlot);
+			take(layout.textureReleaseSlot, sites::TextureReleaseSlot);
+			take(layout.textureDeleteIfUnreferencedSlot, sites::TextureDeleteIfUnreferencedSlot);
+			take(layout.textureCountOffset, sites::TextureCountOffset);
+			if (!error.empty())
+				return std::unexpected(error);
+			return {};
+		}
 
 		constexpr int MaterialModel = 10;
 		constexpr int MaterialProjection = 1;
@@ -205,15 +241,15 @@ namespace gmx::client
 		{
 		public:
 			explicit RenderContext(void* materials)
-				: context_(Virtual<void* (*)(void*)>(materials, GetRenderContextSlot)(materials))
+				: context_(Virtual<void* (*)(void*)>(materials, layout.getRenderContextSlot)(materials))
 			{
 				if (context_)
-					Virtual<void (*)(void*)>(context_, BeginRenderSlot)(context_);
+					Virtual<void (*)(void*)>(context_, layout.beginRenderSlot)(context_);
 			}
 			~RenderContext()
 			{
 				if (context_)
-					Virtual<void (*)(void*)>(context_, EndRenderSlot)(context_);
+					Virtual<void (*)(void*)>(context_, layout.endRenderSlot)(context_);
 			}
 			RenderContext(const RenderContext&) = delete;
 			RenderContext& operator=(const RenderContext&) = delete;
@@ -405,7 +441,7 @@ namespace gmx::client
 
 		int HdrType(const State& state)
 		{
-			return state.hardware ? Virtual<int (*)(void*)>(state.hardware, GetHdrTypeSlot)(state.hardware) : 0;
+			return state.hardware ? Virtual<int (*)(void*)>(state.hardware, layout.getHdrTypeSlot)(state.hardware) : 0;
 		}
 
 		std::uint16_t Half(float value)
@@ -614,7 +650,7 @@ namespace gmx::client
 			{
 				platform::WatchTexturesMade(
 					[&] {
-						texture = Virtual<void* (*)(void*, const char*, int, int, int, int, int, unsigned, unsigned)>(state.materials, CreateRenderTargetSlot)(
+						texture = Virtual<void* (*)(void*, const char*, int, int, int, int, int, unsigned, unsigned)>(state.materials, layout.createRenderTargetSlot)(
 							state.materials, name.c_str(), page.width, page.height, RenderTargetSizeAsGiven, format, RenderTargetNoDepth, TextureFlags, 0);
 					},
 					[&](void* seen) {
@@ -658,7 +694,7 @@ namespace gmx::client
 			{
 				Log::Warning("lightmap page {}: its render target's texture wasn't seen made, the material system keeps a copy of it", name);
 				// the render target goes: kept, it holds a page's worth of video memory beside the copy
-				Virtual<void (*)(void*)>(texture, TextureReleaseSlot)(texture);
+				Virtual<void (*)(void*)>(texture, layout.textureReleaseSlot)(texture);
 				state.releasedPages.push_back(texture);
 			}
 			if (format == Bgra8888)
@@ -670,7 +706,7 @@ namespace gmx::client
 			name += "_bits";
 			int flags = TextureFlags | (hdrType == 0 ? SrgbFlag : 0);
 			texture = Virtual<void* (*)(void*, const char*, const char*, int, int, int, int, int, std::byte*, int)>(state.materials,
-				CreateTextureFromBitsSlot)(state.materials, name.c_str(), "Lightmaps", page.width, page.height, 1, format,
+				layout.createTextureFromBitsSlot)(state.materials, name.c_str(), "Lightmaps", page.width, page.height, 1, format,
 				static_cast<int>(bits.size()), bits.data(), flags);
 			// it comes with a reference too
 			return texture;
@@ -679,14 +715,14 @@ namespace gmx::client
 		/// A material a mesh is drawn with, without a reference held. Null for none
 		void* WorldMaterial(State& state, const std::string& name)
 		{
-			return Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(state.materials, FindMaterialSlot)(state.materials,
+			return Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(state.materials, layout.findMaterialSlot)(state.materials,
 				name.c_str(), "World textures", true, nullptr);
 		}
 
 		/// The white page the engine draws a material with on an unlit map
 		int WhitePageOf(void* material)
 		{
-			return Virtual<bool (*)(void*, int)>(material, GetPropertyFlagSlot)(material, NeedsBumpedLightmaps) ? WhiteBumpPage : WhitePage;
+			return Virtual<bool (*)(void*, int)>(material, layout.getPropertyFlagSlot)(material, NeedsBumpedLightmaps) ? WhiteBumpPage : WhitePage;
 		}
 
 		/// The tangents the engine gives a surface: s along the texture's u, t along its v, both across the normal
@@ -732,14 +768,14 @@ namespace gmx::client
 		void* MakeMesh(void* context, void* material, const std::vector<Vertex>& vertices, const std::vector<std::uint16_t>& indices)
 		{
 			// the mapping size precaches the material, which its vertex format needs
-			float width = static_cast<float>(std::max(1, Virtual<int (*)(void*)>(material, MappingWidthSlot)(material)));
-			float height = static_cast<float>(std::max(1, Virtual<int (*)(void*)>(material, MappingHeightSlot)(material)));
+			float width = static_cast<float>(std::max(1, Virtual<int (*)(void*)>(material, layout.mappingWidthSlot)(material)));
+			float height = static_cast<float>(std::max(1, Virtual<int (*)(void*)>(material, layout.mappingHeightSlot)(material)));
 			// with normals whether the material needs them or not, as the engine makes the world's: lit by a flashlight
 			// it does
-			auto format = (Virtual<std::uint64_t (*)(void*)>(material, VertexFormatSlot)(material) & ~CompressedVertices) | VertexNormal;
+			auto format = (Virtual<std::uint64_t (*)(void*)>(material, layout.vertexFormatSlot)(material) & ~CompressedVertices) | VertexNormal;
 			if (!(format & VertexPosition))
 				return nullptr;
-			auto* mesh = Virtual<void* (*)(void*, std::uint64_t, const char*, void*)>(context, CreateStaticMeshSlot)(context, format,
+			auto* mesh = Virtual<void* (*)(void*, std::uint64_t, const char*, void*)>(context, layout.createStaticMeshSlot)(context, format,
 				"World Verts", material);
 			if (!mesh)
 				return nullptr;
@@ -792,8 +828,8 @@ namespace gmx::client
 			for (auto& water : node.waters)
 			{
 				if (context)
-					Virtual<void (*)(void*, void*)>(context, DestroyStaticMeshSlot)(context, water.mesh);
-				Virtual<void (*)(void*)>(water.material, MaterialReleaseSlot)(water.material);
+					Virtual<void (*)(void*, void*)>(context, layout.destroyStaticMeshSlot)(context, water.mesh);
+				Virtual<void (*)(void*)>(water.material, layout.materialReleaseSlot)(water.material);
 			}
 			node.waters.clear();
 		}
@@ -806,20 +842,20 @@ namespace gmx::client
 			for (auto& drawn : state.graphics->drawn)
 			{
 				if (drawn.mesh && context)
-					Virtual<void (*)(void*, void*)>(*context, DestroyStaticMeshSlot)(*context, drawn.mesh);
-				Virtual<void (*)(void*)>(drawn.material, MaterialReleaseSlot)(drawn.material);
+					Virtual<void (*)(void*, void*)>(*context, layout.destroyStaticMeshSlot)(*context, drawn.mesh);
+				Virtual<void (*)(void*)>(drawn.material, layout.materialReleaseSlot)(drawn.material);
 			}
 			for (auto& node : state.graphics->ground.nodes)
 			{
 				if (node.mesh && context)
-					Virtual<void (*)(void*, void*)>(*context, DestroyStaticMeshSlot)(*context, node.mesh);
+					Virtual<void (*)(void*, void*)>(*context, layout.destroyStaticMeshSlot)(*context, node.mesh);
 				if (node.drawnMaterial)
-					Virtual<void (*)(void*)>(node.drawnMaterial, MaterialReleaseSlot)(node.drawnMaterial);
+					Virtual<void (*)(void*)>(node.drawnMaterial, layout.materialReleaseSlot)(node.drawnMaterial);
 				ReleaseWaters(context ? *context : nullptr, node);
 			}
 			for (auto* page : state.graphics->pages)
 			{
-				Virtual<void (*)(void*)>(page, TextureReleaseSlot)(page);
+				Virtual<void (*)(void*)>(page, layout.textureReleaseSlot)(page);
 				state.releasedPages.push_back(page);
 			}
 			state.graphics.reset();
@@ -834,8 +870,8 @@ namespace gmx::client
 			auto* mesh = MakeMesh(context, material, vertices, indices);
 			if (!mesh)
 				return;
-			Virtual<void (*)(void*)>(material, MaterialAddRefSlot)(material);
-			Drawn drawn{mesh, material, page, Virtual<bool (*)(void*)>(material, IsTranslucentSlot)(material), corner, Empty, node, lod,
+			Virtual<void (*)(void*)>(material, layout.materialAddRefSlot)(material);
+			Drawn drawn{mesh, material, page, Virtual<bool (*)(void*)>(material, layout.isTranslucentSlot)(material), corner, Empty, node, lod,
 				static_cast<std::uint32_t>(indices.size() / 3)};
 			for (const auto& vertex : vertices)
 				Grow(drawn.bounds, corner + math::Vector3d(vertex.position));
@@ -1290,8 +1326,8 @@ namespace gmx::client
 			if (!material)
 				return;
 			double texelSize = world.groundTexelSize > 0.0f ? world.groundTexelSize : 1.0;
-			double textureWidth = std::max(1, Virtual<int (*)(void*)>(material, MappingWidthSlot)(material));
-			double textureHeight = std::max(1, Virtual<int (*)(void*)>(material, MappingHeightSlot)(material));
+			double textureWidth = std::max(1, Virtual<int (*)(void*)>(material, layout.mappingWidthSlot)(material));
+			double textureHeight = std::max(1, Virtual<int (*)(void*)>(material, layout.mappingHeightSlot)(material));
 			double originU = std::floor(corner.x / texelSize / textureWidth) * textureWidth;
 			double originV = std::floor(-corner.y / texelSize / textureHeight) * textureHeight;
 
@@ -1385,7 +1421,7 @@ namespace gmx::client
 			node.mesh = MakeMesh(context, material, vertices, indices);
 			if (node.mesh)
 			{
-				Virtual<void (*)(void*)>(material, MaterialAddRefSlot)(material);
+				Virtual<void (*)(void*)>(material, layout.materialAddRefSlot)(material);
 				node.drawnMaterial = material;
 			}
 		}
@@ -1412,8 +1448,8 @@ namespace gmx::client
 					auto* material = WorldMaterial(state, level.MaterialName(materialIndex));
 					if (!material)
 						continue;
-					double textureWidth = std::max(1, Virtual<int (*)(void*)>(material, MappingWidthSlot)(material));
-					double textureHeight = std::max(1, Virtual<int (*)(void*)>(material, MappingHeightSlot)(material));
+					double textureWidth = std::max(1, Virtual<int (*)(void*)>(material, layout.mappingWidthSlot)(material));
+					double textureHeight = std::max(1, Virtual<int (*)(void*)>(material, layout.mappingHeightSlot)(material));
 					double originU = std::floor(corner.x / SeaTexelSize / textureWidth) * textureWidth;
 					double originV = std::floor(-corner.y / SeaTexelSize / textureHeight) * textureHeight;
 					std::vector<Vertex> vertices;
@@ -1432,7 +1468,7 @@ namespace gmx::client
 					auto* mesh = MakeMesh(context, material, vertices, indices);
 					if (!mesh)
 						continue;
-					Virtual<void (*)(void*)>(material, MaterialAddRefSlot)(material);
+					Virtual<void (*)(void*)>(material, layout.materialAddRefSlot)(material);
 					node.waters.push_back({mesh, material, sea.surface, underside});
 				}
 			}
@@ -1452,12 +1488,12 @@ namespace gmx::client
 				{
 					if (water.underside != (eye.z < water.surface))
 						continue;
-					Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, water.material, nullptr);
-					Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
-					Virtual<void (*)(void*, float, float, float)>(c, TranslateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
+					Virtual<void (*)(void*, void*, void*)>(c, layout.bindSlot)(c, water.material, nullptr);
+					Virtual<void (*)(void*)>(c, layout.pushMatrixSlot)(c);
+					Virtual<void (*)(void*, float, float, float)>(c, layout.translateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
 						static_cast<float>(offset.z));
 					Virtual<void (*)(void*, int, int)>(water.mesh, DrawSlot)(water.mesh, -1, 0);
-					Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
+					Virtual<void (*)(void*)>(c, layout.popMatrixSlot)(c);
 				}
 			}
 		}
@@ -1554,8 +1590,8 @@ namespace gmx::client
 			if (!material || vertices.empty() || indices.empty() || vertices.size() > MeshVertexLimit)
 				return;
 			// the mapping size precaches the material, which its vertex format needs
-			Virtual<int (*)(void*)>(material, MappingWidthSlot)(material);
-			if (Virtual<std::uint64_t (*)(void*)>(material, VertexFormatSlot)(material) & VertexTangents)
+			Virtual<int (*)(void*)>(material, layout.mappingWidthSlot)(material);
+			if (Virtual<std::uint64_t (*)(void*)>(material, layout.vertexFormatSlot)(material) & VertexTangents)
 				Tangents(vertices, indices);
 			key.material = material;
 			key.page = page;
@@ -1919,35 +1955,42 @@ namespace gmx::client
 			auto engine = platform::FindLoadedModule("engine.dll");
 			if (!engine)
 				return;
-			constexpr std::string_view Message = "Level unlit, setting 'mat_fullbright 1'\n";
+			auto message = sites::LevelUnlitMessage.Get();
+			auto reach = sites::FullbrightReach.Get();
+			if (!message || !reach)
+			{
+				Log::Warning("level renderer: {}, mat_fullbright stays as the engine sets it", !message ? message.error() : reach.error());
+				return;
+			}
 			auto image = engine->image;
-			auto text = std::search(image.begin(), image.end(), reinterpret_cast<const std::byte*>(Message.data()),
-				reinterpret_cast<const std::byte*>(Message.data() + Message.size()));
+			auto text = std::search(image.begin(), image.end(), reinterpret_cast<const std::byte*>(message->data()),
+				reinterpret_cast<const std::byte*>(message->data() + message->size()));
 			if (text == image.end())
 			{
 				Log::Warning("level renderer: engine.dll has no \"Level unlit\" message, mat_fullbright stays as the engine sets it");
 				return;
 			}
-			auto message = engine->base + static_cast<std::uintptr_t>(text - image.begin());
+			auto messageAt = engine->base + static_cast<std::uintptr_t>(text - image.begin());
 			auto code = reinterpret_cast<std::uintptr_t>(engine->code.data());
 			for (std::size_t i = 0; i + 7 <= engine->code.size(); ++i)
 			{
 				auto at = code + i;
 				// lea rcx, [rip + message]
 				if (ReadAt<std::uint8_t>(at) != 0x48 || ReadAt<std::uint8_t>(at + 1) != 0x8D || ReadAt<std::uint8_t>(at + 2) != 0x0D ||
-					RelativeTarget(at + 3) != message)
+					RelativeTarget(at + 3) != messageAt)
 					continue;
-				for (std::uintptr_t next = at + 7; next < at + 0x40; ++next)
+				for (std::uintptr_t next = at + 7; next < at + static_cast<std::uintptr_t>(*reach); ++next)
 				{
-					if (ReadAt<std::uint8_t>(next) == 0x48 && ReadAt<std::uint8_t>(next + 1) == 0x8D && ReadAt<std::uint8_t>(next + 2) == 0x0D)
-					{
-						auto call = CallTarget(next + 7);
-						if (!call)
-							break;
-						state.fullbright = reinterpret_cast<void*>(RelativeTarget(next + 3));
-						state.setFullbright = reinterpret_cast<SetIntValueFn>(*call);
-						return;
-					}
+					auto lea = sites::FullbrightConVar.ResolveAt(next);
+					if (!lea)
+						continue;
+					auto convar = lea->Capture<std::uintptr_t>("convar");
+					auto call = CallTarget(next + 7);
+					if (!convar || !call)
+						break;
+					state.fullbright = reinterpret_cast<void*>(*convar);
+					state.setFullbright = reinterpret_cast<SetIntValueFn>(*call);
+					return;
 				}
 				break;
 			}
@@ -1969,9 +2012,9 @@ namespace gmx::client
 		void BindLight(const State& state, void* c, void* material, int page)
 		{
 			if (page != NoPage)
-				Virtual<void (*)(void*, void*)>(c, BindLightmapTextureSlot)(c, state.graphics->pages[static_cast<std::size_t>(page)]);
+				Virtual<void (*)(void*, void*)>(c, layout.bindLightmapTextureSlot)(c, state.graphics->pages[static_cast<std::size_t>(page)]);
 			else
-				Virtual<void (*)(void*, int)>(c, BindLightmapPageSlot)(c, WhitePageOf(material));
+				Virtual<void (*)(void*, int)>(c, layout.bindLightmapPageSlot)(c, WhitePageOf(material));
 		}
 
 		/// The least and most a plane gives over a box, a view's depth for DepthSplitView::depth
@@ -2056,14 +2099,14 @@ namespace gmx::client
 				node.used = ground.frame;
 				if (!node.waters.empty())
 					ground.watered.push_back(n);
-				Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, node.drawnMaterial, nullptr);
+				Virtual<void (*)(void*, void*, void*)>(c, layout.bindSlot)(c, node.drawnMaterial, nullptr);
 				BindLight(state, c, node.drawnMaterial, node.lightPage);
 				auto offset = math::Vector3d{node.x * size, node.y * size, 0.0} - frame;
-				Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
-				Virtual<void (*)(void*, float, float, float)>(c, TranslateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
+				Virtual<void (*)(void*)>(c, layout.pushMatrixSlot)(c);
+				Virtual<void (*)(void*, float, float, float)>(c, layout.translateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
 					static_cast<float>(offset.z));
 				Virtual<void (*)(void*, int, int)>(node.mesh, DrawSlot)(node.mesh, -1, 0);
-				Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
+				Virtual<void (*)(void*)>(c, layout.popMatrixSlot)(c);
 			}
 		}
 
@@ -2241,8 +2284,8 @@ namespace gmx::client
 				if (ground.meshes <= GroundMeshesKept * 3 / 4)
 					break;
 				auto& node = ground.nodes[static_cast<std::size_t>(n)];
-				Virtual<void (*)(void*, void*)>(*context, DestroyStaticMeshSlot)(*context, node.mesh);
-				Virtual<void (*)(void*)>(node.drawnMaterial, MaterialReleaseSlot)(node.drawnMaterial);
+				Virtual<void (*)(void*, void*)>(*context, layout.destroyStaticMeshSlot)(*context, node.mesh);
+				Virtual<void (*)(void*)>(node.drawnMaterial, layout.materialReleaseSlot)(node.drawnMaterial);
 				ReleaseWaters(*context, node);
 				node.mesh = nullptr;
 				node.drawnMaterial = nullptr;
@@ -2305,7 +2348,7 @@ namespace gmx::client
 		std::optional<DepthSplitView> SplitDepth(State& state, void* c, const math::Vector3d& view)
 		{
 			DepthSplitView split;
-			Virtual<void (*)(void*, int, ViewMatrix*)>(c, GetMatrixSlot)(c, MaterialProjection, &split.projection);
+			Virtual<void (*)(void*, int, ViewMatrix*)>(c, layout.getMatrixSlot)(c, MaterialProjection, &split.projection);
 			const auto& p = split.projection.m;
 			// m[2][2] = far / (near - far), m[2][3] = near * far / (near - far), m[3][2] = -1
 			if (p[3][2] != -1.0f || p[2][2] == 0.0f || p[2][2] == -1.0f)
@@ -2471,7 +2514,7 @@ namespace gmx::client
 				}
 			}
 			state.cookie = Virtual<void* (*)(void*, const char*, const char*, int, int, int, int, int, std::byte*, int)>(state.materials,
-				CreateTextureFromBitsSlot)(state.materials, "_rt_gmx_light_cookie", "Other textures", CookieSize, CookieSize, 1, Rgba8888,
+				layout.createTextureFromBitsSlot)(state.materials, "_rt_gmx_light_cookie", "Other textures", CookieSize, CookieSize, 1, Rgba8888,
 				static_cast<int>(bits.size()), bits.data(), TextureFlags);
 			return state.cookie;
 		}
@@ -2532,7 +2575,7 @@ namespace gmx::client
 			if (!viewProjection)
 				return std::nullopt;
 			int x = 0, y = 0, width = 0, height = 0;
-			Virtual<void (*)(void*, int&, int&, int&, int&)>(c, GetViewportSlot)(c, x, y, width, height);
+			Virtual<void (*)(void*, int&, int&, int&, int&)>(c, layout.getViewportSlot)(c, x, y, width, height);
 			if (width <= 0 || height <= 0)
 				return std::nullopt;
 			const auto& m = *viewProjection;
@@ -2576,34 +2619,34 @@ namespace gmx::client
 				auto within = [&](const partition::Bounds& bounds) { return partition::Overlaps(bounds, reach) && visible(bounds); };
 				auto rect = ScreenRect(c, reach, frame);
 				if (rect)
-					Virtual<void (*)(void*, int, int, int, int, bool)>(c, SetScissorRectSlot)(c, (*rect)[0], (*rect)[1], (*rect)[2], (*rect)[3], true);
-				bool clipping = Virtual<bool (*)(void*, bool)>(c, EnableClippingSlot)(c, true);
-				Virtual<void (*)(void*, const float*)>(c, PushCustomClipPlaneSlot)(c, clip.data());
+					Virtual<void (*)(void*, int, int, int, int, bool)>(c, layout.setScissorRectSlot)(c, (*rect)[0], (*rect)[1], (*rect)[2], (*rect)[3], true);
+				bool clipping = Virtual<bool (*)(void*, bool)>(c, layout.enableClippingSlot)(c, true);
+				Virtual<void (*)(void*, const float*)>(c, layout.pushCustomClipPlaneSlot)(c, clip.data());
 				// a hair nearer, or with the extra clip plane it fights the surfaces it lights for their depth
-				Virtual<void (*)(void*, float, float)>(c, DepthRangeSlot)(c, 0.0f, LightPassDepth);
-				Virtual<void (*)(void*, bool)>(c, SetFlashlightModeSlot)(c, true);
+				Virtual<void (*)(void*, float, float)>(c, layout.depthRangeSlot)(c, 0.0f, LightPassDepth);
+				Virtual<void (*)(void*, bool)>(c, layout.setFlashlightModeSlot)(c, true);
 				setState();
-				Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
+				Virtual<void (*)(void*, int)>(c, layout.matrixModeSlot)(c, MaterialModel);
 				for (const auto& drawn : state.graphics->drawn)
 				{
 					if (drawn.translucent || !within(drawn.bounds))
 						continue;
-					Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, drawn.material, nullptr);
+					Virtual<void (*)(void*, void*, void*)>(c, layout.bindSlot)(c, drawn.material, nullptr);
 					BindLight(state, c, drawn.material, drawn.page);
 					auto offset = drawn.corner - frame;
-					Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
-					Virtual<void (*)(void*, float, float, float)>(c, TranslateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
+					Virtual<void (*)(void*)>(c, layout.pushMatrixSlot)(c);
+					Virtual<void (*)(void*, float, float, float)>(c, layout.translateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
 						static_cast<float>(offset.z));
 					Virtual<void (*)(void*, int, int)>(drawn.mesh, DrawSlot)(drawn.mesh, -1, 0);
-					Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
+					Virtual<void (*)(void*)>(c, layout.popMatrixSlot)(c);
 				}
 				DrawGround(state, c, frame, eye, within);
-				Virtual<void (*)(void*, bool)>(c, SetFlashlightModeSlot)(c, false);
-				Virtual<void (*)(void*, float, float)>(c, DepthRangeSlot)(c, 0.0f, 1.0f);
-				Virtual<void (*)(void*)>(c, PopCustomClipPlaneSlot)(c);
-				Virtual<bool (*)(void*, bool)>(c, EnableClippingSlot)(c, clipping);
+				Virtual<void (*)(void*, bool)>(c, layout.setFlashlightModeSlot)(c, false);
+				Virtual<void (*)(void*, float, float)>(c, layout.depthRangeSlot)(c, 0.0f, 1.0f);
+				Virtual<void (*)(void*)>(c, layout.popCustomClipPlaneSlot)(c);
+				Virtual<bool (*)(void*, bool)>(c, layout.enableClippingSlot)(c, clipping);
 				if (rect)
-					Virtual<void (*)(void*, int, int, int, int, bool)>(c, SetScissorRectSlot)(c, 0, 0, 0, 0, false);
+					Virtual<void (*)(void*, int, int, int, int, bool)>(c, layout.setScissorRectSlot)(c, 0, 0, 0, 0, false);
 			};
 
 			for (const auto& [handle, shadow] : WorldShadows())
@@ -2632,7 +2675,7 @@ namespace gmx::client
 				auto face = [&](const math::Vector3d& forward, double fov) {
 					auto [lightState, worldToTexture] = LightFace(light, origin, forward, fov, state.cookie);
 					pass(reach, nearPlane(worldToTexture.m[2]), [&] {
-						Virtual<void (*)(void*, const FlashlightState&, const ViewMatrix&, void*)>(c, SetFlashlightStateExSlot)(c, lightState,
+						Virtual<void (*)(void*, const FlashlightState&, const ViewMatrix&, void*)>(c, layout.setFlashlightStateExSlot)(c, lightState,
 							worldToTexture, nullptr);
 					});
 				};
@@ -2710,32 +2753,32 @@ namespace gmx::client
 				}
 				return !frustum || InView(*frustum, bounds.min - frame, bounds.max - frame);
 			};
-			Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
+			Virtual<void (*)(void*, int)>(c, layout.matrixModeSlot)(c, MaterialModel);
 			if (!state.writeZ)
 			{
-				state.writeZ = Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(state.materials, FindMaterialSlot)(state.materials,
+				state.writeZ = Virtual<void* (*)(void*, const char*, const char*, bool, const char*)>(state.materials, layout.findMaterialSlot)(state.materials,
 					WriteZMaterial, "Other textures", true, nullptr);
 				if (state.writeZ)
-					Virtual<void (*)(void*)>(state.writeZ, MaterialAddRefSlot)(state.writeZ);
+					Virtual<void (*)(void*)>(state.writeZ, layout.materialAddRefSlot)(state.writeZ);
 			}
 			void* bound = nullptr;
 			auto draw = [&](const Drawn& drawn, bool depthOnly = false) {
 				// depth only, a mesh needs its own material just for alpha testing
-				auto* material = depthOnly && state.writeZ && !Virtual<bool (*)(void*)>(drawn.material, IsAlphaTestedSlot)(drawn.material) ? state.writeZ
+				auto* material = depthOnly && state.writeZ && !Virtual<bool (*)(void*)>(drawn.material, layout.isAlphaTestedSlot)(drawn.material) ? state.writeZ
 																																			  : drawn.material;
 				if (material != bound)
 				{
-					Virtual<void (*)(void*, void*, void*)>(c, BindSlot)(c, material, nullptr);
+					Virtual<void (*)(void*, void*, void*)>(c, layout.bindSlot)(c, material, nullptr);
 					bound = material;
 				}
 				if (material == drawn.material)
 					BindLight(state, c, drawn.material, drawn.page);
 				auto offset = drawn.corner - frame;
-				Virtual<void (*)(void*)>(c, PushMatrixSlot)(c);
-				Virtual<void (*)(void*, float, float, float)>(c, TranslateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
+				Virtual<void (*)(void*)>(c, layout.pushMatrixSlot)(c);
+				Virtual<void (*)(void*, float, float, float)>(c, layout.translateSlot)(c, static_cast<float>(offset.x), static_cast<float>(offset.y),
 					static_cast<float>(offset.z));
 				Virtual<void (*)(void*, int, int)>(drawn.mesh, DrawSlot)(drawn.mesh, -1, 0);
-				Virtual<void (*)(void*)>(c, PopMatrixSlot)(c);
+				Virtual<void (*)(void*)>(c, layout.popMatrixSlot)(c);
 			};
 			bool meshes = !ProfileSkips(ProfilePart::Meshes);
 			auto drawOpaque = [&](std::optional<std::array<float, 4>> propClip, bool depthOnly) {
@@ -2818,39 +2861,41 @@ namespace gmx::client
 			if (split->beyond)
 			{
 				// what's past the split, the sea's surface with it, then the depth buffer for what's nearer
-				Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialProjection);
-				Virtual<void (*)(void*, const ViewMatrix*)>(c, LoadMatrixSlot)(c, &*split->beyond);
-				Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
+				Virtual<void (*)(void*, int)>(c, layout.matrixModeSlot)(c, MaterialProjection);
+				Virtual<void (*)(void*, const ViewMatrix*)>(c, layout.loadMatrixSlot)(c, &*split->beyond);
+				Virtual<void (*)(void*, int)>(c, layout.matrixModeSlot)(c, MaterialModel);
 				nearest = DepthSplit * 0.98;
 				drawWorld(true, std::nullopt);
 				nearest = 0.0;
-				Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialProjection);
-				Virtual<void (*)(void*, const ViewMatrix*)>(c, LoadMatrixSlot)(c, &split->projection);
-				Virtual<void (*)(void*, int)>(c, MatrixModeSlot)(c, MaterialModel);
-				Virtual<void (*)(void*, bool, bool, bool)>(c, ClearBuffersSlot)(c, false, true, false);
+				Virtual<void (*)(void*, int)>(c, layout.matrixModeSlot)(c, MaterialProjection);
+				Virtual<void (*)(void*, const ViewMatrix*)>(c, layout.loadMatrixSlot)(c, &split->projection);
+				Virtual<void (*)(void*, int)>(c, layout.matrixModeSlot)(c, MaterialModel);
+				Virtual<void (*)(void*, bool, bool, bool)>(c, layout.clearBuffersSlot)(c, false, true, false);
 			}
-			bool clipping = Virtual<bool (*)(void*, bool)>(c, EnableClippingSlot)(c, true);
-			Virtual<void (*)(void*, const float*)>(c, PushCustomClipPlaneSlot)(c, split->nearPlane.data());
+			bool clipping = Virtual<bool (*)(void*, bool)>(c, layout.enableClippingSlot)(c, true);
+			Virtual<void (*)(void*, const float*)>(c, layout.pushCustomClipPlaneSlot)(c, split->nearPlane.data());
 			farthest = DepthSplit;
 			drawWorld(waters, split->nearClip);
 			drawOver();
-			Virtual<void (*)(void*)>(c, PopCustomClipPlaneSlot)(c);
-			Virtual<bool (*)(void*, bool)>(c, EnableClippingSlot)(c, clipping);
+			Virtual<void (*)(void*)>(c, layout.popCustomClipPlaneSlot)(c);
+			Virtual<bool (*)(void*, bool)>(c, layout.enableClippingSlot)(c, clipping);
 			if (split->beyond)
 			{
-				Virtual<void (*)(void*, bool, bool)>(c, OverrideColorWriteSlot)(c, true, false);
-				Virtual<void (*)(void*, bool, bool)>(c, OverrideAlphaWriteSlot)(c, true, false);
+				Virtual<void (*)(void*, bool, bool)>(c, layout.overrideColorWriteSlot)(c, true, false);
+				Virtual<void (*)(void*, bool, bool)>(c, layout.overrideAlphaWriteSlot)(c, true, false);
 				nearest = DepthSplit * 0.98;
 				farthest = std::numeric_limits<double>::infinity();
 				drawOpaque(std::nullopt, true);
-				Virtual<void (*)(void*, bool, bool)>(c, OverrideAlphaWriteSlot)(c, false, true);
-				Virtual<void (*)(void*, bool, bool)>(c, OverrideColorWriteSlot)(c, false, true);
+				Virtual<void (*)(void*, bool, bool)>(c, layout.overrideAlphaWriteSlot)(c, false, true);
+				Virtual<void (*)(void*, bool, bool)>(c, layout.overrideColorWriteSlot)(c, false, true);
 			}
 		}
 	}
 
 	std::expected<void, std::string> InstallLevelRenderer()
 	{
+		if (auto taken = TakeLayout(); !taken)
+			return taken;
 		FindFullbright(Current());
 		level::SetLightRangeSource(&LightRangeNow);
 		engine::OnWorldListsDrawn(&Draw);
@@ -2862,9 +2907,9 @@ namespace gmx::client
 		ProfileFrame();
 		auto& state = Current();
 		std::erase_if(state.releasedPages, [](void* page) {
-			if (*reinterpret_cast<const int*>(static_cast<const std::byte*>(page) + TextureCountOffset) > 0)
+			if (*reinterpret_cast<const int*>(static_cast<const std::byte*>(page) + layout.textureCountOffset) > 0)
 				return false;
-			Virtual<void (*)(void*)>(page, TextureDeleteIfUnreferencedSlot)(page);
+			Virtual<void (*)(void*)>(page, layout.textureDeleteIfUnreferencedSlot)(page);
 			return true;
 		});
 		auto level = level::CurrentLevel();

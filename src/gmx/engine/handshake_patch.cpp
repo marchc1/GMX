@@ -1,10 +1,12 @@
 #include "gmx/engine/handshake_patch.h"
 
 #include "gmx/activation.h"
+#include "gmx/engine/handshake_sites.h"
 #include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/log.h"
 #include "gmx/platform/process.h"
+#include "gmx/platform/sockets.h"
 
 #include <atomic>
 #include <chrono>
@@ -15,7 +17,6 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
-#include <winsock2.h>
 
 namespace gmx::engine
 {
@@ -28,11 +29,8 @@ namespace gmx::engine
 		constexpr char Connection = 'B';
 		constexpr char Reject = '9';
 
-		// C2S_CONNECT: header, 'k', protocol, auth protocol, challenge, then the client's challenge
-		constexpr int ClientChallengeOffset = 17;
-
 		constexpr char RejectMessage[] = "This server runs GMX (double-precision worlds) and only takes GMX clients.\n"
-										 "Start Garry's Mod with -gmx and GMX installed to join.";
+										 "Install GMX in Garry's Mod to join.";
 
 		constexpr auto ProbeLifetime = std::chrono::seconds(60);
 		constexpr auto RejectInterval = std::chrono::seconds(1);
@@ -53,16 +51,20 @@ namespace gmx::engine
 #pragma pack(pop)
 		static_assert(sizeof(Tag) == 14);
 
-		using SendToFn = int(WSAAPI*)(SOCKET, const char*, int, int, const sockaddr*, int);
-		using RecvFromFn = int(WSAAPI*)(SOCKET, char*, int, int, sockaddr*, int*);
+		using platform::AddressLength;
+		using platform::BufferLength;
+		using platform::Socket;
+		using platform::SocketResult;
 		using Clock = std::chrono::steady_clock;
 
 		struct State
 		{
 			std::vector<Detour> detours;
-			SendToFn sendTo = nullptr;
-			RecvFromFn recvFrom = nullptr;
+			platform::SendToFn sendTo = nullptr;
+			platform::RecvFromFn recvFrom = nullptr;
 			bool allowStock = false;
+			/// Where C2S_CONNECT has the client's challenge (handshake_sites.h)
+			int clientChallengeOffset = 0;
 
 			std::atomic<ServerKind> kind = ServerKind::Local;
 			std::atomic<int> protocol = 0;
@@ -118,7 +120,7 @@ namespace gmx::engine
 			return (static_cast<std::uint64_t>(in->sin_addr.s_addr) << 16) | in->sin_port;
 		}
 
-		void SendProbe(SOCKET socket, const sockaddr* to, int toLength)
+		void SendProbe(Socket socket, const sockaddr* to, AddressLength toLength)
 		{
 			if (Current().probesToLose > 0)
 			{
@@ -130,7 +132,7 @@ namespace gmx::engine
 			packet[4] = Probe;
 			auto tag = OurTag();
 			std::memcpy(packet + 5, &tag, sizeof(tag));
-			Current().sendTo(socket, packet, static_cast<int>(sizeof(packet)), 0, to, toLength);
+			Current().sendTo(socket, packet, sizeof(packet), 0, to, toLength);
 		}
 
 		bool Probed(const sockaddr* from)
@@ -141,7 +143,7 @@ namespace gmx::engine
 			return found != state.probed.end() && Clock::now() - found->second < ProbeLifetime;
 		}
 
-		void SendReject(SOCKET socket, const char* connect, int length, const sockaddr* to, int toLength)
+		void SendReject(Socket socket, const char* connect, int length, const sockaddr* to, AddressLength toLength)
 		{
 			auto& state = Current();
 			{
@@ -154,8 +156,8 @@ namespace gmx::engine
 				last = now;
 			}
 			std::int32_t challenge = 0;
-			if (length >= ClientChallengeOffset + 4)
-				std::memcpy(&challenge, connect + ClientChallengeOffset, 4);
+			if (length >= state.clientChallengeOffset + 4)
+				std::memcpy(&challenge, connect + state.clientChallengeOffset, 4);
 			// tagged after the message's end, which a stock client never reads, so a GMX client knows it's GMX's
 			char packet[9 + sizeof(RejectMessage) + sizeof(Tag)];
 			std::memcpy(packet, &Connectionless, 4);
@@ -164,17 +166,22 @@ namespace gmx::engine
 			std::memcpy(packet + 9, RejectMessage, sizeof(RejectMessage));
 			auto tag = OurTag();
 			std::memcpy(packet + 9 + sizeof(RejectMessage), &tag, sizeof(tag));
-			state.sendTo(socket, packet, static_cast<int>(sizeof(packet)), 0, to, toLength);
+			state.sendTo(socket, packet, sizeof(packet), 0, to, toLength);
 		}
 
-		int WSAAPI SendToHook(SOCKET socket, const char* buffer, int length, int flags, const sockaddr* to, int toLength)
+		SocketResult GMX_SOCKET_API SendToHook(Socket socket, const char* buffer, BufferLength size, int flags, const sockaddr* to,
+			AddressLength toLength)
 		{
 			auto& state = Current();
+			int length = static_cast<int>(size);
 			bool challenge = IsConnectionless(buffer, length, ChallengeRequest);
 			if (challenge || IsConnectionless(buffer, length, Connect))
 				SendProbe(socket, to, toLength);
 			if (challenge)
 			{
+				// off to a remote server: the game's own one has shut down
+				if (!platform::IsDedicatedServer() && GmxActive())
+					SetGmxActive(false);
 				state.rejectRetries = 0;
 				state.kind = ServerKind::Checking;
 				state.protocol = 0;
@@ -183,28 +190,29 @@ namespace gmx::engine
 
 			// the server's yes, tagged for a client that probed
 			char tagged[2048];
-			if (!IsConnectionless(buffer, length, Connection) || !Probed(to) || length + static_cast<int>(sizeof(Tag)) > static_cast<int>(sizeof(tagged)))
-				return state.sendTo(socket, buffer, length, flags, to, toLength);
+			if (!GmxActive() || !IsConnectionless(buffer, length, Connection) || !Probed(to) || length + static_cast<int>(sizeof(Tag)) > static_cast<int>(sizeof(tagged)))
+				return state.sendTo(socket, buffer, size, flags, to, toLength);
 			std::memcpy(tagged, buffer, length);
 			auto tag = OurTag();
 			std::memcpy(tagged + length, &tag, sizeof(tag));
-			int sent = state.sendTo(socket, tagged, length + static_cast<int>(sizeof(tag)), flags, to, toLength);
-			return sent == length + static_cast<int>(sizeof(tag)) ? length : sent;
+			auto sent = state.sendTo(socket, tagged, size + sizeof(tag), flags, to, toLength);
+			return sent == static_cast<SocketResult>(size + sizeof(tag)) ? static_cast<SocketResult>(size) : sent;
 		}
 
 		/// Not for the engine: as if nothing had come in
-		int Swallow()
+		SocketResult Swallow()
 		{
-			WSASetLastError(WSAEWOULDBLOCK);
-			return SOCKET_ERROR;
+			return platform::NothingReceived();
 		}
 
-		int WSAAPI RecvFromHook(SOCKET socket, char* buffer, int length, int flags, sockaddr* from, int* fromLength)
+		SocketResult GMX_SOCKET_API RecvFromHook(Socket socket, char* buffer, BufferLength length, int flags, sockaddr* from,
+			AddressLength* fromLength)
 		{
 			auto& state = Current();
-			int got = state.recvFrom(socket, buffer, length, flags, from, fromLength);
-			if (got <= 0)
-				return got;
+			auto received = state.recvFrom(socket, buffer, length, flags, from, fromLength);
+			if (received <= 0)
+				return received;
+			int got = static_cast<int>(received);
 
 			Tag tag;
 			if (IsConnectionless(buffer, got, Probe))
@@ -219,7 +227,7 @@ namespace gmx::engine
 				return Swallow();
 			}
 
-			if (IsConnectionless(buffer, got, Connect) && !state.allowStock && !Probed(from))
+			if (IsConnectionless(buffer, got, Connect) && GmxActive() && !state.allowStock && !Probed(from))
 			{
 				Log::Info("handshake: turned away a client without GMX");
 				SendReject(socket, buffer, got, from, fromLength ? *fromLength : 0);
@@ -259,14 +267,21 @@ namespace gmx::engine
 		return {.kind = state.kind.load(), .protocol = state.protocol.load()};
 	}
 
+	void HostLevel(bool gmx)
+	{
+		auto& state = Current();
+		state.kind = ServerKind::Local;
+		state.protocol = gmx ? ProtocolVersion : 0;
+		SetWideOrigins(gmx && !state.allowStock);
+	}
+
 	std::expected<void, std::string> HandshakePatch::Apply(const ModuleImage&)
 	{
-		auto ws2 = GetModuleHandleW(L"ws2_32.dll");
-		if (!ws2)
-			ws2 = LoadLibraryW(L"ws2_32.dll");
-		if (!ws2)
-			return std::unexpected("ws2_32.dll isn't there");
+		auto challengeOffset = sites::ClientChallengeOffset.Get();
+		if (!challengeOffset)
+			return std::unexpected(challengeOffset.error());
 		auto& state = Current();
+		state.clientChallengeOffset = *challengeOffset;
 		state.allowStock = platform::HasLaunchOption(AllowStockOption);
 		if (platform::HasLaunchOption(LoseProbesOption))
 			state.probesToLose = 2;
@@ -274,9 +289,9 @@ namespace gmx::engine
 		if (platform::IsDedicatedServer())
 			OnGmxSwitch([](bool on) { SetWideOrigins(on && !Current().allowStock); });
 		auto hook = [&](const char* name, void* replacement, void** original) -> std::expected<void, std::string> {
-			auto* target = reinterpret_cast<void*>(GetProcAddress(ws2, name));
+			auto* target = platform::SocketFunction(name);
 			if (!target)
-				return std::unexpected(std::format("ws2_32.dll has no {}", name));
+				return std::unexpected(std::format("no {}", name));
 			auto detour = Detour::Create(target, replacement);
 			if (!detour)
 				return std::unexpected(detour.error());

@@ -47,17 +47,36 @@ namespace gmx::engine
 		static std::expected<TraceSites, std::string> Locate(const ModuleImage& image);
 	};
 
+	/// Whose traces: the server's, the client's (only the world's part, relative to the client frame, and stock without
+	/// one), or both in one process, the client's being what runs outside the server's code (engine/double_queries.h)
+	enum class TraceRole
+	{
+		Server,
+		Client,
+		Both,
+	};
+
 	class TracePatch final : public Patch
 	{
 	public:
-		/// client: only the world's part, relative to the client frame, and stock without one
-		explicit TracePatch(bool client = false) : client_(client) {}
+		explicit TracePatch(TraceRole role = TraceRole::Server) : role_(role) {}
 
-		std::string_view Name() const override { return client_ ? "engine client world traces" : "engine relative traces"; }
+		std::string_view Name() const override
+		{
+			switch (role_)
+			{
+			case TraceRole::Client:
+				return "engine client world traces";
+			case TraceRole::Both:
+				return "engine client world and server relative traces";
+			default:
+				return "engine relative traces";
+			}
+		}
 		std::string_view Module() const override { return "engine.dll"; }
 		std::expected<void, std::string> Apply(const ModuleImage& image) override;
 
 	private:
-		bool client_;
+		TraceRole role_;
 	};
 }

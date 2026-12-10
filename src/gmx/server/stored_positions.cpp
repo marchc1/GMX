@@ -2,6 +2,7 @@
 
 #include "gmx/mirror/mirror.h"
 #include "gmx/platform/rtti.h"
+#include "gmx/server/stored_positions_sites.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,41 +14,18 @@ namespace gmx::server
 {
 	namespace
 	{
-		// datamap_t
-		constexpr std::ptrdiff_t MapFields = 0x0;
-		constexpr std::ptrdiff_t MapFieldCount = 0x8;
-		constexpr std::ptrdiff_t MapClassName = 0x10;
-		constexpr std::ptrdiff_t MapBase = 0x18;
-
-		// typedescription_t, 0x58 bytes in the shipped x64 server.dll
-		constexpr std::size_t FieldSize = 0x58;
-		constexpr std::ptrdiff_t FieldType = 0x0;
-		constexpr std::ptrdiff_t FieldOffset = 0x10;
-		constexpr std::ptrdiff_t FieldCount = 0x18;
-		constexpr std::ptrdiff_t FieldFlags = 0x1A;
-		constexpr std::ptrdiff_t FieldEmbeddedMap = 0x38;
-		constexpr std::ptrdiff_t FieldBytes = 0x40;
-
+		// typedescription_t's fieldType values
 		constexpr int TypeEmbedded = 10;
 		constexpr int TypePositionVector = 15;
 		// embedded by reference: the field is a pointer to the object
 		constexpr std::uint16_t FlagPointer = 0x0040;
 
-		// CAI_Path's waypoints aren't in its datadesc: m_Waypoints.m_pFirstWaypoint comes first, then each
-		// AI_Waypoint_t's vecLocation, and pNext after its fields
+		// CAI_Path's waypoints aren't in its datadesc, and are walked by hand (stored_positions_sites.h)
 		constexpr std::string_view PathClass = "CAI_Path";
-		constexpr std::ptrdiff_t WaypointNext = 0x28;
 		constexpr int MaxWaypoints = 256;
 
-		// CAI_Enemies isn't in the NPC's datadesc either: a CUtlMap<CBaseEntity*, AI_EnemyInfo_t*, unsigned char>, its
-		// nodes {left, right, parent, tag, key, value} 0x18 bytes from m_Elements, the root after them
-		constexpr std::ptrdiff_t EnemiesNodes = 0x8;
-		constexpr std::ptrdiff_t EnemiesRoot = 0x18;
-		constexpr std::size_t EnemyNodeSize = 0x18;
-		constexpr std::ptrdiff_t EnemyNodeInfo = 0x10;
+		// CAI_Enemies' CUtlMap index for no node
 		constexpr std::uint8_t NoEnemy = 0xFF;
-		// AI_EnemyInfo_t: vLastKnownLocation, vLastSeenLocation
-		constexpr std::ptrdiff_t EnemyPositions[] = {0x4, 0x10};
 
 		constexpr int MaxDepth = 4;
 		constexpr std::size_t MaxKept = 1 << 16;
@@ -80,8 +58,31 @@ namespace gmx::server
 			math::Vector3d value;
 		};
 
+		/// The game's layouts (stored_positions_sites.h)
+		struct Layout
+		{
+			std::ptrdiff_t mapFields = 0;
+			std::ptrdiff_t mapFieldCount = 0;
+			std::ptrdiff_t mapClassName = 0;
+			std::ptrdiff_t mapBase = 0;
+			std::size_t fieldSize = 0;
+			std::ptrdiff_t fieldType = 0;
+			std::ptrdiff_t fieldOffset = 0;
+			std::ptrdiff_t fieldCount = 0;
+			std::ptrdiff_t fieldFlags = 0;
+			std::ptrdiff_t fieldEmbeddedMap = 0;
+			std::ptrdiff_t fieldBytes = 0;
+			std::ptrdiff_t waypointNext = 0;
+			std::ptrdiff_t enemiesNodes = 0;
+			std::ptrdiff_t enemiesRoot = 0;
+			std::size_t enemyNodeSize = 0;
+			std::ptrdiff_t enemyNodeInfo = 0;
+			std::ptrdiff_t enemyPositions[2] = {};
+		};
+
 		struct State
 		{
+			Layout layout;
 			int dataDescSlot = -1;
 			std::ptrdiff_t absOrigin = 0;
 			std::ptrdiff_t enemies = 0;
@@ -105,22 +106,23 @@ namespace gmx::server
 
 		void Collect(const std::byte* map, std::vector<Hop>& hops, std::vector<Path>& paths, int depth)
 		{
+			const auto& layout = Current().layout;
 			if (map && depth > 0)
 			{
-				auto* name = Read<const char*>(map + MapClassName);
+				auto* name = Read<const char*>(map + layout.mapClassName);
 				if (name && PathClass == name)
 					paths.push_back({hops, 0, Path::Kind::Waypoints});
 			}
-			for (; map; map = Read<const std::byte*>(map + MapBase))
+			for (; map; map = Read<const std::byte*>(map + layout.mapBase))
 			{
-				auto* fields = Read<const std::byte*>(map + MapFields);
-				int count = Read<int>(map + MapFieldCount);
+				auto* fields = Read<const std::byte*>(map + layout.mapFields);
+				int count = Read<int>(map + layout.mapFieldCount);
 				for (int i = 0; fields && i < count; ++i)
 				{
-					auto* field = fields + i * FieldSize;
-					int type = Read<int>(field + FieldType);
-					auto offset = static_cast<std::ptrdiff_t>(Read<int>(field + FieldOffset));
-					int elements = std::max<int>(1, Read<std::uint16_t>(field + FieldCount));
+					auto* field = fields + i * layout.fieldSize;
+					int type = Read<int>(field + layout.fieldType);
+					auto offset = static_cast<std::ptrdiff_t>(Read<int>(field + layout.fieldOffset));
+					int elements = std::max<int>(1, Read<std::uint16_t>(field + layout.fieldCount));
 					if (type == TypePositionVector)
 					{
 						for (int e = 0; e < elements; ++e)
@@ -128,11 +130,11 @@ namespace gmx::server
 					}
 					else if (type == TypeEmbedded && depth < MaxDepth)
 					{
-						auto* embedded = Read<const std::byte*>(field + FieldEmbeddedMap);
+						auto* embedded = Read<const std::byte*>(field + layout.fieldEmbeddedMap);
 						if (!embedded)
 							continue;
-						bool pointer = (Read<std::uint16_t>(field + FieldFlags) & FlagPointer) != 0;
-						auto stride = pointer ? sizeof(void*) : static_cast<std::size_t>(Read<int>(field + FieldBytes) / elements);
+						bool pointer = (Read<std::uint16_t>(field + layout.fieldFlags) & FlagPointer) != 0;
+						auto stride = pointer ? sizeof(void*) : static_cast<std::size_t>(Read<int>(field + layout.fieldBytes) / elements);
 						for (int e = 0; e < elements; ++e)
 						{
 							hops.push_back({offset + e * static_cast<std::ptrdiff_t>(stride), pointer});
@@ -156,7 +158,7 @@ namespace gmx::server
 			if (state.dataDescSlot >= 0)
 			{
 				using GetMapFn = const std::byte* (*)(std::byte*);
-				auto map = reinterpret_cast<GetMapFn>(vtable[state.dataDescSlot])(entity);
+				auto map = reinterpret_cast<GetMapFn>(const_cast<void*>(vtable[state.dataDescSlot]))(entity);
 				std::vector<Hop> hops;
 				Collect(map, hops, paths, 0);
 				// frames place the origin themselves
@@ -197,7 +199,7 @@ namespace gmx::server
 			for (int i = 0; waypoint && i < MaxWaypoints; ++i)
 			{
 				visit(reinterpret_cast<math::Vector3f*>(waypoint));
-				waypoint = Read<std::byte*>(waypoint + WaypointNext);
+				waypoint = Read<std::byte*>(waypoint + Current().layout.waypointNext);
 			}
 		}
 
@@ -205,27 +207,28 @@ namespace gmx::server
 		template <class Visit>
 		void ForEachEnemyPosition(std::byte* entity, const Path& path, Visit visit)
 		{
+			const auto& layout = Current().layout;
 			auto* map = Follow(entity, path);
-			auto* nodes = map ? Read<std::byte*>(map + EnemiesNodes) : nullptr;
+			auto* nodes = map ? Read<std::byte*>(map + layout.enemiesNodes) : nullptr;
 			if (!nodes)
 				return;
 			std::uint8_t stack[256];
 			int depth = 0;
-			if (auto root = Read<std::uint8_t>(map + EnemiesRoot); root != NoEnemy)
+			if (auto root = Read<std::uint8_t>(map + layout.enemiesRoot); root != NoEnemy)
 				stack[depth++] = root;
 			for (int visited = 0; depth > 0 && visited < 256; ++visited)
 			{
-				auto* node = nodes + stack[--depth] * EnemyNodeSize;
+				auto* node = nodes + stack[--depth] * layout.enemyNodeSize;
 				for (int child = 0; child < 2; ++child)
 				{
 					auto next = Read<std::uint8_t>(node + child);
 					if (next != NoEnemy && depth < 254)
 						stack[depth++] = next;
 				}
-				auto* info = Read<std::byte*>(node + EnemyNodeInfo);
+				auto* info = Read<std::byte*>(node + layout.enemyNodeInfo);
 				if (!info)
 					continue;
-				for (auto offset : EnemyPositions)
+				for (auto offset : layout.enemyPositions)
 					visit(reinterpret_cast<math::Vector3f*>(info + offset));
 			}
 		}
@@ -303,12 +306,45 @@ namespace gmx::server
 		}
 	}
 
-	void StoredPositions::Configure(int dataDescSlot, std::ptrdiff_t absOriginOffset, std::ptrdiff_t enemiesOffset)
+	std::expected<void, std::string> StoredPositions::Configure(int dataDescSlot, std::ptrdiff_t absOriginOffset,
+		std::ptrdiff_t enemiesOffset)
 	{
+		Layout layout;
+		std::string missing;
+		auto take = [&](const auto& value, auto& into) {
+			auto got = value.Get();
+			if (got)
+				into = *got;
+			else if (missing.empty())
+				missing = got.error();
+		};
+		take(sites::MapFields, layout.mapFields);
+		take(sites::MapFieldCount, layout.mapFieldCount);
+		take(sites::MapClassName, layout.mapClassName);
+		take(sites::MapBase, layout.mapBase);
+		take(sites::FieldSize, layout.fieldSize);
+		take(sites::FieldType, layout.fieldType);
+		take(sites::FieldOffset, layout.fieldOffset);
+		take(sites::FieldCount, layout.fieldCount);
+		take(sites::FieldFlags, layout.fieldFlags);
+		take(sites::FieldEmbeddedMap, layout.fieldEmbeddedMap);
+		take(sites::FieldBytes, layout.fieldBytes);
+		take(sites::WaypointNext, layout.waypointNext);
+		take(sites::EnemiesNodes, layout.enemiesNodes);
+		take(sites::EnemiesRoot, layout.enemiesRoot);
+		take(sites::EnemyNodeSize, layout.enemyNodeSize);
+		take(sites::EnemyNodeInfo, layout.enemyNodeInfo);
+		take(sites::EnemyLastKnown, layout.enemyPositions[0]);
+		take(sites::EnemyLastSeen, layout.enemyPositions[1]);
+		if (!missing.empty())
+			return std::unexpected(missing);
+
 		auto& state = Current();
+		state.layout = layout;
 		state.dataDescSlot = dataDescSlot;
 		state.absOrigin = absOriginOffset;
 		state.enemies = enemiesOffset;
+		return {};
 	}
 
 	void StoredPositions::KeepMatching(std::byte* entity, const math::Vector3d& value)

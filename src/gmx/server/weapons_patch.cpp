@@ -1,12 +1,11 @@
 #include "gmx/server/weapons_patch.h"
 
 #include "gmx/hooking/detour.h"
-#include "gmx/memory/code.h"
-#include "gmx/memory/signature.h"
 #include "gmx/platform/rtti.h"
 #include "gmx/server/entities.h"
 #include "gmx/server/entity_frame.h"
 #include "gmx/server/datadesc.h"
+#include "gmx/server/weapons_sites.h"
 #include "gmx/vphysics/constraint_frames.h"
 #include "gmx/vphysics/vphysics_patch.h"
 
@@ -23,34 +22,10 @@ namespace gmx::server
 {
 	namespace
 	{
-		// CBasePlayer's vtable: ItemPostFrame
-		constexpr int ItemPostFrameSlot = 0xE80 / 8;
-		// CHL2_Player::ItemPostFrame: BaseClass::ItemPostFrame(), then the use-deny sound
-		constexpr const char* Hl2ItemPostFramePattern = "40 53 48 83 EC 20 48 8B D9 E8";
-		constexpr std::size_t Hl2BaseCall = 9;
-		// sub_1802FF630: GetActiveWeapon() and friends through the vtable
-		constexpr const char* ItemPostFramePattern =
-			"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 30 48 8B 01 48 8B F9 FF 90";
-
-		// CPhysGunControllerPoint::Simulate: copies the shadow params from the controller, then ComputeShadowControl
-		constexpr const char* SimulatePattern = "48 8B C4 48 89 58 08 48 89 78 10 55 48 8D 68 B1 48 81 EC A0 00 00 00";
-		constexpr const char* ComputeShadowControlCall = "FF 90 40 02 00 00";
+		/// How far into the controllers' Simulate their ComputeShadowControl call is
 		constexpr std::size_t SimulateSize = 0x300;
-		// CWeaponPhysGun's controller, and the target position in it
-		constexpr std::ptrdiff_t ControllerOffset = 0x18C0;
-		constexpr std::ptrdiff_t TargetOffset = 0x1C;
-
-		// CGrabController (+use and the gravity gun): Simulate copies m_shadow, then ComputeShadowControl
-		constexpr const char* GrabSimulatePattern = "48 8B C4 48 89 70 20 41 56 48 81 EC A0 00 00 00 0F 10 41 20 48 8B F1 4D 8B F0";
-		constexpr std::ptrdiff_t GrabTargetOffset = 0x20;
-		// CPlayerPickupController::Use: m_grabController.UpdateObject(m_pPlayer, 12)
-		constexpr int UseSlot = 0x318 / 8;
-		constexpr const char* UpdateObjectCallPattern = "48 8D 8F ?? ?? ?? ?? 0F 28 D6 E8";
+		/// And into CPlayerPickupController::Use its UpdateObject call
 		constexpr std::size_t UseSize = 0x400;
-
-		// CGMOD_Player::PlayerUse: if ((m_afButtonPressed | ...) & IN_USE)
-		constexpr int PlayerUseSlot = 0xEA8 / 8;
-		constexpr const char* PlayerUsePattern = "40 53 48 83 EC 60 8B 81 ?? ?? ?? ?? 48 8B D9 0B 81 ?? ?? ?? ?? 0B 81 ?? ?? ?? ?? A8 20";
 
 		using ItemPostFrameFn = void (*)(std::byte* player);
 		using SimulateFn = int (*)(std::byte* controller, void* motion, void* object, float dt, void* linear, void* angular);
@@ -67,6 +42,10 @@ namespace gmx::server
 		struct State
 		{
 			WeaponsSites sites;
+			// the game's layout (weapons_sites.h)
+			std::ptrdiff_t controllerOffset = 0;
+			std::ptrdiff_t targetOffset = 0;
+			std::ptrdiff_t grabTargetOffset = 0;
 			std::optional<Detour> detour;
 			std::optional<Detour> simulateDetour;
 			std::optional<Detour> grabDetour;
@@ -91,7 +70,7 @@ namespace gmx::server
 
 		float* TargetOf(std::byte* controller)
 		{
-			return reinterpret_cast<float*>(controller + TargetOffset);
+			return reinterpret_cast<float*>(controller + Current().targetOffset);
 		}
 
 		std::array<std::uint32_t, 3> BitsOf(const float* target)
@@ -106,7 +85,7 @@ namespace gmx::server
 			auto weapon = entities.FromHandle(*reinterpret_cast<const std::uint32_t*>(player + state.sites.activeWeaponOffset));
 			if (!weapon || !platform::DerivesFrom(weapon, "CWeaponPhysGun"))
 				return nullptr;
-			auto controller = weapon + ControllerOffset;
+			auto controller = weapon + state.controllerOffset;
 			if (*reinterpret_cast<const std::uintptr_t* const*>(controller) != state.sites.controllerVTable)
 				return nullptr;
 			return controller;
@@ -159,7 +138,7 @@ namespace gmx::server
 
 		int GrabSimulateHook(std::byte* controller, void* motion, void* object, float dt, void* linear, void* angular)
 		{
-			return SimulateTowards(reinterpret_cast<float*>(controller + GrabTargetOffset), object,
+			return SimulateTowards(reinterpret_cast<float*>(controller + Current().grabTargetOffset), object,
 				[&] { return Current().grabSimulate(controller, motion, object, dt, linear, angular); });
 		}
 
@@ -168,7 +147,7 @@ namespace gmx::server
 		bool UpdateObjectHook(std::byte* controller, std::byte* player, float error)
 		{
 			auto& state = Current();
-			auto* target = reinterpret_cast<const float*>(controller + GrabTargetOffset);
+			auto* target = reinterpret_cast<const float*>(controller + state.grabTargetOffset);
 			auto* active = EntityFrame::Active();
 			if (active && !active->Suspended())
 			{
@@ -236,99 +215,91 @@ namespace gmx::server
 
 	std::expected<WeaponsSites, std::string> WeaponsSites::Locate(const ModuleImage& image)
 	{
-		auto basePlayer = platform::FindVTable(image, "CBasePlayer");
-		if (!basePlayer)
-			return std::unexpected(basePlayer.error());
-		auto hl2Player = platform::FindVTable(image, "CHL2_Player");
-		if (!hl2Player)
-			return std::unexpected(hl2Player.error());
-
-		auto itemPostFrame = (*basePlayer)[ItemPostFrameSlot];
-		auto pattern = Signature::Parse(ItemPostFramePattern);
-		if (!pattern || !pattern->MatchesStartOf({reinterpret_cast<const std::byte*>(itemPostFrame), 0x40}))
-			return std::unexpected("CBasePlayer::ItemPostFrame doesn't look as expected");
+		auto itemPostFrame = sites::ItemPostFrame.Resolve(image);
+		if (!itemPostFrame)
+			return std::unexpected(itemPostFrame.error());
 
 		// and HL2's override calls it first
-		auto hl2 = (*hl2Player)[ItemPostFrameSlot];
-		auto hl2Pattern = Signature::Parse(Hl2ItemPostFramePattern);
-		if (!hl2Pattern || !hl2Pattern->MatchesStartOf({reinterpret_cast<const std::byte*>(hl2), 0x20}))
-			return std::unexpected("CHL2_Player::ItemPostFrame doesn't look as expected");
-		auto base = CallTarget(hl2 + Hl2BaseCall);
-		if (!base || *base != itemPostFrame)
+		auto hl2 = sites::Hl2ItemPostFrame.Resolve(image);
+		if (!hl2)
+			return std::unexpected(hl2.error());
+		auto base = hl2->Capture<std::uintptr_t>("base");
+		if (!base || *base != itemPostFrame->Address())
 			return std::unexpected("CHL2_Player::ItemPostFrame doesn't start with CBasePlayer's");
 
 		auto controller = platform::FindVTable(image, "CPhysGunControllerPoint");
 		if (!controller)
 			return std::unexpected(controller.error());
-		auto simulate = (*controller)[0];
-		std::span<const std::byte> simulateBytes{reinterpret_cast<const std::byte*>(simulate), SimulateSize};
-		auto simulatePattern = Signature::Parse(SimulatePattern);
-		auto shadowCall = Signature::Parse(ComputeShadowControlCall);
-		if (!simulatePattern || !simulatePattern->MatchesStartOf(simulateBytes) || !shadowCall || shadowCall->FindAll(simulateBytes).size() != 1)
+		auto simulate = sites::PhysgunSimulate.Resolve(image);
+		if (!simulate)
+			return std::unexpected(simulate.error());
+		std::span<const std::byte> simulateBytes{reinterpret_cast<const std::byte*>(simulate->Address()), SimulateSize};
+		if (!sites::ComputeShadowControlCall.ResolveIn(simulateBytes))
 			return std::unexpected("CPhysGunControllerPoint::Simulate doesn't look as expected");
 
 		auto activeWeapon = FindDataDescOffset(image, "m_hActiveWeapon", FieldType::Unchecked);
 		if (!activeWeapon)
 			return std::unexpected(std::format("CBaseCombatCharacter::m_hActiveWeapon: {}", activeWeapon.error()));
 
-		auto grab = platform::FindVTable(image, "CGrabController");
-		if (!grab)
-			return std::unexpected(grab.error());
-		auto grabSimulate = (*grab)[0];
-		std::span<const std::byte> grabBytes{reinterpret_cast<const std::byte*>(grabSimulate), SimulateSize};
-		auto grabPattern = Signature::Parse(GrabSimulatePattern);
-		if (!grabPattern || !grabPattern->MatchesStartOf(grabBytes) || shadowCall->FindAll(grabBytes).size() != 1)
+		auto grabSimulate = sites::GrabSimulate.Resolve(image);
+		if (!grabSimulate)
+			return std::unexpected(grabSimulate.error());
+		std::span<const std::byte> grabBytes{reinterpret_cast<const std::byte*>(grabSimulate->Address()), SimulateSize};
+		if (!sites::ComputeShadowControlCall.ResolveIn(grabBytes))
 			return std::unexpected("CGrabController::Simulate doesn't look as expected");
 
-		auto pickup = platform::FindVTable(image, "CPlayerPickupController");
-		if (!pickup)
-			return std::unexpected(pickup.error());
-		auto use = (*pickup)[UseSlot];
-		auto updateCall = Signature::Parse(UpdateObjectCallPattern);
-		auto calls = updateCall ? updateCall->FindAll({reinterpret_cast<const std::byte*>(use), UseSize}) : std::vector<std::size_t>{};
-		if (calls.size() != 1)
+		auto use = sites::PickupUse.Resolve(image);
+		if (!use)
+			return std::unexpected(use.error());
+		auto updateCall = sites::UpdateObjectCall.ResolveIn({reinterpret_cast<const std::byte*>(use->Address()), UseSize});
+		if (!updateCall)
 			return std::unexpected("CPlayerPickupController::Use doesn't update its grab controller as expected");
-		auto updateObject = CallTarget(use + calls.front() + updateCall->Size() - 1);
+		auto updateObject = updateCall->Capture<std::uintptr_t>("updateObject");
 		if (!updateObject)
 			return std::unexpected(updateObject.error());
 
-		auto gmodPlayer = platform::FindVTable(image, "CGMOD_Player");
-		if (!gmodPlayer)
-			return std::unexpected(gmodPlayer.error());
-		auto playerUse = (*gmodPlayer)[PlayerUseSlot];
-		auto usePattern = Signature::Parse(PlayerUsePattern);
-		if (!usePattern || !usePattern->MatchesStartOf({reinterpret_cast<const std::byte*>(playerUse), 0x20}))
-			return std::unexpected("CGMOD_Player::PlayerUse doesn't look as expected");
+		auto playerUse = sites::PlayerUse.Resolve(image);
+		if (!playerUse)
+			return std::unexpected(playerUse.error());
 
-		return WeaponsSites{.itemPostFrame = itemPostFrame, .playerUse = playerUse, .pickupUse = use, .physgunSimulate = simulate, .controllerVTable = *controller,
-			.activeWeaponOffset = *activeWeapon, .grabSimulate = grabSimulate, .updateObject = *updateObject};
+		return WeaponsSites{.itemPostFrame = itemPostFrame->Address(), .playerUse = playerUse->Address(), .pickupUse = use->Address(),
+			.physgunSimulate = simulate->Address(), .controllerVTable = *controller, .activeWeaponOffset = *activeWeapon,
+			.grabSimulate = grabSimulate->Address(), .updateObject = *updateObject};
 	}
 
 	std::expected<void, std::string> WeaponsPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = WeaponsSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
-		auto detour = Detour::Create(reinterpret_cast<void*>(sites->itemPostFrame), reinterpret_cast<void*>(&ItemPostFrameHook));
+		auto found = WeaponsSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
+		auto controllerOffset = sites::ControllerOffset.Get();
+		auto targetOffset = sites::TargetOffset.Get();
+		auto grabTargetOffset = sites::GrabTargetOffset.Get();
+		if (!controllerOffset || !targetOffset || !grabTargetOffset)
+			return std::unexpected(!controllerOffset ? controllerOffset.error() : !targetOffset ? targetOffset.error() : grabTargetOffset.error());
+		auto detour = Detour::Create(reinterpret_cast<void*>(found->itemPostFrame), reinterpret_cast<void*>(&ItemPostFrameHook));
 		if (!detour)
 			return std::unexpected(detour.error());
-		auto simulate = Detour::Create(reinterpret_cast<void*>(sites->physgunSimulate), reinterpret_cast<void*>(&SimulateHook));
+		auto simulate = Detour::Create(reinterpret_cast<void*>(found->physgunSimulate), reinterpret_cast<void*>(&SimulateHook));
 		if (!simulate)
 			return std::unexpected(simulate.error());
-		auto grab = Detour::Create(reinterpret_cast<void*>(sites->grabSimulate), reinterpret_cast<void*>(&GrabSimulateHook));
+		auto grab = Detour::Create(reinterpret_cast<void*>(found->grabSimulate), reinterpret_cast<void*>(&GrabSimulateHook));
 		if (!grab)
 			return std::unexpected(grab.error());
-		auto update = Detour::Create(reinterpret_cast<void*>(sites->updateObject), reinterpret_cast<void*>(&UpdateObjectHook));
+		auto update = Detour::Create(reinterpret_cast<void*>(found->updateObject), reinterpret_cast<void*>(&UpdateObjectHook));
 		if (!update)
 			return std::unexpected(update.error());
-		auto use = Detour::Create(reinterpret_cast<void*>(sites->playerUse), reinterpret_cast<void*>(&PlayerUseHook));
+		auto use = Detour::Create(reinterpret_cast<void*>(found->playerUse), reinterpret_cast<void*>(&PlayerUseHook));
 		if (!use)
 			return std::unexpected(use.error());
-		auto pickup = Detour::Create(reinterpret_cast<void*>(sites->pickupUse), reinterpret_cast<void*>(&PickupUseHook));
+		auto pickup = Detour::Create(reinterpret_cast<void*>(found->pickupUse), reinterpret_cast<void*>(&PickupUseHook));
 		if (!pickup)
 			return std::unexpected(pickup.error());
 		auto& state = Current();
-		state.sites = *sites;
+		state.sites = *found;
+		state.controllerOffset = *controllerOffset;
+		state.targetOffset = *targetOffset;
+		state.grabTargetOffset = *grabTargetOffset;
 		state.originalUse = use->Original<ItemPostFrameFn>();
 		state.originalPickup = pickup->Original<PickupUseFn>();
 		state.original = detour->Original<ItemPostFrameFn>();

@@ -3,13 +3,11 @@
 #include "gmx/engine/double_queries.h"
 #include "gmx/engine/map_bounds.h"
 #include "gmx/engine/partition_patch.h"
+#include "gmx/engine/trace_sites.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/level/level_trace.h"
 #include "gmx/vphysics/level_physics.h"
-#include "gmx/memory/code.h"
-#include "gmx/memory/signature.h"
 #include "gmx/mirror/mirror.h"
-#include "gmx/platform/rtti.h"
 
 #include <algorithm>
 #include <array>
@@ -25,55 +23,8 @@ namespace gmx::engine
 {
 	namespace
 	{
-		// IEngineTrace: GetPointContents, GetPointContents_Collideable, ClipRayToEntity, ClipRayToCollideable
-		constexpr int ClipRayToCollideableSlot = 3;
-
-		// Up to the trace's start and end: CM_ClearTrace, startpos = m_Start + m_StartOffset, endpos = startpos + m_Delta
-		constexpr const char* ClipPattern =
-			"40 53 55 57 41 54 41 55 41 56 41 57 48 83 EC 50 48 8B AC 24 B0 00 00 00 4C 8B E1 48 8B CD 4D 8B F1 45 8B E8 "
-			"4C 8B FA E8 ?? ?? ?? ?? F3 41 0F 10 57 20 49 8B CE F3 41 0F 58 17 F3 0F 11 55 00 F3 41 0F 10 4F 24 "
-			"F3 41 0F 58 4F 04 F3 0F 11 4D 04 F3 41 0F 10 47 28 F3 41 0F 58 47 08 F3 0F 11 45 08 F3 41 0F 58 57 10";
-
-		constexpr std::size_t ClearTraceCall = 39;
-
-		// IEngineTrace::TraceRay, and in it the world trace: CM_BoxTrace(ray, 0, mask, true, trace)
-		constexpr int TraceRaySlot = 4;
-		constexpr const char* WorldTraceCallPattern = "41 B1 01 48 89 7C 24 20 45 8B C5 33 D2 48 8B CE 48 8B D8 E8";
-		constexpr std::size_t WorldTraceCall = 19;
-		constexpr const char* BoxTracePattern =
-			"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 40 45 0F B6 F1 41 8B E8 8B F2 48 8B F9 E8";
-
-		// IEngineTrace::GetPointContents, and in it the world's: CM_PointContents(point, 0)
-		constexpr int GetPointContentsSlot = 0;
-		constexpr const char* WorldContentsCallPattern = "33 D2 48 8B CD 4D 8B F0 E8";
-		constexpr std::size_t WorldContentsCall = 8;
-		constexpr const char* PointContentsPattern = "40 55 48 83 EC 40 83 3D ?? ?? ?? ?? 00 48 8B E9 75 08 33 C0";
-
-		// Ray_t
-		constexpr std::ptrdiff_t RayStart = 0x0;
-		constexpr std::ptrdiff_t RayDelta = 0x10;
-		constexpr std::ptrdiff_t RayStartOffset = 0x20;
-		constexpr std::ptrdiff_t RayExtents = 0x30;
-		constexpr std::ptrdiff_t RayIsSwept = 0x41;
+		/// Ray_t and what CM_BoxTrace fills of a trace_t: buffers for them are this big
 		constexpr std::size_t RaySize = 0x50;
-
-		// trace_t
-		constexpr std::ptrdiff_t TraceStart = 0x0;
-		constexpr std::ptrdiff_t TraceEnd = 0xC;
-		constexpr std::ptrdiff_t TraceNormal = 0x18;
-		constexpr std::ptrdiff_t TraceDistance = 0x24;
-		constexpr std::ptrdiff_t TracePlaneType = 0x28;
-		constexpr std::ptrdiff_t TracePlaneSigns = 0x29;
-		constexpr std::ptrdiff_t TraceFraction = 0x2C;
-		constexpr std::ptrdiff_t TraceContents = 0x30;
-		constexpr std::ptrdiff_t TraceAllSolid = 0x36;
-		constexpr std::ptrdiff_t TraceStartSolid = 0x37;
-		constexpr std::ptrdiff_t TraceFractionLeftSolid = 0x38;
-		/// csurface_t at 0x40: name, surfaceProps and flags
-		constexpr std::ptrdiff_t TraceSurfaceName = 0x40;
-		constexpr std::ptrdiff_t TraceSurfaceProps = 0x48;
-		constexpr std::ptrdiff_t TraceSurfaceFlags = 0x4A;
-		/// What CM_BoxTrace fills
 		constexpr std::size_t TraceSize = 0x68;
 
 		constexpr std::uint8_t PlaneZ = 2;
@@ -94,15 +45,73 @@ namespace gmx::engine
 		using ClearTraceFn = void (*)(std::byte* trace);
 		using PointContentsFn = int (*)(const float* point, int headNode);
 
+		/// Ray_t's and trace_t's fields (trace_sites.h), for this build
+		struct Layout
+		{
+			std::ptrdiff_t rayStart = 0;
+			std::ptrdiff_t rayDelta = 0;
+			std::ptrdiff_t rayStartOffset = 0;
+			std::ptrdiff_t rayExtents = 0;
+			std::ptrdiff_t rayIsSwept = 0;
+			std::ptrdiff_t traceStart = 0;
+			std::ptrdiff_t traceEnd = 0;
+			std::ptrdiff_t traceNormal = 0;
+			std::ptrdiff_t traceDistance = 0;
+			std::ptrdiff_t tracePlaneType = 0;
+			std::ptrdiff_t tracePlaneSigns = 0;
+			std::ptrdiff_t traceFraction = 0;
+			std::ptrdiff_t traceContents = 0;
+			std::ptrdiff_t traceAllSolid = 0;
+			std::ptrdiff_t traceStartSolid = 0;
+			std::ptrdiff_t traceFractionLeftSolid = 0;
+			std::ptrdiff_t traceSurfaceName = 0;
+			std::ptrdiff_t traceSurfaceProps = 0;
+			std::ptrdiff_t traceSurfaceFlags = 0;
+		};
+
+		std::expected<Layout, std::string> ResolveLayout()
+		{
+			Layout layout;
+			std::string missing;
+			auto take = [&missing](const auto& value, auto& into) {
+				if (auto got = value.Get())
+					into = *got;
+				else if (missing.empty())
+					missing = got.error();
+			};
+			take(sites::RayStart, layout.rayStart);
+			take(sites::RayDelta, layout.rayDelta);
+			take(sites::RayStartOffset, layout.rayStartOffset);
+			take(sites::RayExtents, layout.rayExtents);
+			take(sites::RayIsSwept, layout.rayIsSwept);
+			take(sites::TraceStart, layout.traceStart);
+			take(sites::TraceEnd, layout.traceEnd);
+			take(sites::TraceNormal, layout.traceNormal);
+			take(sites::TraceDistance, layout.traceDistance);
+			take(sites::TracePlaneType, layout.tracePlaneType);
+			take(sites::TracePlaneSigns, layout.tracePlaneSigns);
+			take(sites::TraceFraction, layout.traceFraction);
+			take(sites::TraceContents, layout.traceContents);
+			take(sites::TraceAllSolid, layout.traceAllSolid);
+			take(sites::TraceStartSolid, layout.traceStartSolid);
+			take(sites::TraceFractionLeftSolid, layout.traceFractionLeftSolid);
+			take(sites::TraceSurfaceName, layout.traceSurfaceName);
+			take(sites::TraceSurfaceProps, layout.traceSurfaceProps);
+			take(sites::TraceSurfaceFlags, layout.traceSurfaceFlags);
+			if (!missing.empty())
+				return std::unexpected(missing);
+			return layout;
+		}
+
 		struct State
 		{
+			Layout layout;
 			std::vector<Detour> detours;
 			ClipFn original = nullptr;
 			BoxTraceFn originalBoxTrace = nullptr;
 			ClearTraceFn clearTrace = nullptr;
 			PointContentsFn originalPointContents = nullptr;
-			/// Client: stock unless the client has a frame
-			bool client = false;
+			TraceRole role = TraceRole::Server;
 			std::atomic<CollideableToOriginFn> toOrigin = nullptr;
 			std::atomic<CollideableBackFn> back = nullptr;
 		};
@@ -111,6 +120,18 @@ namespace gmx::engine
 		{
 			static State state;
 			return state;
+		}
+
+		const Layout& Offsets()
+		{
+			return Current().layout;
+		}
+
+		/// The client's traces: its world part is stock unless the client has a frame, its entities are in its frame
+		bool ClientSide()
+		{
+			auto role = Current().role;
+			return role == TraceRole::Client || (role == TraceRole::Both && !InServerScope());
 		}
 
 		math::Vector3d DoubleAt(const std::byte* base, std::ptrdiff_t offset)
@@ -138,29 +159,33 @@ namespace gmx::engine
 		void PutTrace(std::byte* trace, const math::Vector3d& startPos, const math::Vector3d& delta, double distanceShift)
 		{
 			auto frame = FrameOrigin().value_or(math::Vector3d{});
-			auto fraction = Get<float>(trace, TraceFraction);
-			Put(trace, TraceStart, mirror::Narrow(startPos - frame));
-			Put(trace, TraceEnd, mirror::Narrow(startPos + delta * static_cast<double>(fraction) - frame));
-			auto normal = DoubleAt(trace, TraceNormal);
-			Put(trace, TraceDistance, static_cast<float>(Get<float>(trace, TraceDistance) + distanceShift - math::Dot(normal, frame)));
+			auto fraction = Get<float>(trace, Offsets().traceFraction);
+			Put(trace, Offsets().traceStart, mirror::Narrow(startPos - frame));
+			Put(trace, Offsets().traceEnd, mirror::Narrow(startPos + delta * static_cast<double>(fraction) - frame));
+			auto normal = DoubleAt(trace, Offsets().traceNormal);
+			auto distance = Get<float>(trace, Offsets().traceDistance) + distanceShift - math::Dot(normal, frame);
+			Put(trace, Offsets().traceDistance, static_cast<float>(distance));
 		}
 
 		/// A copy of the ray, starting at start
 		void RayFrom(const std::byte* ray, const math::Vector3d& start, const math::Vector3d& delta, std::byte* copy)
 		{
 			std::memcpy(copy, ray, RaySize);
-			Put(copy, RayStart, mirror::Narrow(start));
-			Put(copy, RayDelta, mirror::Narrow(delta));
-			Put(copy, RayIsSwept, math::LengthSqr(delta) != 0.0);
+			Put(copy, Offsets().rayStart, mirror::Narrow(start));
+			Put(copy, Offsets().rayDelta, mirror::Narrow(delta));
+			Put(copy, Offsets().rayIsSwept, math::LengthSqr(delta) != 0.0);
 		}
 
 		void ClipHook(void* self, const std::byte* ray, unsigned mask, void* collideable, std::byte* trace)
 		{
 			auto& state = Current();
-			auto doubles = DoubleRay(reinterpret_cast<const float*>(ray + RayStart), reinterpret_cast<const float*>(ray + RayDelta));
-			auto start = doubles ? doubles->start : DoubleAt(ray, RayStart);
-			auto delta = doubles ? doubles->delta : DoubleAt(ray, RayDelta);
-			auto startPos = start + DoubleAt(ray, RayStartOffset);
+			if (ClientSide())
+				return state.original(self, ray, mask, collideable, trace);
+			const auto& layout = Offsets();
+			auto doubles = DoubleRay(reinterpret_cast<const float*>(ray + layout.rayStart), reinterpret_cast<const float*>(ray + layout.rayDelta));
+			auto start = doubles ? doubles->start : DoubleAt(ray, layout.rayStart);
+			auto delta = doubles ? doubles->delta : DoubleAt(ray, layout.rayDelta);
+			auto startPos = start + DoubleAt(ray, layout.rayStartOffset);
 			alignas(16) std::byte moved[RaySize];
 
 			auto toOrigin = state.toOrigin.load();
@@ -168,7 +193,7 @@ namespace gmx::engine
 			bool hitboxes = false;
 			if (!toOrigin || !collideable || !toOrigin(collideable, &origin, &hitboxes))
 			{
-				if (!FrameOrigin())
+				if (!ThreadFrame())
 					return state.original(self, ray, mask, collideable, trace);
 				// in a frame, the rest of the world still wants the ray where it is
 				RayFrom(ray, start, delta, moved);
@@ -180,16 +205,17 @@ namespace gmx::engine
 			// hitboxes are posed by game code, which only poses them at the origin where the owner says so
 			state.original(self, moved, hitboxes ? mask : mask & ~ContentsHitbox, collideable, trace);
 			state.back.load()(collideable);
-			PutTrace(trace, startPos, delta, math::Dot(DoubleAt(trace, TraceNormal), origin));
+			PutTrace(trace, startPos, delta, math::Dot(DoubleAt(trace, layout.traceNormal), origin));
 		}
 
 		/// The ray's whole swept box, in double where its caller has the doubles
 		partition::Bounds SweptBox(const std::byte* ray, math::Vector3d& start, math::Vector3d& delta)
 		{
-			auto doubles = DoubleRay(reinterpret_cast<const float*>(ray + RayStart), reinterpret_cast<const float*>(ray + RayDelta));
-			start = doubles ? doubles->start : DoubleAt(ray, RayStart);
-			delta = doubles ? doubles->delta : DoubleAt(ray, RayDelta);
-			auto extents = DoubleAt(ray, RayExtents);
+			const auto& layout = Offsets();
+			auto doubles = DoubleRay(reinterpret_cast<const float*>(ray + layout.rayStart), reinterpret_cast<const float*>(ray + layout.rayDelta));
+			start = doubles ? doubles->start : DoubleAt(ray, layout.rayStart);
+			delta = doubles ? doubles->delta : DoubleAt(ray, layout.rayDelta);
+			auto extents = DoubleAt(ray, layout.rayExtents);
 			auto end = start + delta;
 			math::Vector3d lo{std::min(start.x, end.x), std::min(start.y, end.y), std::min(start.z, end.z)};
 			math::Vector3d hi{std::max(start.x, end.x), std::max(start.y, end.y), std::max(start.z, end.z)};
@@ -211,7 +237,7 @@ namespace gmx::engine
 		{
 			auto& state = Current();
 			auto map = MapBounds();
-			auto startPos = start + DoubleAt(ray, RayStartOffset);
+			auto startPos = start + DoubleAt(ray, Offsets().rayStartOffset);
 			bool world = !map || headNode != 0 || partition::Overlaps(swept, *map) || partition::Overlaps(swept, StockWorld);
 			if (world && !MovedFrame())
 				return state.originalBoxTrace(ray, headNode, mask, computeEndpoint, trace);
@@ -251,36 +277,36 @@ namespace gmx::engine
 				}
 			}
 			auto signs = static_cast<std::uint8_t>((normal.x < 0.0 ? 1 : 0) | (normal.y < 0.0 ? 2 : 0) | (normal.z < 0.0 ? 4 : 0));
-			Put(trace, TracePlaneType, type);
-			Put(trace, TracePlaneSigns, signs);
+			Put(trace, Offsets().tracePlaneType, type);
+			Put(trace, Offsets().tracePlaneSigns, signs);
 		}
 
 		/// The GMX map's world, where it's nearer than what's found so far
 		void TraceLevel(const level::Level& level, const std::byte* ray, int mask, std::byte* trace, const math::Vector3d& start,
 			const math::Vector3d& delta)
 		{
-			auto hit = level::Trace(level, start, delta, DoubleAt(ray, RayExtents), static_cast<std::uint32_t>(mask));
+			auto hit = level::Trace(level, start, delta, DoubleAt(ray, Offsets().rayExtents), static_cast<std::uint32_t>(mask));
 			if (hit.startSolid)
-				Put(trace, TraceStartSolid, true);
+				Put(trace, Offsets().traceStartSolid, true);
 			if (hit.allSolid)
-				Put(trace, TraceAllSolid, true);
-			if (hit.fraction >= Get<float>(trace, TraceFraction) && !hit.allSolid)
+				Put(trace, Offsets().traceAllSolid, true);
+			if (hit.fraction >= Get<float>(trace, Offsets().traceFraction) && !hit.allSolid)
 			{
 				if (hit.startSolid)
-					Put(trace, TraceContents, static_cast<int>(hit.contents));
+					Put(trace, Offsets().traceContents, static_cast<int>(hit.contents));
 				return;
 			}
-			Put(trace, TraceNormal, mirror::Narrow(hit.normal));
-			Put(trace, TraceDistance, 0.0f);
+			Put(trace, Offsets().traceNormal, mirror::Narrow(hit.normal));
+			Put(trace, Offsets().traceDistance, 0.0f);
 			PutPlaneKind(trace, hit.normal);
-			Put(trace, TraceFraction, static_cast<float>(hit.fraction));
-			Put(trace, TraceContents, static_cast<int>(hit.contents));
-			Put(trace, TraceFractionLeftSolid, static_cast<float>(hit.fractionLeftSolid));
+			Put(trace, Offsets().traceFraction, static_cast<float>(hit.fraction));
+			Put(trace, Offsets().traceContents, static_cast<int>(hit.contents));
+			Put(trace, Offsets().traceFractionLeftSolid, static_cast<float>(hit.fractionLeftSolid));
 			auto surface = level.Surface(hit.material);
-			Put(trace, TraceSurfaceName, surface.name);
-			Put(trace, TraceSurfaceProps, surface.props);
-			Put(trace, TraceSurfaceFlags, surface.flags);
-			PutTrace(trace, start + DoubleAt(ray, RayStartOffset), delta, hit.distance);
+			Put(trace, Offsets().traceSurfaceName, surface.name);
+			Put(trace, Offsets().traceSurfaceProps, surface.props);
+			Put(trace, Offsets().traceSurfaceFlags, surface.flags);
+			PutTrace(trace, start + DoubleAt(ray, Offsets().rayStartOffset), delta, hit.distance);
 		}
 
 		/// The map's solid instances, where nearer, each traced in its own coordinates through vphysics as the engine traces
@@ -293,9 +319,9 @@ namespace gmx::engine
 			auto shapes = vphysics::LevelInstanceShapes();
 			if (!shapes)
 				return;
-			auto startPos = start + DoubleAt(ray, RayStartOffset);
+			auto startPos = start + DoubleAt(ray, Offsets().rayStartOffset);
 			level.ForEachTileTouching(swept, [&](const gmxmap::Tile& tile) {
-				for (std::uint32_t i = 0; i < tile.instanceCount && !Get<bool>(trace, TraceAllSolid); ++i)
+				for (std::uint32_t i = 0; i < tile.instanceCount && !Get<bool>(trace, Offsets().traceAllSolid); ++i)
 				{
 					const auto& instance = level.instances[tile.instanceFirst + i];
 					const auto* collide = (instance.flags & gmxmap::InstanceSolid) ? shapes->Collide(instance.model) : nullptr;
@@ -309,26 +335,26 @@ namespace gmx::engine
 					alignas(16) std::byte local[RaySize];
 					RayFrom(ray, start - origin, delta, local);
 					alignas(16) std::byte hit[TraceSize]{};
-					Put(hit, TraceFraction, 1.0f);
+					Put(hit, Offsets().traceFraction, 1.0f);
 					vphysics::TraceCollide(local, collide, level::InstanceAngles(instance), hit);
-					bool startSolid = Get<bool>(hit, TraceStartSolid);
-					bool allSolid = Get<bool>(hit, TraceAllSolid);
+					bool startSolid = Get<bool>(hit, Offsets().traceStartSolid);
+					bool allSolid = Get<bool>(hit, Offsets().traceAllSolid);
 					if (startSolid)
-						Put(trace, TraceStartSolid, true);
+						Put(trace, Offsets().traceStartSolid, true);
 					if (allSolid)
-						Put(trace, TraceAllSolid, true);
-					if (Get<float>(hit, TraceFraction) >= Get<float>(trace, TraceFraction) && !allSolid)
+						Put(trace, Offsets().traceAllSolid, true);
+					if (Get<float>(hit, Offsets().traceFraction) >= Get<float>(trace, Offsets().traceFraction) && !allSolid)
 						continue;
-					auto normal = DoubleAt(hit, TraceNormal);
-					Put(trace, TraceNormal, mirror::Narrow(normal));
-					Put(trace, TraceDistance, Get<float>(hit, TraceDistance));
+					auto normal = DoubleAt(hit, Offsets().traceNormal);
+					Put(trace, Offsets().traceNormal, mirror::Narrow(normal));
+					Put(trace, Offsets().traceDistance, Get<float>(hit, Offsets().traceDistance));
 					PutPlaneKind(trace, normal);
-					Put(trace, TraceFraction, Get<float>(hit, TraceFraction));
-					Put(trace, TraceContents, ContentsSolid);
-					Put(trace, TraceFractionLeftSolid, Get<float>(hit, TraceFractionLeftSolid));
-					Put(trace, TraceSurfaceName, static_cast<const char*>("**studio**"));
-					Put(trace, TraceSurfaceProps, static_cast<std::int16_t>(shapes->Surface(instance.model)));
-					Put(trace, TraceSurfaceFlags, std::uint16_t{0});
+					Put(trace, Offsets().traceFraction, Get<float>(hit, Offsets().traceFraction));
+					Put(trace, Offsets().traceContents, ContentsSolid);
+					Put(trace, Offsets().traceFractionLeftSolid, Get<float>(hit, Offsets().traceFractionLeftSolid));
+					Put(trace, Offsets().traceSurfaceName, static_cast<const char*>("**studio**"));
+					Put(trace, Offsets().traceSurfaceProps, static_cast<std::int16_t>(shapes->Surface(instance.model)));
+					Put(trace, Offsets().traceSurfaceFlags, std::uint16_t{0});
 					PutTrace(trace, startPos, delta, math::Dot(normal, origin));
 				}
 			});
@@ -344,14 +370,14 @@ namespace gmx::engine
 				math::Vector3d start, delta;
 				auto swept = SweptBox(ray, start, delta);
 				state.clearTrace(trace);
-				PutTrace(trace, start + DoubleAt(ray, RayStartOffset), delta, 0.0);
+				PutTrace(trace, start + DoubleAt(ray, Offsets().rayStartOffset), delta, 0.0);
 				TraceLevel(*level, ray, mask, trace, start, delta);
 				TraceInstances(*level, ray, mask, trace, start, delta, swept);
-				if (skyOnMiss > 0 && Get<float>(trace, TraceFraction) >= 1.0f && !Get<bool>(trace, TraceStartSolid))
-					Put(trace, TraceSurfaceFlags, SurfSky);
+				if (skyOnMiss > 0 && Get<float>(trace, Offsets().traceFraction) >= 1.0f && !Get<bool>(trace, Offsets().traceStartSolid))
+					Put(trace, Offsets().traceSurfaceFlags, SurfSky);
 				return;
 			}
-			if (state.client && !FrameOrigin())
+			if (ClientSide() && !FrameOrigin())
 				return state.originalBoxTrace(ray, headNode, mask, computeEndpoint, trace);
 			math::Vector3d start, delta;
 			auto swept = SweptBox(ray, start, delta);
@@ -381,27 +407,28 @@ namespace gmx::engine
 			auto& state = Current();
 			if (auto level = headNode == 0 ? level::CurrentLevel() : nullptr)
 				return static_cast<int>(level::PointContents(*level, DoublePoint(point)));
-			if (state.client && !FrameOrigin())
+			if (ClientSide() && !FrameOrigin())
 				return state.originalPointContents(point, headNode);
 			return BspContents(point, headNode, DoublePoint(point));
 		}
 
-		std::expected<std::uintptr_t, std::string> CallAfter(std::uintptr_t function, const char* pattern, std::size_t call,
-			const char* target, const char* what)
+		/// What the call in function's first bytes goes to, checked to be target
+		std::expected<std::uintptr_t, std::string> CallAfter(const ModuleImage& image, const Site& function, const Site& call,
+			std::string_view capture, const Site& target)
 		{
-			auto callSignature = Signature::Parse(pattern);
-			auto targetSignature = Signature::Parse(target);
-			if (!callSignature || !targetSignature)
-				return std::unexpected(std::format("{}: signatures don't parse", what));
-			auto at = callSignature->FindUnique({reinterpret_cast<const std::byte*>(function), 0x200});
-			if (!at)
-				return std::unexpected(std::format("{}: {}", what, at.error()));
-			auto found = CallTarget(function + *at + call);
+			auto found = function.Resolve(image);
 			if (!found)
 				return std::unexpected(found.error());
-			if (!targetSignature->MatchesStartOf({reinterpret_cast<const std::byte*>(*found), 0x100}))
-				return std::unexpected(std::format("{} doesn't look as expected", what));
-			return *found;
+			auto at = call.ResolveIn({reinterpret_cast<const std::byte*>(found->Address()), 0x200});
+			if (!at)
+				return std::unexpected(at.error());
+			auto called = at->Capture<std::uintptr_t>(capture);
+			if (!called)
+				return std::unexpected(called.error());
+			auto checked = target.ResolveAt(*called);
+			if (!checked)
+				return std::unexpected(checked.error());
+			return checked->Address();
 		}
 	}
 
@@ -424,61 +451,48 @@ namespace gmx::engine
 
 	std::expected<TraceSites, std::string> TraceSites::Locate(const ModuleImage& image)
 	{
-		auto vtable = platform::FindVTable(image, "CEngineTraceServer");
-		if (!vtable)
-			return std::unexpected(vtable.error());
-
-		auto function = (*vtable)[ClipRayToCollideableSlot];
-		auto signature = Signature::Parse(ClipPattern);
-		if (!signature)
-			return std::unexpected(signature.error());
-		if (!signature->MatchesStartOf({reinterpret_cast<const std::byte*>(function), 0x100}))
-			return std::unexpected("CEngineTraceServer::ClipRayToCollideable doesn't look as expected");
-		auto clearTrace = CallTarget(function + ClearTraceCall);
+		auto clip = sites::ClipRayToCollideable.Resolve(image);
+		if (!clip)
+			return std::unexpected(clip.error());
+		auto clearTrace = clip->Capture<std::uintptr_t>("clearTrace");
 		if (!clearTrace)
 			return std::unexpected(clearTrace.error());
 
-		auto traceRay = (*vtable)[TraceRaySlot];
-		auto callSignature = Signature::Parse(WorldTraceCallPattern);
-		auto boxSignature = Signature::Parse(BoxTracePattern);
-		if (!callSignature || !boxSignature)
-			return std::unexpected("trace signatures don't parse");
-		auto at = callSignature->FindUnique({reinterpret_cast<const std::byte*>(traceRay), 0x200});
-		if (!at)
-			return std::unexpected(std::format("TraceRay's world trace: {}", at.error()));
-		auto boxTrace = CallTarget(traceRay + *at + WorldTraceCall);
+		auto boxTrace = CallAfter(image, sites::TraceRay, sites::TraceRayWorldCall, "boxTrace", sites::BoxTrace);
 		if (!boxTrace)
 			return std::unexpected(boxTrace.error());
-		if (!boxSignature->MatchesStartOf({reinterpret_cast<const std::byte*>(*boxTrace), 0x100}))
-			return std::unexpected("CM_BoxTrace doesn't look as expected");
 
-		auto pointContents = CallAfter((*vtable)[GetPointContentsSlot], WorldContentsCallPattern, WorldContentsCall,
-			PointContentsPattern, "CM_PointContents");
+		auto pointContents = CallAfter(image, sites::GetPointContents, sites::GetPointContentsWorldCall, "pointContents",
+			sites::PointContents);
 		if (!pointContents)
 			return std::unexpected(pointContents.error());
 
-		return TraceSites{.clipRayToCollideable = function, .boxTrace = *boxTrace, .clearTrace = *clearTrace,
+		return TraceSites{.clipRayToCollideable = clip->Address(), .boxTrace = *boxTrace, .clearTrace = *clearTrace,
 			.pointContents = *pointContents};
 	}
 
 	std::expected<void, std::string> TracePatch::Apply(const ModuleImage& image)
 	{
-		auto sites = TraceSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
+		auto found = TraceSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
+		auto layout = ResolveLayout();
+		if (!layout)
+			return std::unexpected(layout.error());
 
 		auto& state = Current();
-		state.clearTrace = reinterpret_cast<ClearTraceFn>(sites->clearTrace);
-		state.client = client_;
+		state.layout = *layout;
+		state.clearTrace = reinterpret_cast<ClearTraceFn>(found->clearTrace);
+		state.role = role_;
 		for (auto [target, hook, original] : {
-				 std::tuple{sites->clipRayToCollideable, reinterpret_cast<void*>(&ClipHook), reinterpret_cast<void**>(&state.original)},
-				 std::tuple{sites->boxTrace, reinterpret_cast<void*>(&BoxTraceHook), reinterpret_cast<void**>(&state.originalBoxTrace)},
-				 std::tuple{sites->pointContents, reinterpret_cast<void*>(&PointContentsHook),
+				 std::tuple{found->clipRayToCollideable, reinterpret_cast<void*>(&ClipHook), reinterpret_cast<void**>(&state.original)},
+				 std::tuple{found->boxTrace, reinterpret_cast<void*>(&BoxTraceHook), reinterpret_cast<void**>(&state.originalBoxTrace)},
+				 std::tuple{found->pointContents, reinterpret_cast<void*>(&PointContentsHook),
 					 reinterpret_cast<void**>(&state.originalPointContents)},
 			 })
 		{
 			// the client's entities are already in its frame
-			if (client_ && target == sites->clipRayToCollideable)
+			if (role_ == TraceRole::Client && target == found->clipRayToCollideable)
 				continue;
 			auto detour = Detour::Create(reinterpret_cast<void*>(target), hook);
 			if (!detour)

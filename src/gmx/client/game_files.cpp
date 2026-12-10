@@ -1,8 +1,9 @@
 #include "gmx/client/game_files.h"
 
+#include "gmx/engine/map_files_patch.h"
+#include "gmx/engine/map_files_sites.h"
 #include "gmx/log.h"
-
-#include <windows.h>
+#include "gmx/platform/module.h"
 
 #include <cctype>
 #include <cstdlib>
@@ -29,30 +30,42 @@ namespace gmx::client
 	// IBaseFileSystem's Read, Open, Close, Seek and Tell. Size is overloaded, so its slot isn't certain
 	std::optional<std::vector<std::uint8_t>> ReadGameFile(const std::string& name)
 	{
-		static void* files = [] {
-			auto* module = GetModuleHandleA("filesystem_stdio.dll");
-			auto create = module ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(module, "CreateInterface")) : nullptr;
-			return create ? create("VBaseFileSystem011", nullptr) : nullptr;
+		struct Files
+		{
+			bool known = false;
+			int read = 0, open = 0, close = 0, seek = 0, tell = 0;
+		};
+		static const Files found = [] {
+			Files unknown;
+			auto read = engine::sites::BaseFileSystemReadSlot.Get();
+			auto open = engine::sites::BaseFileSystemOpenSlot.Get();
+			auto close = engine::sites::BaseFileSystemCloseSlot.Get();
+			auto seek = engine::sites::BaseFileSystemSeekSlot.Get();
+			auto tell = engine::sites::BaseFileSystemTellSlot.Get();
+			if (!read || !open || !close || !seek || !tell)
+				return unknown;
+			return Files{true, *read, *open, *close, *seek, *tell};
 		}();
-		if (!files)
+		auto* files = engine::GameBaseFileSystem();
+		if (!found.known || !files)
 			return std::nullopt;
-		auto* handle = Virtual<void* (*)(void*, const char*, const char*, const char*)>(files, 2)(files, name.c_str(), "rb", "GAME");
+		auto* handle = Virtual<void* (*)(void*, const char*, const char*, const char*)>(files, found.open)(files, name.c_str(), "rb", "GAME");
 		if (!handle)
 			return std::nullopt;
-		Virtual<void (*)(void*, void*, int, int)>(files, 4)(files, handle, 0, 2);
-		auto size = Virtual<unsigned (*)(void*, void*)>(files, 5)(files, handle);
-		Virtual<void (*)(void*, void*, int, int)>(files, 4)(files, handle, 0, 0);
+		Virtual<void (*)(void*, void*, std::int64_t, int)>(files, found.seek)(files, handle, 0, 2);
+		auto size = Virtual<unsigned (*)(void*, void*)>(files, found.tell)(files, handle);
+		Virtual<void (*)(void*, void*, std::int64_t, int)>(files, found.seek)(files, handle, 0, 0);
 		// a read can stop short, in VPKs
 		std::vector<std::uint8_t> bytes(size);
 		std::size_t got = 0;
 		while (got < bytes.size())
 		{
-			auto read = Virtual<int (*)(void*, void*, int, void*)>(files, 0)(files, bytes.data() + got, static_cast<int>(bytes.size() - got), handle);
+			auto read = Virtual<int (*)(void*, void*, int, void*)>(files, found.read)(files, bytes.data() + got, static_cast<int>(bytes.size() - got), handle);
 			if (read <= 0)
 				break;
 			got += static_cast<std::size_t>(read);
 		}
-		Virtual<void (*)(void*, void*)>(files, 3)(files, handle);
+		Virtual<void (*)(void*, void*)>(files, found.close)(files, handle);
 		if (got != bytes.size())
 		{
 			Log::Warning("game files: {} read {} of {} bytes", name, got, bytes.size());

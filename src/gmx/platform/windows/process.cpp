@@ -1,9 +1,12 @@
 #include "gmx/platform/process.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <cwctype>
 #include <string>
+#include <utility>
+#include <vector>
 #include <windows.h>
 
 namespace gmx::platform
@@ -52,48 +55,59 @@ namespace gmx::platform
 		return true;
 	}
 
+	namespace
+	{
+		/// The command line split into arguments, quotes removed: Proton quotes every one ("-gmx"), Steam on Windows none.
+		/// Not CommandLineToArgvW, which would load shell32 under the loader lock
+		std::vector<std::wstring> LaunchArguments()
+		{
+			std::wstring_view line(GetCommandLineW());
+			std::vector<std::wstring> arguments;
+			std::wstring current;
+			bool inArgument = false;
+			bool quoted = false;
+			for (auto c : line)
+			{
+				if (c == L'"')
+				{
+					quoted = !quoted;
+					inArgument = true;
+				}
+				else if (!quoted && std::iswspace(c))
+				{
+					if (inArgument)
+						arguments.push_back(std::exchange(current, {}));
+					inArgument = false;
+				}
+				else
+				{
+					current.push_back(c);
+					inArgument = true;
+				}
+			}
+			if (inArgument)
+				arguments.push_back(std::move(current));
+			return arguments;
+		}
+	}
+
 	bool HasLaunchOption(std::string_view option)
 	{
-		std::wstring_view line(GetCommandLineW());
 		std::wstring wide(option.begin(), option.end());
-
-		// a whole token: options never need quoting
-		for (auto at = line.find(wide); at != std::wstring_view::npos; at = line.find(wide, at + 1))
-		{
-			auto end = at + wide.size();
-			bool startsToken = at == 0 || std::iswspace(line[at - 1]);
-			bool endsToken = end == line.size() || std::iswspace(line[end]);
-			if (startsToken && endsToken)
-				return true;
-		}
-		return false;
+		return std::ranges::contains(LaunchArguments(), wide);
 	}
 
 	std::optional<std::string> LaunchOptionValue(std::string_view option)
 	{
-		std::wstring_view line(GetCommandLineW());
 		std::wstring wide(option.begin(), option.end());
-		auto token = [&](std::size_t& at) {
-			while (at < line.size() && std::iswspace(line[at]))
-				++at;
-			auto begin = at;
-			while (at < line.size() && !std::iswspace(line[at]))
-				++at;
-			return line.substr(begin, at - begin);
-		};
-		for (std::size_t at = 0; at < line.size();)
-		{
-			if (token(at) != wide)
-				continue;
-			auto value = token(at);
-			if (value.empty())
-				return std::nullopt;
-			// options are ASCII
-			std::string narrow;
-			for (auto c : value)
-				narrow.push_back(static_cast<char>(c));
-			return narrow;
-		}
-		return std::nullopt;
+		auto arguments = LaunchArguments();
+		auto found = std::ranges::find(arguments, wide);
+		if (found == arguments.end() || std::next(found) == arguments.end() || std::next(found)->empty())
+			return std::nullopt;
+		// options are ASCII
+		std::string narrow;
+		for (auto c : *std::next(found))
+			narrow.push_back(static_cast<char>(c));
+		return narrow;
 	}
 }

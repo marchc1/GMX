@@ -6,23 +6,31 @@
 
 namespace gmx::vphysics
 {
-	// IPhysics (after IAppSystem's 5), IPhysicsEnvironment, IPhysicsCollision, IPhysicsSurfaceProps, IPhysicsObject
-	inline constexpr int GetActiveEnvironmentByIndexSlot = 7;
-	inline constexpr int CreatePolyObjectStaticSlot = 8;
-	inline constexpr int DestroyObjectSlot = 10;
-	inline constexpr int CreateFluidControllerSlot = 11;
-	inline constexpr int DestroyFluidControllerSlot = 12;
-	inline constexpr int GetObjectListSlot = 47;
-	inline constexpr int DestroyCollideSlot = 16;
-	inline constexpr int BBoxToCollideSlot = 29;
-	inline constexpr int KeyParserCreateSlot = 38;
-	inline constexpr int KeyParserDestroySlot = 39;
-	inline constexpr int GetSurfaceIndexSlot = 3;
-	inline constexpr int IsStaticSlot = 1;
-	inline constexpr int GetGameDataSlot = 17;
-	inline constexpr int SetCallbackFlagsSlot = 22;
-	inline constexpr int GetCallbackFlagsSlot = 23;
-	inline constexpr int SetContentsSlot = 41;
+	/// vphysics' interface slots (interface_sites.h): IPhysics, IPhysicsEnvironment, IPhysicsCollision,
+	/// IPhysicsSurfaceProps, IPhysicsObject
+	struct InterfaceSlots
+	{
+		int getActiveEnvironmentByIndex = 0;
+		int createPolyObjectStatic = 0;
+		int destroyObject = 0;
+		int createFluidController = 0;
+		int destroyFluidController = 0;
+		int getObjectList = 0;
+		int destroyCollide = 0;
+		int bBoxToCollide = 0;
+		int keyParserCreate = 0;
+		int keyParserDestroy = 0;
+		int getSurfaceIndex = 0;
+		int isStatic = 0;
+		int getGameData = 0;
+		int setCallbackFlags = 0;
+		int getCallbackFlags = 0;
+		int setContents = 0;
+	};
+
+	/// This build's slots, read once. GMX can't run without them, so a build without them is fatal
+	const InterfaceSlots& PhysicsSlots();
+
 	/// CALLBACK_FLUID_TOUCH, which PhysCreateWorld_Shared sets on every world object
 	inline constexpr unsigned short FluidTouchCallback = 0x200;
 

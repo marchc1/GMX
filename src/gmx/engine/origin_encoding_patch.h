@@ -18,6 +18,9 @@
 //   with a bit for whether it's a world position (not relative to a parent).
 // - The client narrows world positions into its frame (engine/double_queries.h) and keeps the double it got for
 //   each entity.
+// - Singleplayer's local network backdoor skips encoding: it copies each prop through its send proxy into its receive
+//   proxy (the rows' FastCopy). For a wide prop that copy goes the same way, the double sent and narrowed into the
+//   client's frame.
 // The packed entity data is shared by every client, so a server is wide for all of them or none: a GMX server that
 // turns stock clients away. A client is wide while connected to a GMX server (engine/handshake_patch.h)
 

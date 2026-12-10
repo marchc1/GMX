@@ -41,6 +41,12 @@ namespace gmx
 			return switched;
 		}
 
+		/// The SwitchRole the thread is under
+		constexpr int RoleNone = 0;
+		constexpr int RoleFollows = 1;
+		constexpr int RoleStaysOn = 2;
+		thread_local int threadRole = RoleNone;
+
 		void Forget(void* target)
 		{
 			auto& switched = State();
@@ -94,11 +100,21 @@ namespace gmx
 		return *this;
 	}
 
+	Detour::SwitchRole::SwitchRole(bool followsSwitch)
+		: outer_(std::exchange(threadRole, followsSwitch ? RoleFollows : RoleStaysOn))
+	{
+	}
+
+	Detour::SwitchRole::~SwitchRole()
+	{
+		threadRole = outer_;
+	}
+
 	std::expected<void, std::string> Detour::Enable()
 	{
 		auto& switched = State();
 		std::scoped_lock lock(switched.mutex);
-		if (switched.following)
+		if (switched.following && threadRole != RoleStaysOn)
 		{
 			switched.targets.insert(target_);
 			if (!switched.on)

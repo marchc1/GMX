@@ -15,6 +15,8 @@ namespace gmx::engine
 		thread_local std::vector<QueryRay> rays;
 		thread_local std::vector<std::pair<math::Vector3f, math::Vector3d>> mapped;
 		thread_local std::optional<math::Vector3d> frame;
+		/// ServerScopes alive on this thread
+		thread_local int serverDepth = 0;
 
 		/// Read from any thread, written between frames: two slots, so a reader never sees half a write
 		struct ClientFrameSlots
@@ -100,11 +102,43 @@ namespace gmx::engine
 		frame = outer_;
 	}
 
+	ServerScope::ServerScope()
+	{
+		++serverDepth;
+	}
+
+	ServerScope::~ServerScope()
+	{
+		--serverDepth;
+	}
+
+	ClientScope::ClientScope() : outer_(serverDepth)
+	{
+		serverDepth = 0;
+	}
+
+	ClientScope::~ClientScope()
+	{
+		serverDepth = outer_;
+	}
+
+	bool InServerScope()
+	{
+		return serverDepth > 0;
+	}
+
 	std::optional<math::Vector3d> FrameOrigin()
 	{
 		if (frame)
 			return frame;
+		if (serverDepth > 0)
+			return std::nullopt;
 		return ClientFrame();
+	}
+
+	std::optional<math::Vector3d> ThreadFrame()
+	{
+		return frame;
 	}
 
 	void SetClientFrame(std::optional<math::Vector3d> origin)

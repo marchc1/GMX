@@ -32,8 +32,10 @@ namespace gmx::vphysics
 		std::uintptr_t spring = 0;
 		/// Sets a hinge anchor from a local position in IVP metres
 		std::uintptr_t hingeAnchor = 0;
-		/// hk_Pulley_Constraint's init from its blueprint, for both its constructors
+		/// hk_Pulley_Constraint's init from its blueprint, for both its constructors. GCC inlines it into them: on Linux
+		/// these are the two constructors, the one taking an environment and the one taking a constraint system
 		std::uintptr_t pulleyInit = 0;
+		std::uintptr_t pulleyInitInSystem = 0;
 
 		static std::expected<ConstraintSites, std::string> Locate(const ModuleImage& image);
 	};

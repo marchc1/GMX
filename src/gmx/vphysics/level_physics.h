@@ -23,8 +23,13 @@
 
 namespace gmx::vphysics
 {
-	/// Main thread, once a frame. A client passes where its player is in the world
-	void UpdateLevelPhysics(const std::optional<math::Vector3d>& player = std::nullopt);
+	/// Main thread, once a frame: the server's environment
+	void UpdateLevelPhysics();
+	/// The client's, in its frame: where its player is in the world, when it's in a game
+	void UpdateClientLevelPhysics(const std::optional<math::Vector3d>& player = std::nullopt);
+	void UpdateLevelPhysics(bool client, const std::optional<math::Vector3d>& player);
+	/// Where the client keeps its environment, which the server's isn't
+	void SetClientEnvironment(void* const* global);
 
 	/// The current map's models' collision, loaded once per map for the whole process
 	class InstanceShapes

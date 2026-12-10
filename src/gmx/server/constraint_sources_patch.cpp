@@ -3,6 +3,7 @@
 #include "gmx/hooking/detour.h"
 #include "gmx/memory/code.h"
 #include "gmx/platform/rtti.h"
+#include "gmx/server/constraint_sources_sites.h"
 #include "gmx/server/entities.h"
 #include "gmx/vphysics/constraint_patch.h"
 
@@ -15,28 +16,23 @@ namespace gmx::server
 {
 	namespace
 	{
-		// after CBaseEntity's 245 slots and CPhysConstraint's two
-		constexpr int CreateConstraintSlot = 247;
-		constexpr int ActivateSlot = 33;
-
 		struct Expected
 		{
 			const char* className;
-			int slot;
+			const Value<int>* slot;
 			/// IPhysicsEnvironment slot the function has to call
-			std::int32_t environmentCall;
+			const Value<std::int32_t>* environmentCall;
 		};
 
-		// IPhysicsEnvironment slots, MSVC order: the symbolled Linux vphysics less its second destructor
 		constexpr Expected Classes[] = {
-			{"CPhysFixed", CreateConstraintSlot, 0x88},
-			{"CPhysBallSocket", CreateConstraintSlot, 0x98},
-			{"CPhysHinge", CreateConstraintSlot, 0x80},
-			{"CPhysLength", CreateConstraintSlot, 0xA8},
-			{"CPhysSlideConstraint", CreateConstraintSlot, 0x90},
-			{"CRagdollConstraint", CreateConstraintSlot, 0x78},
-			{"CPhysPulley", CreateConstraintSlot, 0xA0},
-			{"CPhysicsSpring", ActivateSlot, 0x68},
+			{"CPhysFixed", &sites::CreateConstraintSlot, &sites::CreateFixedConstraint},
+			{"CPhysBallSocket", &sites::CreateConstraintSlot, &sites::CreateBallsocketConstraint},
+			{"CPhysHinge", &sites::CreateConstraintSlot, &sites::CreateHingeConstraint},
+			{"CPhysLength", &sites::CreateConstraintSlot, &sites::CreateLengthConstraint},
+			{"CPhysSlideConstraint", &sites::CreateConstraintSlot, &sites::CreateSlidingConstraint},
+			{"CRagdollConstraint", &sites::CreateConstraintSlot, &sites::CreateRagdollConstraint},
+			{"CPhysPulley", &sites::CreateConstraintSlot, &sites::CreatePulleyConstraint},
+			{"CPhysicsSpring", &sites::ActivateSlot, &sites::CreateSpring},
 		};
 		constexpr std::size_t ClassCount = std::size(Classes);
 		constexpr std::size_t FunctionReach = 0x600;
@@ -109,7 +105,7 @@ namespace gmx::server
 		template <std::size_t index>
 		void* HookFor()
 		{
-			if (Classes[index].slot == ActivateSlot)
+			if (Classes[index].slot == &sites::ActivateSlot)
 				return reinterpret_cast<void*>(&ActivateHook<index>);
 			return reinterpret_cast<void*>(&CreateConstraintHook<index>);
 		}
@@ -120,11 +116,28 @@ namespace gmx::server
 			return {HookFor<indices>()...};
 		}
 
-		/// call [rax/rcx/rdx + slot], either encoding
+		/// GCC's tail call: mov rax, [rax + slot], then jmp rax after the epilogue
+		bool TailCallsSlot(std::uintptr_t function, std::size_t at, std::int32_t slot)
+		{
+			constexpr std::size_t JumpReach = 32;
+			if (ReadAt<std::uint8_t>(function + at) != 0x48 || ReadAt<std::uint8_t>(function + at + 1) != 0x8B ||
+				ReadAt<std::uint8_t>(function + at + 2) != 0x80 || ReadAt<std::int32_t>(function + at + 3) != slot)
+				return false;
+			for (auto jump = at + 7; jump + 2 <= at + 7 + JumpReach; ++jump)
+			{
+				if (ReadAt<std::uint8_t>(function + jump) == 0xFF && ReadAt<std::uint8_t>(function + jump + 1) == 0xE0)
+					return true;
+			}
+			return false;
+		}
+
+		/// call [rax/rcx/rdx + slot], either encoding, or a tail call through it
 		bool CallsSlot(std::uintptr_t function, std::int32_t slot)
 		{
 			for (std::size_t at = 0; at + 6 <= FunctionReach; ++at)
 			{
+				if (TailCallsSlot(function, at, slot))
+					return true;
 				auto opcode = ReadAt<std::uint8_t>(function + at);
 				auto modrm = ReadAt<std::uint8_t>(function + at + 1);
 				if (opcode != 0xFF)
@@ -140,36 +153,42 @@ namespace gmx::server
 
 	std::expected<ConstraintSourceSites, std::string> ConstraintSourceSites::Locate(const ModuleImage& image)
 	{
-		ConstraintSourceSites sites;
+		ConstraintSourceSites found;
 		for (const auto& expected : Classes)
 		{
 			auto vtable = platform::FindVTable(image, expected.className);
 			if (!vtable)
 				return std::unexpected(vtable.error());
+			auto slot = expected.slot->Get();
+			if (!slot)
+				return std::unexpected(slot.error());
+			auto environmentCall = expected.environmentCall->Get();
+			if (!environmentCall)
+				return std::unexpected(environmentCall.error());
 
-			auto function = (*vtable)[expected.slot];
-			if (!CallsSlot(function, expected.environmentCall))
-				return std::unexpected(std::format("{} slot {} doesn't create its constraint as expected", expected.className, expected.slot));
-			sites.entries.push_back({expected.className, function});
+			auto function = (*vtable)[*slot];
+			if (!CallsSlot(function, *environmentCall))
+				return std::unexpected(std::format("{} slot {} doesn't create its constraint as expected", expected.className, *slot));
+			found.entries.push_back({expected.className, function});
 		}
-		return sites;
+		return found;
 	}
 
 	std::expected<void, std::string> ConstraintSourcesPatch::Apply(const ModuleImage& image)
 	{
-		auto sites = ConstraintSourceSites::Locate(image);
-		if (!sites)
-			return std::unexpected(sites.error());
+		auto found = ConstraintSourceSites::Locate(image);
+		if (!found)
+			return std::unexpected(found.error());
 
 		auto& state = Current();
 		auto hooks = Hooks(std::make_index_sequence<ClassCount>{});
 		for (std::size_t i = 0; i < ClassCount; ++i)
 		{
-			auto detour = Detour::Create(reinterpret_cast<void*>(sites->entries[i].function), hooks[i]);
+			auto detour = Detour::Create(reinterpret_cast<void*>(found->entries[i].function), hooks[i]);
 			if (!detour)
 			{
 				state.detours.clear();
-				return std::unexpected(std::format("{}: {}", sites->entries[i].className, detour.error()));
+				return std::unexpected(std::format("{}: {}", found->entries[i].className, detour.error()));
 			}
 			state.originals[i] = detour->Original<void*>();
 			state.detours.push_back(std::move(*detour));

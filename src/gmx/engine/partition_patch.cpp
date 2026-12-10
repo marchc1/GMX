@@ -4,6 +4,8 @@
 #include "gmx/engine/double_queries.h"
 #include "gmx/engine/map_bounds.h"
 #include "gmx/engine/partition_binary.h"
+#include "gmx/engine/partition_binary_sites.h"
+#include "gmx/engine/trace_sites.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/partition/spatial_grid.h"
 
@@ -22,15 +24,6 @@ namespace gmx::engine
 		constexpr int IterationStop = 1;
 		using EnumElementFn = int (*)(void* enumerator, void* handleEntity);
 
-		// IPartitionQueryCallback: OnPreQuery_V1, OnPreQuery, OnPostQuery
-		constexpr std::ptrdiff_t OnPreQueryV1Slot = 0x0;
-		constexpr std::ptrdiff_t OnPreQuerySlot = 0x8;
-		constexpr std::ptrdiff_t OnPostQuerySlot = 0x10;
-
-		// Ray_t starts with m_Start then m_Delta, both VectorAligned
-		constexpr std::ptrdiff_t RayStart = 0x0;
-		constexpr std::ptrdiff_t RayDelta = 0x10;
-
 		using InitFn = void (*)(void* self, const float* worldMin, const float* worldMax);
 		using CallbackFn = void (*)(void* self, void* callback);
 
@@ -40,9 +33,42 @@ namespace gmx::engine
 			bool old = false;
 		};
 
+		/// The game's numbers the hooks use (partition_binary_sites.h, trace_sites.h), for this build
+		struct Layout
+		{
+			/// IPartitionQueryCallback: OnPreQuery_V1, OnPreQuery, OnPostQuery, in bytes
+			std::ptrdiff_t onPreQueryV1Slot = 0;
+			std::ptrdiff_t onPreQuerySlot = 0;
+			std::ptrdiff_t onPostQuerySlot = 0;
+			/// Ray_t starts with m_Start then m_Delta, both VectorAligned
+			std::ptrdiff_t rayStart = 0;
+			std::ptrdiff_t rayDelta = 0;
+		};
+
+		std::expected<Layout, std::string> ResolveLayout()
+		{
+			Layout layout;
+			std::string missing;
+			auto take = [&missing](const auto& value, auto& into) {
+				if (auto got = value.Get())
+					into = *got;
+				else if (missing.empty())
+					missing = got.error();
+			};
+			take(sites::OnPreQueryV1Slot, layout.onPreQueryV1Slot);
+			take(sites::OnPreQuerySlot, layout.onPreQuerySlot);
+			take(sites::OnPostQuerySlot, layout.onPostQuerySlot);
+			take(sites::RayStart, layout.rayStart);
+			take(sites::RayDelta, layout.rayDelta);
+			if (!missing.empty())
+				return std::unexpected(missing);
+			return layout;
+		}
+
 		struct State
 		{
 			PartitionBinary binary;
+			Layout layout;
 			std::optional<partition::SpatialGrid> grid;
 			// not locked, like the stock list: only changed while the game's threads are joined
 			std::vector<QueryCallback> callbacks;
@@ -55,6 +81,7 @@ namespace gmx::engine
 			CallbackFn originalRemove = nullptr;
 			std::atomic<ElementBoundsProvider> provider = nullptr;
 			std::atomic<FoundInFrame> found = nullptr;
+			std::atomic<PartitionInitialized> initialized = nullptr;
 		};
 
 		State& Current()
@@ -90,6 +117,18 @@ namespace gmx::engine
 			return {VectorOf(mins), VectorOf(maxs)};
 		}
 
+		/// The game's own client lists hold its client's entities, whose floats are relative to the client's frame as
+		/// they are in the stock partition: taken as they are, with no doubles behind them
+		bool ClientLists(ListMask lists)
+		{
+			return (lists & Current().binary.clientLists) != 0;
+		}
+
+		math::Vector3d QueryPoint(ListMask lists, const float* v)
+		{
+			return ClientLists(lists) ? VectorOf(v) : DoublePoint(v);
+		}
+
 		/// What the stock queries do around the search: the MDL cache lock, then the query callbacks
 		class QueryScope
 		{
@@ -105,9 +144,9 @@ namespace gmx::engine
 				for (const auto& [callback, old] : state.callbacks)
 				{
 					if (old)
-						VirtualAt<void (*)(void*)>(callback, OnPreQueryV1Slot)(callback);
+						VirtualAt<void (*)(void*)>(callback, state.layout.onPreQueryV1Slot)(callback);
 					else
-						VirtualAt<void (*)(void*, int)>(callback, OnPreQuerySlot)(callback, static_cast<int>(lists));
+						VirtualAt<void (*)(void*, int)>(callback, state.layout.onPreQuerySlot)(callback, static_cast<int>(lists));
 				}
 			}
 
@@ -117,7 +156,7 @@ namespace gmx::engine
 				for (const auto& [callback, old] : state.callbacks)
 				{
 					if (!old)
-						VirtualAt<void (*)(void*, int)>(callback, OnPostQuerySlot)(callback, static_cast<int>(lists_));
+						VirtualAt<void (*)(void*, int)>(callback, state.layout.onPostQuerySlot)(callback, static_cast<int>(lists_));
 				}
 
 				if (cache_)
@@ -164,7 +203,7 @@ namespace gmx::engine
 		void Enumerate(const std::vector<partition::Match>& matches, void* enumerator, bool search = false)
 		{
 			auto enumElement = VirtualAt<EnumElementFn>(enumerator, 0);
-			auto found = search && FrameOrigin() ? Current().found.load() : nullptr;
+			auto found = search && ThreadFrame() ? Current().found.load() : nullptr;
 			for (const auto& match : matches)
 			{
 				if (!Grid().StillValid(match))
@@ -188,8 +227,9 @@ namespace gmx::engine
 			auto handle = Grid().Create(entity);
 			if (handle == partition::InvalidHandle)
 				return handle;
-			Grid().AddLists(handle, static_cast<ListMask>(lists));
-			Grid().Place(handle, ElementBounds(entity, mins, maxs));
+			auto mask = static_cast<ListMask>(lists);
+			Grid().AddLists(handle, mask);
+			Grid().Place(handle, ClientLists(mask) ? BoundsOf(mins, maxs) : ElementBounds(entity, mins, maxs));
 			return handle;
 		}
 
@@ -276,7 +316,7 @@ namespace gmx::engine
 			auto mask = static_cast<ListMask>(lists);
 			QueryScope scope(mask);
 			Matches matches;
-			Grid().QueryBox(mask, {DoublePoint(mins), DoublePoint(maxs)}, matches.List());
+			Grid().QueryBox(mask, {QueryPoint(mask, mins), QueryPoint(mask, maxs)}, matches.List());
 			Enumerate(matches.List(), enumerator, true);
 		}
 
@@ -286,7 +326,7 @@ namespace gmx::engine
 			auto mask = static_cast<ListMask>(lists);
 			QueryScope scope(mask);
 			Matches matches;
-			auto center = DoublePoint(origin);
+			auto center = QueryPoint(mask, origin);
 			math::Vector3d reach{radius, radius, radius};
 			Grid().QueryBox(mask, {center - reach, center + reach}, matches.List());
 			Enumerate(matches.List(), enumerator, true);
@@ -295,13 +335,16 @@ namespace gmx::engine
 		void EnumerateAlongRay(void*, int lists, const std::byte* ray, bool, void* enumerator)
 		{
 			const auto& binary = Current().binary;
+			const auto& layout = Current().layout;
 			auto mask = static_cast<ListMask>(lists);
 			QueryScope scope(mask);
 			Matches matches;
 
-			auto doubles = DoubleRay(reinterpret_cast<const float*>(ray + RayStart), reinterpret_cast<const float*>(ray + RayDelta));
-			auto start = doubles ? doubles->start : VectorAt(ray, RayStart);
-			auto delta = doubles ? doubles->delta : VectorAt(ray, RayDelta);
+			auto doubles = ClientLists(mask) ? std::nullopt
+											 : DoubleRay(reinterpret_cast<const float*>(ray + layout.rayStart),
+												 reinterpret_cast<const float*>(ray + layout.rayDelta));
+			auto start = doubles ? doubles->start : VectorAt(ray, layout.rayStart);
+			auto delta = doubles ? doubles->delta : VectorAt(ray, layout.rayDelta);
 			auto extents = VectorAt(ray, binary.rayExtentsOffset);
 			// a far ray can be shorter than a float step: the engine's Ray_t says it isn't swept
 			bool swept = doubles ? math::LengthSqr(delta) != 0.0 : *reinterpret_cast<const bool*>(ray + binary.rayIsSweptOffset);
@@ -318,16 +361,23 @@ namespace gmx::engine
 			auto mask = static_cast<ListMask>(lists);
 			QueryScope scope(mask);
 			Matches matches;
-			Grid().QueryPoint(mask, DoublePoint(point), matches.List());
+			Grid().QueryPoint(mask, QueryPoint(mask, point), matches.List());
 			Enumerate(matches.List(), enumerator, true);
 		}
 
+		/// Hooked with GMX off too: the game's client view goes by it on any server
 		void Init(void* self, const float* worldMin, const float* worldMax)
 		{
+			auto& state = Current();
+			state.originalInit(self, worldMin, worldMax);
 			// the stock Init drops every handle, so this does too
-			Current().originalInit(self, worldMin, worldMax);
-			Grid().Clear();
-			SetMapBounds(BoundsOf(worldMin, worldMax));
+			if (GmxActive())
+			{
+				Grid().Clear();
+				SetMapBounds(BoundsOf(worldMin, worldMax));
+			}
+			if (auto initialized = state.initialized.load())
+				initialized(worldMin, worldMax);
 		}
 
 		template <class Fn>
@@ -348,9 +398,13 @@ namespace gmx::engine
 		auto binary = PartitionBinary::Find(image);
 		if (!binary)
 			return std::unexpected(binary.error());
+		auto layout = ResolveLayout();
+		if (!layout)
+			return std::unexpected(layout.error());
 
 		auto& state = Current();
 		state.binary = *binary;
+		state.layout = *layout;
 		state.grid.emplace(binary->clientLists);
 
 		const auto& b = *binary;
@@ -374,7 +428,7 @@ namespace gmx::engine
 				 Hook(d, b.enumerateAlongRay, &EnumerateAlongRay),
 				 Hook(d, b.enumerateAtPoint, &EnumerateAtPoint),
 				 Hook(a, b.installQueryCallback, &InstallQueryCallback, &state.originalInstall),
-				 Hook(d, b.init, &Init, &state.originalInit),
+				 Hook(a, b.init, &Init, &state.originalInit),
 			 })
 		{
 			if (!hooked)
@@ -406,6 +460,11 @@ namespace gmx::engine
 		// set again by the next level's Init with GMX on
 		OnGmxSwitch([](bool) { ForgetMapBounds(); });
 		return {};
+	}
+
+	void OnPartitionInit(PartitionInitialized initialized)
+	{
+		Current().initialized = initialized;
 	}
 
 	void SetFoundInFrame(FoundInFrame found)

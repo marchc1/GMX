@@ -3,8 +3,10 @@
 #include "gmx/activation.h"
 #include "gmx/engine/bit_buffer.h"
 #include "gmx/engine/double_queries.h"
+#include "gmx/engine/origin_encoding_sites.h"
 #include "gmx/log.h"
 #include "gmx/mirror/mirror.h"
+#include "gmx/platform/process.h"
 
 #include <algorithm>
 #include <array>
@@ -21,18 +23,7 @@ namespace gmx::engine
 {
 	namespace
 	{
-		// g_PropTypeFns, one row per SendPropType: Encode, Decode, CompareDeltas, FastCopy, GetTypeNameString, IsZero,
-		// DecodeZero, IsEncodedZero, SkipProp
-		constexpr int RowFunctions = 9;
-		enum Function
-		{
-			Encode = 0,
-			Decode = 1,
-			CompareDeltas = 2,
-			TypeName = 4,
-			IsEncodedZero = 7,
-			SkipProp = 8,
-		};
+		// g_PropTypeFns' rows GMX changes, by their GetTypeNameString
 		constexpr std::string_view RowNames[] = {"DPT_Vector", "DPT_Float"};
 		enum Row
 		{
@@ -40,12 +31,8 @@ namespace gmx::engine
 			FloatRow = 1,
 		};
 
-		// SendProp: its name, its flags
-		constexpr std::ptrdiff_t PropName = 0x48;
-		constexpr std::ptrdiff_t PropFlags = 0x54;
+		/// SendProp's flags: SPROP_NORMAL
 		constexpr std::uint32_t FlagNormal = 1u << 5;
-		/// Where the prop's value is in the struct it's sent from
-		constexpr std::ptrdiff_t PropOffset = 0x70;
 
 		/// What a prop is to GMX. Stock props keep stock encoding
 		enum class Kind : std::int8_t
@@ -66,16 +53,11 @@ namespace gmx::engine
 		constexpr std::string_view PositionPrefixes[] = {"m_ragPos["};
 		constexpr std::string_view AxisPrefixes[] = {"m_vOrigin[", "m_vStart[", "m_vecOrigin["};
 
-		// DecodeInfo: CRecvProxyData (receive prop, value, element, object id), then struct, data, send prop, bits in
-		constexpr std::ptrdiff_t DecodeRecvProp = 0x0;
-		constexpr std::ptrdiff_t DecodeValue = 0x8;
-		constexpr std::ptrdiff_t DecodeObjectId = 0x24;
-		constexpr std::ptrdiff_t DecodeStruct = 0x28;
-		constexpr std::ptrdiff_t DecodeData = 0x30;
-		constexpr std::ptrdiff_t DecodeSendProp = 0x38;
-		constexpr std::ptrdiff_t DecodeIn = 0x40;
-		// RecvProp: its proxy
-		constexpr std::ptrdiff_t RecvPropProxy = 0x30;
+		/// CRecvProxyData, as FastCopy fills it: a buffer for one is this big
+		constexpr std::size_t RecvProxyDataSize = 0x28;
+		/// DVariant's types
+		constexpr int VariantFloat = 1;
+		constexpr int VariantVector = 2;
 
 		constexpr int AxisBits = 64;
 		/// Server doubles for positions it sent lately, by their floats
@@ -87,6 +69,10 @@ namespace gmx::engine
 		using IsZeroFn = bool (*)(const std::byte* prop, std::byte* in);
 		using SkipFn = void (*)(const std::byte* prop, std::byte* in);
 		using ProxyFn = void (*)(std::byte* info, void* object, void* field);
+		using SendProxyFn = void (*)(const std::byte* prop, const std::byte* object, const std::byte* field, std::byte* out, int element,
+			int objectId);
+		using FastCopyFn = void (*)(const std::byte* sendProp, const std::byte* recvProp, const std::byte* sendData, std::byte* recvData,
+			int objectId);
 
 		struct Originals
 		{
@@ -95,10 +81,79 @@ namespace gmx::engine
 			CompareFn compare = nullptr;
 			IsZeroFn isZero = nullptr;
 			SkipFn skip = nullptr;
+			FastCopyFn fastCopy = nullptr;
 		};
+
+		/// The game's numbers the hooks use (origin_encoding_sites.h), for this build: g_PropTypeFns' columns, then
+		/// SendProp's, DecodeInfo's, RecvProp's and CRecvProxyData's fields
+		struct Layout
+		{
+			std::size_t rowFunctions = 0;
+			std::size_t encode = 0;
+			std::size_t decode = 0;
+			std::size_t compareDeltas = 0;
+			std::size_t fastCopy = 0;
+			std::size_t typeName = 0;
+			std::size_t isEncodedZero = 0;
+			std::size_t skipProp = 0;
+			std::ptrdiff_t propName = 0;
+			std::ptrdiff_t propFlags = 0;
+			std::ptrdiff_t sendPropProxy = 0;
+			std::ptrdiff_t propOffset = 0;
+			std::ptrdiff_t decodeRecvProp = 0;
+			std::ptrdiff_t decodeValue = 0;
+			std::ptrdiff_t decodeObjectId = 0;
+			std::ptrdiff_t decodeStruct = 0;
+			std::ptrdiff_t decodeData = 0;
+			std::ptrdiff_t decodeSendProp = 0;
+			std::ptrdiff_t decodeIn = 0;
+			std::ptrdiff_t recvPropProxy = 0;
+			std::ptrdiff_t recvPropOffset = 0;
+			std::ptrdiff_t proxyDataType = 0;
+			std::ptrdiff_t proxyDataElement = 0;
+		};
+
+		std::expected<Layout, std::string> ResolveLayout()
+		{
+			Layout layout;
+			std::string missing;
+			auto take = [&missing](const auto& value, auto& into) {
+				if (auto got = value.Get())
+					into = *got;
+				else if (missing.empty())
+					missing = got.error();
+			};
+			take(sites::PropTypeRowFunctions, layout.rowFunctions);
+			take(sites::PropTypeEncode, layout.encode);
+			take(sites::PropTypeDecode, layout.decode);
+			take(sites::PropTypeCompareDeltas, layout.compareDeltas);
+			take(sites::PropTypeFastCopy, layout.fastCopy);
+			take(sites::PropTypeTypeName, layout.typeName);
+			take(sites::PropTypeIsEncodedZero, layout.isEncodedZero);
+			take(sites::PropTypeSkipProp, layout.skipProp);
+			take(sites::SendPropName, layout.propName);
+			take(sites::SendPropFlags, layout.propFlags);
+			take(sites::SendPropProxy, layout.sendPropProxy);
+			take(sites::SendPropOffset, layout.propOffset);
+			take(sites::DecodeRecvProp, layout.decodeRecvProp);
+			take(sites::DecodeValue, layout.decodeValue);
+			take(sites::DecodeObjectId, layout.decodeObjectId);
+			take(sites::DecodeStruct, layout.decodeStruct);
+			take(sites::DecodeData, layout.decodeData);
+			take(sites::DecodeSendProp, layout.decodeSendProp);
+			take(sites::DecodeIn, layout.decodeIn);
+			take(sites::RecvPropProxy, layout.recvPropProxy);
+			take(sites::RecvPropOffset, layout.recvPropOffset);
+			take(sites::ProxyDataType, layout.proxyDataType);
+			take(sites::ProxyDataElement, layout.proxyDataElement);
+			if (!missing.empty())
+				return std::unexpected(missing);
+			return layout;
+		}
 
 		struct State
 		{
+			Layout layout;
 			std::atomic<bool> wide = false;
 			std::atomic<OriginProvider> provider = nullptr;
 			std::array<Originals, 2> rows;
@@ -114,6 +169,11 @@ namespace gmx::engine
 		{
 			static State state;
 			return state;
+		}
+
+		const Layout& Offsets()
+		{
+			return Current().layout;
 		}
 
 		template <class T>
@@ -137,8 +197,8 @@ namespace gmx::engine
 
 		Kind Classify(const std::byte* prop, Row row)
 		{
-			auto* text = At<const char*>(prop, PropName);
-			if (!text || (At<std::uint32_t>(prop, PropFlags) & FlagNormal))
+			auto* text = At<const char*>(prop, Offsets().propName);
+			if (!text || (At<std::uint32_t>(prop, Offsets().propFlags) & FlagNormal))
 				return Kind::Stock;
 			std::string_view name(text);
 			if (row == VectorRow)
@@ -222,7 +282,7 @@ namespace gmx::engine
 		/// A position the server worked out: in a frame its floats are relative to it, else maybe one it kept
 		math::Vector3d Sent(const math::Vector3f& floats)
 		{
-			if (auto frame = FrameOrigin())
+			if (auto frame = ThreadFrame())
 				return math::Vector3d(floats) + *frame;
 			return Recent(Current(), floats).value_or(math::Vector3d(floats));
 		}
@@ -230,11 +290,11 @@ namespace gmx::engine
 		/// One axis of a position sent as floats: the whole vector is in the struct, the axis's float at the prop's offset
 		double SentAxis(const std::byte* object, const std::byte* prop, float value, int axis)
 		{
-			if (auto frame = FrameOrigin())
+			if (auto frame = ThreadFrame())
 				return static_cast<double>(value) + (*frame)[axis];
 			if (!object)
 				return value;
-			const auto* field = object + At<int>(prop, PropOffset);
+			const auto* field = object + At<int>(prop, Offsets().propOffset);
 			math::Vector3f floats;
 			std::memcpy(&floats, field - axis * static_cast<std::ptrdiff_t>(sizeof(float)), sizeof(floats));
 			const float mine[3] = {floats.x, floats.y, floats.z};
@@ -247,10 +307,31 @@ namespace gmx::engine
 		std::optional<math::Vector3d> FieldDouble(const std::byte* object, const std::byte* prop, const math::Vector3f& floats)
 		{
 			auto provider = Current().fieldProvider.load();
-			auto* name = At<const char*>(prop, PropName);
+			auto* name = At<const char*>(prop, Offsets().propName);
 			if (!provider || !object || !name)
 				return std::nullopt;
 			return provider(object, name, floats);
+		}
+
+		/// What the server sends for a wide prop, from the floats its send proxy gave: an axis's in value[0]
+		template <Row R>
+		SentOrigin SentFor(Kind kind, const std::byte* object, const float* value, const std::byte* prop, int objectId)
+		{
+			if constexpr (R == FloatRow)
+				return {.value = {SentAxis(object, prop, value[0], AxisOf(kind)), 0.0, 0.0}, .world = true};
+			auto& state = Current();
+			math::Vector3f floats{value[0], value[1], value[2]};
+			std::optional<SentOrigin> sent;
+			if (auto provider = state.provider.load(); provider && kind == Kind::EntityOrigin && objectId >= 0)
+				sent = provider(objectId, floats);
+			if (!sent && kind == Kind::Position && !ThreadFrame())
+			{
+				if (auto field = FieldDouble(object, prop, floats))
+					sent = SentOrigin{.value = *field};
+			}
+			if (!sent)
+				sent = SentOrigin{.value = Sent(floats)};
+			return *sent;
 		}
 
 		template <Row R>
@@ -260,34 +341,16 @@ namespace gmx::engine
 			auto kind = KindOf(prop, R);
 			if (kind == Kind::Stock)
 				return state.rows[R].encode(object, value, prop, out, objectId);
-			if constexpr (R == FloatRow)
-			{
-				WriteBits(out, 1, 1);
-				WriteBits(out, std::bit_cast<std::uint64_t>(SentAxis(object, prop, value[0], AxisOf(kind))), AxisBits);
-				return;
-			}
-			math::Vector3f floats{value[0], value[1], value[2]};
-			std::optional<SentOrigin> sent;
-			if (auto provider = state.provider.load(); provider && kind == Kind::EntityOrigin && objectId >= 0)
-				sent = provider(objectId, floats);
-			if (!sent && kind == Kind::Position && !FrameOrigin())
-			{
-				if (auto field = FieldDouble(object, prop, floats))
-					sent = SentOrigin{.value = *field};
-			}
-			if (!sent)
-				sent = SentOrigin{.value = Sent(floats)};
-			WriteBits(out, sent->world ? 1 : 0, 1);
-			for (int axis = 0; axis < 3; ++axis)
-				WriteBits(out, std::bit_cast<std::uint64_t>(sent->value[axis]), AxisBits);
+			auto sent = SentFor<R>(kind, object, value, prop, objectId);
+			WriteBits(out, sent.world ? 1 : 0, 1);
+			for (int axis = 0; axis < Axes(R); ++axis)
+				WriteBits(out, std::bit_cast<std::uint64_t>(sent.value[axis]), AxisBits);
 		}
 
-		void Received(State& state, std::byte* info, const SentOrigin& sent, const math::Vector3f& floats)
+		void Received(State& state, int index, std::ptrdiff_t field, const SentOrigin& sent, const math::Vector3f& floats)
 		{
 			std::scoped_lock lock(state.mutex);
-			int index = At<int>(info, DecodeObjectId);
 			bool first = !state.received.contains(index);
-			auto field = At<std::byte*>(info, DecodeData) - At<std::byte*>(info, DecodeStruct);
 			state.received[index] = {floats, sent.value, sent.world, field};
 			static int logged = 0;
 			const auto& value = sent.value;
@@ -302,10 +365,11 @@ namespace gmx::engine
 		void DecodeHook(std::byte* info)
 		{
 			auto& state = Current();
-			auto kind = KindOf(At<const std::byte*>(info, DecodeSendProp), R);
+			const auto& layout = state.layout;
+			auto kind = KindOf(At<const std::byte*>(info, layout.decodeSendProp), R);
 			if (kind == Kind::Stock)
 				return state.rows[R].decode(info);
-			auto* in = At<std::byte*>(info, DecodeIn);
+			auto* in = At<std::byte*>(info, layout.decodeIn);
 			if constexpr (R == FloatRow)
 			{
 				auto sent = ReadWide(in, 1);
@@ -313,19 +377,58 @@ namespace gmx::engine
 				auto frame = ClientFrame();
 				double value = sent.value[0] - (sent.world && frame ? (*frame)[axis] : 0.0);
 				float narrowed = mirror::Narrow(value);
-				std::memcpy(info + DecodeValue, &narrowed, sizeof(narrowed));
+				std::memcpy(info + layout.decodeValue, &narrowed, sizeof(narrowed));
 			}
 			else
 			{
 				auto sent = ReadWide(in, 3);
 				auto floats = InClientFrame(sent);
-				std::memcpy(info + DecodeValue, &floats, sizeof(floats));
-				if (kind == Kind::EntityOrigin && At<int>(info, DecodeObjectId) >= 0)
-					Received(state, info, sent, floats);
+				std::memcpy(info + layout.decodeValue, &floats, sizeof(floats));
+				if (kind == Kind::EntityOrigin && At<int>(info, layout.decodeObjectId) >= 0)
+					Received(state, At<int>(info, layout.decodeObjectId),
+						At<std::byte*>(info, layout.decodeData) - At<std::byte*>(info, layout.decodeStruct), sent, floats);
 			}
-			auto* recvProp = At<std::byte*>(info, DecodeRecvProp);
+			auto* recvProp = At<std::byte*>(info, layout.decodeRecvProp);
 			if (recvProp)
-				At<ProxyFn>(recvProp, RecvPropProxy)(info, At<void*>(info, DecodeStruct), At<void*>(info, DecodeData));
+				At<ProxyFn>(recvProp, layout.recvPropProxy)(info, At<void*>(info, layout.decodeStruct),
+					At<void*>(info, layout.decodeData));
+		}
+
+		/// Singleplayer's backdoor: the server's entity straight into the client's, as a send and a receive in one would
+		template <Row R>
+		void FastCopyHook(const std::byte* sendProp, const std::byte* recvProp, const std::byte* sendData, std::byte* recvData, int objectId)
+		{
+			auto& state = Current();
+			const auto& layout = state.layout;
+			auto kind = KindOf(sendProp, R);
+			if (kind == Kind::Stock || !recvProp)
+				return state.rows[R].fastCopy(sendProp, recvProp, sendData, recvData, objectId);
+
+			alignas(16) std::byte data[RecvProxyDataSize]{};
+			At<const std::byte*>(data, layout.decodeRecvProp) = recvProp;
+			At<int>(data, layout.proxyDataType) = R == VectorRow ? VariantVector : VariantFloat;
+			At<int>(data, layout.proxyDataElement) = 0;
+			At<int>(data, layout.decodeObjectId) = objectId;
+			auto* value = data + layout.decodeValue;
+			At<SendProxyFn>(const_cast<std::byte*>(sendProp), layout.sendPropProxy)(sendProp, sendData,
+				sendData + At<int>(sendProp, layout.propOffset), value, 0, objectId);
+
+			auto sent = SentFor<R>(kind, sendData, reinterpret_cast<const float*>(value), sendProp, objectId);
+			if constexpr (R == FloatRow)
+			{
+				auto frame = ClientFrame();
+				float narrowed = mirror::Narrow(sent.value[0] - (sent.world && frame ? (*frame)[AxisOf(kind)] : 0.0));
+				std::memcpy(value, &narrowed, sizeof(narrowed));
+			}
+			else
+			{
+				auto floats = InClientFrame(sent);
+				std::memcpy(value, &floats, sizeof(floats));
+				if (kind == Kind::EntityOrigin && objectId >= 0)
+					Received(state, objectId, At<int>(recvProp, layout.recvPropOffset), sent, floats);
+			}
+			auto proxy = At<ProxyFn>(recvProp, layout.recvPropProxy);
+			proxy(data, recvData, recvData + At<int>(recvProp, layout.recvPropOffset));
 		}
 
 		template <Row R>
@@ -389,15 +492,16 @@ namespace gmx::engine
 			if (!nameFunction)
 				return std::unexpected(std::format("no GetTypeNameString for {}", typeName));
 
+			const auto& layout = Offsets();
 			auto* words = reinterpret_cast<const std::uintptr_t*>(image.image.data());
 			auto count = image.image.size() / sizeof(std::uintptr_t);
-			for (std::size_t i = TypeName; i + RowFunctions - TypeName <= count; ++i)
+			for (std::size_t i = layout.typeName; i + layout.rowFunctions - layout.typeName <= count; ++i)
 			{
 				if (words[i] != nameFunction)
 					continue;
-				auto** row = reinterpret_cast<void**>(image.base + (i - TypeName) * sizeof(std::uintptr_t));
+				auto** row = reinterpret_cast<void**>(image.base + (i - layout.typeName) * sizeof(std::uintptr_t));
 				bool allCode = true;
-				for (int f = 0; f < RowFunctions; ++f)
+				for (std::size_t f = 0; f < layout.rowFunctions; ++f)
 				{
 					auto address = reinterpret_cast<std::uintptr_t>(row[f]);
 					allCode = allCode && address >= codeBase && address < codeBase + image.code.size();
@@ -416,19 +520,30 @@ namespace gmx::engine
 				return std::unexpected(row.error());
 			auto& originals = Current().rows[R];
 			void** functions = *row;
-			originals.encode = reinterpret_cast<EncodeFn>(functions[Encode]);
-			originals.decode = reinterpret_cast<DecodeFn>(functions[Decode]);
-			originals.compare = reinterpret_cast<CompareFn>(functions[CompareDeltas]);
-			originals.isZero = reinterpret_cast<IsZeroFn>(functions[IsEncodedZero]);
-			originals.skip = reinterpret_cast<SkipFn>(functions[SkipProp]);
-			// g_PropTypeFns is in .data: written in place, and put back while GMX is off
-			OnGmxSwitch([functions, originals](bool on) {
-				functions[Encode] = on ? reinterpret_cast<void*>(&EncodeHook<R>) : reinterpret_cast<void*>(originals.encode);
-				functions[Decode] = on ? reinterpret_cast<void*>(&DecodeHook<R>) : reinterpret_cast<void*>(originals.decode);
-				functions[CompareDeltas] = on ? reinterpret_cast<void*>(&CompareHook<R>) : reinterpret_cast<void*>(originals.compare);
-				functions[IsEncodedZero] = on ? reinterpret_cast<void*>(&IsEncodedZeroHook<R>) : reinterpret_cast<void*>(originals.isZero);
-				functions[SkipProp] = on ? reinterpret_cast<void*>(&SkipHook<R>) : reinterpret_cast<void*>(originals.skip);
-			});
+			const auto& column = Offsets();
+			// swapped already: the row holds the hooks, not the originals
+			if (functions[column.encode] == reinterpret_cast<void*>(&EncodeHook<R>))
+				return {};
+			originals.encode = reinterpret_cast<EncodeFn>(functions[column.encode]);
+			originals.decode = reinterpret_cast<DecodeFn>(functions[column.decode]);
+			originals.compare = reinterpret_cast<CompareFn>(functions[column.compareDeltas]);
+			originals.isZero = reinterpret_cast<IsZeroFn>(functions[column.isEncodedZero]);
+			originals.skip = reinterpret_cast<SkipFn>(functions[column.skipProp]);
+			originals.fastCopy = reinterpret_cast<FastCopyFn>(functions[column.fastCopy]);
+			auto put = [functions, originals, column](bool on) {
+				functions[column.encode] = on ? reinterpret_cast<void*>(&EncodeHook<R>) : reinterpret_cast<void*>(originals.encode);
+				functions[column.decode] = on ? reinterpret_cast<void*>(&DecodeHook<R>) : reinterpret_cast<void*>(originals.decode);
+				functions[column.compareDeltas] = on ? reinterpret_cast<void*>(&CompareHook<R>) : reinterpret_cast<void*>(originals.compare);
+				functions[column.isEncodedZero] = on ? reinterpret_cast<void*>(&IsEncodedZeroHook<R>) : reinterpret_cast<void*>(originals.isZero);
+				functions[column.skipProp] = on ? reinterpret_cast<void*>(&SkipHook<R>) : reinterpret_cast<void*>(originals.skip);
+				functions[column.fastCopy] = on ? reinterpret_cast<void*>(&FastCopyHook<R>) : reinterpret_cast<void*>(originals.fastCopy);
+			};
+			// g_PropTypeFns is in .data: written in place. The game decodes whatever server it's on, so there the hooks
+			// stay (they're stock while origins aren't wide); srcds puts the originals back while GMX is off
+			if (platform::IsDedicatedServer())
+				OnGmxSwitch(put);
+			else
+				put(true);
 			return {};
 		}
 	}
@@ -495,6 +610,10 @@ namespace gmx::engine
 
 	std::expected<void, std::string> OriginEncodingPatch::Apply(const ModuleImage& image)
 	{
+		auto layout = ResolveLayout();
+		if (!layout)
+			return std::unexpected(layout.error());
+		Current().layout = *layout;
 		// both found before either is changed
 		auto vectors = FindRow(image, RowNames[VectorRow]);
 		if (!vectors)
