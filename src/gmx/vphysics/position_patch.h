@@ -12,7 +12,7 @@
 // GetShadowPosition, SetPosition and SetPositionMatrix are relative to it, and so are the world points given to GetVelocityAtPoint,
 // ApplyForceOffset, CalculateForceOffset and CalculateVelocityOffset.
 // For the game client's objects all of these are relative to the client frame when the game calls them, and so are
-// LocalToWorld's, WorldToLocal's and GetContactPoint's points (client_world.h)
+// LocalToWorld's, WorldToLocal's and GetContactPoint's points, a friction snapshot's too (client_world.h)
 
 namespace gmx::vphysics
 {

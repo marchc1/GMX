@@ -17,6 +17,9 @@ namespace gmx::vphysics::sites
 	inline constexpr Value<int> LocalToWorldSlot = Value<int>("IPhysicsObject::LocalToWorld slot").With(Windows64, 55);
 	inline constexpr Value<int> WorldToLocalSlot = Value<int>("IPhysicsObject::WorldToLocal slot").With(Windows64, 56);
 
+	/// CreateFrictionSnapshot: its maker loads CPhysicsFrictionSnapshot's vtable (0x18001b180 in 2026.12.03)
+	inline constexpr Value<int> CreateFrictionSnapshotSlot = Value<int>("IPhysicsObject::CreateFrictionSnapshot slot").With(Windows64, 79);
+
 	/// GetContactPoint: a contact's point, from IVP's floats scaled to inches (0x18001bb80 in 2026.12.03)
 	inline constexpr Value<int> GetContactPointSlot = Value<int>("IPhysicsObject::GetContactPoint slot").With(Windows64, 66);
 

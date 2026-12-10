@@ -30,6 +30,11 @@ namespace gmx::vphysics
 		using GetContactPointFn = bool (*)(void* object, float* point, void** other);
 		/// LocalToWorld(out world, local) and WorldToLocal(out local, world)
 		using LocalToWorldFn = void (*)(void* object, float* out, const float* in);
+		/// IPhysicsFrictionSnapshot::GetContactPoint(Vector& out) and GetObject(int index)
+		using SnapshotPointFn = void (*)(void* snapshot, float* out);
+		using SnapshotObjectFn = void* (*)(void* snapshot, int index);
+		constexpr int SnapshotObjectSlot = 2;
+		constexpr int SnapshotPointSlot = 4;
 
 		/// Whether it starts by loading the inches to metres scale, as the point calls do
 		bool ScalesToMetres(std::uintptr_t function)
@@ -87,6 +92,8 @@ namespace gmx::vphysics
 			GetContactPointFn originalContactPoint = nullptr;
 			LocalToWorldFn originalLocalToWorld = nullptr;
 			LocalToWorldFn originalWorldToLocal = nullptr;
+			SnapshotPointFn originalSnapshotPoint = nullptr;
+			const std::uintptr_t* snapshotVTable = nullptr;
 		};
 
 		State& Current()
@@ -293,6 +300,39 @@ namespace gmx::vphysics
 				point[2] = relative.z;
 			}
 			return found;
+		}
+
+		/// A friction snapshot's contact point comes out of IVP's floats in the world too
+		void SnapshotPointHook(void* snapshot, float* out)
+		{
+			auto& state = Current();
+			state.originalSnapshotPoint(snapshot, out);
+			auto* object = reinterpret_cast<SnapshotObjectFn>(state.snapshotVTable[SnapshotObjectSlot])(snapshot, 0);
+			if (auto frame = ClientObjectFrame(object, GMX_CALLER()); frame && out)
+			{
+				auto relative = mirror::Narrow(math::Vector3d(FloatsAt(out)) - *frame);
+				out[0] = relative.x;
+				out[1] = relative.y;
+				out[2] = relative.z;
+			}
+		}
+
+		/// CPhysicsFrictionSnapshot's vtable, from CreateFrictionSnapshot: mov rcx, [rcx + disp8] and a jmp to the maker,
+		/// which loads it (lea rax, [rip + disp32]) before anything else does
+		const std::uintptr_t* SnapshotVTable(std::uintptr_t createSnapshot)
+		{
+			if (ReadAt<std::uint8_t>(createSnapshot) != 0x48 || ReadAt<std::uint8_t>(createSnapshot + 1) != 0x8B ||
+				ReadAt<std::uint8_t>(createSnapshot + 2) != 0x49 || ReadAt<std::uint8_t>(createSnapshot + 4) != 0xE9)
+				return nullptr;
+			auto maker = createSnapshot + 9 + ReadAt<std::int32_t>(createSnapshot + 5);
+			constexpr std::size_t Reach = 0x40;
+			for (std::size_t at = 0; at + 7 <= Reach; ++at)
+			{
+				auto code = maker + at;
+				if (ReadAt<std::uint8_t>(code) == 0x48 && ReadAt<std::uint8_t>(code + 1) == 0x8D && ReadAt<std::uint8_t>(code + 2) == 0x05)
+					return reinterpret_cast<const std::uintptr_t*>(code + 7 + ReadAt<std::int32_t>(code + 3));
+			}
+			return nullptr;
 		}
 
 		/// Its matrix with the rotation as stock has it and the origin in double, in the world
@@ -502,6 +542,20 @@ namespace gmx::vphysics
 				return enabled;
 			state.pointDetours.push_back(std::move(*made));
 		}
+		auto createSnapshotSlot = sites::CreateFrictionSnapshotSlot.Get();
+		if (!createSnapshotSlot)
+			return std::unexpected(createSnapshotSlot.error());
+		state.snapshotVTable = SnapshotVTable(binary->objectVTable[*createSnapshotSlot]);
+		if (!state.snapshotVTable || !ScalesToInches(state.snapshotVTable[SnapshotPointSlot]))
+			return std::unexpected("CreateFrictionSnapshot doesn't make a snapshot GMX knows");
+		auto snapshotDetour =
+			Detour::Create(reinterpret_cast<void*>(state.snapshotVTable[SnapshotPointSlot]), reinterpret_cast<void*>(&SnapshotPointHook));
+		if (!snapshotDetour)
+			return std::unexpected(snapshotDetour.error());
+		state.originalSnapshotPoint = snapshotDetour->Original<SnapshotPointFn>();
+		if (auto enabled = snapshotDetour->Enable(); !enabled)
+			return enabled;
+		state.pointDetours.push_back(std::move(*snapshotDetour));
 		SetVPhysicsCode(image.code);
 #endif
 
