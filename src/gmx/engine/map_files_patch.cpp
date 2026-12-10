@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -239,6 +240,23 @@ namespace gmx::engine
 			return {};
 		}
 
+		/// A lump of the GMX map at path again, from where stored's entry says, if the file is still the one fingerprint is
+		/// of
+		bool ReadLumpAgain(void* fileSystem, const char* path, const char* pathId, const std::vector<std::uint8_t>& fingerprint,
+			gmxmap::StoredLump& stored)
+		{
+			if (stored.entry.length > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
+				return false;
+			void* file = Current().openEx(fileSystem, path, "rb", 0, pathId, nullptr);
+			if (!file)
+				return false;
+			auto* base = BaseOf(fileSystem);
+			bool read = GmxFingerprint(base, file) == fingerprint &&
+				ReadAt(base, file, static_cast<std::size_t>(stored.entry.offset), static_cast<std::size_t>(stored.entry.length), stored.data);
+			Slot<CloseFn>(base, Offsets().closeSlot)(base, file);
+			return read;
+		}
+
 		/// The world of the GMX map at path, read once while it stays the same. Nullopt when it isn't a GMX map, null when
 		/// it's one GMX can't read
 		std::optional<std::shared_ptr<const level::Level>> OpenLevel(void* fileSystem, const std::string& name, const char* path,
@@ -300,6 +318,18 @@ namespace gmx::engine
 					int lump = range == level::LightRange::Hdr ? gmxmap::LightmapsHdrLump : gmxmap::LightmapsLump;
 					if (!gmxmap::StoredLumpOf(data.data(), data.size(), lump, loaded->light.stored, &error))
 						Log::Warning("map {}: its lightmaps can't be kept packed ({}), so they can't be made again", name, error);
+					else
+					{
+						// read again from the file when they're needed
+						gmxmap::Bytes().swap(loaded->light.stored.data);
+						loaded->light.reread = [fileSystem, path = std::string(path), pathId = pathId ? std::optional<std::string>(pathId) : std::nullopt,
+													fingerprint, name](gmxmap::StoredLump& stored) {
+							if (ReadLumpAgain(fileSystem, path.c_str(), pathId ? pathId->c_str() : nullptr, fingerprint, stored))
+								return true;
+							Log::Warning("map {}: its lightmaps can't be read again, it's changed or gone", name);
+							return false;
+						};
+					}
 				}
 				if (const auto* props = vphysics::PhysicsInterfaces().surfaceProps)
 				{

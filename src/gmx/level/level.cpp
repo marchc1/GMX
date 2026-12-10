@@ -75,10 +75,20 @@ namespace gmx::level
 	{
 		if (!lightmaps.meshes.empty())
 			return std::exchange(lightmaps.meshes, {});
+		gmxmap::StoredLump again;
+		const auto* from = &stored;
+		if (stored.data.empty() && stored.entry.length > 0)
+		{
+			again.lump = stored.lump;
+			again.entry = stored.entry;
+			if (!reread || !reread(again))
+				return {};
+			from = &again;
+		}
 		gmxmap::Bytes lump;
 		gmxmap::Lightmaps read;
 		std::string error;
-		if (!gmxmap::Unpack(stored, lump, &error) || !gmxmap::ReadLightmaps(lump, read, &error))
+		if (!gmxmap::Unpack(*from, lump, &error) || !gmxmap::ReadLightmaps(lump, read, &error))
 			return {};
 		return std::move(read.meshes);
 	}

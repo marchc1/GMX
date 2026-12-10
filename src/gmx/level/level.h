@@ -57,15 +57,17 @@ namespace gmx::level
 		gmxmap::InstanceLight instances;
 		gmxmap::Ambient ambient;
 		std::vector<gmxmap::WorldLight> worldLights;
-		/// LIGHTMAPS as the map stores it, for the meshes' lightmaps again once they're taken
+		/// LIGHTMAPS as the map stores it, for the meshes' lightmaps again once they're taken. Without its data it's read
+		/// again by reread, from where entry says
 		gmxmap::StoredLump stored;
+		std::function<bool(gmxmap::StoredLump& stored)> reread;
 		/// Whether the map has any: lightmaps for its columns and meshes
 		bool baked = false;
 
 		bool Baked() const { return baked; }
 
-		/// The meshes' lightmaps, out of lightmaps the first time and read from stored after. Empty when stored doesn't
-		/// read. Main thread
+		/// The meshes' lightmaps, out of lightmaps the first time and from stored after, read again by reread when it has no
+		/// data. Empty when stored doesn't read. Main thread
 		std::vector<gmxmap::Lightmap> TakeMeshLightmaps() const;
 	};
 
