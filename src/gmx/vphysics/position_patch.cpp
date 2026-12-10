@@ -2,8 +2,10 @@
 
 #include "gmx/engine/double_queries.h"
 #include "gmx/hooking/detour.h"
+#include "gmx/math/transform.h"
 #include "gmx/memory/code.h"
 #include "gmx/mirror/mirror.h"
+#include "gmx/vphysics/client_world.h"
 #include "gmx/vphysics/constraint_frames.h"
 #include "gmx/vphysics/position_sites.h"
 #include "gmx/vphysics/vphysics_binary.h"
@@ -11,8 +13,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 namespace gmx::vphysics
@@ -23,6 +27,9 @@ namespace gmx::vphysics
 		using ApplyForceOffsetFn = void (*)(void* object, const float* force, const float* point);
 		using CalculateOffsetFn = void (*)(void* object, const float* force, const float* point, float* linear, float* angular);
 		using GetShadowPositionFn = int (*)(void* object, float* position, float* angles);
+		using GetContactPointFn = bool (*)(void* object, float* point, void** other);
+		/// LocalToWorld(out world, local) and WorldToLocal(out local, world)
+		using LocalToWorldFn = void (*)(void* object, float* out, const float* in);
 
 		/// Whether it starts by loading the inches to metres scale, as the point calls do
 		bool ScalesToMetres(std::uintptr_t function)
@@ -77,6 +84,9 @@ namespace gmx::vphysics
 			CalculateOffsetFn originalForceOffset = nullptr;
 			CalculateOffsetFn originalVelocityOffset = nullptr;
 			GetShadowPositionFn originalShadowPosition = nullptr;
+			GetContactPointFn originalContactPoint = nullptr;
+			LocalToWorldFn originalLocalToWorld = nullptr;
+			LocalToWorldFn originalWorldToLocal = nullptr;
 		};
 
 		State& Current()
@@ -88,6 +98,19 @@ namespace gmx::vphysics
 		math::Vector3f FloatsAt(const float* v)
 		{
 			return {v[0], v[1], v[2]};
+		}
+
+		math::Matrix3x4d AsDouble(const float* matrix)
+		{
+			math::Matrix3x4f floats;
+			std::memcpy(floats.m, matrix, sizeof(floats.m));
+			return math::Matrix3x4d::FromFloat(floats);
+		}
+
+		/// A matrix3x4_t's rotation
+		math::Angle AnglesOf(const float* matrix)
+		{
+			return math::MatrixAngles(AsDouble(matrix));
 		}
 
 		/// The double this float position stands for, when it stands for one
@@ -103,6 +126,9 @@ namespace gmx::vphysics
 			if (mirror::SameBits(FloatsAt(current), position))
 				return objects->GetPosition(static_cast<GamePhysicsObject*>(object)).position;
 
+			// the provider knows the server's entities
+			if (IsClientObject(object))
+				return std::nullopt;
 			auto provider = state.provider.load();
 			if (!provider)
 				return std::nullopt;
@@ -110,9 +136,20 @@ namespace gmx::vphysics
 			return gameData ? provider(gameData, position) : std::nullopt;
 		}
 
-		/// In a frame, and made in it: already relative
-		std::optional<math::Vector3d> FrameFor(const State& state, const void* object)
+		/// The frame a call from caller on an object is relative to: the client frame for the game's calls on the client's
+		/// objects, none for vphysics' own, else this thread's
+		std::optional<math::Vector3d> FrameOf(const void* object, const void* caller)
 		{
+			if (IsClientObject(object))
+				return ClientObjectFrame(object, caller);
+			return engine::ThreadFrame();
+		}
+
+		/// As FrameOf. In a frame, and made in it: already relative
+		std::optional<math::Vector3d> FrameFor(const State& state, const void* object, const void* caller)
+		{
+			if (IsClientObject(object))
+				return ClientObjectFrame(object, caller);
 			auto frame = engine::ThreadFrame();
 			auto relative = state.frameRelative.load();
 			if (frame && relative && relative(object))
@@ -123,7 +160,7 @@ namespace gmx::vphysics
 		bool StockInFrame(const State& state, const void* object)
 		{
 			auto relative = state.frameRelative.load();
-			return engine::ThreadFrame() && relative && relative(object);
+			return engine::ThreadFrame() && relative && relative(object) && !IsClientObject(object);
 		}
 
 		void SetPositionHook(void* object, const float* position, const float* angles, bool teleport)
@@ -132,7 +169,7 @@ namespace gmx::vphysics
 			if (StockInFrame(state, object))
 				return state.original(object, position, angles, teleport);
 			auto requested = FloatsAt(position);
-			auto frame = engine::ThreadFrame();
+			auto frame = FrameOf(object, GMX_CALLER());
 			if (!frame && !IsFar(math::Vector3d(requested)))
 				return state.original(object, position, angles, teleport);
 
@@ -152,11 +189,19 @@ namespace gmx::vphysics
 			if (StockInFrame(state, object))
 				return state.originalSetMatrix(object, matrix, teleport);
 			math::Vector3f requested{matrix[3], matrix[7], matrix[11]};
-			auto frame = engine::ThreadFrame();
+			auto* caller = GMX_CALLER();
+			auto frame = FrameOf(object, caller);
 			auto objects = DoublePhysicsObjects();
 			auto* game = static_cast<GamePhysicsObject*>(object);
-			if ((!frame && !IsFar(math::Vector3d(requested))) || !objects || objects->Shadowed(game))
+			if (!objects || (!frame && !IsFar(math::Vector3d(requested))))
 				return state.originalSetMatrix(object, matrix, teleport);
+			// the double matrix call isn't for shadowed objects: a client's goes as a position and angles
+			if (objects->Shadowed(game))
+			{
+				if (!ClientObjectFrame(object, caller))
+					return state.originalSetMatrix(object, matrix, teleport);
+				return objects->SetPosition(game, *frame + math::Vector3d(requested), AnglesOf(matrix), teleport);
+			}
 
 			auto behind = Behind(state, object, requested);
 			if (!behind && frame)
@@ -170,7 +215,7 @@ namespace gmx::vphysics
 		{
 			auto& state = Current();
 			state.originalMatrix(object, matrix);
-			auto frame = FrameFor(state, object);
+			auto frame = FrameFor(state, object, GMX_CALLER());
 			auto objects = DoublePhysicsObjects();
 			if (!frame || !matrix || !objects)
 				return;
@@ -184,7 +229,7 @@ namespace gmx::vphysics
 		{
 			auto& state = Current();
 			state.originalGet(object, position, angles);
-			auto frame = FrameFor(state, object);
+			auto frame = FrameFor(state, object, GMX_CALLER());
 			auto objects = DoublePhysicsObjects();
 			if (!frame || !position || !objects)
 				return;
@@ -196,9 +241,9 @@ namespace gmx::vphysics
 
 		/// In a frame the point is relative to it. These only use the point minus the core's position
 		template <class Call>
-		void CoreInFrame(void* object, Call call)
+		void CoreInFrame(void* object, const void* caller, Call call)
 		{
-			auto frame = FrameFor(Current(), object);
+			auto frame = FrameFor(Current(), object, caller);
 			auto objects = DoublePhysicsObjects();
 			if (!frame || !objects)
 				return call();
@@ -208,30 +253,116 @@ namespace gmx::vphysics
 
 		void GetVelocityAtPointHook(void* object, const float* point, float* velocity)
 		{
-			CoreInFrame(object, [&] { Current().originalVelocityAtPoint(object, point, velocity); });
+			CoreInFrame(object, GMX_CALLER(), [&] { Current().originalVelocityAtPoint(object, point, velocity); });
 		}
 
 		void ApplyForceOffsetHook(void* object, const float* force, const float* point)
 		{
-			CoreInFrame(object, [&] { Current().originalApplyForceOffset(object, force, point); });
+			CoreInFrame(object, GMX_CALLER(), [&] { Current().originalApplyForceOffset(object, force, point); });
 		}
 
 		void CalculateForceOffsetHook(void* object, const float* force, const float* point, float* linear, float* angular)
 		{
-			CoreInFrame(object, [&] { Current().originalForceOffset(object, force, point, linear, angular); });
+			CoreInFrame(object, GMX_CALLER(), [&] { Current().originalForceOffset(object, force, point, linear, angular); });
 		}
 
 		void CalculateVelocityOffsetHook(void* object, const float* force, const float* point, float* linear, float* angular)
 		{
-			CoreInFrame(object, [&] { Current().originalVelocityOffset(object, force, point, linear, angular); });
+			CoreInFrame(object, GMX_CALLER(), [&] { Current().originalVelocityOffset(object, force, point, linear, angular); });
 		}
 
 		int GetShadowPositionHook(void* object, float* position, float* angles)
 		{
 			int result = 0;
-			CoreInFrame(object, [&] { result = Current().originalShadowPosition(object, position, angles); });
+			CoreInFrame(object, GMX_CALLER(), [&] { result = Current().originalShadowPosition(object, position, angles); });
 			return result;
 		}
+
+#if defined(_WIN32)
+		/// The point comes out of IVP's floats in the world: a client's object's goes back relative to the client frame
+		bool GetContactPointHook(void* object, float* point, void** other)
+		{
+			bool found = Current().originalContactPoint(object, point, other);
+			if (!found || !point)
+				return found;
+			if (auto frame = ClientObjectFrame(object, GMX_CALLER()))
+			{
+				auto relative = mirror::Narrow(math::Vector3d(FloatsAt(point)) - *frame);
+				point[0] = relative.x;
+				point[1] = relative.y;
+				point[2] = relative.z;
+			}
+			return found;
+		}
+
+		/// Its matrix with the rotation as stock has it and the origin in double, in the world
+		math::Matrix3x4d WorldMatrix(const State& state, void* object)
+		{
+			float matrix[12];
+			state.originalMatrix(object, matrix);
+			auto world = AsDouble(matrix);
+			auto origin = DoublePhysicsObjects()->GetPosition(static_cast<GamePhysicsObject*>(object)).position;
+			world.m[0][3] = origin.x;
+			world.m[1][3] = origin.y;
+			world.m[2][3] = origin.z;
+			return world;
+		}
+
+		/// The game's, as vphysics' own are only springs' ends from the game: a client's object's world points are relative
+		/// to the client frame
+		void LocalToWorldHook(void* object, float* world, const float* local)
+		{
+			auto& state = Current();
+			auto frame = ClientObjectFrame(object);
+			if (!frame || !DoublePhysicsObjects() || !world || !local)
+				return state.originalLocalToWorld(object, world, local);
+			auto relative = mirror::Narrow(math::VectorTransform(math::Vector3d(FloatsAt(local)), WorldMatrix(state, object)) - *frame);
+			world[0] = relative.x;
+			world[1] = relative.y;
+			world[2] = relative.z;
+		}
+
+		void WorldToLocalHook(void* object, float* local, const float* world)
+		{
+			auto& state = Current();
+			auto frame = ClientObjectFrame(object);
+			if (!frame || !DoublePhysicsObjects() || !world || !local)
+				return state.originalWorldToLocal(object, local, world);
+			auto in = math::VectorITransform(*frame + math::Vector3d(FloatsAt(world)), WorldMatrix(state, object)).ToFloat();
+			local[0] = in.x;
+			local[1] = in.y;
+			local[2] = in.z;
+		}
+
+		/// Whether its first call is GetPositionMatrix through the vtable (call [rax + slot * 8]), as LocalToWorld's and
+		/// WorldToLocal's are
+		bool CallsPositionMatrix(std::uintptr_t function, int positionMatrixSlot)
+		{
+			constexpr std::size_t Reach = 0x30;
+			for (std::size_t at = 0; at + 6 <= Reach; ++at)
+			{
+				auto code = function + at;
+				if (ReadAt<std::uint8_t>(code) == 0xFF && ReadAt<std::uint8_t>(code + 1) == 0x90)
+					return ReadAt<std::int32_t>(code + 2) == positionMatrixSlot * 8;
+			}
+			return false;
+		}
+
+		/// Whether it loads metres to inches from a constant, as GetContactPoint does
+		bool ScalesToInches(std::uintptr_t function)
+		{
+			constexpr std::size_t Reach = 0x40;
+			for (std::size_t at = 0; at + 8 <= Reach; ++at)
+			{
+				auto code = function + at;
+				if (ReadAt<std::uint8_t>(code) != 0xF3 || ReadAt<std::uint8_t>(code + 1) != 0x0F || ReadAt<std::uint8_t>(code + 2) != 0x10
+					|| (ReadAt<std::uint8_t>(code + 3) & 0xC7) != 0x05)
+					continue;
+				return ReadAt<float>(code + 8 + ReadAt<std::int32_t>(code + 4)) == static_cast<float>(1.0 / 0.0254);
+			}
+			return false;
+		}
+#endif
 	}
 
 	std::optional<math::Vector3d> EntityOriginBehind(GamePhysicsObject* object, const math::Vector3f& position)
@@ -330,6 +461,49 @@ namespace gmx::vphysics
 		if (auto enabled = shadowDetour->Enable(); !enabled)
 			return enabled;
 		state.pointDetours.push_back(std::move(*shadowDetour));
+
+#if defined(_WIN32)
+		// only the game's own client has objects of its own
+		auto contactPointSlot = sites::GetContactPointSlot.Get();
+		if (!contactPointSlot)
+			return std::unexpected(contactPointSlot.error());
+		auto contactPoint = binary->objectVTable[*contactPointSlot];
+		if (!ScalesToInches(contactPoint))
+			return std::unexpected(std::format("IPhysicsObject slot {} doesn't look like GetContactPoint", *contactPointSlot));
+		auto contactDetour = Detour::Create(reinterpret_cast<void*>(contactPoint), reinterpret_cast<void*>(&GetContactPointHook));
+		if (!contactDetour)
+			return std::unexpected(contactDetour.error());
+		state.originalContactPoint = contactDetour->Original<GetContactPointFn>();
+		if (auto enabled = contactDetour->Enable(); !enabled)
+			return enabled;
+		state.pointDetours.push_back(std::move(*contactDetour));
+
+		int positionMatrixSlot = -1;
+		for (int slot = 0; slot < 128 && positionMatrixSlot < 0; ++slot)
+		{
+			if (binary->objectVTable[slot] == reinterpret_cast<std::uintptr_t>(binary->getPositionMatrix))
+				positionMatrixSlot = slot;
+		}
+		auto localToWorldSlot = sites::LocalToWorldSlot.Get();
+		auto worldToLocalSlot = sites::WorldToLocalSlot.Get();
+		if (!localToWorldSlot || !worldToLocalSlot)
+			return std::unexpected(!localToWorldSlot ? localToWorldSlot.error() : worldToLocalSlot.error());
+		for (auto [slot, hook, original] : {std::tuple{*localToWorldSlot, &LocalToWorldHook, &state.originalLocalToWorld},
+				 std::tuple{*worldToLocalSlot, &WorldToLocalHook, &state.originalWorldToLocal}})
+		{
+			auto function = binary->objectVTable[slot];
+			if (!CallsPositionMatrix(function, positionMatrixSlot))
+				return std::unexpected(std::format("IPhysicsObject slot {} doesn't look like LocalToWorld or WorldToLocal", slot));
+			auto made = Detour::Create(reinterpret_cast<void*>(function), reinterpret_cast<void*>(hook));
+			if (!made)
+				return std::unexpected(made.error());
+			*original = made->Original<LocalToWorldFn>();
+			if (auto enabled = made->Enable(); !enabled)
+				return enabled;
+			state.pointDetours.push_back(std::move(*made));
+		}
+		SetVPhysicsCode(image.code);
+#endif
 
 		for (auto hooked : {
 				 pointHook(*velocityAtPointSlot, &GetVelocityAtPointHook, state.originalVelocityAtPoint),

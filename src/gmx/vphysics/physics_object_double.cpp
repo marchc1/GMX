@@ -4,6 +4,7 @@
 
 #include "gmx/math/vector.h"
 #include "gmx/memory/code.h"
+#include "gmx/vphysics/client_world.h"
 
 namespace gmx::vphysics
 {
@@ -108,7 +109,8 @@ namespace gmx::vphysics
 		if (FieldAt<void*>(object, binary_.shadowControllerOffset))
 		{
 			using UpdateShadowFn = void (*)(GamePhysicsObject*, const math::Vector3f*, const math::Angle*, bool, float);
-			math::Vector3f floatPosition = position.ToFloat();
+			// a client's object's float is relative to the client frame, as its code's are
+			math::Vector3f floatPosition = (position - ClientObjectFrame(object).value_or(math::Vector3d{})).ToFloat();
 			VirtualAt<UpdateShadowFn>(object, binary_.updateShadowSlot)(object, &floatPosition, &angles, false, 0.0f);
 		}
 

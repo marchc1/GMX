@@ -105,19 +105,21 @@ namespace gmx
 			server(std::make_unique<server::ServerFramePatch>());
 			server(std::make_unique<server::ServerLevelPatch>());
 		}
-		server(std::make_unique<vphysics::DoubleInterfacePatch>());
+		// the game's client keeps its physics in world space too (vphysics/client_world.h), on its own as well as beside its
+		// own server. These change nothing near the origin, as on a stock map. Fast impacts do, and stay with the server
+		both(std::make_unique<vphysics::DoubleInterfacePatch>());
 		server(std::make_unique<vphysics::FastImpactPatch>());
-		server(std::make_unique<vphysics::HullPrecisionPatch>());
-		server(std::make_unique<vphysics::SleepPrecisionPatch>());
-		server(std::make_unique<vphysics::CreationPatch>());
-		server(std::make_unique<vphysics::ConstraintPatch>());
-		server(std::make_unique<vphysics::ConstraintSolverPatch>());
-		server(std::make_unique<vphysics::MindistPrecisionPatch>());
-		server(std::make_unique<vphysics::BroadphasePatch>());
-		server(std::make_unique<vphysics::VehiclePatch>());
-		server(std::make_unique<vphysics::PositionPatch>());
-		server(std::make_unique<vphysics::ContactPointPatch>());
-		server(std::make_unique<vphysics::ShadowPatch>());
+		both(std::make_unique<vphysics::HullPrecisionPatch>());
+		both(std::make_unique<vphysics::SleepPrecisionPatch>());
+		both(std::make_unique<vphysics::CreationPatch>());
+		both(std::make_unique<vphysics::ConstraintPatch>());
+		both(std::make_unique<vphysics::ConstraintSolverPatch>());
+		both(std::make_unique<vphysics::MindistPrecisionPatch>());
+		both(std::make_unique<vphysics::BroadphasePatch>());
+		both(std::make_unique<vphysics::VehiclePatch>());
+		both(std::make_unique<vphysics::PositionPatch>());
+		both(std::make_unique<vphysics::ContactPointPatch>());
+		both(std::make_unique<vphysics::ShadowPatch>());
 		server(std::make_unique<engine::PartitionPatch>());
 		both(std::make_unique<engine::TracePatch>(game ? engine::TraceRole::Both : engine::TraceRole::Server));
 		server(std::make_unique<engine::PvsPatch>());

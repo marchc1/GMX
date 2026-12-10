@@ -70,6 +70,7 @@ add_library(gmx STATIC
 	gmx/server/explosions_patch.cpp
 	gmx/server/weapons_patch.cpp
 	gmx/vphysics/broadphase_patch.cpp
+	gmx/vphysics/client_world.cpp
 	gmx/vphysics/constraint_frames.cpp
 	gmx/vphysics/constraint_patch.cpp
 	gmx/vphysics/contact_point_patch.cpp

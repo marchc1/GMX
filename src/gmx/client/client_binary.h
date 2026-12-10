@@ -83,10 +83,6 @@ namespace gmx::client
 	/// IClientEntityList: GetClientEntity(index), GetClientEntityFromHandle(handle)
 	inline constexpr int GetClientEntitySlot = 3;
 	inline constexpr int GetClientEntityFromHandleSlot = 4;
-	/// IPhysicsEnvironment::GetObjectList, IPhysicsObject::SetPosition and GetPosition
-	inline constexpr int GetObjectListSlot = 47;
-	inline constexpr int SetPositionSlot = 45;
-	inline constexpr int GetPositionSlot = 47;
 	/// IMatRenderContext's AddRef and Release, which Lua's bindings call around using it, and MaterialMatrixMode_t's
 	/// MATERIAL_VIEW, MATERIAL_PROJECTION and MATERIAL_MODEL
 	inline constexpr int RenderContextAddRefSlot = 0;

@@ -3,6 +3,7 @@
 #include "gmx/engine/double_queries.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/memory/code.h"
+#include "gmx/vphysics/client_world.h"
 #include "gmx/vphysics/constraint_frames.h"
 #include "gmx/vphysics/ivp.h"
 #include "gmx/vphysics/ivp_sites.h"
@@ -84,14 +85,26 @@ namespace gmx::vphysics
 			Layout layout;
 		};
 
-		std::optional<math::Vector3d> TargetOf(GamePhysicsObject* object, const float* position)
+		/// The target in the world, and whether stock's float can't stand for it: a client's object's is relative to the
+		/// client frame
+		struct Target
 		{
+			math::Vector3d position;
+			bool always = false;
+		};
+
+		std::optional<Target> TargetOf(GamePhysicsObject* object, const float* position)
+		{
+			if (auto frame = ClientObjectFrame(object))
+				return Target{*frame + math::Vector3d{position[0], position[1], position[2]}, true};
 			auto target = engine::RegisteredPoint(position);
 			if (!target)
 				target = EntityOriginBehind(object, {position[0], position[1], position[2]});
 			if (!target && engine::ThreadFrame())
 				target = engine::DoublePoint(position);
-			return target;
+			if (!target)
+				return std::nullopt;
+			return Target{*target};
 		}
 
 		State& Current()
@@ -108,12 +121,12 @@ namespace gmx::vphysics
 
 			auto object = ReadAt<GamePhysicsObject*>(reinterpret_cast<std::uintptr_t>(controller + layout.object));
 			auto target = TargetOf(object, position);
-			if (!target || !IsFar(*target))
+			if (!target || (!target->always && !IsFar(target->position)))
 				return;
 
 			// the controller's points aren't always 16-aligned, as IvpPoint says: copied, not dereferenced
 			auto* stored = controller + layout.targetPosition;
-			auto ivp = ToIvpPosition(*target);
+			auto ivp = ToIvpPosition(target->position);
 			double was[3];
 			std::memcpy(was, stored, sizeof(was));
 			bool moved = was[0] != ivp.x || was[1] != ivp.y || was[2] != ivp.z;
@@ -145,11 +158,11 @@ namespace gmx::vphysics
 			const auto& layout = state.layout;
 			auto object = ReadAt<GamePhysicsObject*>(reinterpret_cast<std::uintptr_t>(controller + layout.playerObject));
 			auto target = TargetOf(object, position);
-			if (!target || !IsFar(*target))
+			if (!target || (!target->always && !IsFar(target->position)))
 				return state.originalPlayer(controller, position, velocity, secondsToArrival, onGround, ground);
 
 			auto* stored = controller + layout.playerTarget;
-			auto ivp = ToIvpPosition(*target);
+			auto ivp = ToIvpPosition(target->position);
 			IvpPoint was;
 			std::memcpy(&was, stored, sizeof(was));
 			bool moved = was.x != ivp.x || was.y != ivp.y || was.z != ivp.z;

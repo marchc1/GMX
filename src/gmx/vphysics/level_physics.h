@@ -18,14 +18,14 @@
 // A sea is static boxes from its bottom to its surface, a stock map's extent across at most, over the parts of its rectangle
 // where the ground dips under it and around what the map has. Each is a fluid as vbsp writes a water volume's (surfaceprop
 // water, damping 0.01, the sea's contents), floating what's in it.
-// A server has all of them. A client with a frame has only those within 65,536 units of its player on either axis, as
-// each frame step moves every object the client has
+// A server has all of them. A client in a game has only those within 65,536 units of its player on either axis. Both are
+// in world space (client_world.h)
 
 namespace gmx::vphysics
 {
 	/// Main thread, once a frame: the server's environment
 	void UpdateLevelPhysics();
-	/// The client's, in its frame: where its player is in the world, when it's in a game
+	/// The client's: where its player is in the world, when it's in a game
 	void UpdateClientLevelPhysics(const std::optional<math::Vector3d>& player = std::nullopt);
 	void UpdateLevelPhysics(bool client, const std::optional<math::Vector3d>& player);
 	/// Where the client keeps its environment, which the server's isn't

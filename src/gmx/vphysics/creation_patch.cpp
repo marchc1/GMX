@@ -1,6 +1,9 @@
 #include "gmx/vphysics/creation_patch.h"
 
+#include "gmx/vphysics/client_world.h"
 #include "gmx/vphysics/creation_sites.h"
+#include "gmx/vphysics/physics_object_double.h"
+#include "gmx/vphysics/vphysics_patch.h"
 #include "gmx/vphysics/vphysics_binary.h"
 
 #include "gmx/hooking/detour.h"
@@ -49,6 +52,7 @@ namespace gmx::vphysics
 		void* DeleteHook(GamePhysicsObject* object, unsigned flags)
 		{
 			auto& state = Current();
+			NoteObjectDestroyed(object);
 			if (auto destroyed = state.destroyed.load())
 				destroyed(object);
 			return state.originalDelete(object, flags);
@@ -57,15 +61,46 @@ namespace gmx::vphysics
 		void DeleteHook(GamePhysicsObject* object)
 		{
 			auto& state = Current();
+			NoteObjectDestroyed(object);
 			if (auto destroyed = state.destroyed.load())
 				destroyed(object);
 			state.originalDelete(object);
 		}
 #endif
 
-		GamePhysicsObject* Created(GamePhysicsObject* object, const std::byte* params)
+		/// Where in the world an object the client's code makes goes: its position is relative to the client frame
+		std::optional<math::Vector3d> ClientPlace(void* environment, const float* position)
+		{
+			if (!position || !IsClientEnvironment(environment) || InWorldPlacement())
+				return std::nullopt;
+			auto frame = ClientWorldFrame();
+			if (!frame)
+				return std::nullopt;
+			return *frame + math::Vector3d{position[0], position[1], position[2]};
+		}
+
+		/// Made at the float nearest the place, then put on it exactly
+		template <class Make>
+		GamePhysicsObject* MakeAt(const std::optional<math::Vector3d>& place, const float* position, const float* angles, Make make)
+		{
+			if (!place)
+				return make(position);
+			auto near = place->ToFloat();
+			const float floats[3] = {near.x, near.y, near.z};
+			auto* object = make(floats);
+			auto objects = DoublePhysicsObjects();
+			if (object && objects && math::Vector3d(near) != *place)
+			{
+				math::Angle turned = angles ? math::Angle{angles[0], angles[1], angles[2]} : math::Angle{};
+				objects->SetPosition(object, *place, turned, true);
+			}
+			return object;
+		}
+
+		GamePhysicsObject* Created(void* environment, GamePhysicsObject* object, const std::byte* params)
 		{
 			auto& state = Current();
+			NoteObjectCreated(environment, object);
 			auto handler = state.handler.load();
 			if (object && params && handler)
 				handler(object, ReadAt<void*>(reinterpret_cast<std::uintptr_t>(params + state.paramsGameData)));
@@ -75,13 +110,19 @@ namespace gmx::vphysics
 		GamePhysicsObject* CreatePolyHook(void* environment, void* collide, int material, const float* position,
 			const float* angles, const std::byte* params, std::uint8_t isStatic)
 		{
-			return Created(Current().originalPoly(environment, collide, material, position, angles, params, isStatic), params);
+			auto* object = MakeAt(ClientPlace(environment, position), position, angles, [&](const float* at) {
+				return Current().originalPoly(environment, collide, material, at, angles, params, isStatic);
+			});
+			return Created(environment, object, params);
 		}
 
 		GamePhysicsObject* CreateSphereHook(void* environment, float radius, int material, const float* position,
 			const float* angles, const std::byte* params, std::uint8_t isStatic)
 		{
-			return Created(Current().originalSphere(environment, radius, material, position, angles, params, isStatic), params);
+			auto* object = MakeAt(ClientPlace(environment, position), position, angles, [&](const float* at) {
+				return Current().originalSphere(environment, radius, material, at, angles, params, isStatic);
+			});
+			return Created(environment, object, params);
 		}
 
 		template <class Fn>

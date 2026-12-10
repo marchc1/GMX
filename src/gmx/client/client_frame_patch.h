@@ -19,8 +19,8 @@ namespace gmx::client
 	/// How far past the map's bounds the frame stays at the origin
 	inline constexpr double MapMargin = 8192.0;
 
-	/// Called on the main thread right after the frame has moved and the entities and physics have moved with it, for
-	/// what else keeps positions relative to the frame
+	/// Called on the main thread right after the frame has moved and the entities have moved with it, for what else keeps
+	/// positions relative to the frame. The client's physics is in world space (vphysics/client_world.h)
 	using FrameMovedFn = void (*)(const math::Vector3d& from, const math::Vector3d& to);
 	void OnFrameMoved(FrameMovedFn moved);
 

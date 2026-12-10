@@ -2,8 +2,10 @@
 
 #include "gmx/client/game_files.h"
 #include "gmx/engine/double_queries.h"
+#include "gmx/hooking/detour.h"
 #include "gmx/level/level.h"
 #include "gmx/log.h"
+#include "gmx/vphysics/client_world.h"
 #include "gmx/vphysics/constraint_frames.h"
 #include "gmx/vphysics/level_physics_sites.h"
 #include "gmx/vphysics/physics_object_double.h"
@@ -25,6 +27,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <type_traits>
 #include <vector>
 
@@ -148,7 +151,7 @@ namespace gmx::vphysics
 
 		struct State
 		{
-			/// The client's, in its frame; else the server's
+			/// The client's, else the server's
 			bool client = false;
 			void* environment = nullptr;
 			void* worldEntity = nullptr;
@@ -156,8 +159,7 @@ namespace gmx::vphysics
 			std::shared_ptr<const InstanceShapes> shapes;
 			std::vector<Placement> placements;
 			std::vector<Retired> retired;
-			/// The frame and the player's place they were last placed for
-			std::optional<math::Vector3d> placedFrame;
+			/// The player's place they were last placed for
 			std::optional<math::Vector3d> placedAround;
 			bool placed = false;
 		};
@@ -171,10 +173,74 @@ namespace gmx::vphysics
 
 		std::atomic<void* const*> clientEnvironmentGlobal = nullptr;
 
-		/// A client's physics is in its frame, and moves with it
-		std::optional<math::Vector3d> FrameOf(const State& state)
+		/// IPhysicsFluidController::GetSurfacePlane(Vector* normal, float* dist)
+		using GetSurfacePlaneFn = void (*)(void* fluid, float* normal, float* dist);
+		constexpr int GetSurfacePlaneSlot = 3;
+
+		/// The client's seas' fluids, whose surface planes go back relative to the client frame
+		struct ClientFluids
 		{
-			return state.client ? engine::ClientFrame() : std::nullopt;
+			std::mutex mutex;
+			std::unordered_set<const void*> fluids;
+			std::optional<Detour> detour;
+			GetSurfacePlaneFn original = nullptr;
+			bool tried = false;
+		};
+
+		ClientFluids& Fluids()
+		{
+			static ClientFluids fluids;
+			return fluids;
+		}
+
+		void GetSurfacePlaneHook(void* fluid, float* normal, float* dist)
+		{
+			auto& fluids = Fluids();
+			fluids.original(fluid, normal, dist);
+			auto frame = ClientWorldFrame();
+			if (!frame || !normal || !dist)
+				return;
+			{
+				std::scoped_lock lock(fluids.mutex);
+				if (!fluids.fluids.contains(fluid))
+					return;
+			}
+			*dist = static_cast<float>(*dist - (normal[0] * frame->x + normal[1] * frame->y + normal[2] * frame->z));
+		}
+
+		/// A client sea's fluid, its surface at surface. The first hooks GetSurfacePlane if the slot gives that plane
+		void AddClientFluid(void* fluid, double surface)
+		{
+			auto& fluids = Fluids();
+			std::scoped_lock lock(fluids.mutex);
+			fluids.fluids.insert(fluid);
+			if (fluids.tried)
+				return;
+			fluids.tried = true;
+			auto* function = (*static_cast<void* const* const*>(fluid))[GetSurfacePlaneSlot];
+			float normal[3] = {}, dist = 0.0f;
+			reinterpret_cast<GetSurfacePlaneFn>(function)(fluid, normal, &dist);
+			if (normal[0] != 0.0f || normal[1] != 0.0f || normal[2] != 1.0f || std::abs(dist - surface) > 1.0)
+			{
+				Log::Warning("client physics: IPhysicsFluidController slot {} isn't GetSurfacePlane, splashes far up are off", GetSurfacePlaneSlot);
+				return;
+			}
+			// out of GMX's switch, as the client's fluids come and go with its levels
+			Detour::SwitchRole role(false);
+			auto detour = Detour::Create(function, reinterpret_cast<void*>(&GetSurfacePlaneHook));
+			if (!detour)
+				return Log::Warning("client physics: {}", detour.error());
+			fluids.original = detour->Original<GetSurfacePlaneFn>();
+			if (auto enabled = detour->Enable(); !enabled)
+				return Log::Warning("client physics: {}", enabled.error());
+			fluids.detour.emplace(std::move(*detour));
+		}
+
+		void RemoveClientFluid(const void* fluid)
+		{
+			auto& fluids = Fluids();
+			std::scoped_lock lock(fluids.mutex);
+			fluids.fluids.erase(fluid);
 		}
 
 		int SurfaceOf(const level::Level& level, std::uint32_t material)
@@ -319,8 +385,7 @@ namespace gmx::vphysics
 			}
 			if (!placement.collide)
 				return;
-			auto frame = FrameOf(state).value_or(math::Vector3d{});
-			auto origin = placement.corner - frame;
+			auto origin = placement.corner;
 			Vector3f position{static_cast<float>(origin.x), static_cast<float>(origin.y), static_cast<float>(origin.z)};
 			Vector3f angles{placement.turned.x, placement.turned.y, placement.turned.z};
 			// as PhysCreateWorld_Shared makes the world's, from g_PhysDefaultObjectParams
@@ -330,6 +395,7 @@ namespace gmx::vphysics
 			params.rotInertiaLimit = 0.05f;
 			params.name = placement.name;
 			params.gameData = state.worldEntity;
+			WorldPlacement world;
 			auto* object = Virtual<CreatePolyObjectFn>(environment, PhysicsSlots().createPolyObjectStatic)(environment, placement.collide,
 				placement.surface, &position, &angles, &params);
 			if (!object)
@@ -347,30 +413,33 @@ namespace gmx::vphysics
 				return;
 			const auto& sea = state.level->seas[static_cast<std::size_t>(placement.sea)];
 			alignas(16) std::byte fluid[FluidSize]{};
-			if (!SeaFluid(PhysicsInterfaces().collision, sea, sea.surface - frame.z, fluid))
+			if (!SeaFluid(PhysicsInterfaces().collision, sea, sea.surface, fluid))
 				return;
 			placement.fluid = Virtual<void* (*)(void*, void*, void*)>(environment, PhysicsSlots().createFluidController)(environment, object,
 				fluid + slots.fluidParams);
+			if (placement.fluid && state.client)
+				AddClientFluid(placement.fluid, sea.surface);
 		}
 
 		void Unplace(State& state, Placement& placement)
 		{
 			// the fluid before its object
 			if (placement.fluid)
+			{
+				RemoveClientFluid(placement.fluid);
 				Virtual<void (*)(void*, void*)>(state.environment, PhysicsSlots().destroyFluidController)(state.environment, placement.fluid);
+			}
 			if (placement.object)
 				Virtual<DestroyObjectFn>(state.environment, PhysicsSlots().destroyObject)(state.environment, placement.object);
 			placement.fluid = nullptr;
 			placement.object = nullptr;
 		}
 
-		/// A client makes the placements in reach of its player and lets the rest go, a server makes them all. Seas again when
-		/// the frame moves, their fluids' surfaces with it
+		/// A client in a game makes the placements in reach of its player and lets the rest go, a server makes them all
 		void PlaceInReach(State& state, const std::optional<math::Vector3d>& player)
 		{
-			auto frame = FrameOf(state);
-			bool reaching = frame && player;
-			if (state.placed && frame == state.placedFrame)
+			bool reaching = state.client && player;
+			if (state.placed)
 			{
 				if (!reaching)
 					return;
@@ -378,18 +447,16 @@ namespace gmx::vphysics
 					std::abs(player->y - state.placedAround->y) < ClientReplace)
 					return;
 			}
-			bool moved = state.placed && frame != state.placedFrame;
 			for (auto& placement : state.placements)
 			{
 				bool wanted = !reaching || (placement.max[0] > player->x - ClientReach && placement.min[0] < player->x + ClientReach &&
 					placement.max[1] > player->y - ClientReach && placement.min[1] < player->y + ClientReach);
-				if (placement.object && (!wanted || (moved && placement.sea >= 0)))
+				if (placement.object && !wanted)
 					Unplace(state, placement);
 				if (wanted && !placement.object)
 					Place(state, placement);
 			}
 			state.placed = true;
-			state.placedFrame = frame;
 			state.placedAround = reaching ? player : std::nullopt;
 		}
 
@@ -649,6 +716,8 @@ namespace gmx::vphysics
 			state.level.reset();
 			state.worldEntity = nullptr;
 			state.environment = environment;
+			if (client)
+				TrackClientEnvironment(environment);
 		}
 		if (!environment)
 			return;
@@ -691,6 +760,9 @@ namespace gmx::vphysics
 		}
 		state.level = level;
 		state.shapes = LevelInstanceShapes();
+		// what the environment has before the map's are made
+		if (client)
+			TrackClientEnvironment(environment);
 		Make(state, *level);
 		PlaceInReach(state, player);
 	}

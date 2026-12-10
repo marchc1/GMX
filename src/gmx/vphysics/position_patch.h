@@ -10,7 +10,9 @@
 // the entity's own float origin (Teleport, SetAbsAngles). Far out those keep their double instead.
 // SetPositionMatrix goes the same way. In a query frame (engine::QueryFrame) GetPosition, GetPositionMatrix,
 // GetShadowPosition, SetPosition and SetPositionMatrix are relative to it, and so are the world points given to GetVelocityAtPoint,
-// ApplyForceOffset, CalculateForceOffset and CalculateVelocityOffset
+// ApplyForceOffset, CalculateForceOffset and CalculateVelocityOffset.
+// For the game client's objects all of these are relative to the client frame when the game calls them, and so are
+// LocalToWorld's, WorldToLocal's and GetContactPoint's points (client_world.h)
 
 namespace gmx::vphysics
 {

@@ -1,7 +1,9 @@
 #include "gmx/vphysics/contact_point_patch.h"
 
+#include "gmx/engine/double_queries.h"
 #include "gmx/hooking/detour.h"
 #include "gmx/mirror/mirror.h"
+#include "gmx/vphysics/client_world.h"
 #include "gmx/vphysics/contact_point_sites.h"
 #include "gmx/vphysics/ivp.h"
 
@@ -48,7 +50,18 @@ namespace gmx::vphysics
 			auto& state = Current();
 			state.original(data, out);
 			auto* event = *reinterpret_cast<const double* const*>(static_cast<std::byte*>(data) + state.eventOffset);
-			if (!event || !IsFarIvp(event))
+			if (!event)
+				return;
+			// the client's collisions are simulated outside the server's scope, and its code is relative to its frame
+			if (auto frame = ClientWorldFrame(); frame && !engine::InServerScope() && !FromVPhysics(GMX_CALLER()))
+			{
+				auto relative = mirror::Narrow(ToHlPosition({event[0], event[1], event[2]}) - *frame);
+				out[0] = relative.x;
+				out[1] = relative.y;
+				out[2] = relative.z;
+				return;
+			}
+			if (!IsFarIvp(event))
 				return;
 			auto value = ToHlPosition({event[0], event[1], event[2]});
 			state.recent[state.next] = {{out[0], out[1], out[2]}, value};

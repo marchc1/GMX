@@ -13,6 +13,13 @@ namespace gmx::vphysics::sites
 	inline constexpr Value<int> CalculateVelocityOffsetSlot =
 		Value<int>("IPhysicsObject::CalculateVelocityOffset slot").With(Windows64, 63).With(LinuxDev64, 64);
 
+	/// LocalToWorld and WorldToLocal: through GetPositionMatrix (0x18001cd60 and 0x18001e3e0 in 2026.12.03)
+	inline constexpr Value<int> LocalToWorldSlot = Value<int>("IPhysicsObject::LocalToWorld slot").With(Windows64, 55);
+	inline constexpr Value<int> WorldToLocalSlot = Value<int>("IPhysicsObject::WorldToLocal slot").With(Windows64, 56);
+
+	/// GetContactPoint: a contact's point, from IVP's floats scaled to inches (0x18001bb80 in 2026.12.03)
+	inline constexpr Value<int> GetContactPointSlot = Value<int>("IPhysicsObject::GetContactPoint slot").With(Windows64, 66);
+
 	/// GetShadowPosition: where the object will be at the next PSI, from its core
 	inline constexpr Value<int> GetShadowPositionSlot = Value<int>("IPhysicsObject::GetShadowPosition slot").With(Windows64, 69).With(LinuxDev64, 70);
 	inline constexpr Site GetShadowPosition = Site("IPhysicsObject::GetShadowPosition")
