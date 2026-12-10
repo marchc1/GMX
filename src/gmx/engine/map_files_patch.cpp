@@ -35,6 +35,7 @@ namespace gmx::engine
 		constexpr const char* FileSystemVersion = "VFileSystem022";
 		/// IBaseFileSystem::Seek's FILESYSTEM_SEEK_HEAD
 		constexpr int SeekHead = 0;
+		constexpr int SeekTail = 2;
 
 		using OpenExFn = void* (*)(void* self, const char* name, const char* options, unsigned flags, const char* pathId, char** resolved);
 		using OpenFn = void* (*)(void* self, const char* name, const char* options, const char* pathId);
@@ -44,6 +45,7 @@ namespace gmx::engine
 		using CloseFn = void (*)(void* self, void* file);
 		/// Seek(file, position, seekType): the position is 64-bit
 		using SeekFn = void (*)(void* self, void* file, std::int64_t position, int seekType);
+		using TellFn = unsigned (*)(void* self, void* file);
 
 		struct Converted
 		{
@@ -69,6 +71,7 @@ namespace gmx::engine
 			int readSlot = 0;
 			int closeSlot = 0;
 			int seekSlot = 0;
+			int tellSlot = 0;
 		};
 
 		std::expected<Layout, std::string> ResolveLayout()
@@ -86,6 +89,7 @@ namespace gmx::engine
 			take(sites::BaseFileSystemReadSlot, layout.readSlot);
 			take(sites::BaseFileSystemCloseSlot, layout.closeSlot);
 			take(sites::BaseFileSystemSeekSlot, layout.seekSlot);
+			take(sites::BaseFileSystemTellSlot, layout.tellSlot);
 			if (!missing.empty())
 				return std::unexpected(missing);
 			return layout;
@@ -289,6 +293,9 @@ namespace gmx::engine
 			}
 			std::vector<std::uint8_t> data;
 			constexpr int Chunk = 1 << 20;
+			// room for all of it up front: grown a chunk at a time it ends up half as big again. Tell's size is only a hint
+			Slot<SeekFn>(base, Offsets().seekSlot)(base, file, 0, SeekTail);
+			data.reserve(static_cast<std::size_t>(Slot<TellFn>(base, Offsets().tellSlot)(base, file)) + Chunk);
 			Slot<SeekFn>(base, Offsets().seekSlot)(base, file, 0, SeekHead);
 			for (;;)
 			{
