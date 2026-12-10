@@ -211,6 +211,9 @@ namespace gmx::client
 		// TEXTUREFLAGS: clamped, no mips or LOD, and sRGB for LDR as the engine's own pages
 		constexpr int TextureFlags = 0x4 | 0x8 | 0x100 | 0x200;
 		constexpr int SrgbFlag = 0x40;
+		/// TEXTUREFLAGS_SINGLECOPY: without it CTexture::AllocateShaderAPITextures gives a texture made from bits 6 copies
+		/// (materialsystem.dll 0x18003baac in 2026.12.03)
+		constexpr int SingleCopyFlag = 0x40000;
 		/// Lightmap pages' size, or a lightmap's when it's bigger
 		constexpr int PageSize = 4096;
 
@@ -704,7 +707,7 @@ namespace gmx::client
 				format = Rgba8888;
 			}
 			name += "_bits";
-			int flags = TextureFlags | (hdrType == 0 ? SrgbFlag : 0);
+			int flags = TextureFlags | SingleCopyFlag | (hdrType == 0 ? SrgbFlag : 0);
 			texture = Virtual<void* (*)(void*, const char*, const char*, int, int, int, int, int, std::byte*, int)>(state.materials,
 				layout.createTextureFromBitsSlot)(state.materials, name.c_str(), "Lightmaps", page.width, page.height, 1, format,
 				static_cast<int>(bits.size()), bits.data(), flags);
@@ -2515,7 +2518,7 @@ namespace gmx::client
 			}
 			state.cookie = Virtual<void* (*)(void*, const char*, const char*, int, int, int, int, int, std::byte*, int)>(state.materials,
 				layout.createTextureFromBitsSlot)(state.materials, "_rt_gmx_light_cookie", "Other textures", CookieSize, CookieSize, 1, Rgba8888,
-				static_cast<int>(bits.size()), bits.data(), TextureFlags);
+				static_cast<int>(bits.size()), bits.data(), TextureFlags | SingleCopyFlag);
 			return state.cookie;
 		}
 
