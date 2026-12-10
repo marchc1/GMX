@@ -15,6 +15,9 @@ namespace gmx::vphysics
 		int destroyObject = 0;
 		int createFluidController = 0;
 		int destroyFluidController = 0;
+		int simulate = 0;
+		int getActiveObjectCount = 0;
+		int getActiveObjects = 0;
 		int getObjectList = 0;
 		int destroyCollide = 0;
 		int bBoxToCollide = 0;
@@ -62,6 +65,8 @@ namespace gmx::vphysics
 	using DestroyObjectFn = void (*)(void* environment, void* object);
 	using GetEnvironmentFn = void* (*)(void* physics, int index);
 	using GetObjectListFn = void* const* (*)(const void* environment, int* count);
+	using GetActiveObjectCountFn = int (*)(const void* environment);
+	using GetActiveObjectsFn = void (*)(const void* environment, void** objects);
 	using GetSurfaceIndexFn = int (*)(const void* props, const char* name);
 	using IsStaticFn = bool (*)(const void* object);
 	using GetGameDataFn = void* (*)(const void* object);

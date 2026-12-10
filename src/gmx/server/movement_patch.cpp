@@ -79,6 +79,7 @@ namespace gmx::server
 			auto entities = TrackedEntities();
 			if (!entities || !player || !move || frame)
 				return state.original(self, player, move);
+			entities->NotePlayer(player);
 
 			auto origin = StartingOrigin(*entities, player, move);
 			if (!vphysics::IsFar(origin))

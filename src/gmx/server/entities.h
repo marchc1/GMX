@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 // Every server entity from CGlobalEntityList::OnAddEntity to OnRemoveEntity, with a double for its m_vecAbsOrigin.
@@ -107,6 +108,10 @@ namespace gmx::server
 		void ForgetSurroundingBounds(std::byte* entity) { surrounding_.erase(entity); }
 		const SurroundingBounds* SurroundingBoundsOf(std::byte* entity) const;
 
+		/// A player, seen moving
+		void NotePlayer(std::byte* entity) { players_.insert(entity); }
+		const std::unordered_set<std::byte*>& Players() const { return players_; }
+
 	private:
 		ServerBinary binary_;
 		mirror::ShadowTable origins_;
@@ -115,6 +120,7 @@ namespace gmx::server
 		std::unordered_map<std::byte*, KeyValues> keyValues_;
 		std::unordered_map<std::byte*, SurroundingBounds> surrounding_;
 		std::unordered_map<std::byte*, std::pair<math::Vector3f, math::Vector3d>> standIns_;
+		std::unordered_set<std::byte*> players_;
 	};
 
 	/// Null until server.dll has loaded

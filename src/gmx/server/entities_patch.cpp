@@ -377,7 +377,13 @@ namespace gmx::server
 		{
 			auto& state = Current();
 			state.originalGameFrame(gameDll, simulating);
-			vphysics::UpdateLevelPhysics();
+			std::vector<math::Vector3d> players;
+			if (state.entities)
+			{
+				for (auto* player : state.entities->Players())
+					players.push_back(state.entities->Origin(player));
+			}
+			vphysics::UpdateLevelPhysics(players);
 			if (!state.tracing)
 				return;
 

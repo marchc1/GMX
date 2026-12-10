@@ -12,6 +12,10 @@ namespace gmx::vphysics::sites
 	inline constexpr Value<int> DestroyObjectSlot = Value<int>("IPhysicsEnvironment::DestroyObject slot").With(Windows64, 10).With(LinuxDev64, 11);
 	inline constexpr Value<int> CreateFluidControllerSlot = Value<int>("IPhysicsEnvironment::CreateFluidController slot").With(Windows64, 11).With(LinuxDev64, 12);
 	inline constexpr Value<int> DestroyFluidControllerSlot = Value<int>("IPhysicsEnvironment::DestroyFluidController slot").With(Windows64, 12).With(LinuxDev64, 13);
+	inline constexpr Value<int> SimulateSlot = Value<int>("IPhysicsEnvironment::Simulate slot").With(Windows64, 34).With(LinuxDev64, 35);
+	inline constexpr Value<int> GetActiveObjectCountSlot =
+		Value<int>("IPhysicsEnvironment::GetActiveObjectCount slot").With(Windows64, 45).With(LinuxDev64, 46);
+	inline constexpr Value<int> GetActiveObjectsSlot = Value<int>("IPhysicsEnvironment::GetActiveObjects slot").With(Windows64, 46).With(LinuxDev64, 47);
 	inline constexpr Value<int> GetObjectListSlot = Value<int>("IPhysicsEnvironment::GetObjectList slot").With(Windows64, 47).With(LinuxDev64, 48);
 	inline constexpr Value<int> DestroyCollideSlot = Value<int>("IPhysicsCollision::DestroyCollide slot").With(Windows64, 16).With(LinuxDev64, 17);
 	inline constexpr Value<int> BBoxToCollideSlot = Value<int>("IPhysicsCollision::BBoxToCollide slot").With(Windows64, 29).With(LinuxDev64, 30);

@@ -28,6 +28,9 @@ namespace gmx::vphysics
 			take(sites::DestroyObjectSlot, taken.destroyObject);
 			take(sites::CreateFluidControllerSlot, taken.createFluidController);
 			take(sites::DestroyFluidControllerSlot, taken.destroyFluidController);
+			take(sites::SimulateSlot, taken.simulate);
+			take(sites::GetActiveObjectCountSlot, taken.getActiveObjectCount);
+			take(sites::GetActiveObjectsSlot, taken.getActiveObjects);
 			take(sites::GetObjectListSlot, taken.getObjectList);
 			take(sites::DestroyCollideSlot, taken.destroyCollide);
 			take(sites::BBoxToCollideSlot, taken.bBoxToCollide);

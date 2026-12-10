@@ -99,6 +99,7 @@ namespace gmx::server
 		keyValues_.erase(entity);
 		surrounding_.erase(entity);
 		standIns_.erase(entity);
+		players_.erase(entity);
 	}
 
 	std::byte* Entities::FromIndex(int index) const

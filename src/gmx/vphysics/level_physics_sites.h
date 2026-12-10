@@ -31,6 +31,10 @@ namespace gmx::vphysics::sites
 	// IPhysicsEnvironment
 	inline constexpr Value<int> IsCollisionModelUsedSlot =
 		Value<int>("IPhysicsEnvironment::IsCollisionModelUsed slot").With(Windows64, 55).With(LinuxDev64, 56);
+	/// CPhysicsEnvironment::DestroyObject (vphysics.dll 0x180013250 in 2026.12.03) marks an object made since the last step
+	/// to be deleted silently, without waking what touches it: or byte ptr [object + flags], bit. Read from its code
+	inline constexpr Site SilentDelete = Site("CPhysicsObject's silent delete flag")
+		.WithSignature(Windows64, "66 09 43 ?? 45 3B 81 ?? ?? ?? ?? 7E 04 80 4B {flags:i8} {bit:u8}");
 	// IVPhysicsKeyParser (Linux: two destructor slots)
 	inline constexpr Value<int> BlockNameSlot = Value<int>("IVPhysicsKeyParser::GetCurrentBlockName slot").With(Windows64, 1).With(LinuxDev64, 2);
 	inline constexpr Value<int> FinishedSlot = Value<int>("IVPhysicsKeyParser::Finished slot").With(Windows64, 2).With(LinuxDev64, 3);
