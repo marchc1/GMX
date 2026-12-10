@@ -235,7 +235,8 @@ namespace gmx::vphysics
 				auto* object = At<std::byte*>(element, state.layout.elementObject);
 				auto* core = object ? At<std::byte*>(object, state.binary.coreOffset) : nullptr;
 				auto* position = core ? &At<double>(core, state.binary.coreOriginOffset) : nullptr;
-				if (position && IsFarIvp(position))
+				// a body flung to infinity has no cell: stock's goes on
+				if (position && IsFarIvp(position) && std::isfinite(position[0]) && std::isfinite(position[1]) && std::isfinite(position[2]))
 				{
 					math::Vector3d center{position[0], position[1], position[2]};
 					if (mirror::SameBits(mirror::Narrow(center), FloatCenter(state, element)))
@@ -255,7 +256,7 @@ namespace gmx::vphysics
 		{
 			auto& state = Current();
 			auto* center = FarCenter(state, element);
-			if (!center)
+			if (!center || !std::isfinite(minRadius) || !std::isfinite(maxRadius))
 				return state.optimalBox(cell, element, minRadius, maxRadius);
 
 			BroadphaseCell found;
