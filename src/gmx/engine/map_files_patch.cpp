@@ -312,6 +312,13 @@ namespace gmx::engine
 				Log::Info("map {}: GMX map, {} tiles, {} columns, {} instances, {}, {:.1f} MB, read in {:.2f} s", name, loaded->tiles.size(),
 					loaded->columns.size(), loaded->instances.size(), light, loaded->Bytes() / 1048576.0,
 					std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+				std::string parts;
+				for (const auto& [part, bytes] : loaded->BytesByPart())
+				{
+					if (bytes >= 1048576)
+						parts += std::format("{}{} {:.0f} MB", parts.empty() ? "" : ", ", part, bytes / 1048576.0);
+				}
+				Log::Info("map {}: in memory, {}", name, parts);
 			}
 			std::scoped_lock lock(state.mutex);
 			state.levels[name] = OpenedLevel{std::move(fingerprint), now, loaded};

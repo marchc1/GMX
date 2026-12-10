@@ -172,6 +172,7 @@ namespace gmx::level
 
 		/// What the map uses in memory
 		std::size_t Bytes() const;
+		std::vector<std::pair<const char*, std::size_t>> BytesByPart() const;
 
 		/// Light arriving from +x, -x, +y, -y, +z and -z, linear
 		using Cube = std::array<math::Vector3f, 6>;

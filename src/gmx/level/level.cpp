@@ -505,27 +505,51 @@ namespace gmx::level
 		return index < strings.size() ? strings[index] : none;
 	}
 
+	std::vector<std::pair<const char*, std::size_t>> Level::BytesByPart() const
+	{
+		auto capacity = [](const auto& list) { return list.capacity() * sizeof(list[0]); };
+		std::size_t text = entities.capacity();
+		for (const auto& string : strings)
+			text += string.capacity() + sizeof(std::string);
+		std::size_t ground = capacity(columns);
+		for (const auto& column : columns)
+			ground += capacity(column.heights) + capacity(column.blend) + capacity(column.holes);
+		auto luxels = [](const std::vector<gmxmap::Lightmap>& lightmaps) {
+			std::size_t bytes = lightmaps.capacity() * sizeof(gmxmap::Lightmap);
+			for (const auto& lightmap : lightmaps)
+				bytes += lightmap.luxels.capacity() * sizeof(gmxmap::ColorRGBExp32);
+			return bytes;
+		};
+		std::size_t instanceLight = capacity(light.instances);
+		for (const auto& colours : light.instances)
+			instanceLight += capacity(colours);
+		std::size_t lookups = capacity(ambientPositions_) + capacity(ambientByCell_) + capacity(surfaceIndices);
+		for (const auto* index : {&tileIndex_, &columnIndex_})
+			lookups += index->size() * (sizeof(Key) + sizeof(std::uint32_t) + 2 * sizeof(void*)) + index->bucket_count() * sizeof(void*);
+		lookups += ambientIndex_.size() * (sizeof(Key) + 8 + 2 * sizeof(void*)) + ambientIndex_.bucket_count() * sizeof(void*);
+		return {
+			{"vertices", capacity(vertices)},
+			{"indices", capacity(indices)},
+			{"meshes", capacity(meshes) + capacity(modelMeshes) + capacity(lodMeshes) + capacity(meshBounds)},
+			{"ground", ground},
+			{"instances", capacity(instances)},
+			{"hulls", capacity(hulls) + capacity(hullBounds) + capacity(hullData.vertices) + capacity(hullData.planes) + capacity(pieces)},
+			{"tiles, models, materials and LOD nodes", capacity(tiles) + capacity(models) + capacity(materials) + capacity(lodNodes)},
+			{"text", text},
+			{"column lightmaps", luxels(light.lightmaps.columns)},
+			{"mesh lightmaps", luxels(light.lightmaps.meshes)},
+			{"packed lightmaps", light.stored.data.capacity()},
+			{"instance light", instanceLight},
+			{"ambient light", capacity(light.ambient.cells) + capacity(light.ambient.samples) + capacity(light.worldLights)},
+			{"lookups", lookups},
+		};
+	}
+
 	std::size_t Level::Bytes() const
 	{
-		std::size_t bytes = entities.size() + materials.size() * sizeof(gmxmap::Material) + tiles.size() * sizeof(gmxmap::Tile) +
-			vertices.size() * sizeof(gmxmap::Vertex) + indices.size() * 4 + (meshes.size() + modelMeshes.size()) * sizeof(gmxmap::Mesh) +
-			models.size() * sizeof(gmxmap::Model) + hulls.size() * (sizeof(gmxmap::Hull) + sizeof(partition::Bounds)) +
-			hullData.vertices.size() * sizeof(gmxmap::HullVertex) + hullData.planes.size() * sizeof(gmxmap::HullPlane) +
-			pieces.size() * sizeof(gmxmap::Piece) + instances.size() * sizeof(gmxmap::Instance) + lodNodes.size() * sizeof(gmxmap::LodNode) +
-			lodMeshes.size() * sizeof(gmxmap::Mesh);
-		for (const auto& text : strings)
-			bytes += text.size() + sizeof(std::string);
-		for (const auto& column : columns)
-			bytes += sizeof(Column) + column.heights.size() * 2 + column.blend.size() + column.holes.size();
-		for (const auto* lightmaps : {&light.lightmaps.columns, &light.lightmaps.meshes})
-		{
-			for (const auto& lightmap : *lightmaps)
-				bytes += sizeof(lightmap) + lightmap.luxels.size() * sizeof(gmxmap::ColorRGBExp32);
-		}
-		for (const auto& colours : light.instances)
-			bytes += colours.size() * sizeof(gmxmap::ColorRGBExp32);
-		bytes += light.ambient.cells.size() * sizeof(gmxmap::AmbientCell) + light.ambient.samples.size() * sizeof(gmxmap::AmbientSample) +
-			light.worldLights.size() * sizeof(gmxmap::WorldLight) + light.stored.data.size();
+		std::size_t bytes = 0;
+		for (const auto& [part, partBytes] : BytesByPart())
+			bytes += partBytes;
 		return bytes;
 	}
 
