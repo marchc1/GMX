@@ -2605,8 +2605,8 @@ namespace
 			face.assign( 1, (std::uint32_t)seed );
 			taken[seed] = true;
 			const DVector front = normals[seed];
-			bool flat = VectorLength( front ) > 0.5;
-			for ( std::size_t i = 0; i < face.size() && flat; ++i )
+			bool facing = VectorLength( front ) > 0.5;
+			for ( std::size_t i = 0; i < face.size() && facing; ++i )
 			{
 				auto t = face[i];
 				for ( int k = 0; k < 3; ++k )
@@ -2639,7 +2639,7 @@ namespace
 			}
 			auto &mesh = meshes[flat != gmxmap::NoIndex ? flat : content.materials[seed]];
 			FaceTexture texture;
-			TightLuxelAxes( flat ? front : DVector( 0, 0, 1 ), points, texture.luxelU, texture.luxelV );
+			TightLuxelAxes( facing ? front : DVector( 0, 0, 1 ), points, texture.luxelU, texture.luxelV );
 			texture.luxelSize = luxelSize;
 			auto luxels = PlaceLuxels( mesh, texture, points.data(), (int)points.size() );
 			auto base = (std::uint32_t)mesh.vertices.size();
