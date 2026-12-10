@@ -30,6 +30,13 @@ namespace gmx::platform
 		if (!osxsave || !avx || !fma || !avx2)
 			return false;
 
+#if defined(_MSC_VER)
 		return (_xgetbv(0) & 0x6) == 0x6;
+#else
+		// _xgetbv wants the xsave target; the instruction itself is fine once OSXSAVE is set
+		unsigned low = 0, high = 0;
+		__asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+		return (low & 0x6) == 0x6;
+#endif
 	}
 }

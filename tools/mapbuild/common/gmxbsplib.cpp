@@ -9,6 +9,12 @@
 #include <cstring>
 #include <limits>
 
+#if !defined( _WIN32 )
+// off_t is 64-bit on 64-bit Linux
+#define _fseeki64 fseeko
+#define _ftelli64 ftello
+#endif
+
 // common/lzma/lzma.cpp
 unsigned char *LZMA_Compress( unsigned char *pInput, unsigned int inputSize, unsigned int *pOutputSize );
 bool LZMA_Uncompress( unsigned char *pInBuffer, unsigned char **ppOutBuffer, unsigned int *pOutSize );
