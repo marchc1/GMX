@@ -6,7 +6,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <execution>
+#include <new>
 #include <numeric>
+#include <stdexcept>
 
 #include <zstd.h>
 
@@ -30,6 +32,20 @@ namespace gmxmap
 				*error = text;
 			}
 			return false;
+		}
+
+		/// Valve's LZMA header: "LZMA", the size unpacked, the size packed, then 5 property bytes. Whether the packed data
+		/// it gives a size for is all in length, and its size unpacked
+		bool LzmaFits(const std::uint8_t* raw, std::size_t length, std::uint64_t& unpacked)
+		{
+			constexpr std::size_t HeaderSize = 17;
+			if (length < HeaderSize || std::memcmp(raw, "LZMA", 4) != 0)
+				return false;
+			std::uint32_t full = 0, packed = 0;
+			std::memcpy(&full, raw + 4, sizeof(full));
+			std::memcpy(&packed, raw + 8, sizeof(packed));
+			unpacked = full;
+			return packed <= length - HeaderSize;
 		}
 
 		template <class T>
@@ -149,6 +165,12 @@ namespace gmxmap
 					return;
 				}
 				Bytes in(raw + starts[k], raw + starts[k + 1]);
+				std::uint64_t unpacked = 0;
+				if (!LzmaFits(in.data(), in.size(), unpacked) || unpacked != expected)
+				{
+					good = false;
+					return;
+				}
 				unsigned char* chunk = nullptr;
 				unsigned int chunkSize = 0;
 				if (!LZMA_Uncompress(in.data(), &chunk, &chunkSize) || chunkSize != expected)
@@ -230,6 +252,9 @@ namespace gmxmap
 				return true;
 			}
 			Bytes in(raw, raw + entry.length);
+			std::uint64_t claimed = 0;
+			if (!LzmaFits(in.data(), in.size(), claimed) || claimed != entry.fullLength)
+				return Fail(error, "GMX lump %d's LZMA header doesn't fit its entry", i);
 			unsigned char* unpacked = nullptr;
 			unsigned int unpackedSize = 0;
 			if (!LZMA_Uncompress(in.data(), &unpacked, &unpackedSize))
@@ -243,39 +268,59 @@ namespace gmxmap
 		}
 	}
 
+	namespace
+	{
+		bool LoadUnguarded(const std::uint8_t* data, std::size_t size, Map& map, std::string* error, const std::array<bool, LumpCount>* skip)
+		{
+			StockHeader header;
+			if (!StockHeaderOf(data, size, header))
+				return Fail(error, "not a BSP of version 19 to 21");
+			Directory directory;
+			if (!DirectoryOf(data, size, header, directory, error))
+				return false;
+
+			const auto& entityLump = header.lumps[StockEntitiesLump];
+			if (entityLump.offset < 0 || entityLump.length < 0 ||
+				static_cast<std::size_t>(entityLump.offset) + static_cast<std::size_t>(entityLump.length) > size)
+				return Fail(error, "the entity lump is cut short");
+			map.entities.assign(reinterpret_cast<const char*>(data) + entityLump.offset, static_cast<std::size_t>(entityLump.length));
+			while (!map.entities.empty() && map.entities.back() == '\0')
+				map.entities.pop_back();
+
+			for (int i = 0; i < LumpCount; ++i)
+			{
+				const auto& entry = directory.lumps[i];
+				auto& lump = map.lumps[i];
+				lump.version = entry.version;
+				lump.data.clear();
+				// written again as it came, packed or not
+				lump.compress = (entry.flags & LumpCompressed) != 0;
+				if (entry.length == 0 || (skip && (*skip)[i]))
+					continue;
+				if (entry.offset > size || size - entry.offset < entry.length)
+					return Fail(error, "GMX lump %d is cut short", i);
+				if (!Decode(data + entry.offset, entry, i, lump.data, error))
+					return false;
+			}
+			return true;
+		}
+	}
+
 	bool Load(const std::uint8_t* data, std::size_t size, Map& map, std::string* error, const std::array<bool, LumpCount>* skip)
 	{
-		StockHeader header;
-		if (!StockHeaderOf(data, size, header))
-			return Fail(error, "not a BSP of version 19 to 21");
-		Directory directory;
-		if (!DirectoryOf(data, size, header, directory, error))
-			return false;
-
-		const auto& entityLump = header.lumps[StockEntitiesLump];
-		if (entityLump.offset < 0 || entityLump.length < 0 ||
-			static_cast<std::size_t>(entityLump.offset) + static_cast<std::size_t>(entityLump.length) > size)
-			return Fail(error, "the entity lump is cut short");
-		map.entities.assign(reinterpret_cast<const char*>(data) + entityLump.offset, static_cast<std::size_t>(entityLump.length));
-		while (!map.entities.empty() && map.entities.back() == '\0')
-			map.entities.pop_back();
-
-		for (int i = 0; i < LumpCount; ++i)
+		// sizes come from the file: one past what can be had fails the load, not the program
+		try
 		{
-			const auto& entry = directory.lumps[i];
-			auto& lump = map.lumps[i];
-			lump.version = entry.version;
-			lump.data.clear();
-			// written again as it came, packed or not
-			lump.compress = (entry.flags & LumpCompressed) != 0;
-			if (entry.length == 0 || (skip && (*skip)[i]))
-				continue;
-			if (entry.offset > size || size - entry.offset < entry.length)
-				return Fail(error, "GMX lump %d is cut short", i);
-			if (!Decode(data + entry.offset, entry, i, lump.data, error))
-				return false;
+			return LoadUnguarded(data, size, map, error, skip);
 		}
-		return true;
+		catch (const std::bad_alloc&)
+		{
+			return Fail(error, "its lumps are bigger than there's memory for");
+		}
+		catch (const std::length_error&)
+		{
+			return Fail(error, "its lumps are bigger than there's memory for");
+		}
 	}
 
 	bool StoredLumpOf(const std::uint8_t* data, std::size_t size, int lump, StoredLump& out, std::string* error)

@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
+#include <stdexcept>
 
 #if !defined( _WIN32 )
 // off_t is 64-bit on 64-bit Linux
@@ -234,6 +236,11 @@ namespace gmxbsp
 				out.assign( raw, raw + len );
 				return true;
 			}
+			// the packed size it gives must be there
+			std::uint32_t packed = 0;
+			memcpy( &packed, raw + 8, sizeof( packed ) );
+			if ( packed > len - 17 )
+				return Fail( error, "%s: LZMA data is cut short", what );
 			unsigned char *pOut = nullptr;
 			unsigned int outSize = 0;
 			if ( !LZMA_Uncompress( const_cast<unsigned char *>( raw ), &pOut, &outSize ) )
@@ -398,7 +405,7 @@ namespace gmxbsp
 					return Fail( error, "PHYSCOLLIDE: no {-1, 0} at the end" );
 				if ( mc.modelIndex == -1 )
 					break;
-				if ( mc.pieceCount < 0 )
+				if ( mc.pieceCount < 0 || (std::uint64_t)mc.pieceCount > ( r.size - r.pos ) / sizeof( CollidePiece ) )
 					return Fail( error, "PHYSCOLLIDE: model %d has %d pieces", mc.modelIndex, mc.pieceCount );
 				CollideModelData m;
 				m.modelIndex = mc.modelIndex;
@@ -903,6 +910,9 @@ namespace gmxbsp
 				int version = m.stock[lump].version;
 				if ( version != 1 && version != 2 )
 					return Fail( error, "OCCLUSION version %d", version );
+				std::size_t occluderSize = version == 2 ? sizeof( stock::Occluder2 ) : sizeof( stock::Occluder1 );
+				if ( n > 0 && (std::uint64_t)n > ( r.size - r.pos ) / occluderSize )
+					return Fail( error, "OCCLUSION: %d occluders don't fit the lump", n );
 				m.occlusion.occluders.resize( n < 0 ? 0 : n );
 				for ( std::int32_t i = 0; i < n; i++ )
 				{
@@ -2080,11 +2090,23 @@ namespace gmxbsp
 	{
 		map = Map();
 		const std::uint8_t *f = static_cast<const std::uint8_t *>( data );
-		switch ( Detect( data, size ) )
+		// sizes come from the file: one past what can be had fails the load, not the program
+		try
 		{
-		case Format::Gmx: return LoadGmx( f, size, map, error );
-		case Format::Stock: return LoadStock( f, size, map, options, error );
-		default: return Fail( error, "not a VBSP file" );
+			switch ( Detect( data, size ) )
+			{
+			case Format::Gmx: return LoadGmx( f, size, map, error );
+			case Format::Stock: return LoadStock( f, size, map, options, error );
+			default: return Fail( error, "not a VBSP file" );
+			}
+		}
+		catch ( const std::bad_alloc & )
+		{
+			return Fail( error, "its lumps are bigger than there's memory for" );
+		}
+		catch ( const std::length_error & )
+		{
+			return Fail( error, "its lumps are bigger than there's memory for" );
 		}
 	}
 
