@@ -4,6 +4,7 @@
 #include "gmx/memory/code.h"
 #include "gmx/vphysics/constraint_solver_sites.h"
 #include "gmx/vphysics/ivp.h"
+#include "gmx/vphysics/ivp_sites.h"
 #include "gmx/vphysics/pulley_points.h"
 #include "gmx/vphysics/pulley_sites.h"
 #include "gmx/vphysics/vphysics_binary_sites.h"
@@ -41,6 +42,8 @@ namespace gmx::vphysics
 		struct State
 		{
 			ConstraintSolverSites sites;
+			/// sites::IvpCorePosition, the position the core's matrix at a time is made from
+			std::ptrdiff_t corePosition = 0;
 			/// sites::HkPulleyFirstPoint and HkPulleySecondPoint
 			std::ptrdiff_t pulleyPoints[2] = {};
 			std::optional<Detour> detour;
@@ -59,9 +62,11 @@ namespace gmx::vphysics
 			return ReadAt<T>(reinterpret_cast<std::uintptr_t>(base) + offset);
 		}
 
-		/// Every distinct core origin in the system, and the first far one
-		std::optional<Origin> Collect(const ConstraintSolverSites& offsets, void* system, std::vector<SavedOrigin>& saved)
+		/// Every distinct core's origin and position in the system, and the first far origin. The penetration push makes a
+		/// core's matrix from its position, so both move with the shift
+		std::optional<Origin> Collect(const State& state, void* system, std::vector<SavedOrigin>& saved)
 		{
+			const auto& offsets = state.sites;
 			std::optional<Origin> far;
 			auto count = Field<std::uint16_t>(system, offsets.bodyCountOffset);
 			auto bodies = Field<void**>(system, offsets.bodiesOffset);
@@ -75,7 +80,9 @@ namespace gmx::vphysics
 				if (std::ranges::any_of(saved, [&](const SavedOrigin& s) { return s.origin == origin; }))
 					continue;
 
+				auto position = reinterpret_cast<Origin*>(reinterpret_cast<std::uintptr_t>(core) + state.corePosition);
 				saved.push_back({origin, *origin});
+				saved.push_back({position, *position});
 				if (!far && IsFarIvp(origin->data()))
 					far = *origin;
 			}
@@ -109,7 +116,7 @@ namespace gmx::vphysics
 			thread_local std::vector<SavedOrigin> saved;
 			saved.clear();
 
-			auto shift = Collect(state.sites, system, saved);
+			auto shift = Collect(state, system, saved);
 			if (!shift)
 				return state.original(system, info, unused);
 
@@ -185,6 +192,9 @@ namespace gmx::vphysics
 		auto secondPoint = sites::HkPulleySecondPoint.Get();
 		if (!firstPoint || !secondPoint)
 			return std::unexpected(!firstPoint ? firstPoint.error() : secondPoint.error());
+		auto corePosition = sites::IvpCorePosition.Get();
+		if (!corePosition)
+			return std::unexpected(corePosition.error());
 
 		auto detour = Detour::Create(reinterpret_cast<void*>(found->solve), reinterpret_cast<void*>(&SolveHook));
 		if (!detour)
@@ -195,6 +205,7 @@ namespace gmx::vphysics
 		state->sites = *found;
 		state->pulleyPoints[0] = *firstPoint;
 		state->pulleyPoints[1] = *secondPoint;
+		state->corePosition = *corePosition;
 		state->detour.emplace(std::move(*detour));
 		state->original = state->detour->Original<SolveFn>();
 
