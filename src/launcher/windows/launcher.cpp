@@ -72,11 +72,12 @@ extern "C" int LauncherMain(HINSTANCE instance, HINSTANCE previous, LPSTR comman
 		return 1;
 	}
 
+	// the engine's HTML system falls back to a bare LoadLibrary("html_chromium.dll"), found here
+	SetDllDirectoryW(directory.c_str());
+
 	// gmx.dll patches each game module as it loads, so it has to be in before the stock launcher starts the engine
 	if (!HasOption(L"-nogmx"))
 	{
-		// the engine's HTML system falls back to a bare LoadLibrary("html_chromium.dll"), found here
-		SetDllDirectoryW(directory.c_str());
 		auto gmxPath = directory / L"gmx.dll";
 		if (!Load(gmxPath))
 			Complain(L"GMX couldn't load:\n" + gmxPath.wstring() + L"\n\nThe game starts without it. Start it with -nogmx to skip GMX.");
