@@ -10,9 +10,12 @@ function(gmx_configure_target target)
 		if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 			target_compile_options(${target} PRIVATE -Wno-missing-field-initializers
 				-Wno-missing-designated-field-initializers -Wno-unused-const-variable -Wno-unused-function)
+			target_compile_options(${target} PRIVATE /clang:-ffp-contract=off)
 		endif()
 	else()
 		target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+		# no fused multiply-adds, as MSVC: a Linux server works out the same doubles as a Windows client
+		target_compile_options(${target} PRIVATE -ffp-contract=off)
 		# the same as clang-cl's above
 		if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 			target_compile_options(${target} PRIVATE -Wno-missing-field-initializers
