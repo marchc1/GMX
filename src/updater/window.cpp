@@ -8,6 +8,8 @@
 #include <chrono>
 #include <cmath>
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -16,6 +18,58 @@ namespace gmx::updater
 {
 	namespace
 	{
+		/// Garry's Mod's Derma: its default skin's frame, labels, buttons, text boxes and progress bar
+		namespace derma
+		{
+			constexpr const char* Frame = "#6c6f72";
+			constexpr const char* Text = "#d1d1d1";
+			constexpr const char* BrightText = "#ffffff";
+			constexpr const char* Button = "#e6e6e6";
+			constexpr const char* ButtonText = "#525252";
+			constexpr const char* Field = "#ffffff";
+			constexpr const char* FieldText = "#141414";
+			constexpr const char* Track = "#f0f0f0";
+			constexpr const char* Fill = "#39f258";
+		}
+
+		void Colour(MwWidget widget, const char* background, const char* foreground)
+		{
+			MwSetString(widget, MwNbackground, background);
+			MwSetString(widget, MwNforeground, foreground);
+		}
+
+		/// Derma's look for a widget of that class
+		void Style(MwWidget widget, MwClass type)
+		{
+			if (type == MwButtonClass)
+				Colour(widget, derma::Button, derma::ButtonText);
+			else if (type == MwEntryClass || type == MwComboBoxClass)
+				Colour(widget, derma::Field, derma::FieldText);
+			else if (type == MwProgressBarClass)
+				Colour(widget, derma::Track, derma::Fill);
+			else
+				Colour(widget, derma::Frame, derma::Text);
+		}
+
+		/// Derma's font, Tahoma at 13 pixels, where the system has it. Kept for as long as the window
+		void* LoadFont(const char* file)
+		{
+#if defined(_WIN32)
+			static std::vector<std::vector<unsigned char>> loaded;
+			auto windows = Environment("WINDIR");
+			if (!windows)
+				return nullptr;
+			std::ifstream stream(PathFromText(*windows) / "Fonts" / file, std::ios::binary);
+			if (!stream)
+				return nullptr;
+			auto& data = loaded.emplace_back((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+			return MwFontLoad(data.data(), static_cast<unsigned>(data.size()));
+#else
+			(void)file;
+			return nullptr;
+#endif
+		}
+
 		constexpr int Width = 520;
 		constexpr int Height = 240;
 		constexpr int Margin = 16;
@@ -63,6 +117,7 @@ namespace gmx::updater
 			{
 				auto* widget = text ? MwVaCreateWidget(type, "widget", window, x, y, static_cast<unsigned>(w), static_cast<unsigned>(h), MwNtext, text, nullptr)
 									: MwVaCreateWidget(type, "widget", window, x, y, static_cast<unsigned>(w), static_cast<unsigned>(h), nullptr);
+				Style(widget, type);
 				// lined up with the fields
 				if (type == MwLabelClass)
 					MwSetInteger(widget, MwNalignment, MwALIGNMENT_BEGINNING);
@@ -92,7 +147,10 @@ namespace gmx::updater
 						break;
 					}
 				}
-				asking.push_back(Add(MwLabelClass, Margin, Margin, Width - 2 * Margin, 20, "Install GMX into Garry's Mod"));
+				auto* heading = Add(MwLabelClass, Margin, Margin, Width - 2 * Margin, 20, "Install GMX into Garry's Mod");
+				MwSetString(heading, MwNforeground, derma::BrightText);
+				MwSetInteger(heading, MwNbold, 1);
+				asking.push_back(heading);
 				asking.push_back(Add(MwLabelClass, Margin, 48, Width - 2 * Margin, 18, "Folder"));
 				folder = Add(MwEntryClass, Margin, 70, Width - 2 * Margin - 30, 26, TextFromPath(suggested).c_str());
 				asking.push_back(folder);
@@ -228,6 +286,15 @@ namespace gmx::updater
 			job ? "GMX updater" : "GMX installer", nullptr);
 		if (!ui.window)
 			return false;
+		Colour(ui.window, derma::Frame, derma::Text);
+		// text boxes take the monospace one
+		if (auto* font = LoadFont("tahoma.ttf"))
+		{
+			MwSetPointer(ui.window, MwNfont, font);
+			MwSetPointer(ui.window, MwNmonospaceFont, font);
+		}
+		if (auto* bold = LoadFont("tahomabd.ttf"))
+			MwSetPointer(ui.window, MwNboldFont, bold);
 		MwAddUserHandler(ui.window, MwNcloseHandler, &Ui::OnClose, &ui);
 		if (job)
 			ui.Start(*job);
