@@ -169,7 +169,9 @@ namespace
 		{
 			auto result = update::ParseRequest(Mutate(text, random));
 			if (result && result->relaunch)
+			{
 				ASSERT_FALSE(result->exe.empty());
+			}
 		}
 	}
 

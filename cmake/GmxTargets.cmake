@@ -17,6 +17,8 @@ function(gmx_configure_target target)
 		if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 			target_compile_options(${target} PRIVATE -Wno-missing-field-initializers
 				-Wno-missing-designated-field-initializers -Wno-unused-const-variable -Wno-unused-function)
+		elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+			target_compile_options(${target} PRIVATE -Wno-missing-field-initializers -Wno-unused-function)
 		endif()
 	endif()
 endfunction()

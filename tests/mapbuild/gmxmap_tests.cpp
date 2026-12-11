@@ -105,7 +105,9 @@ TEST(GmxMap, StockLumpsSurviveAndThePakfileStaysLast)
 	for (int i = 0; i < gmxmap::StockLumpCount; ++i)
 	{
 		if (i != gmxmap::StockPakfileLump && header.lumps[i].length > 0)
+		{
 			EXPECT_LT(header.lumps[i].offset, header.lumps[gmxmap::StockPakfileLump].offset) << i;
+		}
 	}
 
 	// the stub's own game lump entry moved, its data with it

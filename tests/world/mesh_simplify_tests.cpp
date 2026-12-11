@@ -76,7 +76,9 @@ TEST(MeshSimplify, VerticesOnTheGridStay)
 	for (const auto& vertex : mesh.vertices)
 	{
 		if (vertex.position.x == 0.0 || vertex.position.x == 256.0 || vertex.position.y == 512.0)
+		{
 			EXPECT_TRUE(kept.contains({vertex.position.x, vertex.position.y})) << vertex.position.x << " " << vertex.position.y;
+		}
 	}
 }
 
