@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <string>
 #include <tuple>
 
 namespace
@@ -207,12 +208,20 @@ TEST(LevelTrace, CollidingMeshIsSolidBehindItsFront)
 // A map gmxc wrote, from GMX_LEVEL_TEST_MAP. Skipped without it
 TEST(LevelTrace, CompiledMapLoadsAndTraces)
 {
-	char* path = nullptr;
-	std::size_t size = 0;
-	if (_dupenv_s(&path, &size, "GMX_LEVEL_TEST_MAP") != 0 || !path)
+	std::string path;
+#ifdef _WIN32
+	char* value = nullptr;
+	std::size_t length = 0;
+	if (_dupenv_s(&value, &length, "GMX_LEVEL_TEST_MAP") == 0 && value)
+		path = value;
+	std::free(value);
+#else
+	if (const char* value = std::getenv("GMX_LEVEL_TEST_MAP"))
+		path = value;
+#endif
+	if (path.empty())
 		GTEST_SKIP() << "GMX_LEVEL_TEST_MAP isn't set";
 	std::ifstream file(path, std::ios::binary);
-	std::free(path);
 	ASSERT_TRUE(file);
 	std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
 
