@@ -130,6 +130,7 @@ if(WIN32)
 		gmx/client/client_binary.cpp
 		gmx/client/client_frame_patch.cpp
 		gmx/client/client_lua_patch.cpp
+		gmx/client/vgui_status.cpp
 		gmx/client/detail_objects.cpp
 		gmx/client/effect_data.cpp
 		gmx/client/far_entities.cpp
@@ -270,6 +271,21 @@ if(WIN32)
 	gmx_add_host_dll(gmx_client gmx)
 endif()
 
+# gmx_vgui.dll: the game client's part built against the Source SDK, as its own DLLs are, for VGUI2's own controls
+if(WIN32)
+	add_library(gmx_vgui SHARED
+		vgui/main.cpp
+		vgui/status.cpp
+		vgui/sdk_globals.cpp
+		${GMX_SOURCESDK_DIR}/public/tier0/memoverride.cpp
+		${GMX_SOURCESDK_DIR}/public/vgui_controls/vgui_controls.cpp
+	)
+	target_include_directories(gmx_vgui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+	target_link_libraries(gmx_vgui PRIVATE sdk_vgui_controls)
+	target_link_options(gmx_vgui PRIVATE /NODEFAULTLIB:libc /NODEFAULTLIB:libcmtd /NODEFAULTLIB:libcpmtd)
+	set_target_properties(gmx_vgui PROPERTIES PREFIX "" MSVC_RUNTIME_LIBRARY MultiThreaded CXX_STANDARD 17)
+endif()
+
 # The game client's launcher.dll: hands over to the stock one, loading gmx.dll first with -gmx
 if(WIN32)
 	add_library(gmx_launcher SHARED launcher/windows/launcher.cpp launcher/windows/launcher.def)
@@ -289,7 +305,8 @@ if(WIN32 AND GMX_CLIENT_DIR)
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:gmx_client> ${GMX_CLIENT_DIR}/bin/win64/gmx.dll
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_PDB_FILE:gmx_client> ${GMX_CLIENT_DIR}/bin/win64/gmx.pdb
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:gmx_updater> ${GMX_CLIENT_DIR}/bin/win64/gmx_updater.exe
-		DEPENDS gmx_launcher gmx_client gmx_updater
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:gmx_vgui> ${GMX_CLIENT_DIR}/bin/win64/gmx_vgui.dll
+		DEPENDS gmx_launcher gmx_client gmx_updater gmx_vgui
 		VERBATIM
 	)
 endif()
@@ -331,12 +348,13 @@ if(WIN32)
 		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_launcher> ${packages}/win64-client/bin/win64/launcher.dll
 		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_client> ${packages}/win64-client/bin/win64/gmx.dll
 		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_updater> ${packages}/win64-client/bin/win64/gmx_updater.exe
+		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_vgui> ${packages}/win64-client/bin/win64/gmx_vgui.dll
 		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:ghostinj> ${packages}/win64-dedicated/ghostinj.dll
 		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_updater> ${packages}/win64-dedicated/gmx_updater.exe
 		${clientZip}
 		${dedicatedZip}
 		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_updater> ${packages}/gmx-installer-win64.exe
-		DEPENDS gmx_launcher gmx_client ghostinj gmx_updater
+		DEPENDS gmx_launcher gmx_client ghostinj gmx_updater gmx_vgui
 		VERBATIM
 	)
 else()

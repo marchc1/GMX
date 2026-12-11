@@ -103,6 +103,7 @@ else()
 	target_compile_options(milsko PRIVATE -w)
 endif()
 
-if(GMX_BUILD_TESTS)
+if(GMX_BUILD_TESTS OR WIN32)
 	add_subdirectory(sourcesdk)
+	set(GMX_SOURCESDK_DIR ${GMX_SOURCESDK_DIR} PARENT_SCOPE)
 endif()

@@ -6,13 +6,12 @@
 
 // The main menu shows GMX's state under the game's version, top right: installed, or how many patches failed.
 // No line at all means GMX didn't load, as after Steam's file check puts the stock launcher.dll back.
-// The loading screen shows whether the server being joined runs GMX (engine/handshake_patch.h).
-// The menu's own Lua can't be changed on disk, so a few lines are added to menu/mainmenu.lua and menu/loading.lua as
-// lua_shared loads them (lua/chunk_loader.h)
+// The menu's own Lua can't be changed on disk, so a few lines are added to menu/mainmenu.lua as lua_shared loads it
+// (lua/chunk_loader.h). Once it loads, GameUI's dialogs get what the server is (client/vgui_status.h)
 
 namespace gmx::lua
 {
-	/// "GMX: installed (0.1.0)", or how many patches failed
+	/// "GMX: installed (2026121101)", or how many patches failed
 	std::string MenuStatusText(int failed);
 
 	class MenuStatusPatch final : public Patch

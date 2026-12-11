@@ -34,11 +34,22 @@ namespace gmx::engine
 		Stock,
 	};
 
+	/// Why the last GMX server we tried turned us away
+	enum class Rejection
+	{
+		None,
+		/// It has a newer network version than ours
+		ServerNewer,
+		ServerOlder,
+	};
+
 	struct ServerConnection
 	{
 		ServerKind kind = ServerKind::Local;
 		/// The server's network version, for a GMX server
 		std::uint32_t network = 0;
+		/// Since the last connect
+		Rejection rejection = Rejection::None;
 	};
 
 	/// Client side: what the server we're connecting or connected to is

@@ -89,6 +89,7 @@ namespace gmx::engine
 			std::atomic<ServerKind> kind = ServerKind::Local;
 			std::atomic<std::uint32_t> network = 0;
 			std::atomic<std::uint32_t> newerServerNetwork = 0;
+			std::atomic<Rejection> rejection = Rejection::None;
 			std::atomic<int> rejectRetries = 0;
 			std::atomic<int> probesToLose = 0;
 
@@ -222,6 +223,7 @@ namespace gmx::engine
 				state.rejectRetries = 0;
 				state.kind = ServerKind::Checking;
 				state.network = 0;
+				state.rejection = Rejection::None;
 				SetWideOrigins(false);
 			}
 
@@ -292,6 +294,8 @@ namespace gmx::engine
 					Log::Info("handshake: the server's network is {}, ours {}", tag.network, NetworkVersion);
 					if (tag.network > NetworkVersion)
 						state.newerServerNetwork = tag.network;
+					state.network = tag.network;
+					state.rejection = tag.network > NetworkVersion ? Rejection::ServerNewer : Rejection::ServerOlder;
 					// turned away for good: back to the menu
 					state.kind = ServerKind::Local;
 					return *stripped;
@@ -320,7 +324,7 @@ namespace gmx::engine
 	ServerConnection CurrentServer()
 	{
 		const auto& state = Current();
-		return {.kind = state.kind.load(), .network = state.network.load()};
+		return {.kind = state.kind.load(), .network = state.network.load(), .rejection = state.rejection.load()};
 	}
 
 	std::uint32_t TakeNewerServerNetwork()
@@ -333,6 +337,7 @@ namespace gmx::engine
 		auto& state = Current();
 		state.kind = ServerKind::Local;
 		state.network = gmx ? NetworkVersion : 0;
+		state.rejection = Rejection::None;
 		SetWideOrigins(gmx && !state.allowStock);
 	}
 
