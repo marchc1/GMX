@@ -1,3 +1,10 @@
+if(GMX_RELEASE)
+	set(GMX_RELEASE_NUMBER ${GMX_RELEASE})
+	set(GMX_VERSION_TEXT ${GMX_RELEASE})
+else()
+	set(GMX_RELEASE_NUMBER 0)
+	set(GMX_VERSION_TEXT dev)
+endif()
 configure_file(gmx/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/gmx/version.h @ONLY)
 
 add_library(gmx STATIC
@@ -27,6 +34,7 @@ add_library(gmx STATIC
 	gmx/lua/lua_calls_patch.cpp
 	gmx/lua/matrix_library.cpp
 	gmx/lua/menu_status_patch.cpp
+	gmx/lua/update_patch.cpp
 	gmx/lua/net_vectors.cpp
 	gmx/lua/networked_vectors_patch.cpp
 	gmx/lua/precision_tracer.cpp
@@ -41,6 +49,7 @@ add_library(gmx STATIC
 	gmx/mirror/shadow_table.cpp
 	gmx/partition/spatial_grid.cpp
 	gmx/patches.cpp
+	gmx/update/self_update.cpp
 	gmx/patching/patch_registry.cpp
 	gmx/client/game_files.cpp
 	gmx/patching/site.cpp
@@ -191,7 +200,40 @@ if(MSVC)
 	target_compile_options(gmx_bsp PRIVATE /W3 /utf-8)
 endif()
 
-target_link_libraries(gmx PRIVATE minhook gmx_bsp)
+# What GMX's install keeps beside the updater, shared by GMX and the updater
+add_library(gmx_update_files STATIC update/update_files.cpp)
+target_include_directories(gmx_update_files PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+gmx_configure_target(gmx_update_files)
+
+# Putting a release in an install
+add_library(gmx_update STATIC update/apply.cpp)
+target_link_libraries(gmx_update PUBLIC gmx_update_files PRIVATE miniz)
+gmx_configure_target(gmx_update)
+
+# The installer and updater, one program
+add_executable(gmx_updater
+	updater/main.cpp
+	updater/job.cpp
+	updater/system_common.cpp
+	updater/window.cpp
+)
+if(WIN32)
+	target_sources(gmx_updater PRIVATE updater/system_windows.cpp)
+	target_link_libraries(gmx_updater PRIVATE winhttp shell32 advapi32)
+	# a window, with main as its entry
+	set_target_properties(gmx_updater PROPERTIES WIN32_EXECUTABLE TRUE)
+	target_link_options(gmx_updater PRIVATE /ENTRY:mainCRTStartup)
+else()
+	target_sources(gmx_updater PRIVATE updater/system_linux.cpp)
+	target_link_libraries(gmx_updater PRIVATE dl)
+	# runs on servers with an older libstdc++ than the build machine's
+	target_link_options(gmx_updater PRIVATE -static-libstdc++ -static-libgcc)
+endif()
+target_include_directories(gmx_updater PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/generated)
+target_link_libraries(gmx_updater PRIVATE gmx_update milsko)
+gmx_configure_target(gmx_updater)
+
+target_link_libraries(gmx PRIVATE minhook gmx_bsp gmx_update_files)
 if(WIN32)
 	target_link_libraries(gmx PRIVATE ws2_32)
 else()
@@ -246,7 +288,8 @@ if(WIN32 AND GMX_CLIENT_DIR)
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:gmx_launcher> ${GMX_CLIENT_DIR}/bin/win64/launcher.dll
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:gmx_client> ${GMX_CLIENT_DIR}/bin/win64/gmx.dll
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_PDB_FILE:gmx_client> ${GMX_CLIENT_DIR}/bin/win64/gmx.pdb
-		DEPENDS gmx_launcher gmx_client
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:gmx_updater> ${GMX_CLIENT_DIR}/bin/win64/gmx_updater.exe
+		DEPENDS gmx_launcher gmx_client gmx_updater
 		VERBATIM
 	)
 endif()
@@ -259,22 +302,53 @@ endif()
 add_custom_target(deploy-dedicated
 	COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:ghostinj> ${GMX_DEDICATED_DIR}
 	${dedicatedSymbols}
-	DEPENDS ghostinj
+	COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:gmx_updater> ${GMX_DEDICATED_DIR}
+	DEPENDS ghostinj gmx_updater
 	VERBATIM
 )
 
-# What a release ships, laid out as it's installed, under packages/: win64-launcher goes in the game client's folder
-# (beside the stock launcher.dll, renamed launcher_stock.dll), win64-dedicated in the dedicated server's
+# What a release ships, under packages/: each kind of install laid out from its root, with its manifest, zipped as the
+# release's asset, and the updater on its own as the installer. win64-client goes in the game client's folder (its
+# stock launcher.dll becomes launcher_stock.dll), the dedicated packages in the dedicated server's
+if(GMX_RELEASE)
+	set(packageRelease ${GMX_RELEASE})
+else()
+	set(packageRelease 0)
+endif()
+set(packages ${CMAKE_BINARY_DIR}/packages)
+function(gmx_package_commands out kind updaterDir)
+	set(${out}
+		COMMAND ${CMAKE_COMMAND} -DPACKAGE_DIR=${packages}/${kind} -DKIND=${kind} -DRELEASE=${packageRelease} -DUPDATER_DIR=${updaterDir}
+			-DZIP=${packages}/gmx-${kind}.zip -P ${PROJECT_SOURCE_DIR}/cmake/GmxPackage.cmake
+		PARENT_SCOPE)
+endfunction()
 if(WIN32)
-	set(launcherPackage ${CMAKE_BINARY_DIR}/packages/win64-launcher)
-	set(dedicatedPackage ${CMAKE_BINARY_DIR}/packages/win64-dedicated)
+	gmx_package_commands(clientZip win64-client bin/win64)
+	gmx_package_commands(dedicatedZip win64-dedicated "")
 	add_custom_target(packages
-		COMMAND ${CMAKE_COMMAND} -E rm -rf ${launcherPackage} ${dedicatedPackage}
-		COMMAND ${CMAKE_COMMAND} -E make_directory ${launcherPackage}/bin/win64 ${dedicatedPackage}
-		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_launcher> ${launcherPackage}/bin/win64/launcher.dll
-		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_client> ${launcherPackage}/bin/win64/gmx.dll
-		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:ghostinj> ${dedicatedPackage}/ghostinj.dll
-		DEPENDS gmx_launcher gmx_client ghostinj
+		COMMAND ${CMAKE_COMMAND} -E rm -rf ${packages}
+		COMMAND ${CMAKE_COMMAND} -E make_directory ${packages}/win64-client/bin/win64 ${packages}/win64-dedicated
+		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_launcher> ${packages}/win64-client/bin/win64/launcher.dll
+		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_client> ${packages}/win64-client/bin/win64/gmx.dll
+		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_updater> ${packages}/win64-client/bin/win64/gmx_updater.exe
+		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:ghostinj> ${packages}/win64-dedicated/ghostinj.dll
+		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_updater> ${packages}/win64-dedicated/gmx_updater.exe
+		${clientZip}
+		${dedicatedZip}
+		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_updater> ${packages}/gmx-installer-win64.exe
+		DEPENDS gmx_launcher gmx_client ghostinj gmx_updater
+		VERBATIM
+	)
+else()
+	gmx_package_commands(dedicatedZip linux64-dedicated "")
+	add_custom_target(packages
+		COMMAND ${CMAKE_COMMAND} -E rm -rf ${packages}
+		COMMAND ${CMAKE_COMMAND} -E make_directory ${packages}/linux64-dedicated
+		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:ghostinj> ${packages}/linux64-dedicated/ghostinj64.dll
+		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_updater> ${packages}/linux64-dedicated/gmx_updater
+		${dedicatedZip}
+		COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:gmx_updater> ${packages}/gmx-installer-linux64
+		DEPENDS ghostinj gmx_updater
 		VERBATIM
 	)
 endif()

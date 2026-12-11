@@ -1,0 +1,94 @@
+name: Release
+
+# A tag YYYYMMDDRR is a release: built with that number, its packages and installers attached to a GitHub release of
+# the same name, which the updater and the in-game check take as the latest
+on:
+  push:
+    tags:
+      - "[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]"
+
+permissions:
+  contents: write
+
+jobs:
+  win64:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "^4.0.0"
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure
+        run: cmake --preset windows -DGMX_RELEASE=${{ github.ref_name }}
+
+      - name: Build
+        run: cmake --build --preset windows-release
+
+      - name: Test
+        run: ctest --preset windows-release
+
+      - name: Lay out packages
+        run: cmake --build --preset windows-release --target packages
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win64
+          path: |
+            build/windows/packages/*.zip
+            build/windows/packages/*.exe
+
+  linux64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "^4.0.0"
+
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y g++-14 libx11-dev
+
+      - name: Configure
+        run: cmake --preset linux -DGMX_RELEASE=${{ github.ref_name }}
+        env:
+          CC: gcc-14
+          CXX: g++-14
+
+      - name: Build
+        run: cmake --build --preset linux-release
+
+      - name: Test
+        run: ctest --preset linux-release
+
+      - name: Lay out packages
+        run: cmake --build --preset linux-release --target packages
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux64
+          path: |
+            build/linux/packages/*.zip
+            build/linux/packages/gmx-installer-linux64
+
+  publish:
+    needs: [win64, linux64]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "${{ github.ref_name }}" assets/* --repo "${{ github.repository }}" --title "${{ github.ref_name }}"
+          --notes "Install with gmx-installer-win64.exe (Windows) or gmx-installer-linux64 (Linux servers: chmod +x gmx-installer-linux64, then ./gmx-installer-linux64 --dir <server folder>). Installed copies update themselves."

@@ -14,11 +14,22 @@
 				"GMX_CLIENT_DIR": "$env{GMX_CLIENT_DIR}"
 			},
 			"condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+		},
+		{
+			"name": "linux",
+			"displayName": "Linux x64 (GCC, Ninja)",
+			"generator": "Ninja Multi-Config",
+			"binaryDir": "${sourceDir}/build/linux",
+			"cacheVariables": {
+				"GMX_DEDICATED_DIR": "$env{GMX_DEDICATED_DIR}"
+			},
+			"condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" }
 		}
 	],
 	"buildPresets": [
 		{ "name": "windows-debug", "configurePreset": "windows", "configuration": "Debug" },
-		{ "name": "windows-release", "configurePreset": "windows", "configuration": "RelWithDebInfo" }
+		{ "name": "windows-release", "configurePreset": "windows", "configuration": "RelWithDebInfo" },
+		{ "name": "linux-release", "configurePreset": "linux", "configuration": "RelWithDebInfo" }
 	],
 	"testPresets": [
 		{
@@ -30,6 +41,12 @@
 		{
 			"name": "windows-release",
 			"configurePreset": "windows",
+			"configuration": "RelWithDebInfo",
+			"output": { "outputOnFailure": true }
+		},
+		{
+			"name": "linux-release",
+			"configurePreset": "linux",
 			"configuration": "RelWithDebInfo",
 			"output": { "outputOnFailure": true }
 		}

@@ -2,6 +2,8 @@
 
 #include <filesystem>
 #include <cstddef>
+#include <cstdint>
+#include <expected>
 #include <optional>
 #include <span>
 #include <string>
@@ -23,6 +25,15 @@ namespace gmx::platform
 
 	/// srcds, as opposed to the game client
 	bool IsDedicatedServer();
+
+	std::uint64_t CurrentProcessId();
+	/// The process's program
+	std::filesystem::path CurrentExe();
+	/// The whole command line, as the system gives it, UTF-8
+	std::string CurrentCommandLine();
+	/// Starts a program that outlives this process and keeps none of its handles
+	std::expected<void, std::string> StartDetached(const std::filesystem::path& program, std::string_view argument,
+		const std::filesystem::path& directory);
 
 	/// Overwrites a loaded module's code. False if its pages can't be made writable
 	bool WriteCode(void* address, std::span<const std::byte> bytes);

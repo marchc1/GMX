@@ -3,11 +3,13 @@
 #include "gmx/activation.h"
 #include "gmx/fatal.h"
 #include "gmx/log.h"
+#include "gmx/network_version.h"
 #include "gmx/patches.h"
 #include "gmx/patching/patch_registry.h"
 #include "gmx/platform/background_window.h"
 #include "gmx/platform/module_watcher.h"
 #include "gmx/platform/process.h"
+#include "gmx/update/self_update.h"
 #include "gmx/version.h"
 
 #include <atomic>
@@ -79,8 +81,10 @@ namespace gmx
 		Log::AddSink(std::make_unique<FileLogSink>(logPath));
 		Log::AddSink(std::make_unique<DebugOutputLogSink>());
 
-		Log::Info("GMX {} loaded from {} into the {}", Version, platform::ThisModulePath().string(),
+		Log::Info("GMX {} (network {}) loaded from {} into the {}", Version, NetworkVersion, platform::ThisModulePath().string(),
 			ThisHost() == Host::Dedicated ? "dedicated server" : "game");
+
+		update::SwapInNewUpdater();
 
 		if (platform::HasLaunchOption(platform::BackgroundOption))
 		{

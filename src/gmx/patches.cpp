@@ -25,6 +25,7 @@
 #include "gmx/lua/lua_calls_patch.h"
 #include "gmx/lua/menu_status_patch.h"
 #include "gmx/lua/networked_vectors_patch.h"
+#include "gmx/lua/update_patch.h"
 #include "gmx/lua/userdata_patch.h"
 #include "gmx/platform/background_window.h"
 #include "gmx/platform/process.h"
@@ -70,6 +71,7 @@ namespace gmx
 		both(std::make_unique<engine::MapFilesPatch>());
 		both(std::make_unique<lua::ChunkLoaderPatch>());
 		both(std::make_unique<lua::AddonFixesPatch>());
+		both(std::make_unique<lua::UpdatePatch>());
 		both(std::make_unique<vphysics::PolysoupPatch>());
 		both(std::make_unique<engine::HandshakePatch>());
 		both(std::make_unique<engine::OriginEncodingPatch>());

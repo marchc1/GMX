@@ -42,6 +42,67 @@ file(GLOB GMX_ZSTD_SOURCES ${zstd_SOURCE_DIR}/lib/common/*.c ${zstd_SOURCE_DIR}/
 set(GMX_ZSTD_SOURCES ${GMX_ZSTD_SOURCES} PARENT_SCOPE)
 set(GMX_ZSTD_DIR ${zstd_SOURCE_DIR}/lib PARENT_SCOPE)
 
+# Zip reading for the updater
+FetchContent_Declare(
+	miniz
+	GIT_REPOSITORY https://github.com/richgel999/miniz.git
+	GIT_TAG 293d4db1b7d0ffee9756d035b9ac6f7431ef8492
+	SOURCE_SUBDIR do-not-use-upstream-cmake
+)
+FetchContent_MakeAvailable(miniz)
+add_library(miniz STATIC
+	${miniz_SOURCE_DIR}/miniz.c
+	${miniz_SOURCE_DIR}/miniz_tdef.c
+	${miniz_SOURCE_DIR}/miniz_tinfl.c
+	${miniz_SOURCE_DIR}/miniz_zip.c
+)
+# miniz's own CMake writes miniz_export.h; it's static here
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/miniz_export/miniz_export.h "#pragma once\n#define MINIZ_EXPORT\n")
+target_include_directories(miniz PUBLIC ${miniz_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/miniz_export)
+target_compile_definitions(miniz PUBLIC MINIZ_NO_ZLIB_COMPATIBLE_NAMES)
+
+# The updater's window. Its sources are built here with the backend this platform has: GDI on Windows, X11 on Linux,
+# loaded at runtime so the updater still runs where there's no X
+FetchContent_Declare(
+	milsko
+	GIT_REPOSITORY https://github.com/pyrite-dev/milsko.git
+	GIT_TAG 9742f4f89616755cc03439148656d02859787205
+	SOURCE_SUBDIR do-not-use-upstream-cmake
+)
+FetchContent_MakeAvailable(milsko)
+file(GLOB GMX_MILSKO_SOURCES
+	${milsko_SOURCE_DIR}/external/libz/src/*.c
+	${milsko_SOURCE_DIR}/src/*.c
+	${milsko_SOURCE_DIR}/src/cursor/*.c
+	${milsko_SOURCE_DIR}/src/icon/*.c
+	${milsko_SOURCE_DIR}/src/widget/*.c
+	${milsko_SOURCE_DIR}/src/text/*.c
+	${milsko_SOURCE_DIR}/src/text/font/*.c
+	${milsko_SOURCE_DIR}/src/dialog/*.c
+	${milsko_SOURCE_DIR}/src/abstract/*.c
+	${milsko_SOURCE_DIR}/external/*.c
+)
+list(REMOVE_ITEM GMX_MILSKO_SOURCES ${milsko_SOURCE_DIR}/external/stb_truetype.c)
+add_library(milsko STATIC ${GMX_MILSKO_SOURCES})
+target_include_directories(milsko PUBLIC ${milsko_SOURCE_DIR}/include)
+target_include_directories(milsko PRIVATE ${milsko_SOURCE_DIR}/external/libz/include)
+# linked in statically, so its declarations are the library's own on both sides
+target_compile_definitions(milsko PUBLIC _MILSKO _MILSKO_BUILD)
+target_compile_definitions(milsko PRIVATE USE_STB_IMAGE)
+if(WIN32)
+	target_sources(milsko PRIVATE ${milsko_SOURCE_DIR}/src/backend/gdi.c)
+	target_compile_definitions(milsko PRIVATE USE_GDI USE_GDI_TEXT)
+	target_link_libraries(milsko PUBLIC gdi32 ole32 uuid user32 comdlg32 shell32)
+	if(MSVC)
+		target_compile_options(milsko PRIVATE /w)
+	endif()
+else()
+	target_sources(milsko PRIVATE ${milsko_SOURCE_DIR}/src/backend/x11.c)
+	target_compile_definitions(milsko PRIVATE USE_X11)
+	target_link_libraries(milsko PUBLIC dl m)
+	target_compile_options(milsko PRIVATE -w)
+endif()
+
 if(GMX_BUILD_TESTS)
 	add_subdirectory(sourcesdk)
 endif()

@@ -35,10 +35,42 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: win64-launcher
-          path: build/windows/packages/win64-launcher
+          name: win64-packages
+          path: |
+            build/windows/packages/*.zip
+            build/windows/packages/*.exe
+
+  linux64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "^4.0.0"
+
+      # X11's headers for the updater's window, which loads X itself at runtime
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y g++-14 libx11-dev
+
+      - name: Configure
+        run: cmake --preset linux
+        env:
+          CC: gcc-14
+          CXX: g++-14
+
+      - name: Build
+        run: cmake --build --preset linux-release
+
+      - name: Test
+        run: ctest --preset linux-release
+
+      - name: Lay out packages
+        run: cmake --build --preset linux-release --target packages
 
       - uses: actions/upload-artifact@v4
         with:
-          name: win64-dedicated
-          path: build/windows/packages/win64-dedicated
+          name: linux64-packages
+          path: |
+            build/linux/packages/*.zip
+            build/linux/packages/gmx-installer-linux64

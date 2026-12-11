@@ -1,5 +1,6 @@
 #include "gmx/platform/process.h"
 
+#include <system_error>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -109,5 +110,50 @@ namespace gmx::platform
 		for (auto c : *std::next(found))
 			narrow.push_back(static_cast<char>(c));
 		return narrow;
+	}
+	std::uint64_t CurrentProcessId()
+	{
+		return GetCurrentProcessId();
+	}
+
+	std::filesystem::path CurrentExe()
+	{
+		std::wstring path(MAX_PATH, L'\0');
+		for (;;)
+		{
+			auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+			if (length < path.size())
+			{
+				path.resize(length);
+				return path;
+			}
+			path.resize(path.size() * 2);
+		}
+	}
+
+	std::string CurrentCommandLine()
+	{
+		std::wstring_view wide = GetCommandLineW();
+		if (wide.empty())
+			return {};
+		int size = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+		std::string narrow(static_cast<std::size_t>(size), '\0');
+		WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), narrow.data(), size, nullptr, nullptr);
+		return narrow;
+	}
+
+	std::expected<void, std::string> StartDetached(const std::filesystem::path& program, std::string_view argument,
+		const std::filesystem::path& directory)
+	{
+		auto commandLine = L"\"" + program.wstring() + L"\" " + std::wstring(argument.begin(), argument.end());
+		STARTUPINFOW startup{};
+		startup.cb = sizeof(startup);
+		PROCESS_INFORMATION process{};
+		if (!CreateProcessW(program.c_str(), commandLine.data(), nullptr, nullptr, FALSE, DETACHED_PROCESS, nullptr,
+				directory.c_str(), &startup, &process))
+			return std::unexpected(std::system_category().message(static_cast<int>(GetLastError())));
+		CloseHandle(process.hThread);
+		CloseHandle(process.hProcess);
+		return {};
 	}
 }

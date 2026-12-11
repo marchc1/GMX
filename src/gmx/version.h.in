@@ -1,8 +1,14 @@
 #pragma once
 
+#include <cstdint>
 #include <string_view>
 
 namespace gmx
 {
-	inline constexpr std::string_view Version = "@PROJECT_VERSION@";
+	/// The release this build is, YYYYMMDDRR as its tag, or 0 for a dev build
+	inline constexpr std::uint32_t Release = @GMX_RELEASE_NUMBER@u;
+	/// The release, or "dev"
+	inline constexpr std::string_view Version = "@GMX_VERSION_TEXT@";
+	/// Where releases come from on GitHub, owner/name
+	inline constexpr std::string_view Repository = "@GMX_REPOSITORY@";
 }
