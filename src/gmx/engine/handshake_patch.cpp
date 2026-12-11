@@ -14,6 +14,7 @@
 #include <format>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -29,8 +30,9 @@ namespace gmx::engine
 		constexpr char Connection = 'B';
 		constexpr char Reject = '9';
 
-		constexpr char RejectMessage[] = "This server runs GMX (double-precision worlds) and only takes GMX clients.\n"
-										 "Install GMX in Garry's Mod to join.";
+		constexpr std::string_view StockMessage = "This server runs GMX (double-precision worlds) and only takes GMX clients.\n"
+												 "Install GMX in Garry's Mod to join. If you have, a Garry's Mod update may have "
+												 "removed it: run the GMX installer again to repair it.";
 
 		constexpr auto ProbeLifetime = std::chrono::seconds(60);
 		constexpr auto RejectInterval = std::chrono::seconds(1);
@@ -40,22 +42,40 @@ namespace gmx::engine
 		/// Test aid: the client drops its first two probes, as a lossy network might
 		constexpr std::string_view LoseProbesOption = "-gmx_test_lose_probes";
 
+		/// Why a GMX server turned a client away
+		enum class Reason : std::uint8_t
+		{
+			None,
+			/// It didn't see the client's probe
+			NotProbed,
+			/// Their network versions differ
+			Mismatch,
+		};
+
 #pragma pack(push, 1)
 		struct Tag
 		{
 			char magic[4];
-			std::uint16_t version;
+			std::uint32_t network;
+			Reason reason;
 			std::uint32_t capabilities;
 			char magicEnd[4];
 		};
 #pragma pack(pop)
-		static_assert(sizeof(Tag) == 14);
+		static_assert(sizeof(Tag) == 17);
 
 		using platform::AddressLength;
 		using platform::BufferLength;
 		using platform::Socket;
 		using platform::SocketResult;
 		using Clock = std::chrono::steady_clock;
+
+		/// A client's probe: when, and its network version
+		struct ProbeRecord
+		{
+			Clock::time_point when;
+			std::uint32_t network = 0;
+		};
 
 		struct State
 		{
@@ -67,13 +87,14 @@ namespace gmx::engine
 			int clientChallengeOffset = 0;
 
 			std::atomic<ServerKind> kind = ServerKind::Local;
-			std::atomic<int> protocol = 0;
+			std::atomic<std::uint32_t> network = 0;
+			std::atomic<std::uint32_t> newerServerNetwork = 0;
 			std::atomic<int> rejectRetries = 0;
 			std::atomic<int> probesToLose = 0;
 
 			std::mutex mutex;
 			// server: who probed lately, and who was turned away lately
-			std::unordered_map<std::uint64_t, Clock::time_point> probed;
+			std::unordered_map<std::uint64_t, ProbeRecord> probed;
 			std::unordered_map<std::uint64_t, Clock::time_point> rejected;
 		};
 
@@ -92,11 +113,12 @@ namespace gmx::engine
 			return header == Connectionless && buffer[4] == type;
 		}
 
-		Tag OurTag()
+		Tag OurTag(Reason reason = Reason::None)
 		{
 			Tag tag{};
 			std::memcpy(tag.magic, "GMX!", 4);
-			tag.version = ProtocolVersion;
+			tag.network = NetworkVersion;
+			tag.reason = reason;
 			std::memcpy(tag.magicEnd, "!XMG", 4);
 			return tag;
 		}
@@ -135,15 +157,29 @@ namespace gmx::engine
 			Current().sendTo(socket, packet, sizeof(packet), 0, to, toLength);
 		}
 
-		bool Probed(const sockaddr* from)
+		/// The network version a client probed with lately
+		std::optional<std::uint32_t> Probed(const sockaddr* from)
 		{
 			auto& state = Current();
 			std::scoped_lock lock(state.mutex);
 			auto found = state.probed.find(AddressKey(from));
-			return found != state.probed.end() && Clock::now() - found->second < ProbeLifetime;
+			if (found == state.probed.end() || Clock::now() - found->second.when >= ProbeLifetime)
+				return std::nullopt;
+			return found->second.network;
 		}
 
-		void SendReject(Socket socket, const char* connect, int length, const sockaddr* to, AddressLength toLength)
+		std::string MismatchMessage(std::uint32_t client)
+		{
+			if (client < NetworkVersion)
+				return std::format("This server runs a newer GMX (network {}, yours is {}).\nUpdate GMX to join: gmx_update in the "
+								   "console, or Update in the main menu.",
+					NetworkVersion, client);
+			return std::format("This server runs an older GMX (network {}, yours is {}).\nIt needs updating before you can join.",
+				NetworkVersion, client);
+		}
+
+		void SendReject(Socket socket, const char* connect, int length, const sockaddr* to, AddressLength toLength,
+			std::string_view message, Reason reason)
 		{
 			auto& state = Current();
 			{
@@ -159,14 +195,15 @@ namespace gmx::engine
 			if (length >= state.clientChallengeOffset + 4)
 				std::memcpy(&challenge, connect + state.clientChallengeOffset, 4);
 			// tagged after the message's end, which a stock client never reads, so a GMX client knows it's GMX's
-			char packet[9 + sizeof(RejectMessage) + sizeof(Tag)];
-			std::memcpy(packet, &Connectionless, 4);
+			std::vector<char> packet(9 + message.size() + 1 + sizeof(Tag));
+			std::memcpy(packet.data(), &Connectionless, 4);
 			packet[4] = Reject;
-			std::memcpy(packet + 5, &challenge, 4);
-			std::memcpy(packet + 9, RejectMessage, sizeof(RejectMessage));
-			auto tag = OurTag();
-			std::memcpy(packet + 9 + sizeof(RejectMessage), &tag, sizeof(tag));
-			state.sendTo(socket, packet, sizeof(packet), 0, to, toLength);
+			std::memcpy(packet.data() + 5, &challenge, 4);
+			std::memcpy(packet.data() + 9, message.data(), message.size());
+			packet[9 + message.size()] = '\0';
+			auto tag = OurTag(reason);
+			std::memcpy(packet.data() + 10 + message.size(), &tag, sizeof(tag));
+			state.sendTo(socket, packet.data(), static_cast<BufferLength>(packet.size()), 0, to, toLength);
 		}
 
 		SocketResult GMX_SOCKET_API SendToHook(Socket socket, const char* buffer, BufferLength size, int flags, const sockaddr* to,
@@ -184,7 +221,7 @@ namespace gmx::engine
 					SetGmxActive(false);
 				state.rejectRetries = 0;
 				state.kind = ServerKind::Checking;
-				state.protocol = 0;
+				state.network = 0;
 				SetWideOrigins(false);
 			}
 
@@ -221,17 +258,27 @@ namespace gmx::engine
 				{
 					std::scoped_lock lock(state.mutex);
 					auto now = Clock::now();
-					std::erase_if(state.probed, [&](const auto& entry) { return now - entry.second > ProbeLifetime; });
-					state.probed[AddressKey(from)] = now;
+					std::erase_if(state.probed, [&](const auto& entry) { return now - entry.second.when > ProbeLifetime; });
+					state.probed[AddressKey(from)] = {now, tag.network};
 				}
 				return Swallow();
 			}
 
-			if (IsConnectionless(buffer, got, Connect) && GmxActive() && !state.allowStock && !Probed(from))
+			if (IsConnectionless(buffer, got, Connect) && GmxActive())
 			{
-				Log::Info("handshake: turned away a client without GMX");
-				SendReject(socket, buffer, got, from, fromLength ? *fromLength : 0);
-				return Swallow();
+				auto network = Probed(from);
+				if (network && *network != NetworkVersion)
+				{
+					Log::Info("handshake: turned away a GMX client of network {}", *network);
+					SendReject(socket, buffer, got, from, fromLength ? *fromLength : 0, MismatchMessage(*network), Reason::Mismatch);
+					return Swallow();
+				}
+				if (!network && !state.allowStock)
+				{
+					Log::Info("handshake: turned away a client without GMX");
+					SendReject(socket, buffer, got, from, fromLength ? *fromLength : 0, StockMessage, Reason::NotProbed);
+					return Swallow();
+				}
 			}
 
 			// a GMX server that didn't see this client's probes: the engine sends its connect again, with a probe
@@ -240,6 +287,15 @@ namespace gmx::engine
 				auto stripped = WithoutTag(buffer, got, tag);
 				if (!stripped)
 					return got;
+				if (tag.reason == Reason::Mismatch)
+				{
+					Log::Info("handshake: the server's network is {}, ours {}", tag.network, NetworkVersion);
+					if (tag.network > NetworkVersion)
+						state.newerServerNetwork = tag.network;
+					// turned away for good: back to the menu
+					state.kind = ServerKind::Local;
+					return *stripped;
+				}
 				if (state.rejectRetries++ < RejectRetries)
 				{
 					Log::Info("handshake: a GMX server didn't see our probe, connecting again");
@@ -251,10 +307,10 @@ namespace gmx::engine
 			if (IsConnectionless(buffer, got, Connection))
 			{
 				auto stripped = WithoutTag(buffer, got, tag);
-				state.protocol = stripped ? tag.version : 0;
+				state.network = stripped ? tag.network : 0;
 				state.kind = stripped ? ServerKind::Gmx : ServerKind::Stock;
 				SetWideOrigins(stripped.has_value());
-				Log::Info("handshake: the server is {}", stripped ? std::format("GMX (protocol {})", tag.version) : "stock");
+				Log::Info("handshake: the server is {}", stripped ? std::format("GMX (network {})", tag.network) : "stock");
 				return stripped ? *stripped : got;
 			}
 			return got;
@@ -264,14 +320,19 @@ namespace gmx::engine
 	ServerConnection CurrentServer()
 	{
 		const auto& state = Current();
-		return {.kind = state.kind.load(), .protocol = state.protocol.load()};
+		return {.kind = state.kind.load(), .network = state.network.load()};
+	}
+
+	std::uint32_t TakeNewerServerNetwork()
+	{
+		return Current().newerServerNetwork.exchange(0);
 	}
 
 	void HostLevel(bool gmx)
 	{
 		auto& state = Current();
 		state.kind = ServerKind::Local;
-		state.protocol = gmx ? ProtocolVersion : 0;
+		state.network = gmx ? NetworkVersion : 0;
 		SetWideOrigins(gmx && !state.allowStock);
 	}
 
