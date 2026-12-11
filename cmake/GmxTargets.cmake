@@ -1,6 +1,10 @@
 function(gmx_configure_target target)
 	if(MSVC)
 		target_compile_options(${target} PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
+		# the fuzz build may use an older toolset, the one with the sanitizers, whose warnings differ
+		if(GMX_FUZZ)
+			target_compile_options(${target} PRIVATE /WX-)
+		endif()
 		target_compile_definitions(${target} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 		# clang-cl's /W4 adds warnings MSVC doesn't have, about code that is fine as written
 		if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
