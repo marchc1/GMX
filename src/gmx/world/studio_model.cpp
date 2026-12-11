@@ -75,6 +75,23 @@ namespace gmx::world
 				return std::string(bytes_.begin() + static_cast<std::ptrdiff_t>(offset), end);
 			}
 
+			/// count, when that many records of size bytes fit in the file. More fails the read and gives 0, fewer than
+			/// none gives 0
+			std::int32_t Fits(std::int32_t count, std::size_t size) const
+			{
+				if (count <= 0)
+					return 0;
+				if (static_cast<std::size_t>(count) > bytes_.size() / size)
+				{
+					ok_ = false;
+					return 0;
+				}
+				return count;
+			}
+			/// How many records of size bytes the file could hold
+			std::size_t Room(std::size_t size) const { return bytes_.size() / size; }
+			void Fail() const { ok_ = false; }
+
 			bool Ok() const { return ok_; }
 			const char* What() const { return what_; }
 
@@ -143,14 +160,14 @@ namespace gmx::world
 			out.bounds = box(MdlHullMin);
 
 		// materials, and the skin family 0 table from mesh materials to them
-		auto textureCount = mdl.At<std::int32_t>(MdlTextureCount);
+		auto textureCount = mdl.Fits(mdl.At<std::int32_t>(MdlTextureCount), TextureSize);
 		auto textureIndex = static_cast<std::size_t>(mdl.At<std::int32_t>(MdlTextureIndex));
 		for (std::int32_t t = 0; t < textureCount && mdl.Ok(); ++t)
 		{
 			auto at = textureIndex + static_cast<std::size_t>(t) * TextureSize;
 			out.materials.push_back(mdl.String(Offset(at, mdl.At<std::int32_t>(at))));
 		}
-		auto folderCount = mdl.At<std::int32_t>(MdlFolderCount);
+		auto folderCount = mdl.Fits(mdl.At<std::int32_t>(MdlFolderCount), 4);
 		auto folderIndex = static_cast<std::size_t>(mdl.At<std::int32_t>(MdlFolderIndex));
 		for (std::int32_t f = 0; f < folderCount && mdl.Ok(); ++f)
 		{
@@ -160,25 +177,28 @@ namespace gmx::world
 				folder += '/';
 			out.materialFolders.push_back(std::move(folder));
 		}
-		auto skinRefs = mdl.At<std::int32_t>(MdlSkinRefCount);
-		auto skinFamilies = mdl.At<std::int32_t>(MdlSkinFamilyCount);
+		auto skinRefs = mdl.Fits(mdl.At<std::int32_t>(MdlSkinRefCount), 2);
+		auto skinFamilies = mdl.Fits(mdl.At<std::int32_t>(MdlSkinFamilyCount), 2);
 		auto skinIndex = static_cast<std::size_t>(mdl.At<std::int32_t>(MdlSkinIndex));
+		if (static_cast<std::size_t>(skinFamilies) * static_cast<std::size_t>(skinRefs) > mdl.Room(2))
+			mdl.Fail();
 		for (std::int32_t family = 0; family < skinFamilies && skinRefs > 0 && mdl.Ok(); ++family)
 		{
 			auto& row = out.skins.emplace_back();
 			for (std::int32_t ref = 0; ref < skinRefs; ++ref)
-				row.push_back(mdl.At<std::int16_t>(skinIndex + static_cast<std::size_t>(family * skinRefs + ref) * 2));
+				row.push_back(mdl.At<std::int16_t>(skinIndex + (static_cast<std::size_t>(family) * static_cast<std::size_t>(skinRefs) + ref) * 2));
 		}
 
-		// the VVD's vertices through its fixups
+		// the VVD's vertices through its fixups, no more than it has room for
 		std::vector<std::uint32_t> order;
-		auto fixupCount = vvd.At<std::int32_t>(VvdFixupCount);
+		auto vertexRoom = vvd.Room(StudioVertexSize);
+		auto fixupCount = vvd.Fits(vvd.At<std::int32_t>(VvdFixupCount), 12);
 		auto fixupIndex = static_cast<std::size_t>(vvd.At<std::int32_t>(VvdFixupIndex));
 		auto vertexIndex = static_cast<std::size_t>(vvd.At<std::int32_t>(VvdVertexIndex));
 		auto tangentIndex = static_cast<std::size_t>(vvd.At<std::int32_t>(VvdTangentIndex));
 		if (fixupCount == 0)
 		{
-			auto count = vvd.At<std::int32_t>(VvdLodVertices);
+			auto count = vvd.Fits(vvd.At<std::int32_t>(VvdLodVertices), StudioVertexSize);
 			for (std::int32_t i = 0; i < count; ++i)
 				order.push_back(static_cast<std::uint32_t>(i));
 		}
@@ -186,9 +206,14 @@ namespace gmx::world
 		{
 			auto at = fixupIndex + static_cast<std::size_t>(f) * 12;
 			auto source = vvd.At<std::int32_t>(at + 4);
-			auto count = vvd.At<std::int32_t>(at + 8);
+			auto count = vvd.Fits(vvd.At<std::int32_t>(at + 8), StudioVertexSize);
+			if (order.size() + static_cast<std::size_t>(count) > vertexRoom)
+			{
+				vvd.Fail();
+				break;
+			}
 			for (std::int32_t i = 0; i < count; ++i)
-				order.push_back(static_cast<std::uint32_t>(source + i));
+				order.push_back(static_cast<std::uint32_t>(std::int64_t{source} + i));
 		}
 		auto vertexAt = [&](std::size_t index) {
 			StudioVertex v;
@@ -220,7 +245,7 @@ namespace gmx::world
 
 		auto vtxBody = static_cast<std::size_t>(vtx.At<std::int32_t>(VtxBodyPartIndex));
 		auto vtxModel = Offset(vtxBody, vtx.At<std::int32_t>(vtxBody + 4));
-		auto vtxLodCount = vtx.At<std::int32_t>(vtxModel);
+		auto vtxLodCount = vtx.Fits(vtx.At<std::int32_t>(vtxModel), 12);
 		auto vtxLods = Offset(vtxModel, vtx.At<std::int32_t>(vtxModel + 4));
 		for (std::int32_t l = 0; l < vtxLodCount && vtx.Ok(); ++l)
 			out.switchPoints.push_back(vtx.At<float>(vtxLods + static_cast<std::size_t>(l) * 12 + 8));
@@ -232,6 +257,10 @@ namespace gmx::world
 		auto vtxMeshes = Offset(vtxLod, vtx.At<std::int32_t>(vtxLod + 4));
 		// strip groups are 25 bytes, 33 in v49 models with topology
 		std::size_t groupSize = version >= 49 ? 33 : 25;
+		// what the VTX could hold in all: its vertices, and its indices made into triangles
+		auto vertexBudget = vtx.Room(VtxVertexSize);
+		auto indexBudget = vtx.Room(2) * 3;
+		std::size_t vertexTotal = 0, indexTotal = 0;
 
 		for (std::int32_t m = 0; m < std::min(meshCount, vtxMeshCount) && mdl.Ok() && vtx.Ok(); ++m)
 		{
@@ -240,41 +269,53 @@ namespace gmx::world
 			StudioMesh mesh;
 			mesh.material = mdl.At<std::int32_t>(mdlMesh);
 			auto vtxMesh = vtxMeshes + static_cast<std::size_t>(m) * VtxMeshSize;
-			auto groupCount = vtx.At<std::int32_t>(vtxMesh);
+			auto groupCount = vtx.Fits(vtx.At<std::int32_t>(vtxMesh), groupSize);
 			auto groups = Offset(vtxMesh, vtx.At<std::int32_t>(vtxMesh + 4));
-			for (std::int32_t g = 0; g < groupCount; ++g)
+			for (std::int32_t g = 0; g < groupCount && vtx.Ok(); ++g)
 			{
 				auto group = groups + static_cast<std::size_t>(g) * groupSize;
-				auto vertexCount = vtx.At<std::int32_t>(group);
+				auto vertexCount = vtx.Fits(vtx.At<std::int32_t>(group), VtxVertexSize);
 				auto vertices = Offset(group, vtx.At<std::int32_t>(group + 4));
 				auto indices = Offset(group, vtx.At<std::int32_t>(group + 12));
-				auto stripCount = vtx.At<std::int32_t>(group + 16);
+				auto stripCount = vtx.Fits(vtx.At<std::int32_t>(group + 16), VtxStripSize);
 				auto strips = Offset(group, vtx.At<std::int32_t>(group + 20));
+				vertexTotal += static_cast<std::size_t>(vertexCount);
+				if (vertexTotal > vertexBudget)
+				{
+					vtx.Fail();
+					break;
+				}
 				auto first = mesh.vertices.size();
 				for (std::int32_t v = 0; v < vertexCount; ++v)
 				{
 					auto original = vtx.At<std::uint16_t>(vertices + static_cast<std::size_t>(v) * VtxVertexSize + 4);
-					mesh.vertices.push_back(vertexAt(static_cast<std::size_t>(modelVertex + meshVertexOffset + original)));
+					mesh.vertices.push_back(vertexAt(static_cast<std::size_t>(std::int64_t{modelVertex} + meshVertexOffset + original)));
 				}
-				auto index = [&](std::int32_t i) {
+				auto index = [&](std::int64_t i) {
 					return static_cast<std::uint16_t>(first + vtx.At<std::uint16_t>(indices + static_cast<std::size_t>(i) * 2));
 				};
-				for (std::int32_t s = 0; s < stripCount; ++s)
+				for (std::int32_t s = 0; s < stripCount && vtx.Ok(); ++s)
 				{
 					auto strip = strips + static_cast<std::size_t>(s) * VtxStripSize;
-					auto count = vtx.At<std::int32_t>(strip);
+					auto count = vtx.Fits(vtx.At<std::int32_t>(strip), 2);
+					indexTotal += static_cast<std::size_t>(count) * 3;
+					if (indexTotal > indexBudget)
+					{
+						vtx.Fail();
+						break;
+					}
 					auto start = vtx.At<std::int32_t>(strip + 4);
 					auto flags = vtx.At<std::uint8_t>(strip + 18);
 					if (flags & StripTriangleList)
 					{
 						for (std::int32_t i = 0; i < count; ++i)
-							mesh.indices.push_back(index(start + i));
+							mesh.indices.push_back(index(std::int64_t{start} + i));
 					}
 					else if (flags & StripTriangleStrip)
 					{
 						for (std::int32_t i = 2; i < count; ++i)
 						{
-							auto a = index(start + i - 2), b = index(start + i - 1), c = index(start + i);
+							auto a = index(std::int64_t{start} + i - 2), b = index(std::int64_t{start} + i - 1), c = index(std::int64_t{start} + i);
 							if (a == b || b == c || a == c)
 								continue;
 							if (i % 2 == 0)

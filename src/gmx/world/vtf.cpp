@@ -121,8 +121,9 @@ namespace gmx::world
 		std::size_t start = headerSize;
 		if (minor >= 3)
 		{
-			auto resources = At<std::uint32_t>(vtf, ResourceCount);
-			for (std::uint32_t r = 0; r < resources; ++r)
+			// only as many as the file has room for
+			auto resources = std::min<std::size_t>(At<std::uint32_t>(vtf, ResourceCount), vtf.size() > Resources ? (vtf.size() - Resources) / 8 : 0);
+			for (std::size_t r = 0; r < resources; ++r)
 			{
 				auto entry = Resources + static_cast<std::size_t>(r) * 8;
 				if ((At<std::uint32_t>(vtf, entry) & 0xffffff) == HighResResource)
@@ -138,7 +139,7 @@ namespace gmx::world
 		for (int level = mips - 1; level >= 0; --level)
 		{
 			auto size = storedBytes(level);
-			if (at + size > vtf.size())
+			if (at > vtf.size() || size > vtf.size() - at)
 				return std::unexpected(std::format("the VTF ends inside mip {}", level));
 			std::vector<std::uint8_t> image(vtf.begin() + static_cast<std::ptrdiff_t>(at), vtf.begin() + static_cast<std::ptrdiff_t>(at + size));
 			if (layout)
@@ -156,7 +157,9 @@ namespace gmx::world
 				image = std::move(bgra);
 			}
 			smallestFirst.push_back(std::move(image));
-			at += size * static_cast<std::size_t>(frames) * static_cast<std::size_t>(faces) * static_cast<std::size_t>(depth);
+			// past the end, the next mip fails
+			auto copies = static_cast<std::size_t>(frames) * static_cast<std::size_t>(faces) * static_cast<std::size_t>(depth);
+			at = size && copies > (vtf.size() - at) / size ? vtf.size() + 1 : at + size * copies;
 		}
 		for (auto it = smallestFirst.rbegin(); it != smallestFirst.rend(); ++it)
 			out.mips.push_back(std::move(*it));
