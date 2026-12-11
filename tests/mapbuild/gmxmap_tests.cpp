@@ -23,7 +23,7 @@ namespace
 			while (file.size() % 4)
 				file.push_back(0);
 		};
-		add(gmxmap::StockEntitiesLump, std::string("{\n\"classname\" \"worldspawn\"\n}\n", 31) + std::string(1, '\0'));
+		add(gmxmap::StockEntitiesLump, std::string("{\n\"classname\" \"worldspawn\"\n}\n") + std::string(1, '\0'));
 		add(1, "planes!!");
 		// the game lump: one entry, its data right after the list
 		auto gameAt = file.size();
