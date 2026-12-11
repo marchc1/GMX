@@ -108,6 +108,10 @@ namespace gmx::updater
 
 	void UseConsole()
 	{
+		// already going to a file or a pipe
+		auto* output = GetStdHandle(STD_OUTPUT_HANDLE);
+		if (output && output != INVALID_HANDLE_VALUE && GetFileType(output) != FILE_TYPE_UNKNOWN)
+			return;
 		if (!AttachConsole(ATTACH_PARENT_PROCESS))
 			return;
 		FILE* stream = nullptr;
