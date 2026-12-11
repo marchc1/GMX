@@ -5,10 +5,14 @@
 #include "gmx/hooking/detour.h"
 #include "gmx/level/level.h"
 #include "gmx/log.h"
+#include "gmx/memory/code.h"
 #include "gmx/platform/process.h"
 #include "gmx/vphysics/client_world.h"
 #include "gmx/vphysics/constraint_frames.h"
+#include "gmx/vphysics/ivp.h"
+#include "gmx/vphysics/ivp_sites.h"
 #include "gmx/vphysics/level_physics_sites.h"
+#include "gmx/vphysics/shadow_sites.h"
 #include "gmx/vphysics/physics_object_double.h"
 #include "gmx/vphysics/static_objects.h"
 #include "gmx/vphysics/vphysics_patch.h"
@@ -110,6 +114,9 @@ namespace gmx::vphysics
 			return known ? &*known : nullptr;
 		}
 
+		/// A tile's colliding meshes are made into objects by the squares this wide their middles are in
+		constexpr double MeshPiece = 2048.0;
+
 		/// A sea's physics is cut into boxes this wide at most, a stock map's extent
 		constexpr double SeaPiece = 32768.0;
 		constexpr int MaxSeaBoxes = 65536;
@@ -132,8 +139,11 @@ namespace gmx::vphysics
 		constexpr double CellSize = 4096.0;
 		constexpr int ReachCells = 4;
 		constexpr int KeepCells = 6;
-		/// Before each step, what's within this of an awake object is made at once if it isn't yet
+		/// Before each step, what an awake object can reach in it is made at once if it isn't yet: its radius, twice what
+		/// its speed carries it, and GuardMargin. GuardReach where its size and speed can't be read, at most MaxGuardReach
+		constexpr double GuardMargin = 128.0;
 		constexpr double GuardReach = 4096.0;
+		constexpr double MaxGuardReach = 65536.0;
 		constexpr auto ServerPlaceTime = std::chrono::milliseconds(2);
 		/// About how much collision a server keeps for objects it let go, in triangles. The longest let go is freed first
 		constexpr std::size_t IdleBudget = 1'000'000;
@@ -774,18 +784,38 @@ namespace gmx::vphysics
 						surface, contents, corner, bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y, "gmx world");
 					hullCount += static_cast<int>(hulls.size());
 				}
-				std::map<int, std::vector<std::uint32_t>> colliding;
+				// one object per surface and MeshPiece square of the tile its meshes' middles are in, over what they cover: a
+				// body that lands somewhere needs only those near it made at once
+				struct MeshGroup
+				{
+					std::vector<std::uint32_t> meshes;
+					partition::Bounds bounds{{1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
+				};
+				std::map<std::tuple<int, std::int64_t, std::int64_t>, MeshGroup> colliding;
 				for (std::uint32_t m = 0; m < tile.meshCount; ++m)
 				{
-					const auto& mesh = level.meshes[tile.meshFirst + m];
-					if (mesh.flags & gmxmap::MeshCollides)
-						colliding[SurfaceOf(level, mesh.material)].push_back(tile.meshFirst + m);
+					auto index = tile.meshFirst + m;
+					const auto& mesh = level.meshes[index];
+					if (!(mesh.flags & gmxmap::MeshCollides))
+						continue;
+					const auto& local = level.meshBounds[index];
+					auto square = [](double low, double high) { return static_cast<std::int64_t>(std::floor((low + high) * 0.5 / MeshPiece)); };
+					auto& group = colliding[{SurfaceOf(level, mesh.material), square(local.min.x, local.max.x), square(local.min.y, local.max.y)}];
+					group.meshes.push_back(index);
+					for (std::size_t axis = 0; axis < 3; ++axis)
+					{
+						group.bounds.min[axis] = std::min(group.bounds.min[axis], local.min[axis]);
+						group.bounds.max[axis] = std::max(group.bounds.max[axis], local.max[axis]);
+					}
 				}
-				for (const auto& [surface, meshes] : colliding)
+				for (const auto& [key, group] : colliding)
 				{
-					AddLater(state, [&level, meshes](std::size_t& cost) { return MeshesCollide(PhysicsInterfaces().collision, level, meshes, cost); },
-						surface, gmxmap::ContentsSolid, corner, bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y, "gmx mesh");
-					meshCount += static_cast<int>(meshes.size());
+					auto low = corner + group.bounds.min;
+					auto high = corner + group.bounds.max;
+					AddLater(state,
+						[&level, meshes = group.meshes](std::size_t& cost) { return MeshesCollide(PhysicsInterfaces().collision, level, meshes, cost); },
+						std::get<0>(key), gmxmap::ContentsSolid, corner, low.x, low.y, high.x, high.y, "gmx mesh");
+					meshCount += static_cast<int>(group.meshes.size());
 				}
 			}
 			int columns = 0;
@@ -1117,9 +1147,56 @@ namespace gmx::vphysics
 			FreeIdle(state);
 		}
 
-		/// Before a server's step: what's around each awake object is placed, at once where it isn't yet, so nothing moves
-		/// where the map isn't
-		void PlaceAroundAwake(State& state)
+		/// CPhysicsObject's IVP object, its core, and the core's radius and speed
+		struct CoreLayout
+		{
+			std::ptrdiff_t objectIvp = 0;
+			std::ptrdiff_t ivpCore = 0;
+			std::ptrdiff_t radius = 0;
+			std::ptrdiff_t speed = 0;
+		};
+
+		/// Null where this build's aren't known
+		const CoreLayout* KnownCoreLayout()
+		{
+			static const std::optional<CoreLayout> known = []() -> std::optional<CoreLayout> {
+				auto objectIvp = sites::PhysicsObjectIvp.Get();
+				auto ivpCore = sites::IvpObjectCore.Get();
+				auto radius = sites::IvpCoreRadius.Get();
+				auto speed = sites::IvpCoreSpeed.Get();
+				if (!objectIvp || !ivpCore || !radius || !speed)
+				{
+					Log::Warning("level physics: an awake object's size isn't known, what's made around it is {} wide", GuardReach * 2);
+					return std::nullopt;
+				}
+				return CoreLayout{*objectIvp, *ivpCore, *radius, *speed};
+			}();
+			return known ? &*known : nullptr;
+		}
+
+		/// How far from its centre an object can reach by the end of a step this long
+		double StepReach(const void* object, float seconds)
+		{
+			const auto* layout = KnownCoreLayout();
+			if (!layout)
+				return GuardReach;
+			auto ivp = ReadAt<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(object) + layout->objectIvp);
+			auto core = ivp ? ReadAt<std::uintptr_t>(ivp + layout->ivpCore) : 0;
+			if (!core)
+				return GuardReach;
+			auto radius = ReadAt<float>(core + layout->radius);
+			auto speed = ReadAt<math::Vector3f>(core + layout->speed);
+			double metres = radius + math::Length(math::Vector3d(speed)) * std::max(seconds, 0.0f) * 2.0;
+			double reach = metres * InchesPerMetre + GuardMargin;
+			// a body gone NaN, or one bigger than a map: what it was before
+			if (!std::isfinite(reach))
+				return GuardReach;
+			return std::min(reach, MaxGuardReach);
+		}
+
+		/// Before a server's step: what each awake object can reach in it is placed, at once where it isn't yet, so nothing
+		/// moves where the map isn't. The rest of its cells comes with the others, nearest first
+		void PlaceAroundAwake(State& state, float seconds)
 		{
 			auto* objects = DoublePhysicsObjects();
 			ActiveObjects(state.environment, state.active);
@@ -1130,24 +1207,31 @@ namespace gmx::vphysics
 				auto at = objects->GetPosition(static_cast<GamePhysicsObject*>(object)).position;
 				if (!std::isfinite(at.x) || !std::isfinite(at.y))
 					continue;
-				for (auto y = CellIndex(at.y - GuardReach); y <= CellIndex(at.y + GuardReach); ++y)
+				double reach = StepReach(object, seconds);
+				double low[2] = {at.x - reach, at.y - reach};
+				double high[2] = {at.x + reach, at.y + reach};
+				for (auto y = CellIndex(low[1]); y <= CellIndex(high[1]); ++y)
 				{
-					for (auto x = CellIndex(at.x - GuardReach); x <= CellIndex(at.x + GuardReach); ++x)
+					for (auto x = CellIndex(low[0]); x <= CellIndex(high[0]); ++x)
 					{
 						auto found = state.cells.find({x, y});
 						if (found == state.cells.end() || !found->second.missing)
 							continue;
-						if (!started)
-							started = Clock::now();
+						bool any = false;
 						for (auto index : found->second.placements)
 						{
-							if (!Done(state.placements[index]))
-							{
-								PlaceTracked(state, index);
-								++placed;
-							}
+							const auto& placement = state.placements[index];
+							if (Done(placement) || placement.max[0] < low[0] || placement.min[0] > high[0] || placement.max[1] < low[1] ||
+								placement.min[1] > high[1])
+								continue;
+							if (!started)
+								started = Clock::now();
+							PlaceTracked(state, index);
+							++placed;
+							any = true;
 						}
-						state.forced.push_back({x, y});
+						if (any)
+							state.forced.push_back({x, y});
 					}
 				}
 			}
@@ -1178,7 +1262,7 @@ namespace gmx::vphysics
 		{
 			auto& state = Current(false);
 			if (state.aroundActivity && environment == state.environment && state.level && state.level == level::CurrentLevel())
-				PlaceAroundAwake(state);
+				PlaceAroundAwake(state, deltaTime);
 			Simulating().original(environment, deltaTime);
 		}
 
