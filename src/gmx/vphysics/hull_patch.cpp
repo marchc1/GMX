@@ -90,6 +90,11 @@ namespace gmx::vphysics
 			return reinterpret_cast<std::uintptr_t>(base) + offset;
 		}
 
+		bool Finite(const math::Vector3d& v)
+		{
+			return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+		}
+
 		/// IVP's reset takes what the hull has moved off every value, the empty list's 1e10 included. Over 1e10 m in
 		/// all, that falls below the hull's total and IVP looks for an event in a list with nothing in it
 		void KeepEmptyMinimum(const Layout& layout, void* hull)
@@ -104,6 +109,12 @@ namespace gmx::vphysics
 		{
 			KeepEmptyMinimum(layout, hull);
 			auto accumulated = ReadAt<float>(Address(hull, layout.hullAccumulated));
+			// a NaN total fails every "event due" compare, and with no synapses IVP then reads entry 0xFFFF
+			if (!std::isfinite(accumulated))
+			{
+				accumulated = 0.0f;
+				std::memcpy(reinterpret_cast<void*>(Address(hull, layout.hullAccumulated)), &accumulated, sizeof(accumulated));
+			}
 			if (!NeedsHullReset(accumulated, extra))
 				return;
 
@@ -126,8 +137,15 @@ namespace gmx::vphysics
 
 		void CoreBeamHook(void* core, const double* rotation, const double* position, int optimize)
 		{
-			auto current = ReadAt<math::Vector3d>(Address(core, Installed()->layout.corePosition));
+			auto stored = Address(core, Installed()->layout.corePosition);
+			auto current = ReadAt<math::Vector3d>(stored);
 			math::Vector3d target{position[0], position[1], position[2]};
+			// GMod's crazy physics check moves a body that's gone NaN. Its move would be NaN too
+			if (!Finite(current) && Finite(target))
+			{
+				std::memcpy(reinterpret_cast<void*>(stored), position, sizeof(double) * 3);
+				current = target;
+			}
 			double jump = math::Distance(current, target);
 
 			// a longer jump would put the hull total past IVP's "no events" sentinel in one go
