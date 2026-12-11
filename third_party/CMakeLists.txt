@@ -10,11 +10,16 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(minhook)
 
 add_library(minhook STATIC
-	${minhook_SOURCE_DIR}/src/buffer.c
 	${minhook_SOURCE_DIR}/src/hook.c
 	${minhook_SOURCE_DIR}/src/trampoline.c
 	${minhook_SOURCE_DIR}/src/hde/hde64.c
 )
+# The fork's Linux buffer.c gives up when both addresses it asks mmap for are taken: GMX's looks for a free page
+if(WIN32)
+	target_sources(minhook PRIVATE ${minhook_SOURCE_DIR}/src/buffer.c)
+else()
+	target_sources(minhook PRIVATE ${PROJECT_SOURCE_DIR}/src/gmx/hooking/linux/minhook_buffer.c)
+endif()
 target_include_directories(minhook PUBLIC ${minhook_SOURCE_DIR}/include)
 target_include_directories(minhook PRIVATE ${minhook_SOURCE_DIR}/src ${minhook_SOURCE_DIR}/src/hde)
 
