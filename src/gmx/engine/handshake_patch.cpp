@@ -10,6 +10,7 @@
 #include "gmx/version.h"
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <format>
@@ -31,7 +32,7 @@ namespace gmx::engine
 		constexpr char Connection = 'B';
 		constexpr char Reject = '9';
 
-		const std::string StockMessage = std::format("This server runs GMX (double-precision worlds) and only takes GMX clients.\n"
+		const std::string StockMessage = std::format("This server runs GMX (Garry's Mod Extended) and only takes GMX clients.\n"
 													 "Install GMX in Garry's Mod to join: https://github.com/{}/releases/latest\n"
 													 "If you have, a Garry's Mod update may have removed it: run the GMX installer "
 													 "again to repair it.",
@@ -46,7 +47,8 @@ namespace gmx::engine
 		/// A GMX client turned away as if it hadn't probed (its probes were lost) lets the engine send its connect again
 		/// this many times before it shows the rejection
 		constexpr int RejectRetries = 3;
-		/// Test aid: the client drops its first two probes, as a lossy network might
+		/// Test aid: the client drops its first two probes, as a lossy network might, or as many as follow it
+		/// (-gmx_test_lose_probes 100 drops every one, so a GMX server turns it away as a stock client)
 		constexpr std::string_view LoseProbesOption = "-gmx_test_lose_probes";
 
 		/// Why a GMX server turned a client away
@@ -395,7 +397,12 @@ namespace gmx::engine
 		state.clientChallengeOffset = *challengeOffset;
 		state.allowStock = platform::HasLaunchOption(AllowStockOption);
 		if (platform::HasLaunchOption(LoseProbesOption))
-			state.probesToLose = 2;
+		{
+			int count = 2;
+			if (auto value = platform::LaunchOptionValue(LoseProbesOption))
+				std::from_chars(value->data(), value->data() + value->size(), count);
+			state.probesToLose = count;
+		}
 		// every client of a server that turns stock away can take doubles
 		if (platform::IsDedicatedServer())
 			OnGmxSwitch([](bool on) { SetWideOrigins(on && !Current().allowStock); });
