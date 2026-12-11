@@ -23,6 +23,34 @@ namespace gmx::update
 			return std::filesystem::path(std::u8string(text.begin(), text.end()));
 		}
 
+		/// Well-formed UTF-8, without control characters
+		bool PlainText(std::string_view text)
+		{
+			for (std::size_t i = 0; i < text.size();)
+			{
+				auto c = static_cast<unsigned char>(text[i]);
+				if (c < 0x20 || c == 0x7f)
+					return false;
+				int length = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xe ? 3 : (c >> 3) == 0x1e ? 4 : 0;
+				if (!length || i + length > text.size())
+					return false;
+				std::uint32_t point = length == 1 ? c : c & (0x7f >> length);
+				for (int k = 1; k < length; ++k)
+				{
+					auto next = static_cast<unsigned char>(text[i + k]);
+					if ((next & 0xc0) != 0x80)
+						return false;
+					point = point << 6 | (next & 0x3f);
+				}
+				// overlong, surrogate or past Unicode
+				static constexpr std::uint32_t least[] = {0, 0, 0x80, 0x800, 0x10000};
+				if (point < least[length] || (point >= 0xd800 && point <= 0xdfff) || point > 0x10ffff)
+					return false;
+				i += length;
+			}
+			return true;
+		}
+
 		/// Each line's key and the rest after one space
 		template <class Fn>
 		void ForEachLine(std::string_view text, Fn&& fn)
@@ -96,7 +124,7 @@ namespace gmx::update
 
 	bool SafePath(std::string_view path)
 	{
-		if (path.empty() || path.front() == '/' || path.find('\\') != std::string_view::npos || path.find(':') != std::string_view::npos)
+		if (path.empty() || !PlainText(path) || path.front() == '/' || path.find('\\') != std::string_view::npos || path.find(':') != std::string_view::npos)
 			return false;
 		while (!path.empty())
 		{
@@ -165,6 +193,7 @@ namespace gmx::update
 	{
 		Request request;
 		bool pid = false;
+		bool bad = false;
 		ForEachLine(text, [&](std::string_view key, std::string_view value) {
 			if (key == "pid")
 			{
@@ -174,15 +203,20 @@ namespace gmx::update
 			}
 			else if (key == "relaunch")
 				request.relaunch = value == "1";
-			else if (key == "exe")
-				request.exe = TextPath(value);
-			else if (key == "directory")
-				request.directory = TextPath(value);
+			else if (key == "exe" || key == "directory")
+			{
+				if (!PlainText(value))
+					bad = true;
+				else
+					(key == "exe" ? request.exe : request.directory) = TextPath(value);
+			}
 			else if (key == "command")
 				request.commandLine = std::string(value);
 		});
 		if (!pid)
 			return std::unexpected("the request has no process");
+		if (bad)
+			return std::unexpected("the request's paths aren't UTF-8");
 		if (request.relaunch && request.exe.empty())
 			return std::unexpected("the request has nothing to start again");
 		return request;

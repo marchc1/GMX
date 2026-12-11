@@ -29,6 +29,7 @@ add_executable(gmx_tests
 	math/precision_tests.cpp
 	mirror/mirror_tests.cpp
 	partition/spatial_grid_tests.cpp
+	update/update_fuzz_tests.cpp
 	update/update_tests.cpp
 	vphysics/broadphase_tests.cpp
 	vphysics/constraint_frames_tests.cpp

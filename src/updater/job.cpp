@@ -66,45 +66,60 @@ namespace gmx::updater
 		return root;
 	}
 
+	namespace
+	{
+		void RunUnguarded(const Job& job, Status& status)
+		{
+			if (job.request && job.request->pid)
+			{
+				status.Say("Waiting for Garry's Mod to close");
+				if (!WaitForExit(job.request->pid, CloseTimeout))
+					return status.Finish(false, "Garry's Mod didn't close, so nothing was changed");
+			}
+
+			auto directory = job.root / update::UpdaterDirectory(job.kind);
+			std::error_code error;
+			std::filesystem::create_directories(directory, error);
+			auto zip = job.zip.value_or(directory / std::string(DownloadName));
+			if (!job.zip)
+			{
+				status.Say("Downloading GMX");
+				auto downloaded = Download(ReleaseUrl(job.kind), zip, [&](std::uint64_t got, std::uint64_t total) {
+					status.Progress(total ? static_cast<double>(got) / static_cast<double>(total) : -1.0);
+				});
+				if (!downloaded)
+				{
+					auto part = zip;
+					part += ".part";
+					std::filesystem::remove(part, error);
+					return status.Finish(false, downloaded.error());
+				}
+			}
+
+			update::ApplyOptions options;
+			options.root = job.root;
+			options.zip = zip;
+			options.kind = job.kind;
+			options.runningUpdater = RunningExe();
+			options.say = [&](std::string_view text) { status.Say(std::string(text)); };
+			auto applied = update::ApplyRelease(options);
+			if (!job.zip)
+				std::filesystem::remove(zip, error);
+			if (!applied)
+				return status.Finish(false, applied.error());
+			status.Finish(true, applied->release ? std::format("GMX {} is installed", applied->release) : std::string("GMX (a dev build) is installed"));
+		}
+	}
+
 	void Run(const Job& job, Status& status)
 	{
-		if (job.request && job.request->pid)
+		try
 		{
-			status.Say("Waiting for Garry's Mod to close");
-			if (!WaitForExit(job.request->pid, CloseTimeout))
-				return status.Finish(false, "Garry's Mod didn't close, so nothing was changed");
+			RunUnguarded(job, status);
 		}
-
-		auto directory = job.root / update::UpdaterDirectory(job.kind);
-		std::error_code error;
-		std::filesystem::create_directories(directory, error);
-		auto zip = job.zip.value_or(directory / std::string(DownloadName));
-		if (!job.zip)
+		catch (const std::exception& exception)
 		{
-			status.Say("Downloading GMX");
-			auto downloaded = Download(ReleaseUrl(job.kind), zip, [&](std::uint64_t got, std::uint64_t total) {
-				status.Progress(total ? static_cast<double>(got) / static_cast<double>(total) : -1.0);
-			});
-			if (!downloaded)
-			{
-				auto part = zip;
-				part += ".part";
-				std::filesystem::remove(part, error);
-				return status.Finish(false, downloaded.error());
-			}
+			status.Finish(false, std::format("the update stopped: {}", exception.what()));
 		}
-
-		update::ApplyOptions options;
-		options.root = job.root;
-		options.zip = zip;
-		options.kind = job.kind;
-		options.runningUpdater = RunningExe();
-		options.say = [&](std::string_view text) { status.Say(std::string(text)); };
-		auto applied = update::ApplyRelease(options);
-		if (!job.zip)
-			std::filesystem::remove(zip, error);
-		if (!applied)
-			return status.Finish(false, applied.error());
-		status.Finish(true, applied->release ? std::format("GMX {} is installed", applied->release) : std::string("GMX (a dev build) is installed"));
 	}
 }

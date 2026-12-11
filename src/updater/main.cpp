@@ -89,7 +89,7 @@ namespace
 	}
 }
 
-int main(int argc, char** argv)
+int Main(int argc, char** argv)
 {
 	Initialize(argc, argv);
 	auto options = Parse(Arguments());
@@ -170,4 +170,17 @@ int main(int argc, char** argv)
 			Print(started.error());
 	}
 	return succeeded ? 0 : 1;
+}
+
+int main(int argc, char** argv)
+{
+	try
+	{
+		return Main(argc, argv);
+	}
+	catch (const std::exception& exception)
+	{
+		Print(std::format("stopped: {}", exception.what()));
+		return 1;
+	}
 }

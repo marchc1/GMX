@@ -61,6 +61,12 @@ namespace gmx::update
 			return std::unexpected(std::format("can't move {} to {}: {}", PathText(from), PathText(to), error.message()));
 		}
 
+		bool Exists(const std::filesystem::path& path)
+		{
+			std::error_code error;
+			return std::filesystem::exists(path, error);
+		}
+
 		void RemoveQuietly(const std::filesystem::path& path)
 		{
 			std::error_code error;
@@ -240,8 +246,8 @@ namespace gmx::update
 		if (kind == Kind::Win64Client && launcher)
 		{
 			auto current = Under(root, ClientLauncher);
-			stockFromLauncher = std::filesystem::exists(current) && !IsGmxLauncher(current);
-			if (!stockFromLauncher && !std::filesystem::exists(Under(root, ClientStockLauncher)))
+			stockFromLauncher = Exists(current) && !IsGmxLauncher(current);
+			if (!stockFromLauncher && !Exists(Under(root, ClientStockLauncher)))
 				return std::unexpected("the game's own launcher.dll is missing: verify the game's files in Steam, then run this again");
 		}
 
@@ -297,12 +303,12 @@ namespace gmx::update
 		};
 		for (const auto& [staging, target] : staged)
 		{
-			if (std::filesystem::exists(target))
+			if (Exists(target))
 			{
 				if (stockFromLauncher && target == Under(root, ClientLauncher))
 				{
 					auto stock = Under(root, ClientStockLauncher);
-					if (std::filesystem::exists(stock))
+					if (Exists(stock))
 					{
 						RemoveQuietly(With(stock, AsideSuffix));
 						if (auto moved = moves.Make(stock, With(stock, AsideSuffix)); !moved)
