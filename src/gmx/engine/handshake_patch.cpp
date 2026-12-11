@@ -7,6 +7,7 @@
 #include "gmx/log.h"
 #include "gmx/platform/process.h"
 #include "gmx/platform/sockets.h"
+#include "gmx/version.h"
 
 #include <atomic>
 #include <chrono>
@@ -30,9 +31,11 @@ namespace gmx::engine
 		constexpr char Connection = 'B';
 		constexpr char Reject = '9';
 
-		constexpr std::string_view StockMessage = "This server runs GMX (double-precision worlds) and only takes GMX clients.\n"
-												 "Install GMX in Garry's Mod to join. If you have, a Garry's Mod update may have "
-												 "removed it: run the GMX installer again to repair it.";
+		const std::string StockMessage = std::format("This server runs GMX (double-precision worlds) and only takes GMX clients.\n"
+													 "Install GMX in Garry's Mod to join: https://github.com/{}/releases/latest\n"
+													 "If you have, a Garry's Mod update may have removed it: run the GMX installer "
+													 "again to repair it.",
+			Repository);
 
 		constexpr auto ProbeLifetime = std::chrono::seconds(60);
 		constexpr auto RejectInterval = std::chrono::seconds(1);

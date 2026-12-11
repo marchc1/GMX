@@ -38,7 +38,8 @@ namespace
 	// A stock server turns every client away from a GMX map. A GMX server has a gmx table, and the guard does nothing
 	const char *GuardCode =
 		"if gmx then return end "
-		"hook.Add('CheckPassword', 'gmx_map', function() return false, 'This server needs GMX to run this map' end)";
+		"hook.Add('CheckPassword', 'gmx_map', function() return false, 'This server is on a GMX map without GMX installed, so it can\\'t take players.\\n"
+		"GMX: https://github.com/marchc1/GMX/releases/latest' end)";
 
 	/// What a brush keeps of its contents as a piece. Area portals, origins and hints aren't pieces
 	const int PieceContents = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENTS_AUX | CONTENTS_GRATE | CONTENTS_SLIME | CONTENTS_WATER |
