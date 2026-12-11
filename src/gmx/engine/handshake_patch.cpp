@@ -36,6 +36,10 @@ namespace gmx::engine
 
 		constexpr auto ProbeLifetime = std::chrono::seconds(60);
 		constexpr auto RejectInterval = std::chrono::seconds(1);
+		/// How many addresses the server keeps at once, probed or turned away: a flood from many can't grow them past it
+		constexpr std::size_t MaxTracked = 65536;
+		/// How often addresses past their time are let go
+		constexpr auto PruneInterval = std::chrono::seconds(1);
 		/// A GMX client turned away as if it hadn't probed (its probes were lost) lets the engine send its connect again
 		/// this many times before it shows the rejection
 		constexpr int RejectRetries = 3;
@@ -97,6 +101,9 @@ namespace gmx::engine
 			// server: who probed lately, and who was turned away lately
 			std::unordered_map<std::uint64_t, ProbeRecord> probed;
 			std::unordered_map<std::uint64_t, Clock::time_point> rejected;
+			Clock::time_point pruned;
+			Clock::time_point turnedAwayLogged;
+			int turnedAwaySince = 0;
 		};
 
 		State& Current()
@@ -158,6 +165,35 @@ namespace gmx::engine
 			Current().sendTo(socket, packet, sizeof(packet), 0, to, toLength);
 		}
 
+		/// Logged once a second at most, with how many more there were: a flood doesn't fill the log
+		void NoteTurnedAway(const std::string& who)
+		{
+			auto& state = Current();
+			std::scoped_lock lock(state.mutex);
+			auto now = Clock::now();
+			if (now - state.turnedAwayLogged < PruneInterval)
+			{
+				++state.turnedAwaySince;
+				return;
+			}
+			if (state.turnedAwaySince)
+				Log::Info("handshake: turned away {}, and {} more since the last", who, state.turnedAwaySince);
+			else
+				Log::Info("handshake: turned away {}", who);
+			state.turnedAwayLogged = now;
+			state.turnedAwaySince = 0;
+		}
+
+		/// Addresses past their time go, once a second at most. Under the state's lock
+		void Prune(State& state, Clock::time_point now)
+		{
+			if (now - state.pruned < PruneInterval)
+				return;
+			state.pruned = now;
+			std::erase_if(state.probed, [&](const auto& entry) { return now - entry.second.when > ProbeLifetime; });
+			std::erase_if(state.rejected, [&](const auto& entry) { return now - entry.second >= RejectInterval; });
+		}
+
 		/// The network version a client probed with lately
 		std::optional<std::uint32_t> Probed(const sockaddr* from)
 		{
@@ -187,10 +223,14 @@ namespace gmx::engine
 				// rejections mustn't be an amplifier: one a second per address at most
 				std::scoped_lock lock(state.mutex);
 				auto now = Clock::now();
-				auto& last = state.rejected[AddressKey(to)];
-				if (now - last < RejectInterval)
+				Prune(state, now);
+				auto key = AddressKey(to);
+				auto found = state.rejected.find(key);
+				if (found != state.rejected.end() && now - found->second < RejectInterval)
 					return;
-				last = now;
+				if (found == state.rejected.end() && state.rejected.size() >= MaxTracked)
+					return;
+				state.rejected[key] = now;
 			}
 			std::int32_t challenge = 0;
 			if (length >= state.clientChallengeOffset + 4)
@@ -260,8 +300,10 @@ namespace gmx::engine
 				{
 					std::scoped_lock lock(state.mutex);
 					auto now = Clock::now();
-					std::erase_if(state.probed, [&](const auto& entry) { return now - entry.second.when > ProbeLifetime; });
-					state.probed[AddressKey(from)] = {now, tag.network};
+					Prune(state, now);
+					auto key = AddressKey(from);
+					if (state.probed.size() < MaxTracked || state.probed.contains(key))
+						state.probed[key] = {now, tag.network};
 				}
 				return Swallow();
 			}
@@ -271,13 +313,13 @@ namespace gmx::engine
 				auto network = Probed(from);
 				if (network && *network != NetworkVersion)
 				{
-					Log::Info("handshake: turned away a GMX client of network {}", *network);
+					NoteTurnedAway(std::format("a GMX client of network {}", *network));
 					SendReject(socket, buffer, got, from, fromLength ? *fromLength : 0, MismatchMessage(*network), Reason::Mismatch);
 					return Swallow();
 				}
 				if (!network && !state.allowStock)
 				{
-					Log::Info("handshake: turned away a client without GMX");
+					NoteTurnedAway("a client without GMX");
 					SendReject(socket, buffer, got, from, fromLength ? *fromLength : 0, StockMessage, Reason::NotProbed);
 					return Swallow();
 				}
