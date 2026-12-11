@@ -286,7 +286,7 @@ if(WIN32)
 	set_target_properties(gmx_vgui PROPERTIES PREFIX "" MSVC_RUNTIME_LIBRARY MultiThreaded CXX_STANDARD 17)
 endif()
 
-# The game client's launcher.dll: hands over to the stock one, loading gmx.dll first with -gmx
+# The game client's launcher.dll: hands over to the stock one, loading gmx.dll first unless -nogmx
 if(WIN32)
 	add_library(gmx_launcher SHARED launcher/windows/launcher.cpp launcher/windows/launcher.def)
 	set_target_properties(gmx_launcher PROPERTIES PREFIX "" OUTPUT_NAME launcher)

@@ -235,7 +235,7 @@ namespace gmx::world
 		}
 		const auto& box = request.bounds;
 		// a place a square this big, somewhere in it, with its own turn, size and model. A coarser detail keeps one place a
-		// block of 2^levels squares each way, one the next finer detail keeps too: half as many places every detail
+		// block of 2^levels squares each way, one the next finer detail keeps too: a quarter as many places every other detail
 		double spacing = 1000.0 / std::sqrt(settings_.density);
 		int levels = (detail + 1) / 2;
 		double blockSize = std::ldexp(spacing, levels);

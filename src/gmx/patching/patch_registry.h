@@ -25,7 +25,7 @@ namespace gmx
 	class PatchRegistry
 	{
 	public:
-		/// followsSwitch: the detours the patch enables follow GMX's switch, once detours do (hooking/detour.h)
+		/// followsSwitch: the detours the patch enables follow GMX's switch (hooking/detour.h)
 		void Add(std::unique_ptr<Patch> patch, bool followsSwitch = true);
 		/// Drops a patch by name before anything is applied
 		void Remove(std::string_view name);

@@ -139,7 +139,7 @@ namespace gmx::world
 		/// The height of the ground it makes at a point, for layers that stand things on it. Nullopt where it makes none
 		virtual std::optional<double> GroundAt(double, double) const { return std::nullopt; }
 
-		/// The height of the mesh it makes at a detail, which can be coarser than GroundAt. GroundAt without its own
+		/// The height of the mesh it makes at a detail, which can be coarser than GroundAt. GroundAt unless overridden
 		virtual std::optional<double> SurfaceAt(double x, double y, int) const { return GroundAt(x, y); }
 
 		/// stamps are the other layers' that touch the chunk

@@ -1748,7 +1748,7 @@ namespace gmx::client
 
 		/// Water's reflections and refractions switch to coarser nodes at this share of the distance
 		constexpr double WaterLodScale = 0.25;
-		/// and the depth past the split, which only hides the engine's entities out there
+		/// The same for the depth past the split, which only hides the engine's entities out there
 		constexpr double DepthLodScale = 0.25;
 		/// Within this times its switch distance, what a node gives way to is asked for
 		constexpr double LodAhead = 1.5;

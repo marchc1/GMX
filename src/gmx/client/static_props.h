@@ -23,14 +23,15 @@ namespace gmx::world
 // theirs. A prop with baked vertex light (vrad's) takes it in place of the cube and lights on its meshes that aren't
 // bumped, as VertexLitGeneric's STATIC_LIGHT_VERTEX does, read in the vertex shader from a texture of the tile's props'.
 // Materials take $basetexture, $detail (its scale, blend factor and mod2x blend), $color2, $alphatest, $nocull, $bumpmap,
-// $halflambert, $selfillum, $selfillumtint and $selfillummask. Fog and HDR tone mapping are the view's, as the engine's
+// $halflambert, $selfillum, $selfillumtint, $selfillummask and $phong (its exponent or exponent texture, boost, fresnel
+// ranges, tint, albedo tint and $basemapalphaphongmask). Fog and HDR tone mapping are the view's, as the engine's
 // shaders take them. A prop with fade distances fades out by the engine's alpha, dithered rather than blended. Models,
 // materials and textures are read once and kept until the world changes.
 // The placements are kept in a quadtree of tiles (PropField). Where a node is far enough off that a model's largest props
-// there are under about a hundred pixels across, all of them are drawn as that model's impostor, a quad each in one draw:
+// there are under 120 pixels across, all of them are drawn as that model's impostor, a quad each in one draw:
 // a picture of LOD 0 from the nearest of 32 views around and above it, lit by its baked light shaped by its ambient cube.
 // The water's reflection and refraction leave such props out, from three times that size.
-// Not drawn yet: $phong, $envmap, $lod's replacement materials, r_lod, light styles, the level's and view's screen size
+// Not drawn: $envmap, $lod's replacement materials, r_lod, light styles, the level's and view's screen size
 // fades, zooming pushing fades further out
 
 namespace gmx::client

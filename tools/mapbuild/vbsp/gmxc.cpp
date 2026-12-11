@@ -2930,7 +2930,7 @@ void GmxcWrite()
 	lumps[gmxmap::MaterialsLump].data = gmxmap::BytesOf( builder.materials );
 	// last: MaterialOf adds strings
 	lumps[gmxmap::StringsLump].data = builder.strings.Write();
-	// LZMA where it's smaller, as the lighting is
+	// Zstandard where it's smaller
 	for ( auto &lump : lumps )
 		lump.compress = true;
 

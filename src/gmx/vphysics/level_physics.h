@@ -20,9 +20,10 @@
 // where the ground dips under it and around what the map has. Each is a fluid as vbsp writes a water volume's (surfaceprop
 // water, damping 0.01, the sea's contents), floating what's in it.
 // A server has those around its players and its awake objects, by 4,096-unit cells: within 4 cells made a few a tick,
-// past 6 let go without waking what lies on them. Before each step, what's within 4,096 units of an awake object is made
-// at once if it isn't yet, so nothing moves where the map's objects aren't. Collision let go is kept, about a million
-// triangles of it, the longest let go freed first. With -gmx_all_collision a server has all of them.
+// past 6 let go without waking what lies on them. Before each step, what an awake object can reach in it (its radius,
+// twice what its speed carries it, and a margin) is made at once if it isn't yet, so nothing moves where the map's
+// objects aren't. Collision let go is kept, about a million triangles of it, the longest let go freed first. With
+// -gmx_all_collision a server has all of them.
 // A client in a game has only those within 65,536 units of its player on either axis, made and let go a few a frame as it
 // moves on, and its moving objects out of that reach sleep. On both, a sea stays once it's made. Both are in world space
 // (client_world.h)

@@ -21,7 +21,7 @@ namespace gmx
 
 	/// The server half's detours follow the switch from here on. Before any patch applies
 	void StartSwitch(bool on);
-	/// The dedicated server dies where turning it fails; the game keeps its server stock (ServerHalfAvailable)
+	/// The dedicated server dies where turning it on or off fails; the game keeps its server stock (ServerHalfAvailable)
 	void SetGmxActive(bool on);
 
 	/// The game: part of the server half didn't patch, so its own server stays stock

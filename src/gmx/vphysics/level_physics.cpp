@@ -74,7 +74,7 @@ namespace gmx::vphysics
 		};
 
 		/// Null, with the reason logged once, where this build's aren't known. Everything below the entry points runs only
-		/// once they had them
+		/// once they have them
 		const Slots* KnownSlots()
 		{
 			static const std::optional<Slots> known = []() -> std::optional<Slots> {

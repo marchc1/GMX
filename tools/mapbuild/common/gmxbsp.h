@@ -30,7 +30,7 @@ namespace gmxbsp
 		LightingLayersLump = 0,
 		/// GMX world entities (gmx_world, ...), as entity lump text
 		WorldLump = 1,
-		/// The map's brushwork: a whole GMX BSP, loaded as a BSP-insert at the origin
+		/// The map's brushwork: a whole GMX BSP
 		BrushworkLump = 2,
 		/// Triangles beside the brushes, wound clockwise from the front: int32 vertex, triangle and material counts and
 		/// a zero, then the vertices (double x, y, z, then s and t in texels, then uint8 weights of a four-way blend

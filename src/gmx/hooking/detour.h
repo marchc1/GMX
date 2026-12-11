@@ -6,8 +6,8 @@
 namespace gmx
 {
 	/// Redirects a function to a replacement. Removed again when destroyed.
-	/// Once detours follow GMX's switch (activation.h), an enabled one is only hooked while GMX is on, unless it was
-	/// enabled under a SwitchRole that keeps it out of the switch
+	/// An enabled one is only hooked while GMX is on (activation.h), unless it was enabled under a SwitchRole that keeps
+	/// it out of the switch
 	class Detour
 	{
 	public:
