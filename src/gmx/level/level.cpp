@@ -335,6 +335,26 @@ namespace gmx::level
 		}
 		Drop(map, gmxmap::ColumnsLump);
 
+		auto grow = [&](const math::Vector3d& low, const math::Vector3d& high) {
+			for (std::size_t axis = 0; axis < 3; ++axis)
+			{
+				level->extent.min[axis] = std::min(level->extent.min[axis], low[axis]);
+				level->extent.max[axis] = std::max(level->extent.max[axis], high[axis]);
+			}
+		};
+		for (const auto& tile : level->tiles)
+		{
+			auto bounds = level->BoundsOf(tile);
+			grow(bounds.min, bounds.max);
+		}
+		for (const auto& column : level->columns)
+		{
+			math::Vector3d corner{column.record.index[0] * world.tileSize, column.record.index[1] * world.tileSize, 0.0};
+			double a = column.record.heightMin * world.heightScale + world.heightOffset;
+			double b = column.record.heightMax * world.heightScale + world.heightOffset;
+			grow({corner.x, corner.y, std::min(a, b)}, {corner.x + world.tileSize, corner.y + world.tileSize, std::max(a, b)});
+		}
+
 		if (auto light = ReadLight(map, range, *level); !light)
 			return std::unexpected(light.error());
 		const auto& ambient = level->light.ambient;

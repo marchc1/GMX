@@ -119,6 +119,9 @@ namespace gmx::level
 		std::vector<partition::Bounds> hullBounds;
 		/// By MESHES record, its vertices' bounds in its tile
 		std::vector<partition::Bounds> meshBounds;
+		/// What its tiles and its ground's columns from their lowest height up reach, in the world. Min past max for none.
+		/// Seas aren't in it: a map's sea can reach far past its land
+		partition::Bounds extent{{1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
 
 		/// A vertex's shape, whichever were kept
 		ShapeVertex Shape(std::size_t vertex) const

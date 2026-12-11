@@ -17,6 +17,7 @@
 #include <format>
 #include <optional>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 namespace gmx::engine
@@ -320,7 +321,18 @@ namespace gmx::engine
 			if (!shapes)
 				return;
 			auto startPos = start + DoubleAt(ray, Offsets().rayStartOffset);
-			level.ForEachTileTouching(swept, [&](const gmxmap::Tile& tile) {
+			auto extents = DoubleAt(ray, Offsets().rayExtents);
+			double enter = 0.0, leave = 0.0;
+			if (!level::SweepWithin(level, start, delta, extents, enter, leave))
+				return;
+			// a tile's worth of the sweep at a time, as level::Trace walks it: a long sweep's box holds most of the map
+			int pieces = level::PiecesOf(level, delta, enter, leave);
+			double reach = math::Length(extents);
+			double lengthSquared = math::Dot(delta, delta);
+			std::unordered_set<const gmxmap::Tile*> seen;
+			auto traceTile = [&](const gmxmap::Tile& tile) {
+				if (!seen.insert(&tile).second)
+					return;
 				for (std::uint32_t i = 0; i < tile.instanceCount && !Get<bool>(trace, Offsets().traceAllSolid); ++i)
 				{
 					const auto& instance = level.instances[tile.instanceFirst + i];
@@ -329,8 +341,10 @@ namespace gmx::engine
 						continue;
 					math::Vector3d origin{instance.origin[0], instance.origin[1], instance.origin[2]};
 					auto radius = level::InstanceRadius(level, instance);
-					if (origin.x + radius < swept.min.x || origin.y + radius < swept.min.y || origin.z + radius < swept.min.z ||
-						origin.x - radius > swept.max.x || origin.y - radius > swept.max.y || origin.z - radius > swept.max.z)
+					// its sphere against the whole sweep: a tile is only looked at once
+					double along = lengthSquared > 0.0 ? std::clamp(math::Dot(origin - start, delta) / lengthSquared, 0.0, 1.0) : 0.0;
+					auto nearest = start + delta * along - origin;
+					if (math::Dot(nearest, nearest) > (radius + reach) * (radius + reach))
 						continue;
 					alignas(16) std::byte local[RaySize];
 					RayFrom(ray, start - origin, delta, local);
@@ -357,7 +371,22 @@ namespace gmx::engine
 					Put(trace, Offsets().traceSurfaceFlags, std::uint16_t{0});
 					PutTrace(trace, startPos, delta, math::Dot(normal, origin));
 				}
-			});
+			};
+			for (int k = 0; k < pieces && !Get<bool>(trace, Offsets().traceAllSolid); ++k)
+			{
+				double from = enter + (leave - enter) * k / pieces, to = enter + (leave - enter) * (k + 1) / pieces;
+				// what's nearer than this piece is found already
+				if (Get<float>(trace, Offsets().traceFraction) < from)
+					break;
+				auto a = start + delta * from, b = start + delta * to;
+				partition::Bounds region;
+				for (std::size_t axis = 0; axis < 3; ++axis)
+				{
+					region.min[axis] = std::max(std::min(a[axis], b[axis]) - extents[axis] - 1.0, swept.min[axis]);
+					region.max[axis] = std::min(std::max(a[axis], b[axis]) + extents[axis] + 1.0, swept.max[axis]);
+				}
+				level.ForEachTileTouching(region, [&](const gmxmap::Tile& tile) { traceTile(tile); });
+			}
 		}
 
 		void BoxTraceHook(const std::byte* ray, int headNode, int mask, bool computeEndpoint, std::byte* trace)

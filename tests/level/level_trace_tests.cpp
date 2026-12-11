@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <tuple>
 
 namespace
 {
@@ -29,6 +30,36 @@ TEST(LevelTrace, RayStopsOnTheCubesTop)
 	EXPECT_EQ(hit.contents, gmxmap::ContentsSolid);
 	EXPECT_EQ(hit.material, 0u);
 	EXPECT_FALSE(hit.startSolid);
+}
+
+TEST(LevelTrace, HugeSweepsHitWhatShortOnesDo)
+{
+	auto level = MakeLevel();
+	ASSERT_TRUE(level);
+	// from far above and far out, ending far below: only the part over the level is walked
+	auto hit = gmx::level::Trace(*level, {1000, -700, 1e12}, {0, 0, -2e12}, {}, MaskSolid);
+	ASSERT_LT(hit.fraction, 1.0);
+	EXPECT_NEAR(1e12 - 2e12 * hit.fraction, -100.0, 1.0);
+	auto across = gmx::level::Trace(*level, {-1e15, 32, 32}, {2e15, 0, 0}, {}, MaskSolid);
+	ASSERT_LT(across.fraction, 1.0);
+	EXPECT_EQ(across.normal, (gmx::math::Vector3d{-1, 0, 0}));
+	auto box = gmx::level::Trace(*level, {1000, -700, 0}, {}, {1e12, 1e12, 1e12}, MaskSolid);
+	EXPECT_TRUE(box.startSolid);
+}
+
+TEST(LevelTrace, NonFiniteSweepsHitNothing)
+{
+	auto level = MakeLevel();
+	ASSERT_TRUE(level);
+	double inf = INFINITY, nan = NAN;
+	for (const auto& [start, delta, extents] : {std::tuple<gmx::math::Vector3d, gmx::math::Vector3d, gmx::math::Vector3d>{{inf, 0, 0}, {-inf, 0, 0}, {}},
+			 {{0, 0, 1e300}, {0, 0, -inf}, {}}, {{nan, nan, nan}, {0, 0, -100}, {}}, {{32, 32, 200}, {0, 0, nan}, {}},
+			 {{32, 32, 200}, {0, 0, -200}, {inf, inf, inf}}})
+	{
+		auto hit = gmx::level::Trace(*level, start, delta, extents, MaskSolid);
+		EXPECT_EQ(hit.fraction, 1.0);
+		EXPECT_FALSE(hit.startSolid);
+	}
 }
 
 TEST(LevelTrace, BoxStopsItsExtentShortOfTheCube)

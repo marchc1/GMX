@@ -30,6 +30,14 @@ namespace gmx::level
 		double fractionLeftSolid = 0.0;
 	};
 
+	/// The part of a sweep, as fractions of it, that can reach the level's tiles and ground. False when none can. Seas
+	/// aren't in it
+	bool SweepWithin(const Level& level, const math::Vector3d& start, const math::Vector3d& delta, const math::Vector3d& extents, double& enter,
+		double& leave);
+
+	/// How many pieces about a tile long the part of a sweep from enter to leave is walked in
+	int PiecesOf(const Level& level, const math::Vector3d& delta, double enter, double leave);
+
 	/// A box of half size extents from start, the box's center, by delta. Zero extents is a ray
 	TraceResult Trace(const Level& level, const math::Vector3d& start, const math::Vector3d& delta, const math::Vector3d& extents,
 		std::uint32_t mask);

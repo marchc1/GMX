@@ -360,47 +360,65 @@ namespace gmx::level
 			const auto& world = level.world;
 			double spacing = world.heightSpacing;
 			auto lastCell = world.samplesPerColumn - 2;
-			auto x0 = level.TileIndexOf(region.min.x), x1 = level.TileIndexOf(region.max.x);
-			auto y0 = level.TileIndexOf(region.min.y), y1 = level.TileIndexOf(region.max.y);
 			std::array<Plane, 20> planes;
+			auto traceColumn = [&](const Column& column) {
+				double low = column.record.heightMin * world.heightScale + world.heightOffset;
+				double high = column.record.heightMax * world.heightScale + world.heightOffset;
+				if (region.max.z < low - GroundDepth || region.min.z > high)
+					return;
+				double columnX = column.record.index[0] * world.tileSize;
+				double columnY = column.record.index[1] * world.tileSize;
+				for (std::uint32_t j = 0; j <= lastCell && !trace.allSolid; ++j)
+				{
+					std::uint32_t first = 0, last = 0;
+					if (!RowSpan(sweep, columnY + j * spacing, columnY + (j + 1) * spacing, columnX, spacing, lastCell, first, last))
+						continue;
+					for (auto i = first; i <= last && !trace.allSolid; ++i)
+					{
+						if (level.IsHole(column, i, j))
+							continue;
+						auto p00 = level.SamplePoint(column, i, j);
+						auto p10 = level.SamplePoint(column, i + 1, j);
+						auto p11 = level.SamplePoint(column, i + 1, j + 1);
+						auto p01 = level.SamplePoint(column, i, j + 1);
+						double cellLow = std::min({p00.z, p10.z, p11.z, p01.z});
+						double cellHigh = std::max({p00.z, p10.z, p11.z, p01.z});
+						if (region.max.z < cellLow - GroundDepth || region.min.z > cellHigh)
+							continue;
+						for (const auto& triangle : {std::array{p00, p10, p11}, std::array{p00, p11, p01}})
+						{
+							auto count = PrismPlanes(triangle, cellLow - GroundDepth, column.record.material, planes);
+							if (count)
+								ClipToBrush(sweep, planes.data(), count, gmxmap::ContentsSolid, trace);
+						}
+					}
+				}
+			};
+
+			const auto& extent = level.extent;
+			auto x0 = level.TileIndexOf(std::max(region.min.x, extent.min.x)), x1 = level.TileIndexOf(std::min(region.max.x, extent.max.x));
+			auto y0 = level.TileIndexOf(std::max(region.min.y, extent.min.y)), y1 = level.TileIndexOf(std::min(region.max.y, extent.max.y));
+			if (x0 > x1 || y0 > y1)
+				return;
+			// past this many cells, walking the columns is quicker than looking up cells
+			if (static_cast<double>(x1 - x0 + 1) * (y1 - y0 + 1) > static_cast<double>(level.columns.size()))
+			{
+				for (const auto& column : level.columns)
+				{
+					if (trace.allSolid)
+						return;
+					auto cx = column.record.index[0], cy = column.record.index[1];
+					if (cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1)
+						traceColumn(column);
+				}
+				return;
+			}
 			for (auto cy = y0; cy <= y1 && !trace.allSolid; ++cy)
 			{
 				for (auto cx = x0; cx <= x1 && !trace.allSolid; ++cx)
 				{
-					const auto* column = level.ColumnAt(cx, cy);
-					if (!column)
-						continue;
-					double low = column->record.heightMin * world.heightScale + world.heightOffset;
-					double high = column->record.heightMax * world.heightScale + world.heightOffset;
-					if (region.max.z < low - GroundDepth || region.min.z > high)
-						continue;
-					double columnX = cx * world.tileSize;
-					double columnY = cy * world.tileSize;
-					for (std::uint32_t j = 0; j <= lastCell && !trace.allSolid; ++j)
-					{
-						std::uint32_t first = 0, last = 0;
-						if (!RowSpan(sweep, columnY + j * spacing, columnY + (j + 1) * spacing, columnX, spacing, lastCell, first, last))
-							continue;
-						for (auto i = first; i <= last && !trace.allSolid; ++i)
-						{
-							if (level.IsHole(*column, i, j))
-								continue;
-							auto p00 = level.SamplePoint(*column, i, j);
-							auto p10 = level.SamplePoint(*column, i + 1, j);
-							auto p11 = level.SamplePoint(*column, i + 1, j + 1);
-							auto p01 = level.SamplePoint(*column, i, j + 1);
-							double cellLow = std::min({p00.z, p10.z, p11.z, p01.z});
-							double cellHigh = std::max({p00.z, p10.z, p11.z, p01.z});
-							if (region.max.z < cellLow - GroundDepth || region.min.z > cellHigh)
-								continue;
-							for (const auto& triangle : {std::array{p00, p10, p11}, std::array{p00, p11, p01}})
-							{
-								auto count = PrismPlanes(triangle, cellLow - GroundDepth, column->record.material, planes);
-								if (count)
-									ClipToBrush(sweep, planes.data(), count, gmxmap::ContentsSolid, trace);
-							}
-						}
-					}
+					if (const auto* column = level.ColumnAt(cx, cy))
+						traceColumn(*column);
 				}
 			}
 		}
@@ -438,6 +456,36 @@ namespace gmx::level
 		}
 	}
 
+	bool SweepWithin(const Level& level, const math::Vector3d& start, const math::Vector3d& delta, const math::Vector3d& extents, double& enter,
+		double& leave)
+	{
+		enter = 0.0;
+		leave = 1.0;
+		for (std::size_t axis = 0; axis < 3; ++axis)
+		{
+			// the ground's prisms reach GroundDepth below its columns
+			double low = level.extent.min[axis] - (axis == 2 ? GroundDepth : 0.0) - extents[axis] - 1.0;
+			double high = level.extent.max[axis] + extents[axis] + 1.0;
+			if (delta[axis] == 0.0)
+			{
+				if (!(start[axis] >= low && start[axis] <= high))
+					return false;
+				continue;
+			}
+			double a = (low - start[axis]) / delta[axis];
+			double b = (high - start[axis]) / delta[axis];
+			enter = std::max(enter, std::min(a, b));
+			leave = std::min(leave, std::max(a, b));
+		}
+		return enter <= leave;
+	}
+
+	int PiecesOf(const Level& level, const math::Vector3d& delta, double enter, double leave)
+	{
+		double length = math::Length(delta) * (leave - enter);
+		return static_cast<int>(std::clamp(std::ceil(length / std::max(level.TileSize(), 1.0)), 1.0, static_cast<double>(MaxPieces)));
+	}
+
 	TraceResult Trace(const Level& level, const math::Vector3d& start, const math::Vector3d& delta, const math::Vector3d& extents,
 		std::uint32_t mask)
 	{
@@ -452,13 +500,19 @@ namespace gmx::level
 			sweep.bounds.max[axis] = std::max(sweep.start[axis], sweep.end[axis]) + extents[axis] + 1.0;
 		}
 		TraceResult trace;
-		// along the sweep a piece about a tile long at a time, what each piece's box reaches clipped against the whole sweep.
+		for (std::size_t axis = 0; axis < 3; ++axis)
+		{
+			if (!std::isfinite(start[axis]) || !std::isfinite(delta[axis]) || !std::isfinite(extents[axis]))
+				return trace;
+		}
+		double enter = 0.0, leave = 0.0;
+		int pieces = SweepWithin(level, start, delta, extents, enter, leave) ? PiecesOf(level, delta, enter, leave) : 0;
+
+		// along that a piece about a tile long at a time, what each piece's box reaches clipped against the whole sweep.
 		// A hit before a piece's end is the nearest: what's past it isn't looked at
-		double length = math::Length(delta);
-		auto pieces = static_cast<int>(std::clamp(std::ceil(length / std::max(level.TileSize(), 1.0)), 1.0, static_cast<double>(MaxPieces)));
 		for (int k = 0; k < pieces && !trace.allSolid; ++k)
 		{
-			double from = static_cast<double>(k) / pieces, to = static_cast<double>(k + 1) / pieces;
+			double from = enter + (leave - enter) * k / pieces, to = enter + (leave - enter) * (k + 1) / pieces;
 			auto a = start + delta * from, b = start + delta * to;
 			partition::Bounds region;
 			for (std::size_t axis = 0; axis < 3; ++axis)
