@@ -1,7 +1,10 @@
 name: Build
 
+# master's pushes build in the Release workflow
 on:
   push:
+    branches-ignore:
+      - master
   pull_request:
   workflow_dispatch:
 

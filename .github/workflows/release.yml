@@ -1,17 +1,52 @@
 name: Release
 
-# A tag YYYYMMDDRR is a release: built with that number, its packages and installers attached to a GitHub release of
-# the same name, which the updater and the in-game check take as the latest
+# Every push to master is a release, YYYYMMDDRR: the day (UTC) and which of that day's releases it is. A tag of that
+# form pushed by hand is one too. Its packages and installers go on a GitHub release of the same name, which the updater
+# and the in-game check take as the latest, with build provenance attested for each file
 on:
   push:
+    branches:
+      - master
     tags:
       - "[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]"
 
+# one at a time, so two pushes can't take the same number
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
+  number:
+    runs-on: ubuntu-24.04
+    outputs:
+      release: ${{ steps.pick.outputs.release }}
+    steps:
+      - name: Pick the release number
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "release=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          day=$(date -u +%Y%m%d)
+          last=$(gh api "repos/${{ github.repository }}/git/matching-refs/tags/$day" --jq '.[].ref' |
+            sed -n "s|^refs/tags/$day\([0-9][0-9]\)$|\1|p" | sort -n | tail -1)
+          next=$((10#${last:-0} + 1))
+          if [ "$next" -gt 99 ]; then
+            echo "already 99 releases today" >&2
+            exit 1
+          fi
+          echo "release=$day$(printf %02d "$next")" >> "$GITHUB_OUTPUT"
+
   win64:
+    needs: number
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
@@ -25,7 +60,7 @@ jobs:
           arch: x64
 
       - name: Configure
-        run: cmake --preset windows -DGMX_RELEASE=${{ github.ref_name }}
+        run: cmake --preset windows -DGMX_RELEASE=${{ needs.number.outputs.release }}
 
       - name: Build
         run: cmake --build --preset windows-release
@@ -44,6 +79,7 @@ jobs:
             build/windows/packages/*.exe
 
   linux64:
+    needs: number
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -56,7 +92,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y g++-14 libx11-dev
 
       - name: Configure
-        run: cmake --preset linux -DGMX_RELEASE=${{ github.ref_name }}
+        run: cmake --preset linux -DGMX_RELEASE=${{ needs.number.outputs.release }}
         env:
           CC: gcc-14
           CXX: g++-14
@@ -78,7 +114,7 @@ jobs:
             build/linux/packages/gmx-installer-linux64
 
   publish:
-    needs: [win64, linux64]
+    needs: [number, win64, linux64]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -86,9 +122,19 @@ jobs:
           path: assets
           merge-multiple: true
 
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: assets/*
+
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.number.outputs.release }}
         run: >
-          gh release create "${{ github.ref_name }}" assets/* --repo "${{ github.repository }}" --title "${{ github.ref_name }}"
-          --notes "Install with gmx-installer-win64.exe (Windows) or gmx-installer-linux64 (Linux servers: chmod +x gmx-installer-linux64, then ./gmx-installer-linux64 --dir <server folder>). Installed copies update themselves."
+          gh release create "$RELEASE" assets/* --repo "${{ github.repository }}" --target "${{ github.sha }}"
+          --title "$RELEASE"
+          --notes "Install with gmx-installer-win64.exe (Windows) or gmx-installer-linux64 (Linux servers: chmod +x
+          gmx-installer-linux64, then ./gmx-installer-linux64 --dir <server folder>). Installed copies update themselves.
+
+          Each file is attested as built by this repository's Release workflow from ${{ github.sha }}. Check one with
+          the GitHub CLI: gh attestation verify <file> --repo ${{ github.repository }}"
