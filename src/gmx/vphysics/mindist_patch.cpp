@@ -131,14 +131,14 @@ namespace gmx::vphysics
 
 			thread_local std::vector<Saved> saved;
 			saved.clear();
+			// brought up to date the way the search would, so it doesn't redo it from shifted cores. Held until the search is
+			// done: with the pool full an unreferenced cache object goes to another body, and the search would make a new one
+			// from the shifted cores
+			void* caches[2] = {state.getCacheObject(objects[0]), state.getCacheObject(objects[1])};
 			for (int i = 0; i < 2; ++i)
 			{
-				// brought up to date the way the search would, so it doesn't redo it from shifted cores
-				void* cache = state.getCacheObject(objects[i]);
-				--*reinterpret_cast<int*>(At(cache, layout.cacheReferences));
-
-				Save(saved, cache, layout.cacheCorePosition);
-				Save(saved, cache, layout.cacheObjectOrigin);
+				Save(saved, caches[i], layout.cacheCorePosition);
+				Save(saved, caches[i], layout.cacheObjectOrigin);
 				Save(saved, cores[i], layout.corePosition);
 				Save(saved, cores[i], layout.coreOrigin);
 			}
@@ -153,6 +153,8 @@ namespace gmx::vphysics
 
 			for (const Saved& s : saved)
 				std::copy(s.value.begin(), s.value.end(), s.at);
+			for (void* cache : caches)
+				--*reinterpret_cast<int*>(At(cache, layout.cacheReferences));
 			return result;
 		}
 
