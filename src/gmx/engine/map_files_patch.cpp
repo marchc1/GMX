@@ -54,13 +54,22 @@ namespace gmx::engine
 			std::string stockPath;
 		};
 
-		/// A GMX map read when it was opened, kept while its file looks the same
+		/// A GMX map's world GMX has read, kept while its file looks the same
 		struct OpenedLevel
 		{
 			/// Its header, game lump entries and GMX directory
 			std::vector<std::uint8_t> fingerprint;
 			std::chrono::steady_clock::time_point loaded;
 			std::shared_ptr<const level::Level> level;
+		};
+
+		/// Where a GMX map the engine opened is
+		struct PendingLevel
+		{
+			void* fileSystem = nullptr;
+			std::string name;
+			std::string path;
+			std::optional<std::string> pathId;
 		};
 
 		/// The game's numbers the hooks use (map_files_sites.h), for this build
@@ -105,7 +114,10 @@ namespace gmx::engine
 			std::mutex mutex;
 			std::map<std::string, Converted> converted;
 			std::map<std::string, OpenedLevel> levels;
-			std::shared_ptr<const level::Level> lastOpenedLevel;
+			/// The GMX map the engine opened last. Its world is read when LastOpenedLevel first asks for it
+			std::optional<PendingLevel> lastOpened;
+			/// Held while a level is read, so two asking at once read it once
+			std::mutex reading;
 		};
 
 		State& Current()
@@ -243,6 +255,18 @@ namespace gmx::engine
 				}
 			}
 			return {};
+		}
+
+		/// Whether the file at path is a GMX map, from its fingerprint
+		bool IsGmxMap(void* fileSystem, const char* path, const char* pathId)
+		{
+			void* file = Current().openEx(fileSystem, path, "rb", 0, pathId, nullptr);
+			if (!file)
+				return false;
+			auto* base = BaseOf(fileSystem);
+			bool gmx = !GmxFingerprint(base, file).empty();
+			Slot<CloseFn>(base, Offsets().closeSlot)(base, file);
+			return gmx;
 		}
 
 		/// A lump of the GMX map at path again, from where stored's entry says, if the file is still the one fingerprint is
@@ -448,11 +472,12 @@ namespace gmx::engine
 			if (!name || raw > 0)
 				return std::nullopt;
 			auto& state = Current();
-			// a GMX map is a stock map the engine reads as it is
-			if (auto level = OpenLevel(fileSystem, *name, path, pathId))
+			// a GMX map is a stock map the engine reads as it is. Its world is read once the engine loads it: Lua's
+			// file.Exists and file.Size open files too
+			if (IsGmxMap(fileSystem, path, pathId))
 			{
 				std::scoped_lock lock(state.mutex);
-				state.lastOpenedLevel = std::move(*level);
+				state.lastOpened = PendingLevel{fileSystem, *name, path, pathId ? std::optional<std::string>(pathId) : std::nullopt};
 				return std::nullopt;
 			}
 			auto data = ReadIfGmx(fileSystem, path, pathId);
@@ -460,7 +485,7 @@ namespace gmx::engine
 			{
 				std::scoped_lock lock(state.mutex);
 				if (data)
-					state.lastOpenedLevel.reset();
+					state.lastOpened.reset();
 				return std::nullopt;
 			}
 
@@ -474,7 +499,7 @@ namespace gmx::engine
 					return std::nullopt;
 				known = state.converted.insert_or_assign(*name, std::move(*converted)).first;
 			}
-			state.lastOpenedLevel.reset();
+			state.lastOpened.reset();
 			return known->second.stockPath;
 		}
 
@@ -568,15 +593,27 @@ namespace gmx::engine
 		auto& state = Current();
 		std::scoped_lock lock(state.mutex);
 		std::erase_if(state.levels, [level](const auto& entry) { return entry.second.level.get() == level; });
-		if (state.lastOpenedLevel.get() == level)
-			state.lastOpenedLevel.reset();
+		if (level && state.lastOpened && state.lastOpened->name == level->name)
+			state.lastOpened.reset();
 	}
 
 	std::shared_ptr<const level::Level> LastOpenedLevel()
 	{
 		auto& state = Current();
+		std::scoped_lock reading(state.reading);
+		std::optional<PendingLevel> pending;
+		{
+			std::scoped_lock lock(state.mutex);
+			pending = state.lastOpened;
+		}
+		if (!pending)
+			return nullptr;
+		auto level = OpenLevel(pending->fileSystem, pending->name, pending->path.c_str(), pending->pathId ? pending->pathId->c_str() : nullptr);
+		std::shared_ptr<const level::Level> opened = level ? *level : nullptr;
+		// it's the map now: the others' worlds go once nothing else holds them
 		std::scoped_lock lock(state.mutex);
-		return state.lastOpenedLevel;
+		std::erase_if(state.levels, [&](const auto& entry) { return entry.first != pending->name; });
+		return opened;
 	}
 
 	std::expected<void, std::string> MapFilesPatch::Apply(const ModuleImage& image)

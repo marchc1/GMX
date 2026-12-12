@@ -36,7 +36,7 @@ namespace gmx::engine
 	std::optional<std::filesystem::path> GameCacheFolder();
 
 	/// The GMX map (gmxmap.h) the engine opened last, or null when that was another map. The engine reads it as the stock
-	/// map it is, and GMX reads its world when it's opened
+	/// map it is, and GMX reads its world the first time this asks for it. Every other level GMX has read is let go
 	std::shared_ptr<const level::Level> LastOpenedLevel();
 
 	/// Lets go of a level once its map is over: it's read again the next time its map is opened
