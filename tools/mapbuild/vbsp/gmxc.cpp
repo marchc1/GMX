@@ -39,7 +39,7 @@ namespace
 	const char *GuardCode =
 		"if gmx then return end "
 		"hook.Add('CheckPassword', 'gmx_map', function() return false, 'This server is on a GMX map without GMX installed, so it can\\'t take players.\\n"
-		"GMX: https://github.com/marchc1/GMX/releases/latest' end)";
+		"GMX: https://github.com/ACF-Team/GMX/releases/latest' end)";
 
 	/// What a brush keeps of its contents as a piece. Area portals, origins and hints aren't pieces
 	const int PieceContents = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENTS_AUX | CONTENTS_GRATE | CONTENTS_SLIME | CONTENTS_WATER |
