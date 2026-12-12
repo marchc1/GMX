@@ -393,6 +393,7 @@ namespace gmx::lua
 
 		int AddInPlace(lua_State* L)
 		{
+			static_cast<void>(Check(L, 1));
 			auto other = Get(L, 2);
 			return InPlace(L, [&](Matrix4x4d& m) {
 				for (int i = 0; i < 16; ++i)
@@ -402,6 +403,7 @@ namespace gmx::lua
 
 		int SubInPlace(lua_State* L)
 		{
+			static_cast<void>(Check(L, 1));
 			auto other = Get(L, 2);
 			return InPlace(L, [&](Matrix4x4d& m) {
 				for (int i = 0; i < 16; ++i)
@@ -411,12 +413,14 @@ namespace gmx::lua
 
 		int MulInPlace(lua_State* L)
 		{
+			static_cast<void>(Check(L, 1));
 			auto other = Get(L, 2);
 			return InPlace(L, [&](Matrix4x4d& m) { m = Multiply(m, other); });
 		}
 
 		int Set(lua_State* L)
 		{
+			static_cast<void>(Check(L, 1));
 			auto other = Get(L, 2);
 			return InPlace(L, [&](Matrix4x4d& m) { m = other; });
 		}
@@ -555,6 +559,7 @@ namespace gmx::lua
 		template <int ColumnIndex, int Sign>
 		int SetColumnFn(lua_State* L)
 		{
+			static_cast<void>(Check(L, 1));
 			auto v = VectorArg(L, 2) * static_cast<double>(Sign);
 			return InPlace(L, [&](Matrix4x4d& m) { SetColumn(m, ColumnIndex, v); });
 		}
@@ -586,6 +591,7 @@ namespace gmx::lua
 
 		int Translate(lua_State* L)
 		{
+			static_cast<void>(Check(L, 1));
 			auto v = VectorArg(L, 2);
 			return InPlace(L, [&](Matrix4x4d& m) {
 				for (int row = 0; row < 4; ++row)
@@ -595,12 +601,14 @@ namespace gmx::lua
 
 		int Rotate(lua_State* L)
 		{
+			static_cast<void>(Check(L, 1));
 			auto rotation = Rotation(AngleArg(L, 2));
 			return InPlace(L, [&](Matrix4x4d& m) { m = Multiply(m, rotation); });
 		}
 
 		int Scale(lua_State* L)
 		{
+			static_cast<void>(Check(L, 1));
 			auto v = VectorArg(L, 2);
 			return InPlace(L, [&](Matrix4x4d& m) {
 				for (int row = 0; row < 4; ++row)
@@ -614,6 +622,7 @@ namespace gmx::lua
 
 		int ScaleTranslation(lua_State* L)
 		{
+			static_cast<void>(Check(L, 1));
 			double scale = L_().checknumber(L, 2);
 			return InPlace(L, [&](Matrix4x4d& m) {
 				for (int row = 0; row < 3; ++row)
@@ -624,6 +633,7 @@ namespace gmx::lua
 		/// The new rotation's rows times the old columns' lengths, as stock does it
 		int SetAngles(lua_State* L)
 		{
+			static_cast<void>(Check(L, 1));
 			auto rotation = Rotation(AngleArg(L, 2));
 			return InPlace(L, [&](Matrix4x4d& m) {
 				auto lengths = ColumnLengths(m);
@@ -635,6 +645,7 @@ namespace gmx::lua
 
 		int SetScale(lua_State* L)
 		{
+			static_cast<void>(Check(L, 1));
 			auto v = VectorArg(L, 2);
 			return InPlace(L, [&](Matrix4x4d& m) {
 				for (int column = 0; column < 3; ++column)

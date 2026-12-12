@@ -243,11 +243,12 @@ namespace gmx::lua
 			return 0;
 		}
 
-		int AddInPlace(lua_State* L) { auto other = Get(L, 2); return InPlace(L, [&](const Vector3d& v) { return v + other; }); }
-		int SubInPlace(lua_State* L) { auto other = Get(L, 2); return InPlace(L, [&](const Vector3d& v) { return v - other; }); }
+		int AddInPlace(lua_State* L) { static_cast<void>(Check(L, 1)); auto other = Get(L, 2); return InPlace(L, [&](const Vector3d& v) { return v + other; }); }
+		int SubInPlace(lua_State* L) { static_cast<void>(Check(L, 1)); auto other = Get(L, 2); return InPlace(L, [&](const Vector3d& v) { return v - other; }); }
 
 		int MulInPlace(lua_State* L)
 		{
+			static_cast<void>(Check(L, 1));
 			if (IsNumber(L, 2))
 			{
 				auto scale = L_().tonumber(L, 2);
@@ -258,12 +259,24 @@ namespace gmx::lua
 				auto other = Get(L, 2);
 				return InPlace(L, [&](const Vector3d& v) { return Hadamard(v, other); });
 			}
+			// stock takes a VMatrix too, as matrix * vector
+			if (auto matrix = MatrixRef::At(L_(), L, 2))
+			{
+				auto m = matrix->Get();
+				return InPlace(L, [&](const Vector3d& v) {
+					Vector3d out;
+					for (std::size_t row = 0; row < 3; ++row)
+						out[row] = (m.m[row][0] * v.x + m.m[row][1] * v.y) + (m.m[row][2] * v.z + m.m[row][3]);
+					return out;
+				});
+			}
 			auto scale = L_().checknumber(L, 2);
 			return InPlace(L, [&](const Vector3d& v) { return v * scale; });
 		}
 
 		int DivInPlace(lua_State* L)
 		{
+			static_cast<void>(Check(L, 1));
 			if (IsNumber(L, 2))
 			{
 				auto divisor = L_().tonumber(L, 2);
@@ -278,10 +291,11 @@ namespace gmx::lua
 			return InPlace(L, [&](const Vector3d& v) { return v / divisor; });
 		}
 
-		int Set(lua_State* L) { auto other = Get(L, 2); return InPlace(L, [&](const Vector3d&) { return other; }); }
+		int Set(lua_State* L) { static_cast<void>(Check(L, 1)); auto other = Get(L, 2); return InPlace(L, [&](const Vector3d&) { return other; }); }
 
 		int SetUnpacked(lua_State* L)
 		{
+			static_cast<void>(Check(L, 1));
 			const auto& api = L_();
 			Vector3d value{api.checknumber(L, 2), api.checknumber(L, 3), api.checknumber(L, 4)};
 			return InPlace(L, [&](const Vector3d&) { return value; });
@@ -293,6 +307,7 @@ namespace gmx::lua
 
 		int Rotate(lua_State* L)
 		{
+			static_cast<void>(Check(L, 1));
 			auto angle = AngleAt(L_(), L, 2);
 			if (!angle)
 				L_().typerror(L, 2, "Angle");

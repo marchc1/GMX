@@ -1,3 +1,4 @@
+#include "gmx/lua/matrix_library.h"
 #include "gmx/lua/vector_library.h"
 
 #include "lua/lua_harness.h"
@@ -55,6 +56,8 @@ namespace
 
 			auto installed = lua::InstallVectorLibrary(harness_->Api(), harness_->State());
 			ASSERT_TRUE(installed) << installed.error();
+			auto matrices = lua::InstallMatrixLibrary(harness_->Api(), harness_->State());
+			ASSERT_TRUE(matrices) << matrices.error();
 
 			const auto& api = harness_->Api();
 			api.pushcclosure(harness_->State(), &WriteFloats, 0);
@@ -107,6 +110,9 @@ TEST_F(VectorLibrary, StockQuirks)
 	Expect("assert(Vector(0.0099, 0, 0):IsZero() and not Vector(0.01, 0, 0):IsZero())");
 	Expect("local v = Vector(1e-20, 0, 0) v:Normalize() assert(v.x > 0 and v.x < 1e-12)");
 	Expect("local v = Vector(1, 2, 3) assert(type(v.Zero) == 'function' and v.MetaName == 'Vector')");
+	// stock's Mul takes a VMatrix too (2026.09.17)
+	Expect("local m = Matrix() m:SetTranslation(Vector(100, 200, 300)) m:SetAngles(Angle(0, 90, 0)) "
+		   "local v = Vector(1, 2, 3) v:Mul(m) assert(v == m * Vector(1, 2, 3) and math.abs(v.x - 98) < 1e-9 and math.abs(v.y - 201) < 1e-9)");
 }
 
 TEST_F(VectorLibrary, ErrorsWhereStockErrors)
@@ -117,6 +123,11 @@ TEST_F(VectorLibrary, ErrorsWhereStockErrors)
 	{
 		EXPECT_NE(harness_->Run(code), "") << code;
 	}
+	// self is checked first, as stock does
+	auto error = harness_->Run("Vector(1, 2, 3).Mul('x', {})");
+	EXPECT_NE(error.find("#1"), std::string::npos) << error;
+	error = harness_->Run("local m = Matrix() m.Rotate('x')");
+	EXPECT_NE(error.find("#1"), std::string::npos) << error;
 }
 
 TEST_F(VectorLibrary, Rotates)

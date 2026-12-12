@@ -43,6 +43,12 @@ namespace gmx::tests
 			// GMod's debug.getregistry() hands out an empty table, so from C
 			harness.AddMetatable("Vector", lua::TypeVector);
 			harness.AddMetatable("Angle", lua::TypeAngle);
+			harness.AddMetatable("VMatrix", lua::TypeMatrix);
+			// GMod's VMatrix finds its methods in itself
+			api->getfield(harness.L_, lua::RegistryIndex, "VMatrix");
+			api->pushvalue(harness.L_, -1);
+			api->setfield(harness.L_, -2, "__index");
+			api->settop(harness.L_, -2);
 			harness.setupError_ = harness.Run("Vector = function() error('no vector library') end");
 			api->pushcclosure(harness.L_, &NewAngle, 0);
 			api->setfield(harness.L_, lua::GlobalsIndex, "Angle");
