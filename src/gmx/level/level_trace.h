@@ -35,8 +35,9 @@ namespace gmx::level
 	bool SweepWithin(const Level& level, const math::Vector3d& start, const math::Vector3d& delta, const math::Vector3d& extents, double& enter,
 		double& leave);
 
-	/// How many pieces about a tile long the part of a sweep from enter to leave is walked in
-	int PiecesOf(const Level& level, const math::Vector3d& delta, double enter, double leave);
+	/// How many pieces about a tile long, or as long as the box of half size extents is wide, the part of a sweep from
+	/// enter to leave is walked in
+	int PiecesOf(const Level& level, const math::Vector3d& delta, double enter, double leave, const math::Vector3d& extents);
 
 	/// A box of half size extents from start, the box's center, by delta. Zero extents is a ray
 	TraceResult Trace(const Level& level, const math::Vector3d& start, const math::Vector3d& delta, const math::Vector3d& extents,

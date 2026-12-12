@@ -480,10 +480,13 @@ namespace gmx::level
 		return enter <= leave;
 	}
 
-	int PiecesOf(const Level& level, const math::Vector3d& delta, double enter, double leave)
+	int PiecesOf(const Level& level, const math::Vector3d& delta, double enter, double leave, const math::Vector3d& extents)
 	{
-		double length = math::Length(delta) * (leave - enter);
-		return static_cast<int>(std::clamp(std::ceil(length / std::max(level.TileSize(), 1.0)), 1.0, static_cast<double>(MaxPieces)));
+		// scaled first: the length of a delta near the largest double overflows
+		double length = math::Length(delta * (leave - enter));
+		// no shorter than the box is wide: a piece reaches its extents past each end, shorter ones would look at the same tiles
+		double piece = std::max({level.TileSize(), 1.0, 2.0 * std::abs(extents.x), 2.0 * std::abs(extents.y), 2.0 * std::abs(extents.z)});
+		return static_cast<int>(std::clamp(std::ceil(length / piece), 1.0, static_cast<double>(MaxPieces)));
 	}
 
 	TraceResult Trace(const Level& level, const math::Vector3d& start, const math::Vector3d& delta, const math::Vector3d& extents,
@@ -506,7 +509,7 @@ namespace gmx::level
 				return trace;
 		}
 		double enter = 0.0, leave = 0.0;
-		int pieces = SweepWithin(level, start, delta, extents, enter, leave) ? PiecesOf(level, delta, enter, leave) : 0;
+		int pieces = SweepWithin(level, start, delta, extents, enter, leave) ? PiecesOf(level, delta, enter, leave, extents) : 0;
 
 		// along that a piece about a tile long at a time, what each piece's box reaches clipped against the whole sweep.
 		// A hit before a piece's end is the nearest: what's past it isn't looked at

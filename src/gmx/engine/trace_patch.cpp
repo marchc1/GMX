@@ -326,7 +326,7 @@ namespace gmx::engine
 			if (!level::SweepWithin(level, start, delta, extents, enter, leave))
 				return;
 			// a tile's worth of the sweep at a time, as level::Trace walks it: a long sweep's box holds most of the map
-			int pieces = level::PiecesOf(level, delta, enter, leave);
+			int pieces = level::PiecesOf(level, delta, enter, leave, extents);
 			double reach = math::Length(extents);
 			double lengthSquared = math::Dot(delta, delta);
 			std::unordered_set<const gmxmap::Tile*> seen;

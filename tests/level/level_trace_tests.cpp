@@ -48,6 +48,19 @@ TEST(LevelTrace, HugeSweepsHitWhatShortOnesDo)
 	EXPECT_TRUE(box.startSolid);
 }
 
+TEST(LevelTrace, BigBoxesAreWalkedInFewPieces)
+{
+	auto level = MakeLevel();
+	ASSERT_TRUE(level);
+	constexpr double most = 1.7976931348623157e308;
+	gmx::math::Vector3d delta{0, 1e-207, most}, extents{1e-159, 1e9, 9e15};
+	double enter = 0.0, leave = 0.0;
+	ASSERT_TRUE(gmx::level::SweepWithin(*level, {}, delta, extents, enter, leave));
+	EXPECT_EQ(gmx::level::PiecesOf(*level, delta, enter, leave, extents), 1);
+	auto hit = gmx::level::Trace(*level, {}, delta, extents, MaskSolid);
+	EXPECT_TRUE(hit.startSolid);
+}
+
 TEST(LevelTrace, NonFiniteSweepsHitNothing)
 {
 	auto level = MakeLevel();
