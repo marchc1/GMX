@@ -13,7 +13,7 @@
 // A features file, lines and outlines in world x and y for generators to make things along or on: "GMXF", version 1,
 // the feature count (uint32), then each feature: its style (uint8, an index into its layer's materials), flags (uint8),
 // a size (float: a line's width, an outline's height), the point count (uint32), then the points (two doubles each).
-// An outline doesn't repeat its first point. Little endian
+// An outline doesn't repeat its first point. Little endian. A point past GMX's world edge, 2^33 out, makes it unreadable
 
 namespace gmx::world
 {
@@ -58,6 +58,8 @@ namespace gmx::world
 		double cellSize_;
 		double margin_;
 		std::vector<std::pair<std::uint64_t, std::uint32_t>> cells_;
+		/// Features too big to file by cell
+		std::vector<std::uint32_t> wide_;
 		/// The cells any feature touches lie within these
 		std::int64_t lowX_ = 0;
 		std::int64_t lowY_ = -1;

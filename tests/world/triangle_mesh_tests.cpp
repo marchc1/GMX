@@ -1,3 +1,4 @@
+#include "gmx/world/features.h"
 #include "gmx/world/flat_ground.h"
 #include "gmx/world/footprints.h"
 #include "gmx/world/generator_registry.h"
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <set>
 #include <tuple>
@@ -372,6 +374,31 @@ TEST(Features, OutlinesTriangulateInsideOut)
 	EXPECT_EQ((*features)[0].max.x, 10.0);
 	file.bytes.pop_back();
 	EXPECT_FALSE(ParseFeatures(file.bytes));
+}
+
+TEST(Features, PointsPastTheWorldAreRefused)
+{
+	for (double x : {1e51, -1e51, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
+	{
+		FeatureBytes file;
+		file.Add(0, 0, 12.0f, {{0.0, 0.0}, {x, 0.0}});
+		EXPECT_FALSE(ParseFeatures(file.bytes)) << x;
+	}
+}
+
+TEST(Features, HugeFeaturesAreFound)
+{
+	FeatureBytes file;
+	// an outline round the whole world, and a small one
+	file.Add(0, 0, 12.0f, {{-8e9, -8e9}, {8e9, -8e9}, {8e9, 8e9}, {-8e9, 8e9}});
+	file.Add(1, 0, 12.0f, {{100.0, 100.0}, {200.0, 200.0}});
+	auto features = ParseFeatures(file.bytes);
+	ASSERT_TRUE(features) << features.error();
+	FeatureGrid grid(std::move(*features), 8192.0, 512.0);
+	EXPECT_EQ(grid.Near(0.0, 0.0, 300.0, 300.0).size(), 2u);
+	EXPECT_EQ(grid.Near(1e9, 1e9, 1e9 + 1.0, 1e9 + 1.0).size(), 1u);
+	EXPECT_TRUE(grid.Any(-7e9, 7e9, -7e9 + 1.0, 7e9 + 1.0));
+	EXPECT_FALSE(grid.Any(9e9, 9e9, 9e9 + 1.0, 9e9 + 1.0));
 }
 
 TEST(Features, PathsLieOnTheGroundAndBridgesCross)

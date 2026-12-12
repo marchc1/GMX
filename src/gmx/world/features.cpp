@@ -11,6 +11,10 @@ namespace gmx::world
 	{
 		constexpr std::uint32_t Magic = 0x46584d47;
 		constexpr std::uint32_t Version = 1;
+		/// GMX's world edge (coordinate_enums_patch.cpp)
+		constexpr double WorldLimit = 8589934592.0;
+		/// A feature over more cells than this is checked by every query instead
+		constexpr double MostCells = 65536.0;
 
 		std::uint64_t CellKey(std::int64_t x, std::int64_t y)
 		{
@@ -49,6 +53,8 @@ namespace gmx::world
 			{
 				take(point.x);
 				take(point.y);
+				if (!(std::abs(point.x) <= WorldLimit && std::abs(point.y) <= WorldLimit))
+					return std::unexpected(std::format("feature {} has a point past the world's edge", f));
 			}
 			if (points == 0)
 				continue;
@@ -71,6 +77,13 @@ namespace gmx::world
 		for (std::uint32_t i = 0; i < features_.size(); ++i)
 		{
 			const auto& f = features_[i];
+			double across = std::floor((f.max.x + margin_) / cellSize_) - std::floor((f.min.x - margin_) / cellSize_) + 1.0;
+			double up = std::floor((f.max.y + margin_) / cellSize_) - std::floor((f.min.y - margin_) / cellSize_) + 1.0;
+			if (!(across * up <= MostCells))
+			{
+				wide_.push_back(i);
+				continue;
+			}
 			for (auto x = static_cast<std::int64_t>(std::floor((f.min.x - margin_) / cellSize_));
 				 x <= static_cast<std::int64_t>(std::floor((f.max.x + margin_) / cellSize_)); ++x)
 			{
@@ -95,21 +108,20 @@ namespace gmx::world
 
 	std::vector<const Feature*> FeatureGrid::Near(double minX, double minY, double maxX, double maxY) const
 	{
-		std::vector<std::uint32_t> found;
+		std::vector<std::uint32_t> found = wide_;
 		auto fromX = std::max(static_cast<std::int64_t>(std::floor(minX / cellSize_)), lowX_);
 		auto toX = std::min(static_cast<std::int64_t>(std::floor(maxX / cellSize_)), highX_);
 		auto fromY = std::max(static_cast<std::int64_t>(std::floor(minY / cellSize_)), lowY_);
 		auto toY = std::min(static_cast<std::int64_t>(std::floor(maxY / cellSize_)), highY_);
-		if (fromX > toX || fromY > toY)
-			return {};
-		if ((toX - fromX + 1) * (toY - fromY + 1) > static_cast<std::int64_t>(cells_.size()))
+		bool byCell = fromX <= toX && fromY <= toY;
+		if (byCell && (toX - fromX + 1) * (toY - fromY + 1) > static_cast<std::int64_t>(cells_.size()))
 		{
 			// a region bigger than the cells there are: each feature checked once below
 			found.resize(features_.size());
 			for (std::uint32_t i = 0; i < found.size(); ++i)
 				found[i] = i;
 		}
-		else
+		else if (byCell)
 		{
 			for (auto x = fromX; x <= toX; ++x)
 			{
@@ -138,6 +150,8 @@ namespace gmx::world
 		auto touches = [&](const Feature& f) {
 			return f.max.x + margin_ >= minX && f.min.x - margin_ <= maxX && f.max.y + margin_ >= minY && f.min.y - margin_ <= maxY;
 		};
+		if (std::ranges::any_of(wide_, [&](std::uint32_t i) { return touches(features_[i]); }))
+			return true;
 		auto fromX = std::max(static_cast<std::int64_t>(std::floor(minX / cellSize_)), lowX_);
 		auto toX = std::min(static_cast<std::int64_t>(std::floor(maxX / cellSize_)), highX_);
 		auto fromY = std::max(static_cast<std::int64_t>(std::floor(minY / cellSize_)), lowY_);
