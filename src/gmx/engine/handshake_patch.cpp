@@ -1,6 +1,7 @@
 #include "gmx/engine/handshake_patch.h"
 
 #include "gmx/activation.h"
+#include "gmx/engine/handshake_packet.h"
 #include "gmx/engine/handshake_sites.h"
 #include "gmx/engine/origin_encoding_patch.h"
 #include "gmx/hooking/detour.h"
@@ -25,12 +26,7 @@ namespace gmx::engine
 {
 	namespace
 	{
-		constexpr std::int32_t Connectionless = -1;
-		constexpr char ChallengeRequest = 'q';
-		constexpr char Connect = 'k';
-		constexpr char Probe = '~';
-		constexpr char Connection = 'B';
-		constexpr char Reject = '9';
+		using namespace handshake;
 
 		const std::string StockMessage = std::format("This server runs GMX (Garry's Mod Extended) and only takes GMX clients.\n"
 													 "Install GMX in Garry's Mod to join: https://github.com/{}/releases/latest\n"
@@ -50,28 +46,6 @@ namespace gmx::engine
 		/// Test aid: the client drops its first two probes, as a lossy network might, or as many as follow it
 		/// (-gmx_test_lose_probes 100 drops every one, so a GMX server turns it away as a stock client)
 		constexpr std::string_view LoseProbesOption = "-gmx_test_lose_probes";
-
-		/// Why a GMX server turned a client away
-		enum class Reason : std::uint8_t
-		{
-			None,
-			/// It didn't see the client's probe
-			NotProbed,
-			/// Their network versions differ
-			Mismatch,
-		};
-
-#pragma pack(push, 1)
-		struct Tag
-		{
-			char magic[4];
-			std::uint32_t network;
-			Reason reason;
-			std::uint32_t capabilities;
-			char magicEnd[4];
-		};
-#pragma pack(pop)
-		static_assert(sizeof(Tag) == 17);
 
 		using platform::AddressLength;
 		using platform::BufferLength;
@@ -117,34 +91,9 @@ namespace gmx::engine
 			return state;
 		}
 
-		bool IsConnectionless(const char* buffer, int length, char type)
-		{
-			if (!buffer || length < 5)
-				return false;
-			std::int32_t header;
-			std::memcpy(&header, buffer, sizeof(header));
-			return header == Connectionless && buffer[4] == type;
-		}
-
 		Tag OurTag(Reason reason = Reason::None)
 		{
-			Tag tag{};
-			std::memcpy(tag.magic, "GMX!", 4);
-			tag.network = NetworkVersion;
-			tag.reason = reason;
-			std::memcpy(tag.magicEnd, "!XMG", 4);
-			return tag;
-		}
-
-		/// The packet's length without a tag at its end, if it has one
-		std::optional<int> WithoutTag(const char* buffer, int length, Tag& tag)
-		{
-			if (length < 5 + static_cast<int>(sizeof(Tag)))
-				return std::nullopt;
-			std::memcpy(&tag, buffer + length - sizeof(Tag), sizeof(Tag));
-			if (std::memcmp(tag.magic, "GMX!", 4) != 0 || std::memcmp(tag.magicEnd, "!XMG", 4) != 0)
-				return std::nullopt;
-			return length - static_cast<int>(sizeof(Tag));
+			return MakeTag(NetworkVersion, reason);
 		}
 
 		std::uint64_t AddressKey(const sockaddr* address)
@@ -237,9 +186,7 @@ namespace gmx::engine
 					return;
 				state.rejected[key] = now;
 			}
-			std::int32_t challenge = 0;
-			if (length >= state.clientChallengeOffset + 4)
-				std::memcpy(&challenge, connect + state.clientChallengeOffset, 4);
+			auto challenge = ChallengeIn(connect, length, state.clientChallengeOffset);
 			// tagged after the message's end, which a stock client never reads, so a GMX client knows it's GMX's
 			std::vector<char> packet(9 + message.size() + 1 + sizeof(Tag));
 			std::memcpy(packet.data(), &Connectionless, 4);
