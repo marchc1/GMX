@@ -59,6 +59,11 @@ TEST(LevelTrace, BigBoxesAreWalkedInFewPieces)
 	EXPECT_EQ(gmx::level::PiecesOf(*level, delta, enter, leave, extents), 1);
 	auto hit = gmx::level::Trace(*level, {}, delta, extents, MaskSolid);
 	EXPECT_TRUE(hit.startSolid);
+
+	// big enough that squaring overflows
+	gmx::math::Vector3d huge{2e243, 2e243, 2e243};
+	ASSERT_TRUE(gmx::level::SweepWithin(*level, {}, huge, huge, enter, leave));
+	EXPECT_EQ(gmx::level::PiecesOf(*level, huge, enter, leave, huge), 1);
 }
 
 TEST(LevelTrace, NonFiniteSweepsHitNothing)

@@ -482,8 +482,9 @@ namespace gmx::level
 
 	int PiecesOf(const Level& level, const math::Vector3d& delta, double enter, double leave, const math::Vector3d& extents)
 	{
-		// scaled first: the length of a delta near the largest double overflows
-		double length = math::Length(delta * (leave - enter));
+		// hypot: squaring a part past 1e154 overflows
+		auto part = delta * (leave - enter);
+		double length = std::hypot(part.x, part.y, part.z);
 		// no shorter than the box is wide: a piece reaches its extents past each end, shorter ones would look at the same tiles
 		double piece = std::max({level.TileSize(), 1.0, 2.0 * std::abs(extents.x), 2.0 * std::abs(extents.y), 2.0 * std::abs(extents.z)});
 		return static_cast<int>(std::clamp(std::ceil(length / piece), 1.0, static_cast<double>(MaxPieces)));
