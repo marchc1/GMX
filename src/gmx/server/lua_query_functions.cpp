@@ -136,6 +136,9 @@ namespace gmx::server
 		/// util.TraceEntity(trace, entity): the entity's own box
 		int UtilTraceEntity(lua_State* L)
 		{
+			// stock's errors for anything else
+			if (Lua().type(L, 1) != lua::Table || !lua::EntityHandleAt(Lua(), L, 2))
+				return CallOriginal(L);
 			return Trace(L, MethodVector(L, 2, "OBBMins"), MethodVector(L, 2, "OBBMaxs"));
 		}
 
