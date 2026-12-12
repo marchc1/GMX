@@ -496,6 +496,9 @@ namespace gmx::partition
 			double size = CellSizes[level];
 			std::uint64_t occupied = cells.size();
 			std::uint64_t whole = finite ? RangeAt(level, reach).Count() : UINT64_MAX;
+			// inside out on some axis: no cells, as the stock voxel tree's loops find none
+			if (whole == 0)
+				continue;
 
 			// a long sweep walks its path in slices no longer than a cell
 			std::uint64_t slices = 0;

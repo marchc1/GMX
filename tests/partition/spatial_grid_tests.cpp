@@ -237,6 +237,7 @@ TEST_F(Grid, InsideOutSweepsStayCheap)
 	auto start = std::chrono::steady_clock::now();
 	Sweep({{0, 0, 0}, {0, 8e9, 1e5}, {152, 0, -1}});
 	Sweep({{0, 0, 0}, {0, 8e9, 1e5}, {-152, -1, -1}});
+	EXPECT_TRUE(Box({{0, 0, 1}, {0, std::numeric_limits<double>::max(), -1}}).empty());
 	EXPECT_LT(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), 0.5);
 }
 
