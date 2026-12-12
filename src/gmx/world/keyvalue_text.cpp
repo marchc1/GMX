@@ -1,5 +1,7 @@
 #include "gmx/world/keyvalue_text.h"
 
+#include <algorithm>
+#include <cctype>
 #include <charconv>
 
 namespace gmx::world
@@ -92,5 +94,123 @@ namespace gmx::world
 			}
 		}
 		return blocks;
+	}
+
+	namespace
+	{
+		std::string Lower(std::string_view text)
+		{
+			std::string out(text);
+			std::ranges::transform(out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			return out;
+		}
+
+		std::vector<std::string> Tokens(std::string_view text)
+		{
+			std::vector<std::string> tokens;
+			std::size_t i = 0;
+			while (i < text.size())
+			{
+				char c = text[i];
+				if (std::isspace(static_cast<unsigned char>(c)))
+					++i;
+				else if (c == '/' && i + 1 < text.size() && text[i + 1] == '/')
+				{
+					while (i < text.size() && text[i] != '\n')
+						++i;
+				}
+				else if (c == '{' || c == '}')
+				{
+					tokens.emplace_back(1, c);
+					++i;
+				}
+				else if (c == '"')
+				{
+					auto end = text.find('"', i + 1);
+					if (end == std::string_view::npos)
+						end = text.size();
+					tokens.emplace_back(text.substr(i + 1, end - i - 1));
+					i = end + 1;
+				}
+				else
+				{
+					auto start = i;
+					while (i < text.size() && !std::isspace(static_cast<unsigned char>(text[i])) && text[i] != '{' && text[i] != '}' && text[i] != '"')
+						++i;
+					tokens.emplace_back(text.substr(start, i - start));
+				}
+			}
+			return tokens;
+		}
+
+		/// Deeper blocks are skipped. detail.vbsp's go four deep
+		constexpr int MaxDepth = 32;
+
+		/// Past the block whose "{" was just read, without looking inside it
+		void SkipBlock(const std::vector<std::string>& tokens, std::size_t& at)
+		{
+			std::size_t open = 1;
+			for (; at < tokens.size() && open > 0; ++at)
+			{
+				if (tokens[at] == "{")
+					++open;
+				else if (tokens[at] == "}")
+					--open;
+			}
+		}
+
+		void ParseChildren(const std::vector<std::string>& tokens, std::size_t& at, KeyValueNode& parent, int depth)
+		{
+			while (at < tokens.size() && tokens[at] != "}")
+			{
+				KeyValueNode node;
+				node.key = tokens[at++];
+				if (at < tokens.size() && tokens[at] == "{")
+				{
+					++at;
+					if (depth >= MaxDepth)
+					{
+						SkipBlock(tokens, at);
+						continue;
+					}
+					node.block = true;
+					ParseChildren(tokens, at, node, depth + 1);
+					if (at < tokens.size())
+						++at;
+				}
+				else if (at < tokens.size())
+					node.value = tokens[at++];
+				parent.children.push_back(std::move(node));
+			}
+		}
+	}
+
+	const KeyValueNode* KeyValueNode::Child(std::string_view name) const
+	{
+		auto lower = Lower(name);
+		for (const auto& child : children)
+		{
+			if (Lower(child.key) == lower)
+				return &child;
+		}
+		return nullptr;
+	}
+
+	std::optional<double> KeyValueNode::Number(std::string_view name) const
+	{
+		const auto* child = Child(name);
+		if (!child || child->block)
+			return std::nullopt;
+		auto numbers = NumbersIn(child->value);
+		return numbers.empty() ? std::nullopt : std::optional<double>(numbers[0]);
+	}
+
+	KeyValueNode ParseKeyValueTree(std::string_view text)
+	{
+		auto tokens = Tokens(text);
+		KeyValueNode root;
+		std::size_t at = 0;
+		ParseChildren(tokens, at, root, 0);
+		return root;
 	}
 }

@@ -178,90 +178,7 @@ namespace gmx::client
 			return out;
 		}
 
-		/// detail.vbsp's nested blocks
-		struct Node
-		{
-			std::string key;
-			std::string value;
-			std::vector<Node> children;
-			bool block = false;
-
-			const Node* Child(std::string_view name) const
-			{
-				for (const auto& child : children)
-				{
-					if (Lower(child.key) == Lower(name))
-						return &child;
-				}
-				return nullptr;
-			}
-			std::optional<double> Number(std::string_view name) const
-			{
-				const auto* child = Child(name);
-				if (!child || child->block)
-					return std::nullopt;
-				auto numbers = world::NumbersIn(child->value);
-				return numbers.empty() ? std::nullopt : std::optional<double>(numbers[0]);
-			}
-		};
-
-		std::vector<std::string> Tokens(std::string_view text)
-		{
-			std::vector<std::string> tokens;
-			std::size_t i = 0;
-			while (i < text.size())
-			{
-				char c = text[i];
-				if (std::isspace(static_cast<unsigned char>(c)))
-					++i;
-				else if (c == '/' && i + 1 < text.size() && text[i + 1] == '/')
-				{
-					while (i < text.size() && text[i] != '\n')
-						++i;
-				}
-				else if (c == '{' || c == '}')
-				{
-					tokens.emplace_back(1, c);
-					++i;
-				}
-				else if (c == '"')
-				{
-					auto end = text.find('"', i + 1);
-					if (end == std::string_view::npos)
-						end = text.size();
-					tokens.emplace_back(text.substr(i + 1, end - i - 1));
-					i = end + 1;
-				}
-				else
-				{
-					auto start = i;
-					while (i < text.size() && !std::isspace(static_cast<unsigned char>(text[i])) && text[i] != '{' && text[i] != '}' && text[i] != '"')
-						++i;
-					tokens.emplace_back(text.substr(start, i - start));
-				}
-			}
-			return tokens;
-		}
-
-		void ParseChildren(const std::vector<std::string>& tokens, std::size_t& at, Node& parent)
-		{
-			while (at < tokens.size() && tokens[at] != "}")
-			{
-				Node node;
-				node.key = tokens[at++];
-				if (at < tokens.size() && tokens[at] == "{")
-				{
-					++at;
-					node.block = true;
-					ParseChildren(tokens, at, node);
-					if (at < tokens.size())
-						++at;
-				}
-				else if (at < tokens.size())
-					node.value = tokens[at++];
-				parent.children.push_back(std::move(node));
-			}
-		}
+		using Node = world::KeyValueNode;
 
 		/// vbsp's ParseDetailGroup for sprites
 		Group ReadGroup(const Node& node)
@@ -587,10 +504,7 @@ namespace gmx::client
 			auto bytes = ReadGameFile(file);
 			if (!bytes)
 				return;
-			auto tokens = Tokens(std::string_view(reinterpret_cast<const char*>(bytes->data()), bytes->size()));
-			Node root;
-			std::size_t at = 0;
-			ParseChildren(tokens, at, root);
+			auto root = world::ParseKeyValueTree(std::string_view(reinterpret_cast<const char*>(bytes->data()), bytes->size()));
 			const Node* details = root.children.empty() ? nullptr : &root.children.front();
 			if (!details)
 				return;
