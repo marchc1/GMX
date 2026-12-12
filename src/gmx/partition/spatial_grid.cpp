@@ -155,6 +155,9 @@ namespace gmx::partition
 
 	std::uint64_t SpatialGrid::CellRange::Count() const
 	{
+		// negative extents turn a range inside out
+		if (max.x < min.x || max.y < min.y || max.z < min.z)
+			return 0;
 		double count = 1.0;
 		count *= static_cast<double>(max.x - min.x + 1);
 		count *= static_cast<double>(max.y - min.y + 1);
@@ -505,7 +508,9 @@ namespace gmx::partition
 				{
 					slices = static_cast<std::uint64_t>(count);
 					auto first = ReachBetween(sweep->start, PointAlong(*sweep, 1, slices), sweep->extents);
-					walk = slices * RangeAt(level, first).Count();
+					// each slice costs a step even when it covers no cells
+					auto perSlice = std::max<std::uint64_t>(RangeAt(level, first).Count(), 1);
+					walk = perSlice > UINT64_MAX / slices ? UINT64_MAX : slices * perSlice;
 				}
 			}
 

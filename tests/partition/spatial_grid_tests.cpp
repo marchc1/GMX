@@ -228,6 +228,18 @@ TEST_F(Grid, LongTracesStayCheap)
 	EXPECT_LT(std::chrono::duration<double>(elapsed).count(), 2.0);
 }
 
+// Lua can give a hull with mins past maxs
+TEST_F(Grid, InsideOutSweepsStayCheap)
+{
+	Add(Cube({0, 0, 0}, 10), Solid, 0);
+	Add(Cube({0, 4e9, 5e4}, 10), Solid, 1);
+
+	auto start = std::chrono::steady_clock::now();
+	Sweep({{0, 0, 0}, {0, 8e9, 1e5}, {152, 0, -1}});
+	Sweep({{0, 0, 0}, {0, 8e9, 1e5}, {-152, -1, -1}});
+	EXPECT_LT(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), 0.5);
+}
+
 // Every query type and size, against checking every element by hand
 TEST_F(Grid, MatchesBruteForce)
 {
