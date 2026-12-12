@@ -27,7 +27,7 @@ namespace gmx::engine
 	inline bool BufferRoom(std::byte* buffer, int bits)
 	{
 		auto& current = detail::Field<int>(buffer, BufferCurrent);
-		if (current < 0 || current + bits > detail::Field<int>(buffer, BufferBits))
+		if (current < 0 || bits < 0 || static_cast<std::int64_t>(current) + bits > detail::Field<int>(buffer, BufferBits))
 		{
 			current = detail::Field<int>(buffer, BufferBits);
 			detail::Field<bool>(buffer, BufferOverflow) = true;
