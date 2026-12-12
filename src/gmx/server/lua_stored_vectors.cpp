@@ -22,12 +22,13 @@ namespace gmx::server
 		using lua::lua_State;
 		using namespace wrapping;
 
+		/// What argument 1 is
 		enum class Owner
 		{
-			/// argument 1 is an Entity
 			Entity,
-			/// argument 1 is a userdata (CTakeDamageInfo, CEffectData, CMoveData)
-			Userdata,
+			DamageInfo,
+			EffectData,
+			MoveData,
 		};
 
 		enum class Key
@@ -52,11 +53,11 @@ namespace gmx::server
 		const Store Stores[] = {
 			{"Entity", "SetNW2Vector", "GetNW2Vector", Owner::Entity, Key::Argument, "SetNetworked2Vector", "GetNetworked2Vector"},
 			{"Entity", "SetDTVector", "GetDTVector", Owner::Entity, Key::Argument},
-			{"CTakeDamageInfo", "SetDamagePosition", "GetDamagePosition", Owner::Userdata, Key::None},
-			{"CTakeDamageInfo", "SetReportedPosition", "GetReportedPosition", Owner::Userdata, Key::None},
-			{"CEffectData", "SetOrigin", "GetOrigin", Owner::Userdata, Key::None},
-			{"CEffectData", "SetStart", "GetStart", Owner::Userdata, Key::None},
-			{"CMoveData", "SetConstraintCenter", "GetConstraintCenter", Owner::Userdata, Key::None},
+			{"CTakeDamageInfo", "SetDamagePosition", "GetDamagePosition", Owner::DamageInfo, Key::None},
+			{"CTakeDamageInfo", "SetReportedPosition", "GetReportedPosition", Owner::DamageInfo, Key::None},
+			{"CEffectData", "SetOrigin", "GetOrigin", Owner::EffectData, Key::None},
+			{"CEffectData", "SetStart", "GetStart", Owner::EffectData, Key::None},
+			{"CMoveData", "SetConstraintCenter", "GetConstraintCenter", Owner::MoveData, Key::None},
 		};
 
 		// past this many, forget them all
@@ -78,8 +79,17 @@ namespace gmx::server
 
 		const void* OwnerOf(lua_State* L, const Store& store)
 		{
-			if (store.owner == Owner::Userdata)
-				return lua::ValueAt(Lua(), L, 1);
+			switch (store.owner)
+			{
+			case Owner::DamageInfo:
+				return lua::ValueAt(Lua(), L, 1, lua::TypeDamageInfo);
+			case Owner::EffectData:
+				return lua::ValueAt(Lua(), L, 1, lua::TypeEffectData);
+			case Owner::MoveData:
+				return lua::ValueAt(Lua(), L, 1, lua::TypeMoveData);
+			case Owner::Entity:
+				break;
+			}
 			auto handle = lua::EntityHandleAt(Lua(), L, 1);
 			auto entities = TrackedEntities();
 			return (entities && handle) ? entities->FromHandle(*handle) : nullptr;

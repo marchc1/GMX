@@ -22,7 +22,6 @@ namespace gmx::server
 		constexpr std::array<const char*, 4> PointFields = {"HitPos", "StartPos", "Src", "Pos"};
 		// a trace inside a bullet table (PostEntityFireBullets)
 		constexpr const char* Nested = "Trace";
-		constexpr std::uint8_t TypeDamageInfo = 15;
 		// CTakeDamageInfo: force, then the damage and reported positions
 		constexpr std::array<std::ptrdiff_t, 2> DamagePositions = {0x0C, 0x18};
 
@@ -139,10 +138,7 @@ namespace gmx::server
 			}
 			else if (api.type(L, i) == lua::Userdata)
 			{
-				auto* userdata = api.touserdata(L, i);
-				if (!userdata || lua::TypeOf(userdata) != TypeDamageInfo)
-					continue;
-				auto* info = lua::ValueAt(api, L, i);
+				auto* info = lua::ValueAt(api, L, i, lua::TypeDamageInfo);
 				if (info && DamageToWorld(info, frame))
 					converted.damage.push_back(info);
 			}

@@ -150,7 +150,7 @@ namespace gmx::server
 		std::byte* LocomotionBot(lua_State* L, int index)
 		{
 			// the userdata holds a pointer to the CLuaLocomotion
-			auto* slot = static_cast<std::byte**>(lua::ValueAt(Lua(), L, index));
+			auto* slot = static_cast<std::byte**>(lua::ValueAt(Lua(), L, index, lua::TypeLocomotion));
 			auto* locomotion = slot ? *slot : nullptr;
 			if (!locomotion || !platform::DerivesFrom(locomotion, "ILocomotion"))
 				return nullptr;

@@ -27,6 +27,12 @@ namespace gmx::lua
 	inline constexpr std::uint8_t TypeVector = 10;
 	inline constexpr std::uint8_t TypeAngle = 11;
 	inline constexpr std::uint8_t TypeMatrix = 29;
+	inline constexpr std::uint8_t TypePhysObj = 12;
+	inline constexpr std::uint8_t TypeDamageInfo = 15;
+	inline constexpr std::uint8_t TypeEffectData = 16;
+	inline constexpr std::uint8_t TypeMoveData = 17;
+	inline constexpr std::uint8_t TypeDLight = 32;
+	inline constexpr std::uint8_t TypeLocomotion = 35;
 
 	inline constexpr std::size_t ValueOffset = 0;
 	inline constexpr std::size_t TypeOffset = 8;
@@ -105,6 +111,7 @@ namespace gmx::lua
 	/// The CBaseHandle an Entity userdata holds
 	std::optional<std::uint32_t> EntityHandleAt(const Api& api, lua_State* L, int index);
 
-	/// What any other userdata's value pointer points at, like a PhysObj's IPhysicsObject
-	void* ValueAt(const Api& api, lua_State* L, int index);
+	/// What a userdata of that type's value pointer points at, like a PhysObj's IPhysicsObject. Null for any other
+	/// value: Lua can pass anything where a method's self goes
+	void* ValueAt(const Api& api, lua_State* L, int index, std::uint8_t type);
 }

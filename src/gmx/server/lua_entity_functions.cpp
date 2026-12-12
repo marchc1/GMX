@@ -86,7 +86,7 @@ namespace gmx::server
 
 		int PhysObjGetPos(lua_State* L)
 		{
-			auto object = lua::ValueAt(Lua(), L, 1);
+			auto object = lua::ValueAt(Lua(), L, 1, lua::TypePhysObj);
 			int results = CallOriginal(L);
 
 			auto objects = vphysics::DoublePhysicsObjects();
@@ -98,7 +98,7 @@ namespace gmx::server
 
 		int PhysObjSetPos(lua_State* L)
 		{
-			auto object = lua::ValueAt(Lua(), L, 1);
+			auto object = lua::ValueAt(Lua(), L, 1, lua::TypePhysObj);
 			auto target = VectorArgument(L, 2);
 			bool teleport = Lua().toboolean(L, 3) != 0;
 			int results = CallOriginal(L);
@@ -231,7 +231,7 @@ namespace gmx::server
 
 		int PhysObjLocalToWorld(lua_State* L)
 		{
-			auto object = lua::ValueAt(Lua(), L, 1);
+			auto object = lua::ValueAt(Lua(), L, 1, lua::TypePhysObj);
 			auto local = VectorArgument(L, 2);
 			return ReplacingResult(L, [&]() -> std::optional<math::Vector3d> {
 				auto toWorld = PhysicsToWorld(object);
@@ -243,7 +243,7 @@ namespace gmx::server
 
 		int PhysObjWorldToLocal(lua_State* L)
 		{
-			auto object = lua::ValueAt(Lua(), L, 1);
+			auto object = lua::ValueAt(Lua(), L, 1, lua::TypePhysObj);
 			auto world = VectorArgument(L, 2);
 			return ReplacingResult(L, [&]() -> std::optional<math::Vector3d> {
 				auto toWorld = PhysicsToWorld(object);
@@ -283,7 +283,7 @@ namespace gmx::server
 		/// moved by -position. Vphysics only uses the position minus the core's, which then comes out exact
 		int RelativeToPosition(lua_State* L, int positionIndex, bool wakes)
 		{
-			auto object = lua::ValueAt(Lua(), L, 1);
+			auto object = lua::ValueAt(Lua(), L, 1, lua::TypePhysObj);
 			auto position = VectorArgument(L, positionIndex);
 			auto objects = vphysics::DoublePhysicsObjects();
 			bool forceGiven = positionIndex == 2 || VectorArgument(L, 2);
@@ -336,7 +336,7 @@ namespace gmx::server
 		int PhysObjComputeShadowControl(lua_State* L)
 		{
 			const auto& api = Lua();
-			auto object = lua::ValueAt(api, L, 1);
+			auto object = lua::ValueAt(api, L, 1, lua::TypePhysObj);
 			auto target = VectorField(L, 2, "pos");
 			auto objects = vphysics::DoublePhysicsObjects();
 			if (!object || !target || !objects || !vphysics::IsFar(*target))
@@ -506,7 +506,7 @@ namespace gmx::server
 
 		int MoveDataGetOrigin(lua_State* L)
 		{
-			auto move = lua::ValueAt(Lua(), L, 1);
+			auto move = lua::ValueAt(Lua(), L, 1, lua::TypeMoveData);
 			int results = CallOriginal(L);
 			auto vector = results >= 1 ? lua::VectorRef::At(Lua(), L, 1) : std::nullopt;
 			if (!move || !vector)
@@ -521,7 +521,7 @@ namespace gmx::server
 
 		int MoveDataSetOrigin(lua_State* L)
 		{
-			auto move = lua::ValueAt(Lua(), L, 1);
+			auto move = lua::ValueAt(Lua(), L, 1, lua::TypeMoveData);
 			auto target = VectorArgument(L, 2);
 			auto frame = move ? MoveFrame(move) : std::nullopt;
 			if (frame && target)

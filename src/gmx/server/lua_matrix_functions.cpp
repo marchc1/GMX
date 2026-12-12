@@ -15,7 +15,7 @@ namespace gmx::server
 
 		int PhysObjGetPositionMatrix(lua_State* L)
 		{
-			auto* object = lua::ValueAt(Lua(), L, 1);
+			auto* object = lua::ValueAt(Lua(), L, 1, lua::TypePhysObj);
 			int results = CallOriginal(L);
 			auto objects = vphysics::DoublePhysicsObjects();
 			if (results >= 1 && object && objects)

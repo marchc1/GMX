@@ -67,7 +67,7 @@ namespace gmx::client
 		{
 			const auto& api = wrapping::Lua();
 			auto field = *static_cast<const Field*>(api.touserdata(L, wrapping::Data));
-			auto* data = lua::ValueAt(api, L, 1);
+			auto* data = lua::ValueAt(api, L, 1, lua::TypeEffectData);
 			auto value = wrapping::VectorArgument(L, 2);
 			int results = wrapping::CallOriginal(L);
 			if (!data || !value)
@@ -84,7 +84,7 @@ namespace gmx::client
 		{
 			const auto& api = wrapping::Lua();
 			auto field = *static_cast<const Field*>(api.touserdata(L, wrapping::Data));
-			auto* data = lua::ValueAt(api, L, 1);
+			auto* data = lua::ValueAt(api, L, 1, lua::TypeEffectData);
 			int results = wrapping::CallOriginal(L);
 			auto vector = results >= 1 ? lua::VectorRef::At(api, L, 1) : std::nullopt;
 			if (!data || !vector)
@@ -103,7 +103,7 @@ namespace gmx::client
 		{
 			const auto& api = wrapping::Lua();
 			int results = wrapping::CallOriginal(L);
-			auto* data = results >= 1 ? lua::ValueAt(api, L, 1) : nullptr;
+			auto* data = results >= 1 ? lua::ValueAt(api, L, 1, lua::TypeEffectData) : nullptr;
 			if (!data)
 				return results;
 			auto& kept = Current().kept;
@@ -122,7 +122,7 @@ namespace gmx::client
 		{
 			const auto& api = wrapping::Lua();
 			auto frame = Moved();
-			auto* data = frame ? lua::ValueAt(api, L, 2) : nullptr;
+			auto* data = frame ? lua::ValueAt(api, L, 2, lua::TypeEffectData) : nullptr;
 			if (!data || api.type(L, 2) != lua::Userdata)
 				return wrapping::CallOriginal(L);
 			std::array<std::optional<math::Vector3f>, 2> restore;

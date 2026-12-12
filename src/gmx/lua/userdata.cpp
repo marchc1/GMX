@@ -211,11 +211,9 @@ namespace gmx::lua
 		return *handle;
 	}
 
-	void* ValueAt(const Api& api, lua_State* L, int index)
+	void* ValueAt(const Api& api, lua_State* L, int index, std::uint8_t type)
 	{
-		if (api.type(L, index) != Userdata)
-			return nullptr;
-		auto userdata = api.touserdata(L, index);
+		auto userdata = UserdataOfType(api, L, index, type);
 		return userdata ? ValueOf(userdata) : nullptr;
 	}
 }

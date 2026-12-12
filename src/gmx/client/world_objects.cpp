@@ -92,7 +92,7 @@ namespace gmx::client
 			std::size_t length = 0;
 			const char* key = api.type(L, 2) == lua::String ? api.tolstring(L, 2, &length) : nullptr;
 			auto world = frame && key && std::string_view(key, length) == "pos" ? wrapping::VectorArgument(L, 3) : std::nullopt;
-			auto* light = static_cast<std::byte*>(lua::ValueAt(api, L, 1));
+			auto* light = static_cast<std::byte*>(lua::ValueAt(api, L, 1, lua::TypeDLight));
 			if (!world || !light)
 				return wrapping::CallOriginal(L);
 			auto floats = mirror::Narrow(*world - *frame);
